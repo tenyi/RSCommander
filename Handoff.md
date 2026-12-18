@@ -345,4 +345,4 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 > 請接手 `/Users/tenyi/Projects/RSCommander`（Rust 乾淨室重製 Total Commander 風格檔案管理器，git repo，macOS；回覆、思考與文件一律用繁體中文，UI 字串只用 ASCII）。
 > 目前版本 0.12.0（edition 2024）、`cargo test --offline` 113 passed；新工作請先開分支。先讀 `Handoff.md`（第 4 節待辦、第 7 節 egui_kittest 注意事項）與 `src/icons.rs`。
 > 使用者偏好 3D 寫實 / iOS 5 擬物化風格；工具列 / 功能鍵列 / 面板 / 對話框與深淺色外觀已完成（`src/skin.rs`），高解析圖示主題與 macOS `.app` 打包已完成。
-> 完成後更新 README、`docs/architecture.md`、`docs/features.md`、`Handoff.md` 與版本號；驗證 `cargo fmt --check`、`cargo test --offline`、`cargo build --release --offline`。
+> 完成後更新 README、`Handoff.md` 與版本號；驗證 `cargo fmt --check`、`cargo test --offline`、`cargo build --release --offline`。
