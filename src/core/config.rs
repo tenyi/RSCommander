@@ -89,6 +89,8 @@ pub struct Config {
     pub theme: ThemeMode,
     /// 介面語言。
     pub language: Language,
+    /// 自訂快速鍵：(指令識別字, 以空白分隔的按鍵)，只含與預設不同的指令。
+    pub shortcuts: Vec<(String, String)>,
 }
 
 /// 字型大小下限：太小會難以閱讀。
@@ -121,6 +123,7 @@ impl Default for Config {
             dark_selection_color: String::new(),
             theme: ThemeMode::default(),
             language: Language::default(),
+            shortcuts: Vec::new(),
         }
     }
 }
@@ -268,6 +271,10 @@ impl Config {
                         cfg.command_history.push(value);
                     }
                 }
+                _ if key.starts_with("shortcut.") => {
+                    let id = &key["shortcut.".len()..];
+                    cfg.shortcuts.push((id.to_string(), value.trim().to_string()));
+                }
                 _ => {
                     // Generalized tab keys:
                     //   left_tab=<path>
@@ -367,6 +374,9 @@ impl Config {
         }
         out.push_str(&format!("theme={}\n", self.theme.code()));
         out.push_str(&format!("language={}\n", self.language.code()));
+        for (id, keys) in &self.shortcuts {
+            out.push_str(&format!("shortcut.{id}={}\n", encode_value(keys)));
+        }
         for tab in &self.left_tabs {
             out.push_str(&format!("left_tab={}\n", encode_value(&tab.path)));
             out.push_str(&format!(
@@ -439,6 +449,10 @@ mod tests {
         cfg.language = Language::TraditionalChinese;
         cfg.theme = ThemeMode::Dark;
         cfg.dark_panel_bg = "1e1e1e".to_string();
+        cfg.shortcuts = vec![
+            ("RenameInPlace".to_string(), "Shift+F6 F2".to_string()),
+            ("Refresh".to_string(), String::new()),
+        ];
 
         let text = cfg.serialize();
         let parsed = Config::parse(&text);
@@ -450,6 +464,7 @@ mod tests {
         assert_eq!(parsed.left_tabs[0].filter, "*.exe");
         assert_eq!(parsed.right_tabs[0].path, r"D:\Work = stuff");
         assert_eq!(parsed.command_history, cfg.command_history);
+        assert_eq!(parsed.shortcuts, cfg.shortcuts);
         assert_eq!(parsed.font_family, "Consolas");
         assert_eq!(parsed.font_size, 16.0);
         assert!(parsed.font_bold);

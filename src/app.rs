@@ -44,7 +44,7 @@ use crate::core::sync::{
 };
 use crate::i18n::{self, Language};
 use crate::icons::{icon_for_extension, Icon, IconSet};
-use crate::keymap::{Command, Keymap, Shortcut};
+use crate::keymap::{Category, Command, Keymap, Shortcut};
 use crate::panel::{fallback_dir, ArchiveLocation, Panel, Tab};
 use crate::skin::{self, Tone};
 use crate::viewer::{content_from_bytes, load_viewer, ViewerContent};
@@ -446,7 +446,9 @@ impl App {
             theme_mode: cfg.theme,
             language: cfg.language,
             font_list: None,
-            keymap: Keymap::default(),
+            keymap: Keymap::with_overrides(
+                cfg.shortcuts.iter().map(|(id, keys)| (id.as_str(), keys.as_str())),
+            ),
         };
         // 字型套用失敗（例如字型已被移除）時在狀態列說明，並沿用內建字型。
         if let Some(err) = font_error {
@@ -479,6 +481,7 @@ impl App {
             dark_selection_color: color_to_hex(self.dark_theme.selection),
             theme: self.theme_mode,
             language: self.language,
+            shortcuts: self.keymap.overrides(),
         }
     }
 
@@ -1370,6 +1373,8 @@ impl App {
             original: settings,
             error: None,
             notice: None,
+            keymap: self.keymap.clone(),
+            capturing: None,
         }));
     }
 
@@ -2865,6 +2870,8 @@ impl App {
                 Vec2::new(ui.available_width(), table_height),
                 Layout::top_down(Align::Min),
                 |ui| {
+                    // 檔名等文字不可選取，點擊才會落到整列（選取檔案）而不是開始選文字。
+                    ui.style_mut().interaction.selectable_labels = false;
                     let mut builder = TableBuilder::new(ui)
                         .id_salt(table_id)
                         .striped(true)
@@ -3404,7 +3411,8 @@ impl App {
                     self.spawn_sync_job(ctx, left_root, right_root, tasks);
                 }
             }
-            Outcome::Settings { settings } => {
+            Outcome::Settings { settings, keymap } => {
+                self.keymap = keymap;
                 self.font_family = settings.family.trim().to_string();
                 self.font_size = settings.size;
                 self.font_bold = settings.bold;
@@ -3956,6 +3964,8 @@ enum SettingsTab {
     Display,
     /// 外觀：深淺色模式與配色（面板背景、文字、選取高亮）。
     Appearance,
+    /// 快速鍵：新增、移除與還原各指令的按鍵。
+    Shortcuts,
 }
 
 /// 設定畫面：字型與配色。
@@ -3974,6 +3984,10 @@ struct SettingsDialog {
     error: Option<String>,
     /// 提示訊息（例如所選家族沒有粗體字重）。
     notice: Option<String>,
+    /// 編輯中的快速鍵；按 OK 才套用。
+    keymap: Keymap,
+    /// 正在等待使用者按鍵、要加快速鍵的指令。
+    capturing: Option<Command>,
 }
 
 enum Modal {
@@ -4077,6 +4091,7 @@ enum Outcome {
     /// 設定畫面確定：字型（家族 / 大小 / 粗體）與配色。
     Settings {
         settings: DisplaySettings,
+        keymap: Keymap,
     },
 }
 
@@ -4393,6 +4408,10 @@ fn render_modal(ctx: &egui::Context, modal: &mut Modal) -> Outcome {
                 if let Some(running) = &dialog.running {
                     running.cancel.store(true, Ordering::Relaxed);
                 }
+            }
+            // 等待按鍵時 Esc 只取消這次輸入（由快速鍵分頁處理）。
+            Modal::Settings(dialog) if dialog.capturing.is_some() => {
+                return render_settings_dialog(ctx, dialog);
             }
             // Esc 視同 Cancel：還原開啟對話框前的設定。
             Modal::Settings(dialog) => restore_original_settings(ctx, dialog),
@@ -6577,6 +6596,7 @@ fn render_settings_dialog(ctx: &egui::Context, dialog: &mut SettingsDialog) -> O
                         for (tab, label) in [
                             (SettingsTab::Display, tr!("Display")),
                             (SettingsTab::Appearance, tr!("Appearance")),
+                            (SettingsTab::Shortcuts, tr!("Shortcuts")),
                         ] {
                             if settings_sidebar_item(ui, &palette, tab, dialog.tab == tab, label)
                                 .clicked()
@@ -6607,6 +6627,9 @@ fn render_settings_dialog(ctx: &egui::Context, dialog: &mut SettingsDialog) -> O
                                     SettingsTab::Appearance => {
                                         render_settings_colors_tab(ui, &palette, dialog)
                                     }
+                                    SettingsTab::Shortcuts => {
+                                        render_settings_shortcuts_tab(ui, &palette, dialog)
+                                    }
                                 }
                             });
 
@@ -6620,12 +6643,19 @@ fn render_settings_dialog(ctx: &egui::Context, dialog: &mut SettingsDialog) -> O
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             if skin::button(ui, tr!("Restore defaults")).clicked() {
-                                dialog.settings.family.clear();
-                                dialog.settings.size = DEFAULT_FONT_SIZE;
-                                dialog.settings.bold = false;
-                                dialog.settings.theme = ThemeSettings::default();
-                                dialog.settings.dark_theme = ThemeSettings::dark_default();
-                                dialog.settings.theme_mode = ThemeMode::System;
+                                // 只還原目前分頁的設定。
+                                if dialog.tab == SettingsTab::Shortcuts {
+                                    dialog.keymap = Keymap::default();
+                                    dialog.capturing = None;
+                                    dialog.notice = None;
+                                } else {
+                                    dialog.settings.family.clear();
+                                    dialog.settings.size = DEFAULT_FONT_SIZE;
+                                    dialog.settings.bold = false;
+                                    dialog.settings.theme = ThemeSettings::default();
+                                    dialog.settings.dark_theme = ThemeSettings::dark_default();
+                                    dialog.settings.theme_mode = ThemeMode::System;
+                                }
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if skin::button_tone(ui, tr!("OK"), Tone::Blue).clicked() {
@@ -6634,7 +6664,10 @@ fn render_settings_dialog(ctx: &egui::Context, dialog: &mut SettingsDialog) -> O
                                         || fonts::find_font_file(&dialog.fonts, &settings.family)
                                             .is_some()
                                     {
-                                        outcome = Outcome::Settings { settings };
+                                        outcome = Outcome::Settings {
+                                            settings,
+                                            keymap: dialog.keymap.clone(),
+                                        };
                                     } else {
                                         dialog.error = Some(tr!(
                                             "Font not found: {}",
@@ -6721,6 +6754,7 @@ fn paint_settings_icon(painter: &egui::Painter, rect: egui::Rect, tab: SettingsT
     let (top, bottom) = match tab {
         SettingsTab::Display => (Color32::from_rgb(0x6C, 0xB4, 0xFF), Color32::from_rgb(0x1F, 0x6F, 0xEB)),
         SettingsTab::Appearance => (Color32::from_rgb(0xC9, 0x8B, 0xFF), Color32::from_rgb(0x84, 0x3F, 0xE0)),
+        SettingsTab::Shortcuts => (Color32::from_rgb(0x9A, 0xA3, 0xAE), Color32::from_rgb(0x5A, 0x62, 0x6C)),
     };
     painter.add(skin::gradient_shape(rect, radius, &[(0.0, top), (1.0, bottom)]));
     match tab {
@@ -6744,6 +6778,18 @@ fn paint_settings_icon(painter: &egui::Painter, rect: egui::Rect, tab: SettingsT
             ] {
                 painter.circle(c + offset, r, color, Stroke::new(1.0, Color32::WHITE));
             }
+        }
+        SettingsTab::Shortcuts => {
+            // 白色鍵帽上寫「Fn」。
+            let cap = rect.shrink(rect.width() * 0.2);
+            painter.rect_filled(cap, rect.width() * 0.1, Color32::WHITE);
+            painter.text(
+                cap.center(),
+                Align2::CENTER_CENTER,
+                "Fn",
+                FontId::proportional(rect.height() * 0.32),
+                Color32::from_rgb(0x5A, 0x62, 0x6C),
+            );
         }
     }
 }
@@ -6796,6 +6842,10 @@ fn settings_header(ui: &mut egui::Ui, palette: &SettingsPalette, tab: SettingsTa
         SettingsTab::Appearance => (
             tr!("Appearance"),
             tr!("Choose light, dark or automatic appearance and customize colors."),
+        ),
+        SettingsTab::Shortcuts => (
+            tr!("Shortcuts"),
+            tr!("Click + and press keys to add a shortcut; click a shortcut to remove it."),
         ),
     };
     settings_card(ui, palette, |ui| {
@@ -6948,6 +6998,87 @@ fn render_settings_display_tab(
         ));
         ui.add_space(8.0);
     });
+}
+
+/// 設定畫面 → Shortcuts 分頁：依分類列出指令，可新增、移除與還原快速鍵。
+fn render_settings_shortcuts_tab(
+    ui: &mut egui::Ui,
+    palette: &SettingsPalette,
+    dialog: &mut SettingsDialog,
+) {
+    if let Some(command) = dialog.capturing {
+        let pressed = ui.input(|i| {
+            i.events.iter().find_map(|event| match event {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => Some((*key, *modifiers)),
+                _ => None,
+            })
+        });
+        if let Some((key, modifiers)) = pressed {
+            let shortcut = Shortcut::from_event(key, modifiers);
+            if key == Key::Escape {
+                dialog.capturing = None;
+                dialog.notice = None;
+            } else if !shortcut.is_bindable() {
+                dialog.notice = Some(tr!(
+                    "{} is reserved for navigation or quick search.",
+                    shortcut.label()
+                ));
+            } else {
+                dialog.notice = dialog.keymap.add(command, shortcut).map(|previous| {
+                    tr!("{} was removed from \"{}\".", shortcut.label(), previous.name())
+                });
+                dialog.capturing = None;
+            }
+        }
+    }
+
+    for category in Category::ALL {
+        ui.label(RichText::new(category.title()).strong().color(palette.secondary));
+        ui.add_space(4.0);
+        settings_card(ui, palette, |ui| {
+            let commands = Command::ALL.into_iter().filter(|c| c.category() == category);
+            for (i, command) in commands.enumerate() {
+                if i > 0 {
+                    settings_row_separator(ui, palette);
+                }
+                settings_row(ui, command.name(), |ui| {
+                    // 由右往左排：還原預設、新增，最後是現有按鍵。
+                    if !dialog.keymap.is_default(command)
+                        && skin::button(ui, tr!("Default"))
+                            .on_hover_text(tr!("Restore the default shortcuts"))
+                            .clicked()
+                    {
+                        dialog.keymap.reset(command);
+                    }
+                    if dialog.capturing == Some(command) {
+                        if skin::button_tone(ui, tr!("Press a key…"), Tone::Blue).clicked() {
+                            dialog.capturing = None;
+                        }
+                    } else if skin::button(ui, "+")
+                        .on_hover_text(tr!("Add shortcut"))
+                        .clicked()
+                    {
+                        dialog.capturing = Some(command);
+                        dialog.notice = None;
+                    }
+                    let shortcuts: Vec<Shortcut> = dialog.keymap.shortcuts(command).collect();
+                    for shortcut in shortcuts.into_iter().rev() {
+                        if skin::button(ui, &shortcut.label())
+                            .on_hover_text(tr!("Click to remove"))
+                            .clicked()
+                        {
+                            dialog.keymap.remove(command, shortcut);
+                        }
+                    }
+                });
+            }
+        });
+    }
 }
 
 /// 設定畫面 → Appearance 分頁：深淺色模式，以及目前外觀的面板背景、文字與選取高亮色。
@@ -7238,6 +7369,25 @@ mod tests {
             harness.step();
         }
         panic!("background job did not finish in time");
+    }
+
+    #[test]
+    fn clicking_file_name_moves_cursor_to_row() {
+        let root = temp_root("click_name");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("a.txt"), b"a").unwrap();
+        std::fs::write(left.join("b.txt"), b"b").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        harness.step();
+        harness.get_by_label("b.txt").click();
+        harness.step();
+        let tab = harness.state().panels[LEFT].active_tab();
+        assert_eq!(tab.entries[tab.cursor].name, "b.txt");
     }
 
     #[test]
@@ -8568,6 +8718,89 @@ mod tests {
 
         // 還原成淺色，避免全域外觀影響其他測試的繪製。
         skin::set_dark(false);
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn settings_dialog_rebinds_shortcut_and_saves_it() {
+        let root = temp_root("settings_shortcuts");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        harness.key_press_modifiers(egui::Modifiers::ALT, Key::O);
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Tab, "Shortcuts")
+            .click();
+        harness.step();
+        harness.step();
+        let capture = |harness: &mut egui_kittest::Harness<'static, App>| {
+            if let Some(Modal::Settings(dialog)) = harness.state_mut().modal.as_mut() {
+                dialog.capturing = Some(Command::RenameInPlace);
+            }
+            harness.step();
+        };
+
+        // Esc 只取消等待按鍵，不關閉設定畫面。
+        capture(&mut harness);
+        harness.key_press(Key::Escape);
+        harness.step();
+        match &harness.state().modal {
+            Some(Modal::Settings(dialog)) => assert!(dialog.capturing.is_none()),
+            _ => panic!("settings dialog closed by Esc while capturing"),
+        }
+
+        // 一般字母保留給快速搜尋，不能綁定。
+        capture(&mut harness);
+        harness.key_press(Key::A);
+        harness.step();
+        match &harness.state().modal {
+            Some(Modal::Settings(dialog)) => {
+                assert_eq!(dialog.capturing, Some(Command::RenameInPlace));
+                assert!(dialog.keymap.is_default(Command::RenameInPlace));
+            }
+            _ => panic!("settings dialog closed"),
+        }
+
+        // F2 改給 Rename in place，並從 Refresh 移除。
+        harness.key_press(Key::F2);
+        harness.step();
+        match &harness.state().modal {
+            Some(Modal::Settings(dialog)) => {
+                assert!(dialog.capturing.is_none());
+                assert_eq!(
+                    dialog.keymap.lookup(Shortcut::key(Key::F2)),
+                    Some(Command::RenameInPlace)
+                );
+                assert_eq!(dialog.notice.as_deref(), Some("F2 was removed from \"Refresh\"."));
+            }
+            _ => panic!("settings dialog closed"),
+        }
+        // 尚未按 OK，主畫面的對照表不變。
+        assert_eq!(
+            harness.state().keymap.lookup(Shortcut::key(Key::F2)),
+            Some(Command::Refresh)
+        );
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "OK")
+            .click();
+        harness.step();
+        harness.step();
+        assert!(harness.state().modal.is_none());
+        assert_eq!(
+            harness.state().keymap.lookup(Shortcut::key(Key::F2)),
+            Some(Command::RenameInPlace)
+        );
+        let ini = std::fs::read_to_string(root.join("test.ini")).unwrap();
+        assert!(ini.contains("shortcut.Refresh=Ctrl+R\n"), "{ini}");
+        assert!(ini.contains("shortcut.RenameInPlace=Shift+F6 F2\n"), "{ini}");
+
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
     }
