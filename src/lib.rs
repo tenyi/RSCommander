@@ -2,7 +2,7 @@
 //!
 //! The crate is split into a UI-independent `core` module (directory listing,
 //! selection, file operations, configuration and platform helpers) and the
-//! egui-based desktop front end (`app`, `viewer`).  Keeping the file-system
+//! egui-based desktop front end (`app`, `viewer`, `mdview`).  Keeping the file-system
 //! logic free of UI types makes it directly unit-testable.
 
 #[macro_use]
@@ -12,6 +12,7 @@ pub mod app;
 pub mod core;
 pub mod icons;
 pub mod keymap;
+pub mod mdview;
 pub mod panel;
 pub mod skin;
 pub mod viewer;

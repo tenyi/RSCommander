@@ -232,6 +232,7 @@ enum QuickPreview {
     Empty(String),
     Folder(String),
     Content(ViewerContent),
+    Markdown(crate::mdview::MarkdownView),
     Image {
         texture: egui::TextureHandle,
         width: u32,
@@ -1475,17 +1476,20 @@ impl App {
         let Some(qv) = self.quick_view.as_ref() else {
             return;
         };
-        let source = qv.source_panel;
-        let old_identity = qv.identity.clone();
-        let (identity, preview) = {
-            let tab = self.panels[source].active_tab();
-            build_quick_preview(ctx, tab, tab.cursor_entry())
-        };
-        if identity != old_identity {
-            if let Some(qv) = self.quick_view.as_mut() {
-                qv.identity = identity;
-                qv.preview = preview;
-            }
+        let tab = self.panels[qv.source_panel].active_tab();
+        // The theme is part of the identity: Markdown diagrams use its palette.
+        let identity = format!(
+            "{}|{}",
+            quick_view_identity(tab, tab.cursor_entry()),
+            ctx.global_style().visuals.dark_mode
+        );
+        if identity == qv.identity {
+            return;
+        }
+        let (_, preview) = build_quick_preview(ctx, tab, tab.cursor_entry());
+        if let Some(qv) = self.quick_view.as_mut() {
+            qv.identity = identity;
+            qv.preview = preview;
         }
     }
 
@@ -1520,8 +1524,8 @@ impl App {
             });
         });
         ui.separator();
-        if let Some(qv) = self.quick_view.as_ref() {
-            render_quick_preview_ui(ui, &qv.preview, ui.available_height());
+        if let Some(qv) = self.quick_view.as_mut() {
+            render_quick_preview_ui(ui, &mut qv.preview, ui.available_height());
         }
         if close {
             self.quick_view = None;
@@ -4270,10 +4274,18 @@ fn build_quick_preview(
     } else {
         load_viewer(&entry.path)
     };
+    if let ViewerContent::Text { text, .. } = &content
+        && crate::mdview::is_markdown_extension(&entry.name)
+    {
+        return (
+            key,
+            QuickPreview::Markdown(crate::mdview::MarkdownView::build(ctx, text)),
+        );
+    }
     (key, QuickPreview::Content(content))
 }
 
-fn render_quick_preview_ui(ui: &mut egui::Ui, preview: &QuickPreview, max_height: f32) {
+fn render_quick_preview_ui(ui: &mut egui::Ui, preview: &mut QuickPreview, max_height: f32) {
     let height = (max_height - 6.0).max(60.0);
     match preview {
         QuickPreview::Empty(text) | QuickPreview::Folder(text) => {
@@ -4281,12 +4293,13 @@ fn render_quick_preview_ui(ui: &mut egui::Ui, preview: &QuickPreview, max_height
                 .auto_shrink([false, false])
                 .max_height(height)
                 .show(ui, |ui| {
-                    ui.add(egui::Label::new(RichText::new(text).monospace().size(12.0)));
+                    ui.add(egui::Label::new(RichText::new(text.as_str()).monospace().size(12.0)));
                 });
         }
         QuickPreview::Content(content) => {
             render_viewer_content_ui(ui, content, height);
         }
+        QuickPreview::Markdown(view) => view.ui(ui, height),
         QuickPreview::Image {
             texture,
             width,
@@ -7785,6 +7798,11 @@ mod tests {
         std::fs::create_dir_all(&left).unwrap();
         std::fs::create_dir_all(&right).unwrap();
         std::fs::write(left.join("note.txt"), b"quick preview hello").unwrap();
+        std::fs::write(
+            left.join("readme.md"),
+            "# Title\n\n```mermaid\nflowchart LR\n  A --> B\n```\n",
+        )
+        .unwrap();
         let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]));
         img.save(left.join("pixel.png")).unwrap();
 
@@ -7833,6 +7851,22 @@ mod tests {
             }
             _ => panic!("expected image preview"),
         }
+        // A Markdown file is rendered, Mermaid fences included.
+        {
+            let tab = harness.state_mut().panels[LEFT].active_tab_mut();
+            let idx = tab
+                .entries
+                .iter()
+                .position(|e| e.name == "readme.md")
+                .unwrap();
+            tab.set_cursor(idx);
+        }
+        harness.step();
+        harness.step();
+        assert!(matches!(
+            &harness.state().quick_view.as_ref().unwrap().preview,
+            QuickPreview::Markdown(_)
+        ));
         // Ctrl+Q toggles Quick View off.
         harness.key_press_modifiers(egui::Modifiers::CTRL, Key::Q);
         harness.step();

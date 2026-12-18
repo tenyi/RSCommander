@@ -21,12 +21,20 @@ eframe = { version = "0.37.0", default-features = false, features = [
     "clipboard",
 ] }
 egui_extras = "0.37.0"
+egui_commonmark = { version = "0.26", default-features = false, features = ["pulldown_cmark"] }
+# Mermaid diagrams in the Markdown Quick View
+fermaid = "0.5.2"
+resvg = "0.45"
 zip = { version = "=8.6.0", default-features = false, features = ["deflate-flate2"] }
 flate2 = "1.1"
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Vendored egui_commonmark_backend with a line-height patch (see vendor/egui_commonmark_backend/PATCHES.md).
+[patch.crates-io]
+egui_commonmark_backend = { path = "vendor/egui_commonmark_backend" }
 
 [profile.release]
 opt-level = 2
