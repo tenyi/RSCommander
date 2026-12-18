@@ -26,6 +26,10 @@ pub enum SortOrder {
 pub struct ListOptions {
     pub show_hidden: bool,
     pub dirs_first: bool,
+    /// 資料夾永遠依名稱排序（不隨目前排序欄位變化）。
+    pub dirs_sort_by_name: bool,
+    /// 啟用自然排序（`file2` 排在 `file10` 之前）。
+    pub natural_sort: bool,
     pub sort_column: SortColumn,
     pub sort_order: SortOrder,
     /// `;` separated file masks. Directories are always displayed.
@@ -37,6 +41,8 @@ impl Default for ListOptions {
         Self {
             show_hidden: true,
             dirs_first: true,
+            dirs_sort_by_name: false,
+            natural_sort: false,
             sort_column: SortColumn::Name,
             sort_order: SortOrder::Ascending,
             filter: String::new(),
@@ -184,14 +190,22 @@ pub fn sort_entries(entries: &mut [FileEntry], options: &ListOptions) {
                 return dir_cmp;
             }
         }
+        let cmp_name = |x: &FileEntry, y: &FileEntry| {
+            if options.natural_sort {
+                compare_name_natural(&x.name, &y.name)
+            } else {
+                compare_name(x, y)
+            }
+        };
+        // 若啟用「資料夾永遠依名稱排序」，兩個資料夾一律依名稱升冪排。
+        if options.dirs_sort_by_name && a.is_dir_like() && b.is_dir_like() {
+            return cmp_name(a, b);
+        }
         let ord = match options.sort_column {
-            SortColumn::Name => compare_name(a, b),
-            SortColumn::Ext => a
-                .extension
-                .cmp(&b.extension)
-                .then_with(|| compare_name(a, b)),
-            SortColumn::Size => a.size.cmp(&b.size).then_with(|| compare_name(a, b)),
-            SortColumn::Date => a.modified.cmp(&b.modified).then_with(|| compare_name(a, b)),
+            SortColumn::Name => cmp_name(a, b),
+            SortColumn::Ext => a.extension.cmp(&b.extension).then_with(|| cmp_name(a, b)),
+            SortColumn::Size => a.size.cmp(&b.size).then_with(|| cmp_name(a, b)),
+            SortColumn::Date => a.modified.cmp(&b.modified).then_with(|| cmp_name(a, b)),
         };
         match options.sort_order {
             SortOrder::Ascending => ord,
@@ -206,6 +220,58 @@ fn compare_name(a: &FileEntry, b: &FileEntry) -> std::cmp::Ordering {
         .chars()
         .flat_map(char::to_lowercase)
         .cmp(b.name.chars().flat_map(char::to_lowercase))
+}
+
+/// 自然排序比較：連續 ASCII 數字依數值大小比較（例如 `file2` < `file10`），其餘字元不分大小寫。
+pub(crate) fn compare_name_natural(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ai = a.chars().peekable();
+    let mut bi = b.chars().peekable();
+    loop {
+        match (ai.peek().copied(), bi.peek().copied()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(ac), Some(bc)) if ac.is_ascii_digit() && bc.is_ascii_digit() => {
+                // 取出兩側連續數字區段（忽略前導零後比長度與字元，避免大數字溢位）。
+                let mut a_digits = String::new();
+                while let Some(&c) = ai.peek() {
+                    if c.is_ascii_digit() {
+                        a_digits.push(c);
+                        ai.next();
+                    } else {
+                        break;
+                    }
+                }
+                let mut b_digits = String::new();
+                while let Some(&c) = bi.peek() {
+                    if c.is_ascii_digit() {
+                        b_digits.push(c);
+                        bi.next();
+                    } else {
+                        break;
+                    }
+                }
+                let a_trim = a_digits.trim_start_matches('0');
+                let b_trim = b_digits.trim_start_matches('0');
+                let ord = a_trim
+                    .len()
+                    .cmp(&b_trim.len())
+                    .then_with(|| a_trim.cmp(b_trim))
+                    .then_with(|| a_digits.len().cmp(&b_digits.len()));
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            (Some(ac), Some(bc)) => {
+                ai.next();
+                bi.next();
+                let ord = ac.to_lowercase().cmp(bc.to_lowercase());
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
 }
 
 pub fn extension_of(name: &str) -> String {
@@ -268,6 +334,45 @@ mod tests {
         let entries = list_directory(&dir, &filtered).unwrap();
         assert_eq!(entries.iter().filter(|e| e.is_dir()).count(), 3); // .., adir, zdir
         assert_eq!(entries.iter().filter(|e| !e.is_dir()).count(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn natural_sort_and_dirs_sort_by_name() {
+        let dir = temp_dir("natsort");
+        fs::create_dir(dir.join("dir_b")).unwrap();
+        fs::create_dir(dir.join("dir_a")).unwrap();
+        File::create(dir.join("file10.txt")).unwrap();
+        File::create(dir.join("file2.txt")).unwrap();
+        File::create(dir.join("file1.txt")).unwrap();
+
+        let opts = ListOptions {
+            natural_sort: true,
+            ..ListOptions::default()
+        };
+        let entries = list_directory(&dir, &opts).unwrap();
+        let files: Vec<&str> = entries
+            .iter()
+            .filter(|e| !e.is_dir())
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(files, vec!["file1.txt", "file2.txt", "file10.txt"]);
+
+        // 即使主排序改為降冪大小，啟用 dirs_sort_by_name 後資料夾仍依名稱升冪排。
+        let opts = ListOptions {
+            sort_column: SortColumn::Size,
+            sort_order: SortOrder::Descending,
+            dirs_sort_by_name: true,
+            ..ListOptions::default()
+        };
+        let entries = list_directory(&dir, &opts).unwrap();
+        let dirs: Vec<&str> = entries
+            .iter()
+            .filter(|e| e.is_dir() && !e.is_parent())
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(dirs, vec!["dir_a", "dir_b"]);
 
         let _ = fs::remove_dir_all(&dir);
     }

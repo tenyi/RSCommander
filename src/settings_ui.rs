@@ -1,0 +1,1768 @@
+//! 設定視窗 UI（仿 macOS 系統設定版面：左側彩色圖示分類欄＋右側圓角分組卡片）。
+//!
+//! 分為 7 大分頁：
+//! 1. General（一般）：啟動還原、預設路徑、指令歷史上限、介面元件顯示開關。
+//! 2. Display（顯示）：語言、字型、隱藏檔／排序方式、大小／日期格式、顯示欄位與列高密度。
+//! 3. Appearance（外觀）：深淺色模式、面板與標記配色、斑馬紋、檔案圖示開關、工具列圖示風格與 App Icon。
+//! 4. Operation（操作）：刪除預設方式與確認、複製／移動衝突原則與確認、單擊開啟、右鍵選取模式。
+//! 5. Tools & Viewer（工具與檢視）：自訂外部編輯器／終端機、F3 檢視器與 Quick View 偏好。
+//! 6. Archives（壓縮與封存）：預設壓縮方式、雙擊開啟行為、解壓縮建立子資料夾。
+//! 7. Shortcuts（快速鍵）：可搜尋過濾的指令快速鍵編輯器。
+
+use eframe::egui::{self, Align, Align2, Color32, FontId, Key, Layout, RichText, Stroke, TextStyle, Vec2};
+
+use crate::core::config::{
+    AppIconStyle, ArchiveOpenAction, Config, DEFAULT_FONT_SIZE, DEFAULT_HISTORY_LIMIT,
+    DEFAULT_VIEWER_MAX_MB, DateFormat, DefaultConflictPolicy, IconTheme, MAX_FONT_SIZE,
+    MAX_HISTORY_LIMIT, MAX_VIEWER_MAX_MB, MIN_FONT_SIZE, MIN_HISTORY_LIMIT, MIN_VIEWER_MAX_MB,
+    RowDensity, SizeFormat, ThemeMode,
+};
+use crate::core::fonts::{self, FontEntry};
+use crate::i18n::Language;
+use crate::icons::IconSet;
+use crate::keymap::{Category, Command, Keymap, Shortcut};
+use crate::skin::{self, Tone};
+
+const SETTINGS_SIDEBAR_WIDTH: f32 = 176.0;
+const SETTINGS_CONTENT_WIDTH: f32 = 476.0;
+
+/// 使用者可設定的配色（淺色與深色各保存一組）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ThemeSettings {
+    /// 面板背景色。
+    pub(crate) panel_bg: Color32,
+    /// 一般文字色。
+    pub(crate) text: Color32,
+    /// 游標／選取高亮色。
+    pub(crate) selection: Color32,
+    /// 標記選取檔案文字色。
+    pub(crate) marked: Color32,
+}
+
+impl Default for ThemeSettings {
+    fn default() -> Self {
+        Self {
+            panel_bg: Color32::from_rgb(236, 236, 236),
+            text: Color32::from_rgb(20, 20, 20),
+            selection: Color32::from_rgb(0, 120, 215),
+            marked: Color32::from_rgb(176, 0, 0),
+        }
+    }
+}
+
+impl ThemeSettings {
+    /// 深色外觀的預設配色。
+    pub(crate) fn dark_default() -> Self {
+        Self {
+            panel_bg: Color32::from_rgb(32, 33, 36),
+            text: Color32::from_rgb(228, 230, 233),
+            selection: Color32::from_rgb(10, 100, 200),
+            marked: Color32::from_rgb(255, 110, 100),
+        }
+    }
+
+    /// 由設定檔的 hex 字串建立配色；空白或格式錯誤時用 `fallback` 的對應色。
+    pub(crate) fn from_hex(
+        panel_bg: &str,
+        text: &str,
+        selection: &str,
+        marked: &str,
+        fallback: ThemeSettings,
+    ) -> Self {
+        Self {
+            panel_bg: hex_to_color(panel_bg, fallback.panel_bg),
+            text: hex_to_color(text, fallback.text),
+            selection: hex_to_color(selection, fallback.selection),
+            marked: hex_to_color(marked, fallback.marked),
+        }
+    }
+}
+
+/// 顏色轉成 `rrggbb` 十六進位字串（寫進設定檔）。
+pub(crate) fn color_to_hex(color: Color32) -> String {
+    format!("{:02x}{:02x}{:02x}", color.r(), color.g(), color.b())
+}
+
+/// 由 `rrggbb` 十六進位字串解析顏色；格式不正確時用預設色。
+pub(crate) fn hex_to_color(text: &str, fallback: Color32) -> Color32 {
+    let trimmed = text.trim();
+    if trimmed.len() == 6
+        && let Ok(value) = u32::from_str_radix(trimmed, 16)
+    {
+        return Color32::from_rgb(
+            ((value >> 16) & 0xff) as u8,
+            ((value >> 8) & 0xff) as u8,
+            (value & 0xff) as u8,
+        );
+    }
+    fallback
+}
+
+/// 除字型與配色外的全域行為與介面偏好設定。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AppPrefs {
+    // --- General ---
+    pub(crate) restore_tabs_on_startup: bool,
+    pub(crate) default_left_path: String,
+    pub(crate) default_right_path: String,
+    pub(crate) save_on_exit: bool,
+    pub(crate) command_history_limit: usize,
+    pub(crate) show_toolbar: bool,
+    pub(crate) show_drive_bar: bool,
+    pub(crate) show_command_line: bool,
+    pub(crate) show_function_bar: bool,
+    pub(crate) hide_single_tab: bool,
+    // --- Display ---
+    pub(crate) dirs_sort_by_name: bool,
+    pub(crate) natural_sort: bool,
+    pub(crate) size_format: SizeFormat,
+    pub(crate) date_format: DateFormat,
+    pub(crate) show_col_ext: bool,
+    pub(crate) show_col_size: bool,
+    pub(crate) show_col_date: bool,
+    pub(crate) show_col_attr: bool,
+    pub(crate) row_density: RowDensity,
+    // --- Appearance ---
+    pub(crate) striped_rows: bool,
+    pub(crate) show_file_icons: bool,
+    // --- Operation ---
+    pub(crate) delete_to_trash: bool,
+    pub(crate) confirm_delete: bool,
+    pub(crate) default_conflict_policy: DefaultConflictPolicy,
+    pub(crate) confirm_transfer: bool,
+    pub(crate) single_click_open: bool,
+    pub(crate) right_click_select: bool,
+    // --- Tools & Viewer ---
+    pub(crate) external_editor: String,
+    pub(crate) external_terminal: String,
+    pub(crate) viewer_word_wrap: bool,
+    pub(crate) viewer_font_size: f32,
+    pub(crate) viewer_tab_width: usize,
+    pub(crate) quick_view_markdown: bool,
+    pub(crate) viewer_max_mb: usize,
+    // --- Archives ---
+    pub(crate) zip_compress_default: bool,
+    pub(crate) archive_open_action: ArchiveOpenAction,
+    pub(crate) extract_to_subfolder: bool,
+}
+
+impl Default for AppPrefs {
+    fn default() -> Self {
+        Self::from_config(&Config::default())
+    }
+}
+
+impl AppPrefs {
+    /// 由 `Config` 抽取所有行為與介面偏好欄位。
+    pub(crate) fn from_config(cfg: &Config) -> Self {
+        Self {
+            restore_tabs_on_startup: cfg.restore_tabs_on_startup,
+            default_left_path: cfg.default_left_path.clone(),
+            default_right_path: cfg.default_right_path.clone(),
+            save_on_exit: cfg.save_on_exit,
+            command_history_limit: cfg
+                .command_history_limit
+                .clamp(MIN_HISTORY_LIMIT, MAX_HISTORY_LIMIT),
+            show_toolbar: cfg.show_toolbar,
+            show_drive_bar: cfg.show_drive_bar,
+            show_command_line: cfg.show_command_line,
+            show_function_bar: cfg.show_function_bar,
+            hide_single_tab: cfg.hide_single_tab,
+            dirs_sort_by_name: cfg.dirs_sort_by_name,
+            natural_sort: cfg.natural_sort,
+            size_format: cfg.size_format,
+            date_format: cfg.date_format,
+            show_col_ext: cfg.show_col_ext,
+            show_col_size: cfg.show_col_size,
+            show_col_date: cfg.show_col_date,
+            show_col_attr: cfg.show_col_attr,
+            row_density: cfg.row_density,
+            striped_rows: cfg.striped_rows,
+            show_file_icons: cfg.show_file_icons,
+            delete_to_trash: cfg.delete_to_trash,
+            confirm_delete: cfg.confirm_delete,
+            default_conflict_policy: cfg.default_conflict_policy,
+            confirm_transfer: cfg.confirm_transfer,
+            single_click_open: cfg.single_click_open,
+            right_click_select: cfg.right_click_select,
+            external_editor: cfg.external_editor.clone(),
+            external_terminal: cfg.external_terminal.clone(),
+            viewer_word_wrap: cfg.viewer_word_wrap,
+            viewer_font_size: cfg.viewer_font_size,
+            viewer_tab_width: cfg.viewer_tab_width,
+            quick_view_markdown: cfg.quick_view_markdown,
+            viewer_max_mb: cfg
+                .viewer_max_mb
+                .clamp(MIN_VIEWER_MAX_MB, MAX_VIEWER_MAX_MB),
+            zip_compress_default: cfg.zip_compress_default,
+            archive_open_action: cfg.archive_open_action,
+            extract_to_subfolder: cfg.extract_to_subfolder,
+        }
+    }
+}
+
+/// 一組可於設定畫面編輯並即時預覽的完整設定快照。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DisplaySettings {
+    /// 字型家族名稱；空字串代表內建字型。
+    pub(crate) family: String,
+    /// 字型大小（點）。
+    pub(crate) size: f32,
+    /// 是否使用粗體字重。
+    pub(crate) bold: bool,
+    /// 淺色外觀的配色。
+    pub(crate) theme: ThemeSettings,
+    /// 深色外觀的配色。
+    pub(crate) dark_theme: ThemeSettings,
+    /// 外觀：跟隨系統 / 淺色 / 深色。
+    pub(crate) theme_mode: ThemeMode,
+    /// 工具列與資料夾圖示風格。
+    pub(crate) icon_theme: IconTheme,
+    /// 應用程式視窗／Dock 圖示樣式。
+    pub(crate) app_icon: AppIconStyle,
+    /// 介面語言。
+    pub(crate) language: Language,
+    /// 是否顯示隱藏檔與系統檔。
+    pub(crate) show_hidden: bool,
+    /// 資料夾是否排在檔案前面。
+    pub(crate) dirs_first: bool,
+    /// 其餘分頁的所有偏好設定。
+    pub(crate) prefs: AppPrefs,
+}
+
+/// 設定畫面的 7 個分頁。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum SettingsTab {
+    /// 一般：啟動、預設路徑、歷史記錄、介面元件開關。
+    General,
+    /// 顯示：語言、字型、隱藏檔／排序、大小／日期格式、欄位與密度。
+    Display,
+    /// 外觀：深淺色模式、配色、斑馬紋、圖示風格與 App Icon。
+    Appearance,
+    /// 操作：刪除、衝突原則、確認對話框、滑鼠選取模式。
+    Operation,
+    /// 工具與檢視：外部編輯器、終端機、F3 檢視器與 Quick View。
+    Tools,
+    /// 壓縮與封存：預設壓縮、雙擊行為、解壓縮子資料夾。
+    Archives,
+    /// 快速鍵：搜尋、新增、移除與還原各指令的按鍵。
+    Shortcuts,
+}
+
+/// 設定對話框的編輯狀態。
+pub(crate) struct SettingsDialog {
+    /// 目前顯示的分頁。
+    pub(crate) tab: SettingsTab,
+    /// 目前編輯中的設定。
+    pub(crate) settings: DisplaySettings,
+    /// 可供選取的已安裝字型（含同一家族的不同字重）。
+    pub(crate) fonts: Vec<FontEntry>,
+    /// 已套用到 egui 的設定；用來判斷是否需要重新套用。
+    pub(crate) applied: Option<DisplaySettings>,
+    /// 開啟對話框前的設定；Cancel / Esc 時要還原。
+    pub(crate) original: DisplaySettings,
+    /// 套用失敗的訊息。
+    pub(crate) error: Option<String>,
+    /// 提示訊息（例如所選家族沒有粗體字重）。
+    pub(crate) notice: Option<String>,
+    /// 編輯中的快速鍵；按 OK 才套用。
+    pub(crate) keymap: Keymap,
+    /// 正在等待使用者按鍵、要加快速鍵的指令。
+    pub(crate) capturing: Option<Command>,
+    /// 快速鍵分頁的搜尋過濾字串。
+    pub(crate) shortcut_filter: String,
+    /// 使用者是否於 General 分頁按了「清除指令歷史記錄」。
+    pub(crate) clear_history: bool,
+    /// 目前指令歷史記錄筆數（供 General 分頁顯示）。
+    pub(crate) history_count: usize,
+}
+
+/// 設定對話框按下 OK 時回傳的完整結果。
+pub(crate) struct SettingsSave {
+    pub(crate) settings: DisplaySettings,
+    pub(crate) keymap: Keymap,
+    pub(crate) clear_history: bool,
+}
+
+/// 設定對話框回傳給 `App` 的結果。
+pub(crate) enum SettingsOutcome {
+    Keep,
+    Cancel,
+    Save(Box<SettingsSave>),
+}
+
+/// macOS 系統設定風格的配色（依淺色 / 深色模式）。
+struct SettingsPalette {
+    sidebar: Color32,
+    card: Color32,
+    card_stroke: Color32,
+    separator: Color32,
+    secondary: Color32,
+    accent: Color32,
+}
+
+impl SettingsPalette {
+    fn new(dark: bool) -> Self {
+        if dark {
+            Self {
+                sidebar: Color32::from_gray(38),
+                card: Color32::from_gray(46),
+                card_stroke: Color32::from_gray(58),
+                separator: Color32::from_gray(62),
+                secondary: Color32::from_gray(160),
+                accent: Color32::from_rgb(0x2F, 0x7C, 0xF6),
+            }
+        } else {
+            Self {
+                sidebar: Color32::from_gray(232),
+                card: Color32::WHITE,
+                card_stroke: Color32::from_gray(218),
+                separator: Color32::from_gray(226),
+                secondary: Color32::from_gray(110),
+                accent: Color32::from_rgb(0x2F, 0x7C, 0xF6),
+            }
+        }
+    }
+}
+
+fn error_red() -> Color32 {
+    if skin::is_dark() {
+        Color32::from_rgb(255, 120, 110)
+    } else {
+        Color32::from_rgb(190, 30, 30)
+    }
+}
+
+/// 去掉標籤尾端的冒號（macOS 設定列不使用冒號）。
+fn settings_label(text: &str) -> &str {
+    text.trim_end_matches([':', '：'])
+}
+
+/// 版面仿 macOS「系統設定」：左側為帶彩色圖示的分類欄，右側為標題卡與圓角分組卡片。
+pub(crate) fn render_settings_dialog(
+    ctx: &egui::Context,
+    dialog: &mut SettingsDialog,
+    icons: &mut IconSet,
+    apply_pending: impl FnOnce(&egui::Context, &mut SettingsDialog, &mut IconSet),
+    restore_original: impl FnOnce(&egui::Context, &mut SettingsDialog, &mut IconSet),
+) -> SettingsOutcome {
+    let mut outcome = SettingsOutcome::Keep;
+    let frame = egui::Frame::window(&ctx.global_style())
+        .inner_margin(0.0)
+        .corner_radius(12.0);
+    egui::Window::new(tr!("Settings"))
+        .title_bar(false)
+        .frame(frame)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            let palette = SettingsPalette::new(ui.visuals().dark_mode);
+            let sidebar_bg = ui.painter().add(egui::Shape::Noop);
+            let mut sidebar_right = 0.0;
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                // 左側分類欄（7 個分頁）。
+                let sidebar = egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(10, 14))
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(SETTINGS_SIDEBAR_WIDTH);
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            for (tab, label) in [
+                                (SettingsTab::General, tr!("General")),
+                                (SettingsTab::Display, tr!("Display")),
+                                (SettingsTab::Appearance, tr!("Appearance")),
+                                (SettingsTab::Operation, tr!("Operation")),
+                                (SettingsTab::Tools, tr!("Tools & Viewer")),
+                                (SettingsTab::Archives, tr!("Archives")),
+                                (SettingsTab::Shortcuts, tr!("Shortcuts")),
+                            ] {
+                                if settings_sidebar_item(
+                                    ui,
+                                    &palette,
+                                    tab,
+                                    dialog.tab == tab,
+                                    label,
+                                )
+                                .clicked()
+                                {
+                                    dialog.tab = tab;
+                                }
+                            }
+                        })
+                    });
+                sidebar_right = sidebar.response.rect.right();
+
+                // 右側內容。
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(18, 16))
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(SETTINGS_CONTENT_WIDTH);
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let max_height = (ctx.content_rect().height() - 210.0).max(200.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt(("settings_scroll", dialog.tab))
+                                .max_height(max_height)
+                                .show(ui, |ui| {
+                                    ui.set_width(SETTINGS_CONTENT_WIDTH);
+                                    settings_header(ui, &palette, dialog.tab);
+                                    match dialog.tab {
+                                        SettingsTab::General => {
+                                            render_settings_general_tab(ui, &palette, dialog)
+                                        }
+                                        SettingsTab::Display => {
+                                            render_settings_display_tab(ui, &palette, dialog)
+                                        }
+                                        SettingsTab::Appearance => {
+                                            render_settings_appearance_tab(
+                                                ui, &palette, dialog, icons,
+                                            )
+                                        }
+                                        SettingsTab::Operation => {
+                                            render_settings_operation_tab(ui, &palette, dialog)
+                                        }
+                                        SettingsTab::Tools => {
+                                            render_settings_tools_tab(ui, &palette, dialog)
+                                        }
+                                        SettingsTab::Archives => {
+                                            render_settings_archives_tab(ui, &palette, dialog)
+                                        }
+                                        SettingsTab::Shortcuts => {
+                                            render_settings_shortcuts_tab(ui, &palette, dialog)
+                                        }
+                                    }
+                                });
+
+                            if let Some(err) = &dialog.error {
+                                ui.colored_label(error_red(), err);
+                            }
+                            if let Some(notice) = &dialog.notice {
+                                ui.colored_label(palette.secondary, notice);
+                            }
+
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if skin::button(ui, tr!("Restore defaults")).clicked() {
+                                    restore_tab_defaults(dialog);
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if skin::button_tone(ui, tr!("OK"), Tone::Blue).clicked() {
+                                        let settings = dialog.settings.clone();
+                                        if settings.family.trim().is_empty()
+                                            || fonts::find_font_file(
+                                                &dialog.fonts,
+                                                &settings.family,
+                                            )
+                                            .is_some()
+                                        {
+                                            outcome = SettingsOutcome::Save(Box::new(SettingsSave {
+                                                settings,
+                                                keymap: dialog.keymap.clone(),
+                                                clear_history: dialog.clear_history,
+                                            }));
+                                        } else {
+                                            dialog.error = Some(tr!(
+                                                "Font not found: {}",
+                                                settings.family.trim()
+                                            ));
+                                        }
+                                    }
+                                    if skin::button(ui, tr!("Cancel")).clicked() {
+                                        restore_original(ctx, dialog, icons);
+                                        outcome = SettingsOutcome::Cancel;
+                                    }
+                                });
+                            });
+                        })
+                    });
+            });
+            let window = ui.min_rect();
+            let rect = egui::Rect::from_x_y_ranges(window.left()..=sidebar_right, window.y_range());
+            ui.painter().set(
+                sidebar_bg,
+                egui::Shape::rect_filled(
+                    rect,
+                    egui::CornerRadius {
+                        nw: 12,
+                        sw: 12,
+                        ne: 0,
+                        se: 0,
+                    },
+                    palette.sidebar,
+                ),
+            );
+            ui.painter().vline(
+                sidebar_right,
+                window.y_range(),
+                Stroke::new(1.0, palette.separator),
+            );
+        });
+
+    if matches!(outcome, SettingsOutcome::Keep) {
+        apply_pending(ctx, dialog, icons);
+    }
+    outcome
+}
+
+/// 僅還原目前所在分頁的設定為預設值。
+fn restore_tab_defaults(dialog: &mut SettingsDialog) {
+    let def = AppPrefs::default();
+    match dialog.tab {
+        SettingsTab::General => {
+            dialog.settings.prefs.restore_tabs_on_startup = def.restore_tabs_on_startup;
+            dialog.settings.prefs.default_left_path = def.default_left_path;
+            dialog.settings.prefs.default_right_path = def.default_right_path;
+            dialog.settings.prefs.save_on_exit = def.save_on_exit;
+            dialog.settings.prefs.command_history_limit = def.command_history_limit;
+            dialog.settings.prefs.show_toolbar = def.show_toolbar;
+            dialog.settings.prefs.show_drive_bar = def.show_drive_bar;
+            dialog.settings.prefs.show_command_line = def.show_command_line;
+            dialog.settings.prefs.show_function_bar = def.show_function_bar;
+            dialog.settings.prefs.hide_single_tab = def.hide_single_tab;
+            dialog.clear_history = false;
+        }
+        SettingsTab::Display => {
+            dialog.settings.family.clear();
+            dialog.settings.size = DEFAULT_FONT_SIZE;
+            dialog.settings.bold = false;
+            dialog.settings.show_hidden = true;
+            dialog.settings.dirs_first = true;
+            dialog.settings.prefs.dirs_sort_by_name = def.dirs_sort_by_name;
+            dialog.settings.prefs.natural_sort = def.natural_sort;
+            dialog.settings.prefs.size_format = def.size_format;
+            dialog.settings.prefs.date_format = def.date_format;
+            dialog.settings.prefs.show_col_ext = def.show_col_ext;
+            dialog.settings.prefs.show_col_size = def.show_col_size;
+            dialog.settings.prefs.show_col_date = def.show_col_date;
+            dialog.settings.prefs.show_col_attr = def.show_col_attr;
+            dialog.settings.prefs.row_density = def.row_density;
+        }
+        SettingsTab::Appearance => {
+            dialog.settings.theme = ThemeSettings::default();
+            dialog.settings.dark_theme = ThemeSettings::dark_default();
+            dialog.settings.theme_mode = ThemeMode::System;
+            dialog.settings.icon_theme = IconTheme::default();
+            dialog.settings.app_icon = AppIconStyle::default();
+            dialog.settings.prefs.striped_rows = def.striped_rows;
+            dialog.settings.prefs.show_file_icons = def.show_file_icons;
+        }
+        SettingsTab::Operation => {
+            dialog.settings.prefs.delete_to_trash = def.delete_to_trash;
+            dialog.settings.prefs.confirm_delete = def.confirm_delete;
+            dialog.settings.prefs.default_conflict_policy = def.default_conflict_policy;
+            dialog.settings.prefs.confirm_transfer = def.confirm_transfer;
+            dialog.settings.prefs.single_click_open = def.single_click_open;
+            dialog.settings.prefs.right_click_select = def.right_click_select;
+        }
+        SettingsTab::Tools => {
+            dialog.settings.prefs.external_editor = def.external_editor;
+            dialog.settings.prefs.external_terminal = def.external_terminal;
+            dialog.settings.prefs.viewer_word_wrap = def.viewer_word_wrap;
+            dialog.settings.prefs.viewer_font_size = def.viewer_font_size;
+            dialog.settings.prefs.viewer_tab_width = def.viewer_tab_width;
+            dialog.settings.prefs.quick_view_markdown = def.quick_view_markdown;
+            dialog.settings.prefs.viewer_max_mb = def.viewer_max_mb;
+        }
+        SettingsTab::Archives => {
+            dialog.settings.prefs.zip_compress_default = def.zip_compress_default;
+            dialog.settings.prefs.archive_open_action = def.archive_open_action;
+            dialog.settings.prefs.extract_to_subfolder = def.extract_to_subfolder;
+        }
+        SettingsTab::Shortcuts => {
+            dialog.keymap = Keymap::default();
+            dialog.capturing = None;
+            dialog.notice = None;
+        }
+    }
+}
+
+/// 分類圖示：漸層圓角方塊＋簡潔符號。
+fn paint_settings_icon(painter: &egui::Painter, rect: egui::Rect, tab: SettingsTab) {
+    let radius = rect.width() * 0.24;
+    let (top, bottom) = match tab {
+        SettingsTab::General => (
+            Color32::from_rgb(0x8E, 0x98, 0xA6),
+            Color32::from_rgb(0x52, 0x5B, 0x67),
+        ),
+        SettingsTab::Display => (
+            Color32::from_rgb(0x6C, 0xB4, 0xFF),
+            Color32::from_rgb(0x1F, 0x6F, 0xEB),
+        ),
+        SettingsTab::Appearance => (
+            Color32::from_rgb(0xC9, 0x8B, 0xFF),
+            Color32::from_rgb(0x84, 0x3F, 0xE0),
+        ),
+        SettingsTab::Operation => (
+            Color32::from_rgb(0x57, 0xD1, 0x82),
+            Color32::from_rgb(0x1F, 0x9A, 0x4E),
+        ),
+        SettingsTab::Tools => (
+            Color32::from_rgb(0x4E, 0xC5, 0xD4),
+            Color32::from_rgb(0x1D, 0x80, 0x96),
+        ),
+        SettingsTab::Archives => (
+            Color32::from_rgb(0xFF, 0xB8, 0x5C),
+            Color32::from_rgb(0xD9, 0x77, 0x1E),
+        ),
+        SettingsTab::Shortcuts => (
+            Color32::from_rgb(0x9A, 0xA3, 0xAE),
+            Color32::from_rgb(0x5A, 0x62, 0x6C),
+        ),
+    };
+    painter.add(skin::gradient_shape(
+        rect,
+        radius,
+        &[(0.0, top), (1.0, bottom)],
+    ));
+    match tab {
+        SettingsTab::General => {
+            // 齒輪圓環圖示。
+            let c = rect.center();
+            let r = rect.width() * 0.26;
+            painter.circle_stroke(c, r, Stroke::new(rect.width() * 0.1, Color32::WHITE));
+            painter.circle_filled(c, rect.width() * 0.08, Color32::WHITE);
+        }
+        SettingsTab::Display => {
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "Aa",
+                FontId::proportional(rect.height() * 0.5),
+                Color32::WHITE,
+            );
+        }
+        SettingsTab::Appearance => {
+            let r = rect.width() * 0.17;
+            let c = rect.center();
+            let d = rect.width() * 0.16;
+            for (offset, color) in [
+                (Vec2::new(0.0, -d), Color32::from_rgb(0xFF, 0x5F, 0x57)),
+                (Vec2::new(-d, d * 0.75), Color32::from_rgb(0x28, 0xC8, 0x40)),
+                (Vec2::new(d, d * 0.75), Color32::from_rgb(0x3B, 0x8E, 0xFF)),
+            ] {
+                painter.circle(c + offset, r, color, Stroke::new(1.0, Color32::WHITE));
+            }
+        }
+        SettingsTab::Operation => {
+            // 純向量繪製雙向水平箭頭（不依賴字型字形）。
+            let stroke = Stroke::new((rect.width() * 0.08).max(1.4), Color32::WHITE);
+            let left = rect.left() + rect.width() * 0.22;
+            let right = rect.right() - rect.width() * 0.22;
+            let y_top = rect.center().y - rect.height() * 0.14;
+            let y_bot = rect.center().y + rect.height() * 0.14;
+            let head = rect.width() * 0.13;
+            // 上方往右箭頭
+            painter.line_segment(
+                [egui::pos2(left, y_top), egui::pos2(right, y_top)],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(right - head, y_top - head * 0.7),
+                    egui::pos2(right, y_top),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(right - head, y_top + head * 0.7),
+                    egui::pos2(right, y_top),
+                ],
+                stroke,
+            );
+            // 下方往左箭頭
+            painter.line_segment(
+                [egui::pos2(left, y_bot), egui::pos2(right, y_bot)],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(left + head, y_bot - head * 0.7),
+                    egui::pos2(left, y_bot),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(left + head, y_bot + head * 0.7),
+                    egui::pos2(left, y_bot),
+                ],
+                stroke,
+            );
+        }
+        SettingsTab::Tools => {
+            // 命令提示符號「>_」。
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                ">_",
+                FontId::monospace(rect.height() * 0.44),
+                Color32::WHITE,
+            );
+        }
+        SettingsTab::Archives => {
+            // 壓縮包箱盒外框＋拉鍊線。
+            let box_rect = rect.shrink(rect.width() * 0.22);
+            painter.rect_stroke(
+                box_rect,
+                rect.width() * 0.08,
+                Stroke::new(rect.width() * 0.08, Color32::WHITE),
+                egui::StrokeKind::Inside,
+            );
+            painter.vline(
+                box_rect.center().x,
+                box_rect.y_range(),
+                Stroke::new(rect.width() * 0.07, Color32::WHITE),
+            );
+        }
+        SettingsTab::Shortcuts => {
+            let cap = rect.shrink(rect.width() * 0.2);
+            painter.rect_filled(cap, rect.width() * 0.1, Color32::WHITE);
+            painter.text(
+                cap.center(),
+                Align2::CENTER_CENTER,
+                "Fn",
+                FontId::proportional(rect.height() * 0.32),
+                Color32::from_rgb(0x5A, 0x62, 0x6C),
+            );
+        }
+    }
+}
+
+/// 側欄的一列：圖示 + 名稱；選取時為藍色圓角底、白字。
+fn settings_sidebar_item(
+    ui: &mut egui::Ui,
+    palette: &SettingsPalette,
+    tab: SettingsTab,
+    selected: bool,
+    label: &str,
+) -> egui::Response {
+    let height = ui.text_style_height(&TextStyle::Body).max(20.0) + 12.0;
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), height),
+        egui::Sense::click(),
+    );
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, label));
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(rect, 8.0, palette.accent);
+    } else if response.hovered() {
+        painter.rect_filled(rect, 8.0, Color32::from_black_alpha(18));
+    }
+    let icon = egui::Rect::from_min_size(
+        egui::Pos2::new(rect.left() + 8.0, rect.center().y - 11.0),
+        Vec2::splat(22.0),
+    );
+    paint_settings_icon(painter, icon, tab);
+    let color = if selected {
+        Color32::WHITE
+    } else {
+        ui.visuals().text_color()
+    };
+    painter.text(
+        egui::Pos2::new(icon.right() + 9.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        TextStyle::Body.resolve(ui.style()),
+        color,
+    );
+    response
+}
+
+/// 右側頂端的標題卡：大圖示、粗體標題與說明。
+fn settings_header(ui: &mut egui::Ui, palette: &SettingsPalette, tab: SettingsTab) {
+    let (title, description) = match tab {
+        SettingsTab::General => (
+            tr!("General"),
+            tr!("Configure startup folders, session persistence and visible interface bars."),
+        ),
+        SettingsTab::Display => (
+            tr!("Display"),
+            tr!("Choose language, font, sorting rules, columns and date/size formats."),
+        ),
+        SettingsTab::Appearance => (
+            tr!("Appearance"),
+            tr!("Choose light, dark or automatic appearance and customize colors and icons."),
+        ),
+        SettingsTab::Operation => (
+            tr!("Operation"),
+            tr!("Configure delete behavior, conflict handling, confirmations and mouse selection."),
+        ),
+        SettingsTab::Tools => (
+            tr!("Tools & Viewer"),
+            tr!("Configure external editor, terminal, built-in F3 viewer and Quick View."),
+        ),
+        SettingsTab::Archives => (
+            tr!("Archives"),
+            tr!("Configure ZIP packing defaults, double-click action and extraction behavior."),
+        ),
+        SettingsTab::Shortcuts => (
+            tr!("Shortcuts"),
+            tr!("Click + and press keys to add a shortcut; click a shortcut to remove it."),
+        ),
+    };
+    settings_card(ui, palette, |ui| {
+        ui.vertical_centered(|ui| {
+            ui.add_space(10.0);
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(52.0), egui::Sense::hover());
+            paint_settings_icon(ui.painter(), rect, tab);
+            ui.add_space(4.0);
+            ui.label(RichText::new(title).heading().strong());
+            ui.label(RichText::new(description).color(palette.secondary));
+            ui.add_space(8.0);
+        });
+    });
+}
+
+/// 分組小標題（置於卡片上方）。
+fn settings_section_title(ui: &mut egui::Ui, palette: &SettingsPalette, text: &str) {
+    ui.label(RichText::new(text).color(palette.secondary).small());
+    ui.add_space(4.0);
+}
+
+/// 圓角分組卡片。
+fn settings_card(ui: &mut egui::Ui, palette: &SettingsPalette, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::NONE
+        .fill(palette.card)
+        .stroke(Stroke::new(1.0, palette.card_stroke))
+        .corner_radius(10.0)
+        .inner_margin(egui::Margin::symmetric(14, 2))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            add(ui);
+        });
+    ui.add_space(10.0);
+}
+
+/// 卡片中的一列：左邊標籤，右邊控制項。
+fn settings_row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        ui.set_min_height(36.0);
+        ui.label(settings_label(label));
+        ui.with_layout(Layout::right_to_left(Align::Center), add);
+    });
+}
+
+/// 卡片中的勾選列。
+fn settings_checkbox_row(ui: &mut egui::Ui, checked: &mut bool, label: &str) {
+    ui.horizontal(|ui| {
+        ui.set_min_height(34.0);
+        skin::checkbox(ui, checked, label);
+    });
+}
+
+/// 卡片中各列之間的細分隔線。
+fn settings_row_separator(ui: &mut egui::Ui, palette: &SettingsPalette) {
+    let (rect, _) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
+    ui.painter().hline(
+        rect.x_range(),
+        rect.center().y,
+        Stroke::new(1.0, palette.separator),
+    );
+}
+
+// =========================================================================
+// 1. General 分頁
+// =========================================================================
+
+fn render_settings_general_tab(
+    ui: &mut egui::Ui,
+    palette: &SettingsPalette,
+    dialog: &mut SettingsDialog,
+) {
+    let prefs = &mut dialog.settings.prefs;
+
+    settings_section_title(ui, palette, tr!("Startup & Session"));
+    settings_card(ui, palette, |ui| {
+        settings_checkbox_row(
+            ui,
+            &mut prefs.restore_tabs_on_startup,
+            tr!("Restore tabs and folders on startup"),
+        );
+        if !prefs.restore_tabs_on_startup {
+            settings_row_separator(ui, palette);
+            settings_row(ui, tr!("Default left folder:"), |ui| {
+                skin::field(
+                    ui,
+                    egui::TextEdit::singleline(&mut prefs.default_left_path)
+                        .desired_width(240.0)
+                        .hint_text(tr!("Leave empty for system default")),
+                );
+            });
+            settings_row_separator(ui, palette);
+            settings_row(ui, tr!("Default right folder:"), |ui| {
+                skin::field(
+                    ui,
+                    egui::TextEdit::singleline(&mut prefs.default_right_path)
+                        .desired_width(240.0)
+                        .hint_text(tr!("Leave empty for system default")),
+                );
+            });
+        }
+        settings_row_separator(ui, palette);
+        settings_checkbox_row(
+            ui,
+            &mut prefs.save_on_exit,
+            tr!("Save window size and tabs on exit"),
+        );
+        settings_row_separator(ui, palette);
+        settings_row(ui, tr!("Command history limit:"), |ui| {
+            let clear_label = if dialog.clear_history {
+                tr!("Will clear on OK")
+            } else {
+                tr!("Clear history")
+            };
+            if skin::enabled_button(
+                ui,
+                !dialog.clear_history && dialog.history_count > 0,
+                clear_label,
+                Tone::Silver,
+            )
+            .clicked()
+            {
+                dialog.clear_history = true;
+            }
+            ui.add(
+                egui::DragValue::new(&mut prefs.command_history_limit)
+                    .range(MIN_HISTORY_LIMIT..=MAX_HISTORY_LIMIT)
+                    .speed(5),
+            );
+        });
+    });
+
+    settings_section_title(ui, palette, tr!("Interface Layout"));
+    settings_card(ui, palette, |ui| {
+        settings_checkbox_row(ui, &mut prefs.show_toolbar, tr!("Show top toolbar"));
+        settings_row_separator(ui, palette);
+        settings_checkbox_row(ui, &mut prefs.show_drive_bar, tr!("Show drive buttons"));
+        settings_row_separator(ui, palette);
+        settings_checkbox_row(
+            ui,
+            &mut prefs.show_function_bar,
+            tr!("Show function key bar (F2-F8)"),
+        );
+        settings_row_separator(ui, palette);
+        settings_checkbox_row(ui, &mut prefs.show_command_line, tr!("Show command line"));
+        settings_row_separator(ui, palette);
+        settings_checkbox_row(
+            ui,
+            &mut prefs.hide_single_tab,
+            tr!("Hide tab bar when only one tab is open"),
+        );
+    });
+}
+
+// =========================================================================
+// 2. Display 分頁
+// =========================================================================
+
+fn size_format_label(fmt: SizeFormat) -> &'static str {
+    match fmt {
+        SizeFormat::Exact => tr!("Exact bytes (1,234,567)"),
+        SizeFormat::Auto => tr!("Auto units (1.2 MB)"),
+        SizeFormat::Kilobytes => tr!("Kilobytes (1,206 KB)"),
+    }
+}
+
+fn date_format_label(fmt: DateFormat) -> &'static str {
+    match fmt {
+        DateFormat::Standard => tr!("YYYY-MM-DD HH:MM"),
+        DateFormat::WithSeconds => tr!("YYYY-MM-DD HH:MM:SS"),
+        DateFormat::DateOnly => tr!("YYYY-MM-DD"),
+    }
+}
+
+fn row_density_label(density: RowDensity) -> &'static str {
+    match density {
+        RowDensity::Compact => tr!("Compact"),
+        RowDensity::Normal => tr!("Normal"),
+        RowDensity::Comfortable => tr!("Comfortable"),
+    }
+}
+
+fn render_settings_display_tab(
+    ui: &mut egui::Ui,
+    palette: &SettingsPalette,
+    dialog: &mut SettingsDialog,
+) {
+    settings_card(ui, palette, |ui| {
+        settings_row(ui, tr!("Language:"), |ui| {
+            egui::ComboBox::from_id_salt("settings_language")
+                .selected_text(dialog.settings.language.native_name())
+                .show_ui(ui, |ui| {
+                    for lang in Language::ALL {
+                        ui.selectable_value(
+                            &mut dialog.settings.language,
+                            lang,
+                            lang.native_name(),
+                        );
+                    }
+                });
+        });
+    });
+
+    settings_section_title(ui, palette, tr!("Font"));
+    settings_card(ui, palette, |ui| {
+        settings_row(ui, tr!("Font:"), |ui| {
+            egui::ComboBox::from_id_salt("settings_font_family")
+                .width(240.0)
+                .selected_text(if dialog.settings.family.trim().is_empty() {
+                    tr!("(built-in)").to_string()
+                } else {
+                    dialog.settings.family.trim().to_string()
+                })
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(
+                            dialog.settings.family.trim().is_empty(),
+                            tr!("(built-in)"),
+                        )
+                        .clicked()
+                    {
+                        dialog.settings.family.clear();
+                    }
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .max_height(160.0)
+                        .show(ui, |ui| {
+                            for name in fonts::family_names(&dialog.fonts) {
+                                let selected = dialog.settings.family.trim() == name;
+                                if ui.selectable_label(selected, &name).clicked() {
+                                    dialog.settings.family = name.clone();
+                                }
+                            }
+                        });
+                });
+        });
+        settings_row_separator(ui, palette);
+        settings_row(ui, tr!("Font name:"), |ui| {
+            skin::field(
+                ui,
+                egui::TextEdit::singleline(&mut dialog.settings.family)
+                    .desired_width(240.0)
+                    .hint_text(tr!("Family name, e.g. Consolas")),
+            );
+        });
+        settings_row_separator(ui, palette);
+        settings_row(ui, tr!("Size:"), |ui| {
+            ui.label("pt");
+            ui.add(
+                egui::DragValue::new(&mut dialog.settings.size)
+                    .range(MIN_FONT_SIZE..=MAX_FONT_SIZE)
+                    .speed(0.5),
+            );
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+            for preset in [8.0f32, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 24.0] {
+                if skin::button(ui, &format!("{preset:.0}")).clicked() {
+                    dialog.settings.size = preset;
+                }
+            }
+        });
+        ui.add_space(8.0);
+        settings_row_separator(ui, palette);
+        settings_checkbox_row(
+            ui,
+            &mut dialog.settings.bold,
+            tr!("Bold (use the bold face of this family)"),
+        );
+    });
+
+    settings_card(ui, palette, |ui| {
+        ui.add_space(8.0);
+        ui.label(RichText::new(settings_label(tr!("Preview:"))).color(palette.secondary));
+        ui.add_space(4.0);
+        ui.add(egui::Label::new(
+            RichText::new(tr!(
+                "The quick brown fox jumps over the lazy dog 0123456789"
+            ))
+            .size(dialog.settings.size),
+        ));
+        ui.add_space(8.0);
+    });
+
+    settings_section_title(ui, palette, tr!("File List & Sorting"));
+    settings_card(ui, palette, |ui| {
+        settings_checkbox_row(
+            ui,
+            &mut dialog.settings.show_hidden,
+            tr!("Show hidden and system files"),
+        );
+        settings_row_separator(ui, palette);
+        settings_checkbox_row(
+            ui,
+            &mut dialog.settings.dirs_first,
+            tr!("Always show folders before files"),
+        );
+        settings_row_separator(ui, palette);
+        settings_checkbox_row(
+            ui,
+            &mut dialog.settings.prefs.dirs_sort_by_name,
+            tr!("Always sort folders by name"),
+        );
+        settings_row_separator(ui, palette);
+        settings_checkbox_row(
+            ui,
+            &mut dialog.settings.prefs.natural_sort,
+            tr!("Natural sorting (file2 before file10)"),
+        );
+    });
+
+    settings_section_title(ui, palette, tr!("Formats & Columns"));
+    settings_card(ui, palette, |ui| {
+        let prefs = &mut dialog.settings.prefs;
+        settings_row(ui, tr!("Size format:"), |ui| {
+            egui::ComboBox::from_id_salt("settings_size_format")
+                .width(210.0)
+                .selected_text(size_format_label(prefs.size_format))
+                .show_ui(ui, |ui| {
+                    for fmt in SizeFormat::ALL {
+                        ui.selectable_value(&mut prefs.size_format, fmt, size_format_label(fmt));
+                    }
+                });
+        });
+        settings_row_separator(ui, palette);
+        settings_row(ui, tr!("Date format:"), |ui| {
+            egui::ComboBox::from_id_salt("settings_date_format")
+                .width(210.0)
+                .selected_text(date_format_label(prefs.date_format))
+                .show_ui(ui, |ui| {
+                    for fmt in DateFormat::ALL {
+                        ui.selectable_value(&mut prefs.date_format, fmt, date_format_label(fmt));
+                    }
+                });
+        });
+        settings_row_separator(ui, palette);
+        settings_row(ui, tr!("Row density:"), |ui| {
+            egui::ComboBox::from_id_salt("settings_row_density")
+                .width(210.0)
+                .selected_text(row_density_label(prefs.row_density))
+                .show_ui(ui, |ui| {
+                    for d in RowDensity::ALL {
+                        ui.selectable_value(&mut prefs.row_density, d, row_density_label(d));
+                    }
+                });
+        });
+        settings_row_separator(ui, palette);
+        ui.add_space(6.0);
+        ui.label(RichText::new(tr!("Visible columns")).color(palette.secondary));
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            skin::checkbox(ui, &mut prefs.show_col_ext, tr!("Ext"));
+            skin::checkbox(ui, &mut prefs.show_col_size, tr!("Size"));
+            skin::checkbox(ui, &mut prefs.show_col_date, tr!("Date"));
+            skin::checkbox(ui, &mut prefs.show_col_attr, tr!("Attr"));
+        });
+        ui.add_space(8.0);
+    });
+}
+
+// =========================================================================
+// 3. Appearance 分頁
+// =========================================================================
+
+fn icon_theme_label(theme: IconTheme) -> &'static str {
+    match theme {
+        IconTheme::CraftedSkeuo => tr!("Crafted (Classic Pro)"),
+        IconTheme::MacOs3D => tr!("macOS 3D Glass"),
+        IconTheme::ModernDuotone => tr!("Modern Duotone"),
+        IconTheme::Classic => tr!("Built-in Classic"),
+    }
+}
+
+fn app_icon_label(style: AppIconStyle) -> &'static str {
+    match style {
+        AppIconStyle::RustCopper => tr!("Rust Copper"),
+        AppIconStyle::DualPane => tr!("Dual Pane"),
+        AppIconStyle::ClassicCompass => tr!("Classic"),
+        AppIconStyle::LiquidGlass => tr!("Liquid Glass"),
+    }
+}
+
+fn render_settings_appearance_tab(
+    ui: &mut egui::Ui,
+    palette: &SettingsPalette,
+    dialog: &mut SettingsDialog,
+    icons: &IconSet,
+) {
+    settings_card(ui, palette, |ui| {
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.label(tr!("Appearance"));
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                for mode in ThemeMode::ALL.into_iter().rev() {
+                    let label = match mode {
+                        ThemeMode::System => tr!("Auto"),
+                        ThemeMode::Light => tr!("Light"),
+                        ThemeMode::Dark => tr!("Dark"),
+                    };
+                    let selected = dialog.settings.theme_mode == mode;
+                    if theme_mode_tile(ui, palette, mode, selected, label).clicked() {
+                        dialog.settings.theme_mode = mode;
+                    }
+                }
+            });
+        });
+        ui.add_space(10.0);
+    });
+
+    let editing_dark = skin::is_dark();
+    settings_section_title(
+        ui,
+        palette,
+        if editing_dark {
+            tr!("Colors for dark appearance")
+        } else {
+            tr!("Colors for light appearance")
+        },
+    );
+    let theme = if editing_dark {
+        &mut dialog.settings.dark_theme
+    } else {
+        &mut dialog.settings.theme
+    };
+    settings_card(ui, palette, |ui| {
+        let rows: [(&str, &mut Color32); 4] = [
+            (tr!("Panel background:"), &mut theme.panel_bg),
+            (tr!("Text color:"), &mut theme.text),
+            (tr!("Selection color:"), &mut theme.selection),
+            (tr!("Marked files color:"), &mut theme.marked),
+        ];
+        for (index, (label, color)) in rows.into_iter().enumerate() {
+            if index > 0 {
+                settings_row_separator(ui, palette);
+            }
+            settings_row(ui, label, |ui| {
+                egui::color_picker::color_edit_button_srgba(
+                    ui,
+                    color,
+                    egui::color_picker::Alpha::Opaque,
+                );
+            });
+        }
+    });
+
+    settings_section_title(ui, palette, tr!("List & Icons"));
+    settings_card(ui, palette, |ui| {
+        settings_checkbox_row(
+            ui,
+            &mut dialog.settings.prefs.striped_rows,
+            tr!("Alternating row colors (zebra stripes)"),
+        );
+        settings_row_separator(ui, palette);
+        settings_checkbox_row(
+            ui,
+            &mut dialog.settings.prefs.show_file_icons,
+            tr!("Show file and folder icons in list"),
+        );
+        settings_row_separator(ui, palette);
+        settings_row(ui, tr!("Icon theme:"), |ui| {
+            egui::ComboBox::from_id_salt("settings_icon_theme")
+                .width(210.0)
+                .selected_text(icon_theme_label(dialog.settings.icon_theme))
+                .show_ui(ui, |ui| {
+                    for icon_theme in IconTheme::ALL {
+                        ui.selectable_value(
+                            &mut dialog.settings.icon_theme,
+                            icon_theme,
+                            icon_theme_label(icon_theme),
+                        );
+                    }
+                });
+        });
+        settings_row_separator(ui, palette);
+        ui.add_space(10.0);
+        ui.label(tr!("App icon"));
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            for style in AppIconStyle::ALL {
+                let selected = dialog.settings.app_icon == style;
+                if app_icon_tile(ui, palette, icons, style, selected, app_icon_label(style))
+                    .clicked()
+                {
+                    dialog.settings.app_icon = style;
+                }
+            }
+        });
+        ui.add_space(10.0);
+    });
+}
+
+// =========================================================================
+// 4. Operation 分頁
+// =========================================================================
+
+fn conflict_policy_label(policy: DefaultConflictPolicy) -> &'static str {
+    match policy {
+        DefaultConflictPolicy::Ask => tr!("Ask every time"),
+        DefaultConflictPolicy::Overwrite => tr!("Overwrite existing files"),
+        DefaultConflictPolicy::Skip => tr!("Skip existing files"),
+    }
+}
+
+fn render_settings_operation_tab(
+    ui: &mut egui::Ui,
+    palette: &SettingsPalette,
+    dialog: &mut SettingsDialog,
+) {
+    let prefs = &mut dialog.settings.prefs;
+
+    settings_section_title(ui, palette, tr!("Delete & Safety"));
+    settings_card(ui, palette, |ui| {
+        settings_checkbox_row(
+            ui,
+            &mut prefs.delete_to_trash,
+            tr!("Move deleted files to Trash / Recycle Bin by default"),
+        );
+        settings_row_separator(ui, palette);
+        settings_checkbox_row(
+            ui,
+            &mut prefs.confirm_delete,
+            tr!("Ask confirmation before moving to Trash (permanent delete always confirms)"),
+        );
+    });
+
+    settings_section_title(ui, palette, tr!("Copy & Move (F5 / F6)"));
+    settings_card(ui, palette, |ui| {
+        settings_row(ui, tr!("When destination exists:"), |ui| {
+            egui::ComboBox::from_id_salt("settings_conflict_policy")
+                .width(210.0)
+                .selected_text(conflict_policy_label(prefs.default_conflict_policy))
+                .show_ui(ui, |ui| {
+                    for p in DefaultConflictPolicy::ALL {
+                        ui.selectable_value(
+                            &mut prefs.default_conflict_policy,
+                            p,
+                            conflict_policy_label(p),
+                        );
+                    }
+                });
+        });
+        settings_row_separator(ui, palette);
+        settings_checkbox_row(
+            ui,
+            &mut prefs.confirm_transfer,
+            tr!("Show confirmation dialog before Copy / Move"),
+        );
+    });
+
+    settings_section_title(ui, palette, tr!("Mouse & Selection"));
+    settings_card(ui, palette, |ui| {
+        settings_checkbox_row(
+            ui,
+            &mut prefs.single_click_open,
+            tr!("Single-click to open folders and files"),
+        );
+        settings_row_separator(ui, palette);
+        settings_checkbox_row(
+            ui,
+            &mut prefs.right_click_select,
+            tr!("Right-click marks/unmarks items (Total Commander mouse mode)"),
+        );
+    });
+}
+
+// =========================================================================
+// 5. Tools & Viewer 分頁
+// =========================================================================
+
+fn render_settings_tools_tab(
+    ui: &mut egui::Ui,
+    palette: &SettingsPalette,
+    dialog: &mut SettingsDialog,
+) {
+    let prefs = &mut dialog.settings.prefs;
+
+    settings_section_title(ui, palette, tr!("External Programs"));
+    settings_card(ui, palette, |ui| {
+        settings_row(ui, tr!("External editor (F4):"), |ui| {
+            skin::field(
+                ui,
+                egui::TextEdit::singleline(&mut prefs.external_editor)
+                    .desired_width(240.0)
+                    .hint_text(tr!("Empty = system default, e.g. code -g \"%1\"")),
+            );
+        });
+        settings_row_separator(ui, palette);
+        settings_row(ui, tr!("External terminal:"), |ui| {
+            skin::field(
+                ui,
+                egui::TextEdit::singleline(&mut prefs.external_terminal)
+                    .desired_width(240.0)
+                    .hint_text(tr!("Empty = system default, %d = folder")),
+            );
+        });
+    });
+
+    settings_section_title(ui, palette, tr!("Built-in Viewer (F3) & Quick View"));
+    settings_card(ui, palette, |ui| {
+        settings_checkbox_row(
+            ui,
+            &mut prefs.viewer_word_wrap,
+            tr!("Wrap long lines in text viewer"),
+        );
+        settings_row_separator(ui, palette);
+        settings_row(ui, tr!("Viewer font size:"), |ui| {
+            ui.label(if prefs.viewer_font_size <= 0.0 {
+                tr!("(auto)")
+            } else {
+                "pt"
+            });
+            ui.add(
+                egui::DragValue::new(&mut prefs.viewer_font_size)
+                    .range(0.0..=36.0)
+                    .speed(0.5),
+            );
+        });
+        settings_row_separator(ui, palette);
+        settings_row(ui, tr!("Tab width:"), |ui| {
+            egui::ComboBox::from_id_salt("settings_tab_width")
+                .width(100.0)
+                .selected_text(format!("{} {}", prefs.viewer_tab_width, tr!("spaces")))
+                .show_ui(ui, |ui| {
+                    for w in [2usize, 4, 8] {
+                        ui.selectable_value(
+                            &mut prefs.viewer_tab_width,
+                            w,
+                            format!("{} {}", w, tr!("spaces")),
+                        );
+                    }
+                });
+        });
+        settings_row_separator(ui, palette);
+        settings_checkbox_row(
+            ui,
+            &mut prefs.quick_view_markdown,
+            tr!("Render Markdown & Mermaid diagrams in Quick View"),
+        );
+        settings_row_separator(ui, palette);
+        settings_row(ui, tr!("Max preview size:"), |ui| {
+            ui.label("MB");
+            ui.add(
+                egui::DragValue::new(&mut prefs.viewer_max_mb)
+                    .range(MIN_VIEWER_MAX_MB..=MAX_VIEWER_MAX_MB)
+                    .speed(1),
+            );
+        });
+    });
+    let _ = DEFAULT_HISTORY_LIMIT;
+    let _ = DEFAULT_VIEWER_MAX_MB;
+}
+
+// =========================================================================
+// 6. Archives 分頁
+// =========================================================================
+
+fn archive_open_label(action: ArchiveOpenAction) -> &'static str {
+    match action {
+        ArchiveOpenAction::Browse => tr!("Browse inside like a folder"),
+        ArchiveOpenAction::Extract => tr!("Open Extract dialog"),
+        ArchiveOpenAction::SystemOpen => tr!("Open with system default app"),
+    }
+}
+
+fn render_settings_archives_tab(
+    ui: &mut egui::Ui,
+    palette: &SettingsPalette,
+    dialog: &mut SettingsDialog,
+) {
+    let prefs = &mut dialog.settings.prefs;
+
+    settings_section_title(ui, palette, tr!("ZIP & Archive Handling"));
+    settings_card(ui, palette, |ui| {
+        settings_row(ui, tr!("Opening a ZIP archive:"), |ui| {
+            egui::ComboBox::from_id_salt("settings_archive_open")
+                .width(220.0)
+                .selected_text(archive_open_label(prefs.archive_open_action))
+                .show_ui(ui, |ui| {
+                    for action in ArchiveOpenAction::ALL {
+                        ui.selectable_value(
+                            &mut prefs.archive_open_action,
+                            action,
+                            archive_open_label(action),
+                        );
+                    }
+                });
+        });
+        settings_row_separator(ui, palette);
+        settings_checkbox_row(
+            ui,
+            &mut prefs.zip_compress_default,
+            tr!("Enable Deflate compression by default when packing"),
+        );
+        settings_row_separator(ui, palette);
+        settings_checkbox_row(
+            ui,
+            &mut prefs.extract_to_subfolder,
+            tr!("Extract into a subfolder named after the archive by default"),
+        );
+    });
+}
+
+// =========================================================================
+// 7. Shortcuts 分頁
+// =========================================================================
+
+fn render_settings_shortcuts_tab(
+    ui: &mut egui::Ui,
+    palette: &SettingsPalette,
+    dialog: &mut SettingsDialog,
+) {
+    if let Some(command) = dialog.capturing {
+        let pressed = ui.input(|i| {
+            i.events.iter().find_map(|event| match event {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => Some((*key, *modifiers)),
+                _ => None,
+            })
+        });
+        if let Some((key, modifiers)) = pressed {
+            let shortcut = Shortcut::from_event(key, modifiers);
+            if key == Key::Escape {
+                dialog.capturing = None;
+                dialog.notice = None;
+            } else if !shortcut.is_bindable() {
+                dialog.notice = Some(tr!(
+                    "{} is reserved for navigation or quick search.",
+                    shortcut.label()
+                ));
+            } else {
+                dialog.notice = dialog.keymap.add(command, shortcut).map(|previous| {
+                    tr!(
+                        "{} was removed from \"{}\".",
+                        shortcut.label(),
+                        previous.name()
+                    )
+                });
+                dialog.capturing = None;
+            }
+        }
+    }
+
+    // 搜尋過濾框（快速依指令名稱或快速鍵過濾）。
+    settings_card(ui, palette, |ui| {
+        settings_row(ui, tr!("Filter:"), |ui| {
+            if !dialog.shortcut_filter.is_empty() && skin::small_button(ui, "x").clicked() {
+                dialog.shortcut_filter.clear();
+            }
+            skin::field(
+                ui,
+                egui::TextEdit::singleline(&mut dialog.shortcut_filter)
+                    .desired_width(280.0)
+                    .hint_text(tr!("Search command or shortcut...")),
+            );
+        });
+    });
+
+    let query = dialog.shortcut_filter.trim().to_lowercase();
+
+    for category in Category::ALL {
+        let commands: Vec<Command> = Command::ALL
+            .iter()
+            .copied()
+            .filter(|cmd| cmd.category() == category)
+            .filter(|cmd| {
+                if query.is_empty() {
+                    return true;
+                }
+                if cmd.name().to_lowercase().contains(&query) {
+                    return true;
+                }
+                dialog
+                    .keymap
+                    .shortcuts(*cmd)
+                    .any(|s| s.label().to_lowercase().contains(&query))
+            })
+            .collect();
+        if commands.is_empty() {
+            continue;
+        }
+        settings_section_title(ui, palette, category.title());
+        settings_card(ui, palette, |ui| {
+            for (index, command) in commands.into_iter().enumerate() {
+                if index > 0 {
+                    settings_row_separator(ui, palette);
+                }
+                let capturing = dialog.capturing == Some(command);
+                settings_row(ui, command.name(), |ui| {
+                    if capturing {
+                        if skin::button(ui, tr!("Cancel")).clicked() {
+                            dialog.capturing = None;
+                        }
+                        ui.colored_label(palette.accent, tr!("Press key..."));
+                    } else if skin::small_button(ui, "+")
+                        .on_hover_text(tr!("Add shortcut"))
+                        .clicked()
+                    {
+                        dialog.capturing = Some(command);
+                        dialog.notice = None;
+                    }
+                    let keys: Vec<Shortcut> = dialog.keymap.shortcuts(command).collect();
+                    for shortcut in keys.into_iter().rev() {
+                        let label = shortcut.label();
+                        if skin::button(ui, &label)
+                            .on_hover_text(tr!("Click to remove"))
+                            .clicked()
+                        {
+                            dialog.keymap.remove(command, shortcut);
+                        }
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// 單個 App Icon 選項縮圖卡片；選取時顯示藍色外框。
+fn app_icon_tile(
+    ui: &mut egui::Ui,
+    palette: &SettingsPalette,
+    icons: &IconSet,
+    style: AppIconStyle,
+    selected: bool,
+    label: &str,
+) -> egui::Response {
+    let icon_size = 48.0;
+    let total = Vec2::new(84.0, icon_size + 26.0);
+    let (rect, response) = ui.allocate_exact_size(total, egui::Sense::click());
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, label));
+    let frame_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.center().x, rect.top() + icon_size / 2.0 + 3.0),
+        Vec2::splat(icon_size + 6.0),
+    );
+    let icon_rect = egui::Rect::from_center_size(frame_rect.center(), Vec2::splat(icon_size));
+    let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    let img = icons.app_icon_image(style, icon_size);
+    if let egui::ImageSource::Texture(sized) = img.source(ui.ctx()) {
+        ui.painter().image(sized.id, icon_rect, uv, Color32::WHITE);
+    }
+    let border = if selected {
+        Stroke::new(2.5, palette.accent)
+    } else if response.hovered() {
+        Stroke::new(1.5, palette.secondary)
+    } else {
+        Stroke::new(1.0, palette.card_stroke)
+    };
+    ui.painter().rect_stroke(
+        frame_rect,
+        egui::CornerRadius::same(12),
+        border,
+        egui::StrokeKind::Outside,
+    );
+    let text_color = if selected {
+        ui.visuals().text_color()
+    } else {
+        palette.secondary
+    };
+    ui.painter().text(
+        egui::pos2(rect.center().x, frame_rect.bottom() + 6.0),
+        Align2::CENTER_TOP,
+        label,
+        FontId::proportional(11.5),
+        text_color,
+    );
+    response
+}
+
+/// 仿 macOS 外觀選擇縮圖：Light / Dark / Auto（左淺右深）。
+fn theme_mode_tile(
+    ui: &mut egui::Ui,
+    palette: &SettingsPalette,
+    mode: ThemeMode,
+    selected: bool,
+    label: &str,
+) -> egui::Response {
+    let preview_size = Vec2::new(68.0, 44.0);
+    let total = Vec2::new(preview_size.x, preview_size.y + 20.0);
+    let (rect, response) = ui.allocate_exact_size(total, egui::Sense::click());
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, label));
+    let preview = egui::Rect::from_min_size(rect.min, preview_size);
+    let painter = ui.painter();
+
+    let paint_half = |clip: egui::Rect, dark: bool| {
+        let p = painter.with_clip_rect(clip);
+        let bg = if dark {
+            Color32::from_rgb(38, 42, 52)
+        } else {
+            Color32::from_rgb(238, 241, 247)
+        };
+        let win = if dark {
+            Color32::from_rgb(56, 60, 70)
+        } else {
+            Color32::WHITE
+        };
+        let bar = if dark {
+            Color32::from_rgb(72, 76, 86)
+        } else {
+            Color32::from_rgb(225, 228, 234)
+        };
+        p.rect_filled(preview, 6.0, bg);
+        let inner = preview.shrink2(Vec2::new(7.0, 6.0));
+        p.rect_filled(inner, 3.0, win);
+        let header = egui::Rect::from_min_size(inner.min, Vec2::new(inner.width(), 7.0));
+        p.rect_filled(header, 2.0, bar);
+        for (idx, dot) in [
+            Color32::from_rgb(0xFF, 0x5F, 0x57),
+            Color32::from_rgb(0xFE, 0xBC, 0x2E),
+            Color32::from_rgb(0x28, 0xC8, 0x40),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            p.circle_filled(
+                egui::Pos2::new(header.left() + 4.5 + idx as f32 * 4.5, header.center().y),
+                1.4,
+                dot,
+            );
+        }
+    };
+
+    match mode {
+        ThemeMode::Light => paint_half(preview, false),
+        ThemeMode::Dark => paint_half(preview, true),
+        ThemeMode::System => {
+            let mid = preview.center().x;
+            paint_half(
+                egui::Rect::from_min_max(preview.min, egui::Pos2::new(mid, preview.max.y)),
+                false,
+            );
+            paint_half(
+                egui::Rect::from_min_max(egui::Pos2::new(mid, preview.min.y), preview.max),
+                true,
+            );
+        }
+    }
+
+    let stroke = if selected {
+        Stroke::new(2.5, palette.accent)
+    } else {
+        Stroke::new(1.0, palette.card_stroke)
+    };
+    painter.rect_stroke(preview, 6.0, stroke, egui::StrokeKind::Outside);
+    painter.text(
+        egui::Pos2::new(preview.center().x, preview.bottom() + 12.0),
+        Align2::CENTER_CENTER,
+        label,
+        TextStyle::Small.resolve(ui.style()),
+        if selected {
+            ui.visuals().text_color()
+        } else {
+            palette.secondary
+        },
+    );
+    response
+}

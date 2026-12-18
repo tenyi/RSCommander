@@ -83,6 +83,10 @@ pub struct Tab {
     pub comparison: Option<HashSet<String>>,
     /// Find Files「Feed to listbox」的虛擬搜尋結果清單；切換目錄、按 F2 或 Backspace 時清除。
     pub search_feed: Option<SearchFeed>,
+    /// 資料夾永遠依名稱排序（由 App 同步全域設定）。
+    pub dirs_sort_by_name: bool,
+    /// 自然排序（由 App 同步全域設定）。
+    pub natural_sort: bool,
 }
 
 impl Tab {
@@ -120,6 +124,8 @@ impl Tab {
             total_bytes: None,
             comparison: None,
             search_feed: None,
+            dirs_sort_by_name: false,
+            natural_sort: false,
         };
         tab.history.push(HistoryLocation::Fs(tab.path.clone()));
         tab.hist_index = 0;
@@ -252,6 +258,8 @@ impl Tab {
         ListOptions {
             show_hidden,
             dirs_first,
+            dirs_sort_by_name: self.dirs_sort_by_name,
+            natural_sort: self.natural_sort,
             sort_column: self.sort_column,
             sort_order: self.sort_order,
             filter: self.filter.clone(),
@@ -561,13 +569,7 @@ impl Tab {
                 ),
             ));
         }
-        let opts = ListOptions {
-            show_hidden,
-            dirs_first,
-            sort_column: self.sort_column,
-            sort_order: self.sort_order,
-            filter: self.filter.clone(),
-        };
+        let opts = self.options(show_hidden, dirs_first);
         let entries = list_directory(&normalized, &opts)?;
         self.apply_location(
             HistoryLocation::Fs(normalized.clone()),
@@ -603,13 +605,7 @@ impl Tab {
         let canonical = normalize_file(zip_path)?;
         let inner = normalize_inner_dir(inner_dir);
         let mut entries = list_archive_directory(&canonical, &inner)?;
-        let opts = ListOptions {
-            show_hidden,
-            dirs_first,
-            sort_column: self.sort_column,
-            sort_order: self.sort_order,
-            filter: self.filter.clone(),
-        };
+        let opts = self.options(show_hidden, dirs_first);
         post_process_archive_entries(&mut entries, &opts);
         let parent = canonical
             .parent()
