@@ -312,11 +312,7 @@ fn display_dir(dir: &Path, root: &Path) -> String {
 
 fn display_relative(path: &Path) -> String {
     let text = path.to_string_lossy().replace('\\', "/");
-    if text == "." {
-        String::new()
-    } else {
-        text
-    }
+    if text == "." { String::new() } else { text }
 }
 
 fn files_equal_contents(left: &Path, right: &Path) -> io::Result<bool> {
@@ -739,10 +735,11 @@ mod tests {
             &mut sink,
         )
         .unwrap();
-        assert!(deep
-            .items
-            .iter()
-            .any(|i| i.relative_path == "content.txt" && i.status == SyncStatus::Different));
+        assert!(
+            deep.items
+                .iter()
+                .any(|i| i.relative_path == "content.txt" && i.status == SyncStatus::Different)
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -836,17 +833,19 @@ mod tests {
         // Pre-cancelled: nothing happens.
         let cancel = AtomicBool::new(true);
         fs::write(left.join("cancel.txt"), "x").unwrap();
-        let task = vec![SyncItem {
-            relative_path: "cancel.txt".to_string(),
-            left_path: Some(left.join("cancel.txt")),
-            right_path: None,
-            left_size: Some(1),
-            right_size: None,
-            left_modified: None,
-            right_modified: None,
-            status: SyncStatus::LeftOnly,
-        }
-        .to_task(SyncAction::CopyLeftToRight)];
+        let task = vec![
+            SyncItem {
+                relative_path: "cancel.txt".to_string(),
+                left_path: Some(left.join("cancel.txt")),
+                right_path: None,
+                left_size: Some(1),
+                right_size: None,
+                left_modified: None,
+                right_modified: None,
+                status: SyncStatus::LeftOnly,
+            }
+            .to_task(SyncAction::CopyLeftToRight),
+        ];
         let mut sink = |_p: &JobProgress| {};
         let err = execute_sync_controlled(&left, &right, &task, &cancel, &mut sink).unwrap_err();
         assert!(err.is_cancelled());

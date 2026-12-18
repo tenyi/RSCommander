@@ -11,7 +11,7 @@ use crate::core::archive::{
 use crate::core::compare::{CompareFile, CompareSide, CursorTarget};
 use crate::core::config::TabConfig;
 use crate::core::entry::FileEntry;
-use crate::core::listing::{list_directory, ListOptions, SortColumn, SortOrder};
+use crate::core::listing::{ListOptions, SortColumn, SortOrder, list_directory};
 use crate::core::platform::{free_space, path_key, strip_extended_prefix};
 use crate::core::wildcard::matches_mask;
 

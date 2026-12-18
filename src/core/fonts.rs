@@ -339,14 +339,14 @@ mod tests {
         table.extend_from_slice(&0u16.to_be_bytes()); // format
         table.extend_from_slice(&2u16.to_be_bytes()); // count
         table.extend_from_slice(&(6u16 + 12 * 2).to_be_bytes()); // stringOffset
-                                                                 // 紀錄一：Font Family（nameID 1）
+        // 紀錄一：Font Family（nameID 1）
         table.extend_from_slice(&3u16.to_be_bytes()); // platformID: Windows
         table.extend_from_slice(&1u16.to_be_bytes()); // encodingID: UCS-2
         table.extend_from_slice(&0x0409u16.to_be_bytes()); // languageID: en-US
         table.extend_from_slice(&1u16.to_be_bytes()); // nameID: Font Family
         table.extend_from_slice(&(family_bytes.len() as u16).to_be_bytes());
         table.extend_from_slice(&0u16.to_be_bytes()); // offset
-                                                      // 紀錄二：Font Subfamily（nameID 2）
+        // 紀錄二：Font Subfamily（nameID 2）
         table.extend_from_slice(&3u16.to_be_bytes());
         table.extend_from_slice(&1u16.to_be_bytes());
         table.extend_from_slice(&0x0409u16.to_be_bytes());

@@ -231,14 +231,40 @@ impl Command {
             | SwapDirs | SwapPanels | NewTab | NewTabBackground | CloseTab | NextTab | PrevTab => {
                 Category::Navigation
             }
-            SelectAll | DeselectAll | SelectMask | DeselectMask | SelectSameExt
-            | DeselectSameExt | QuickFilter | SortName | SortExt | SortDate | SortSize | Refresh
-            | QuickView | CompareLists | HideSame | CopyPathToCommandLine | CalculateSpace => {
-                Category::Selection
-            }
-            View | Edit | NewFile | Copy | CopyInPlace | Pack | Move | RenameInPlace
-            | NewFolder | NewFolderInOtherPanel | Delete | DeletePermanently | MultiRename
-            | CopyFiles | CutFiles | PasteFiles | Properties => Category::Files,
+            SelectAll
+            | DeselectAll
+            | SelectMask
+            | DeselectMask
+            | SelectSameExt
+            | DeselectSameExt
+            | QuickFilter
+            | SortName
+            | SortExt
+            | SortDate
+            | SortSize
+            | Refresh
+            | QuickView
+            | CompareLists
+            | HideSame
+            | CopyPathToCommandLine
+            | CalculateSpace => Category::Selection,
+            View
+            | Edit
+            | NewFile
+            | Copy
+            | CopyInPlace
+            | Pack
+            | Move
+            | RenameInPlace
+            | NewFolder
+            | NewFolderInOtherPanel
+            | Delete
+            | DeletePermanently
+            | MultiRename
+            | CopyFiles
+            | CutFiles
+            | PasteFiles
+            | Properties => Category::Files,
             Help | Settings | FindFiles | Compare | SyncDirs | CommandHistory => Category::Tools,
         }
     }
@@ -397,7 +423,7 @@ impl Default for Keymap {
         } else {
             k(Key::Comma).ctrl()
         };
-        let bindings = vec![
+        let mut bindings = vec![
             // 導覽
             (k(Key::F1).alt(), DrivesLeft),
             (k(Key::F2).alt(), DrivesRight),
@@ -463,6 +489,29 @@ impl Default for Keymap {
             (k(Key::S).alt(), SyncDirs),
             (k(Key::F8).alt(), CommandHistory),
         ];
+        // macOS 慣用 Cmd 快速鍵（附於主要按鍵之後，保留原本工具列提示與 F 鍵習慣，
+        // 避開系統保留的 Cmd+Q / Cmd+H / Cmd+M）
+        if cfg!(target_os = "macos") {
+            bindings.extend([
+                (k(Key::ArrowLeft).cmd(), Back),
+                (k(Key::ArrowRight).cmd(), Forward),
+                (k(Key::ArrowUp).cmd(), GoUp),
+                (k(Key::ArrowDown).cmd(), OpenCursor),
+                (k(Key::T).cmd(), NewTab),
+                (k(Key::T).cmd().shift(), NewTabBackground),
+                (k(Key::W).cmd(), CloseTab),
+                (k(Key::A).cmd(), SelectAll),
+                (k(Key::R).cmd(), Refresh),
+                (k(Key::N).cmd().shift(), NewFolder),
+                (k(Key::Backspace).cmd(), Delete),
+                (k(Key::Backspace).cmd().shift(), DeletePermanently),
+                (k(Key::C).cmd(), CopyFiles),
+                (k(Key::X).cmd(), CutFiles),
+                (k(Key::V).cmd(), PasteFiles),
+                (k(Key::I).cmd(), Properties),
+                (k(Key::F).cmd(), FindFiles),
+            ]);
+        }
         Self { bindings }
     }
 }
@@ -519,7 +568,8 @@ impl Keymap {
     }
 
     pub fn is_default(&self, command: Command) -> bool {
-        self.shortcuts(command).eq(Keymap::default().shortcuts(command))
+        self.shortcuts(command)
+            .eq(Keymap::default().shortcuts(command))
     }
 
     pub fn lookup(&self, shortcut: Shortcut) -> Option<Command> {
@@ -631,7 +681,10 @@ mod tests {
             keymap.lookup(Shortcut::key(Key::F2).ctrl().shift()),
             Some(Command::HideSame)
         );
-        assert_eq!(keymap.lookup(Shortcut::key(Key::F2)), Some(Command::Refresh));
+        assert_eq!(
+            keymap.lookup(Shortcut::key(Key::F2)),
+            Some(Command::Refresh)
+        );
         assert_eq!(keymap.label(Command::HideSame), "Ctrl+Shift+F2");
         assert_eq!(keymap.label(Command::Back), "Alt+Left");
         assert_eq!(keymap.hint(Command::Compare), "Compare (Alt+C)");
@@ -675,21 +728,32 @@ mod tests {
             keymap.add(Command::RenameInPlace, Shortcut::key(Key::F2)),
             Some(Command::Refresh)
         );
+        let expected_refresh = if cfg!(target_os = "macos") {
+            "Ctrl+R Cmd+R"
+        } else {
+            "Ctrl+R"
+        };
         let overrides = keymap.overrides();
         assert_eq!(
             overrides,
             vec![
-                ("Refresh".to_string(), "Ctrl+R".to_string()),
+                ("Refresh".to_string(), expected_refresh.to_string()),
                 ("RenameInPlace".to_string(), "Shift+F6 F2".to_string()),
             ]
         );
         let loaded =
             Keymap::with_overrides(overrides.iter().map(|(a, b)| (a.as_str(), b.as_str())));
         assert_eq!(loaded.overrides(), overrides);
-        assert_eq!(loaded.lookup(Shortcut::key(Key::F2)), Some(Command::RenameInPlace));
+        assert_eq!(
+            loaded.lookup(Shortcut::key(Key::F2)),
+            Some(Command::RenameInPlace)
+        );
 
         keymap.reset(Command::Refresh);
-        assert_eq!(keymap.lookup(Shortcut::key(Key::F2)), Some(Command::Refresh));
+        assert_eq!(
+            keymap.lookup(Shortcut::key(Key::F2)),
+            Some(Command::Refresh)
+        );
         assert!(keymap.is_default(Command::Refresh));
         assert!(keymap.is_default(Command::RenameInPlace));
         assert!(keymap.overrides().is_empty());
@@ -707,5 +771,49 @@ mod tests {
     fn ctrl_event_maps_to_ctrl_shortcut() {
         let shortcut = Shortcut::from_event(Key::C, Modifiers::CTRL);
         assert_eq!(shortcut, Shortcut::key(Key::C).ctrl());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_default_cmd_shortcuts() {
+        let keymap = Keymap::default();
+        let cmd = Modifiers::MAC_CMD;
+        let cmd_shift = Modifiers::MAC_CMD | Modifiers::SHIFT;
+
+        assert_eq!(
+            keymap.lookup(Shortcut::from_event(Key::C, cmd)),
+            Some(Command::CopyFiles)
+        );
+        assert_eq!(
+            keymap.lookup(Shortcut::from_event(Key::X, cmd)),
+            Some(Command::CutFiles)
+        );
+        assert_eq!(
+            keymap.lookup(Shortcut::from_event(Key::V, cmd)),
+            Some(Command::PasteFiles)
+        );
+        assert_eq!(
+            keymap.lookup(Shortcut::from_event(Key::A, cmd)),
+            Some(Command::SelectAll)
+        );
+        assert_eq!(
+            keymap.lookup(Shortcut::from_event(Key::Backspace, cmd)),
+            Some(Command::Delete)
+        );
+        assert_eq!(
+            keymap.lookup(Shortcut::from_event(Key::Backspace, cmd_shift)),
+            Some(Command::DeletePermanently)
+        );
+        assert_eq!(
+            keymap.lookup(Shortcut::from_event(Key::F, cmd)),
+            Some(Command::FindFiles)
+        );
+        assert_eq!(
+            keymap.lookup(Shortcut::from_event(Key::N, cmd_shift)),
+            Some(Command::NewFolder)
+        );
+        // 主要顯示按鍵維持原本設定，不影響工具列與按鈕提示
+        assert_eq!(keymap.label(Command::Delete), "F8");
+        assert_eq!(keymap.label(Command::CopyFiles), "Ctrl+C");
     }
 }

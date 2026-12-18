@@ -1,6 +1,6 @@
 # RSCommander Handoff
 
-> 更新時間：2026-12-18，MVP 0.11（擬物化對話框按鈕 / 核取方塊 / 文字框 / 狀態列）已 commit、快轉合併到 main 並推上 GitHub。下一個任務建議見第 4 節。
+> 更新時間：2026-12-18，已於 MVP 0.11 之後完成繁體中文 i18n、Rust 2024、macOS 風格設定畫面（深淺色外觀 + Shortcuts 快速鍵分頁）、Quick View Markdown / Mermaid 預覽與點擊檔名選取修正。下一個任務建議見第 4 節。
 > 專案根目錄：目前在 macOS `/Users/tenyi/Projects/RSCommander`（git repo，main 分支）；早期 session 在 Windows `D:\Git\RSCommander` 開發。
 > 使用者語言：繁體中文；文件與回覆用繁中，UI 原始字串用英文（同時是翻譯 key）且避免非 ASCII 裝飾字元；繁中譯文在 `src/i18n/zh_tw.rs`。
 
@@ -16,13 +16,44 @@
 
 ## 2. 目前狀態
 
-- 版本：`Cargo.toml` = **0.11.0**；UI 狀態列顯示 `RSCommander 0.11`。
-- 測試：**80 passed, 0 failed**（macOS：`cargo test --offline`）。`cargo fmt --check` 通過；`cargo build --release --offline` 成功。
+- 版本：`Cargo.toml` = **0.11.0**（edition 2024）；UI 狀態列顯示 `RSCommander 0.11`。
+- 測試：**102 passed, 0 failed**（macOS：`cargo test --offline`）。`cargo fmt --check` 通過；`cargo build --release --offline` 成功。
 - macOS 實機驗證：以臨時 `.app` 包裝 debug 執行檔啟動，截圖確認圖示、擬物化工具列 / 功能鍵列、日期、剩餘空間、磁碟區按鈕（`/`、`Recovery` 等）都正常顯示。
-- Git：`main` = MVP 0.11 commit，與 `origin/main`（https://github.com/tenyi/RSCommander.git）一致。功能分支皆已合併並刪除，目前只有 `main`。
-- 未 commit（刻意）：`.gitignore` 新增的 projectmem 排除項與 `.projectmem/` 資料夾（projectmem 工具產物）。新工作請先開分支再改。
+- Git：`main` = `9bc6c5b`（領先 `origin/main` 2 個 commit：Quick View Markdown / Mermaid 與 Shortcuts 分頁）。功能分支皆已合併並刪除，目前只有 `main`。
+- 未 commit（刻意）：`.gitignore` 新增的排除項、`.projectmem/` 與 `.codegraph/` 資料夾。新工作請先開分支再改。
 
-## 3. 本次 session 已完成
+## 3. 近期已完成
+
+### macOS 預設 Cmd 快速鍵
+
+- `src/keymap.rs`：`Keymap::default()` 在 `cfg!(target_os = "macos")` 下補齊常用 Cmd 對應（附於主要按鍵之後，保留原本工具列提示與 F 鍵習慣，避開系統保留的 `Cmd+Q` / `Cmd+H` / `Cmd+M`）：
+  - 導覽：`Cmd+Left` / `Cmd+Right`（上/下一頁）、`Cmd+Up`（上層）、`Cmd+Down`（開啟）、`Cmd+T` / `Cmd+Shift+T` / `Cmd+W`（分頁）。
+  - 選取與檢視：`Cmd+A`（全選）、`Cmd+R`（重新整理）。
+  - 檔案作業與工具：`Cmd+C` / `Cmd+X` / `Cmd+V`（複製 / 剪下 / 貼上）、`Cmd+Backspace`（移至垃圾桶）、`Cmd+Shift+Backspace`（永久刪除）、`Cmd+Shift+N`（新增資料夾）、`Cmd+I`（屬性）、`Cmd+F`（尋找檔案）。
+- 測試：新增 `keymap::tests::macos_default_cmd_shortcuts`，更新 `overrides_round_trip_and_steal_keys` 與 `settings_dialog_rebinds_shortcut_and_saves_it`（102 passed）。
+
+### 設定畫面 Shortcuts 分頁與點擊檔名修正（`9bc6c5b`）
+
+- 檔案列表關閉 `style.interaction.selectable_labels`，點擊檔名即可直接選取該列。
+- 設定畫面新增 `Shortcuts` 分頁：可新增 / 移除 / 還原各指令快速鍵，搶用已指派按鍵時從原指令移除並提示；無修飾鍵的一般鍵保留給導覽與快速搜尋。
+- `rscommander.ini` 只存與預設不同的快速鍵：`shortcut.<指令>=<按鍵…>`。
+
+### Quick View Markdown 預覽與 Mermaid 圖表（`921becf`）
+
+- 新增 `src/mdview.rs`：以 `egui_commonmark` 繪製 Markdown，```` ```mermaid ```` 區塊經 `fermaid` 轉 SVG、`resvg` 點陣化顯示；配色隨深淺色外觀切換。
+- 預覽內文 15 pt、加大間距與內距；vendor `vendor/egui_commonmark_backend/` 並修補行高為字高 1.5 倍（見 `PATCHES.md`）。
+- `refresh_quick_view` 改為先比對 `quick_view_identity`（含 `dark_mode`）再重建預覽，避免每畫格重讀檔案與重繪圖表。
+
+### macOS 風格設定畫面、深淺色外觀與快速鍵對照表（`960b910`）
+
+- **設定畫面改版**：macOS「系統設定」版面（左側分類欄、標題卡、圓角分組卡片）；卡片區可捲動，大字型時 OK / Cancel 仍可見；支援 `Cmd+,`（非 macOS 為 `Ctrl+,`）與 `Alt+O` 開啟。
+- **深淺色外觀**：新增「外觀」頁（自動 / 淺色 / 深色，自動模式跟隨系統即時切換）；淺色與深色各存一組配色（`theme=`、`dark_*`）；`src/skin.rs` 擬物化元件加入深色樣式。
+- **快速鍵對照表**：新增 `src/keymap.rs`（`Command` 列舉與 `Keymap` 對照表）；`handle_key`、工具列提示、功能鍵列與 F1 說明統一查表產生；`=` / `+` 一律視為 `Plus` 並忽略 Shift。
+
+### 繁體中文 i18n 與 Rust 2024（`2cfcc8d`、`99fd907`）
+
+- 新增 `src/i18n/`（`tr!` 巨集、英文原文為 key、`src/i18n/zh_tw.rs` 內建繁中譯表，含 F1 說明）；`language=` 寫入 `rscommander.ini`，設定畫面 Display 分頁可即時切換預覽；測試強制檢查所有 `tr!` key 皆有譯文。
+- `Cargo.toml` 升級至 Rust `edition = "2024"`。
 
 ### MVP 0.11（擬物化對話框）
 
@@ -137,22 +168,26 @@
 
 ## 4. 後續待辦（建議順序）
 
-1. **擬物化外觀延伸**（工具列 / 功能鍵 / 面板 / 對話框按鈕 / 核取方塊 / 文字框 / 狀態列已完成）：剩 ComboBox、DragValue、分頁切換標籤、捲軸、對話框視窗標題列；新增圖示沿用 `icons.rs` 的 `Canvas`。
-2. **macOS 打包**：產生 `.app` 與 `.icns`（可用 `icons::app_icon_rgba` 輸出多尺寸 PNG 再 `iconutil`）；設定檔預設位置在 `.app` 內不適合，打包後應改用 `Config::user_path()`。
-3. **macOS 鍵盤**：F 鍵需 fn；考慮加 Cmd 對應（例如 Cmd+C / Cmd+V、Cmd+Backspace 刪除）。
+1. **macOS 打包**：產生 `.app` 與 `.icns`（可用 `icons::app_icon_rgba` 輸出多尺寸 PNG 再 `iconutil`）；設定檔預設位置在 `.app` 內不適合，打包後應改用 `Config::user_path()`。
+2. **擬物化外觀延伸**（工具列 / 功能鍵 / 面板 / 對話框按鈕 / 核取方塊 / 文字框 / 狀態列與深色樣式已完成）：剩 ComboBox、DragValue、分頁切換標籤、捲軸、對話框視窗標題列；新增圖示沿用 `icons.rs` 的 `Canvas`。
+3. **Phase 2 遺留**：關閉視窗時進行中工作確認、精確捲動位置記憶、回收筒細進度 / 取消。
 4. **Phase 3 其他剩餘**：7z / RAR / zstd 解壓、Quick View 獨立視窗、Find Files 進階條件 / Feed to listbox、自訂欄位。
-5. **設定畫面擴充**：滑鼠、螢幕模式、按鈕列、字型集等分頁。
-6. **Phase 2 遺留**：精確捲動位置記憶、關閉視窗進行中工作確認、回收筒細進度 / 取消。
+5. **設定畫面擴充**（Display / Appearance / Colors / Shortcuts 已完成）：剩滑鼠、螢幕模式、按鈕列、字型集、斜體、每面板分別設定。
 
 ## 5. 重要程式位置 / 架構速查
 
 ```
 src/
-  app.rs            ~7900 行：egui UI、快捷鍵、對話框、背景工作、Quick View、Finder、Compare、Sync、Compare file lists、Shift+F5、設定畫面（Display / Colors）
+  app.rs            egui UI、快捷鍵、對話框、背景工作、Quick View、Finder、Compare、Sync、Compare file lists、Shift+F5、macOS 風格設定畫面（Display / Appearance / Colors / Shortcuts）
   panel.rs          Tab / Panel 狀態、ZIP 封存瀏覽、歷史、每目錄游標 / 選取記憶（含 select_files_by_names、compare_side）
   viewer.rs         F3 / Quick View 文字與 hex 載入
+  mdview.rs         Quick View Markdown 預覽與 Mermaid SVG 點陣化（egui_commonmark + fermaid + resvg）
+  keymap.rs         Command 列舉與 Keymap 快速鍵對照表、序列化 / 覆寫
   icons.rs          3D 擬物化圖示：CPU SDF 光柵器、IconSet 貼圖、App 圖示、工具列圖示
-  skin.rs           擬物化外觀：漸層 mesh、光澤按鈕、工具列項目與背景、對話框按鈕 / 核取方塊 / 內凹文字框 / 狀態列
+  skin.rs           擬物化外觀（淺色 / 深色）：漸層 mesh、光澤按鈕、工具列項目與背景、對話框按鈕 / 核取方塊 / 內凹文字框 / 狀態列
+  i18n/
+    mod.rs          tr! 巨集與語言狀態（AtomicU8）
+    zh_tw.rs        繁體中文譯表與完整度測試
   core/
     mod.rs          匯出模組
     entry.rs        FileEntry / EntryKind / 屬性常數
@@ -213,8 +248,8 @@ cargo test --offline
 cargo build --release --offline
 ```
 
-- Rust 版本：1.100.1 / cargo 1.100.1；eframe 0.37 / egui_extras 0.37 / edition 2021（但 eframe 需 rustc >= 1.95）。
-- 離線 `Cargo.lock` 已存在；相依：`eframe`（wgpu, default_fonts, system_fonts, clipboard）、`egui_extras`、`zip =8.6.0`（deflate-flate2）、`flate2 =1.1`、`image =0.25.10`（png/jpeg/gif/bmp/webp）；dev: `egui_kittest 0.37`。
+- Rust 版本：1.100.1 / cargo 1.100.1；eframe 0.37 / egui_extras 0.37 / edition 2024（eframe 需 rustc >= 1.95）。
+- 離線 `Cargo.lock` 已存在；相依：`eframe`（wgpu, default_fonts, system_fonts, clipboard）、`egui_extras`、`egui_commonmark 0.26`（vendor 修補行高於 `vendor/egui_commonmark_backend/`）、`fermaid 0.5.2`、`resvg 0.45`、`zip =8.6.0`（deflate-flate2）、`flate2 =1.1`、`image =0.25.10`（png/jpeg/gif/bmp/webp）、`libc 0.2`（僅 unix）；dev: `egui_kittest 0.37`。
 - Release 煙霧測試（PowerShell）：
 
 ```powershell
@@ -243,8 +278,9 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 - （Windows）桌面自動化（Computer Use）注意：`computer_app_state` 的視窗截圖與實際畫面有約 17–20 px 的垂直偏移（視窗含標題列），用視窗截圖座標點擊會偏高而點不到按鈕；改用 `computer_desktop_state` 的整個桌面截圖（1920x1080，與實際螢幕 1:1）以 `scope: "desktop"` 點擊才準確。
 - （Windows）同一點：`SendInput` 送出的按鍵會遺失 Alt/Ctrl 修飾鍵（Alt+O 變成純字元 o，觸發 quick search）；要驗證快捷鍵得改用程式內狀態或改由按鈕點擊驗證。
 
-## 8. 目前測試分佈（80）
+## 8. 目前測試分佈（102）
 
+- 近期新增 22 個：i18n 譯表完整度、keymap 對照表與覆寫（含 macOS Cmd 預設對應）、Shortcuts 設定 UI、深淺色外觀設定、Quick View Markdown / Mermaid 預覽等。
 - MVP 0.11 新增 1 個：skin `checkbox_toggles_and_reports_state`。
 - MVP 0.10 新增 9 個：listing 1（Unix 屬性）、platform 3、icons 2、skin 2、app UI 1（Mark newer hide same）。以下為 0.9 時的 70 個分佈：
 
@@ -257,14 +293,14 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 - Compare by content 現況：原版四條選取規則均已支援（`pick_compare_pair`，見 `docs/architecture.md` 5I）；一次只顯示一組配對（同側多選取只比較前兩個）；「前兩個 / 第一個被選取」以面板顯示順序決定；同名比對沿用 `eq_ignore_ascii_case`。
 - Compare file lists 限制：只比較目前層級一般檔案（非遞迴、資料夾 / symlink / 非 UTF-8 檔名略過）；被 panel filter 隱藏的檔案不在 `entries` 不會被選取；2 秒容忍；`size_diff_same_time` 以左側檔名儲存（不分大小寫選取）。
 - Shift+F5 限制：單選才可改名（多選沿用目標資料夾模式）；不支援封存內使用；不提供 `Rename each file separately` 或萬用字元目標名稱；改名目的已存在時走一般衝突清單（逐項 / Overwrite all / Skip all）。
-- 設定畫面限制：提供 Display（字型名稱 / 大小 / 粗體）與 Colors（面板背景 / 文字 / 選取色）兩分頁；只影響比例字型（等寬字型維持內建）；不支援斜體 / 字型集 / 每面板分別設定；配色只有三個色票且選取檔固定紅色；字型清單只掃描系統與使用者字型目錄（Windows / macOS / Linux 各自路徑）（非 UTF-8 或缺 `name` 表的字型檔會被略過）；粗體依賴同家族有安裝粗體字型檔，找不到時退回一般字重。
+- 設定畫面限制：提供 Display（語言 / 字型名稱 / 大小 / 粗體）、Appearance（自動 / 淺色 / 深色）、Colors（淺色與深色各自三組色票）與 Shortcuts（快速鍵自訂）四分頁；只影響比例字型（等寬字型維持內建）；不支援斜體 / 字型集 / 每面板分別設定；字型清單只掃描系統與使用者字型目錄（Windows / macOS / Linux 各自路徑）（非 UTF-8 或缺 `name` 表的字型檔會被略過）；粗體依賴同家族有安裝粗體字型檔，找不到時退回一般字重。
 - Phase 2 其他遺留：精確捲動位置記憶、關閉視窗進行中工作確認、回收筒細進度 / 取消。
-- macOS 限制：未打包成 `.app`（無 `.icns`）；F 鍵需按 fn；無 Cmd 鍵對應；移到垃圾桶跨磁碟區（EXDEV）會回報錯誤而非複製；檔案剪貼簿依賴 `osascript`。
+- macOS 限制：未打包成 `.app`（無 `.icns`）；部分 F 鍵仍需按 fn（常用動作已加 Cmd 預設對應，其餘可在 Shortcuts 自訂）；移到垃圾桶跨磁碟區（EXDEV）會回報錯誤而非複製；檔案剪貼簿依賴 `osascript`。
 - 擬物化尚未套用到：ComboBox、DragValue、分頁切換標籤（selectable_label）、捲軸、對話框視窗標題列、清單內無框按鈕。
 
 ## 10. 建議給下一個 session 的開場
 
 > 請接手 `/Users/tenyi/Projects/RSCommander`（Rust 乾淨室重製 Total Commander 風格檔案管理器，git repo，macOS；回覆、思考與文件一律用繁體中文，UI 字串只用 ASCII）。
-> 目前版本 0.11.0、`cargo test --offline` 80 passed；main 已推上 GitHub，新工作請先開分支。先讀 `Handoff.md`（第 4 節待辦、第 7 節 egui_kittest 注意事項）與 `src/icons.rs`。
-> 使用者偏好 3D 寫實 / iOS 5 擬物化風格；工具列 / 功能鍵列 / 面板 / 對話框已完成（`src/skin.rs`），剩 ComboBox / 捲軸 / 分頁標籤等。
+> 目前版本 0.11.0（edition 2024）、`cargo test --offline` 102 passed；新工作請先開分支。先讀 `Handoff.md`（第 4 節待辦、第 7 節 egui_kittest 注意事項）與 `src/icons.rs`。
+> 使用者偏好 3D 寫實 / iOS 5 擬物化風格；工具列 / 功能鍵列 / 面板 / 對話框與深淺色外觀已完成（`src/skin.rs`），剩 ComboBox / 捲軸 / 分頁標籤等。
 > 完成後更新 README、`docs/architecture.md`、`docs/features.md`、`Handoff.md` 與版本號；驗證 `cargo fmt --check`、`cargo test --offline`、`cargo build --release --offline`。

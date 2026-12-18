@@ -273,7 +273,8 @@ impl Config {
                 }
                 _ if key.starts_with("shortcut.") => {
                     let id = &key["shortcut.".len()..];
-                    cfg.shortcuts.push((id.to_string(), value.trim().to_string()));
+                    cfg.shortcuts
+                        .push((id.to_string(), value.trim().to_string()));
                 }
                 _ => {
                     // Generalized tab keys:
