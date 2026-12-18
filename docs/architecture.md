@@ -173,8 +173,8 @@ pub enum ConflictPolicy {
 
 ### 5.5 啟動背景工作的例外處理
 
-- `spawn_delete_job` 的回收筒分支在 worker 執行 `ops::recycle_items`（`SHFileOperationW`）；進度視窗顯示不確定進度（items_total = 目標數量，done 保持 0 直到完成事件）。
-- 永久刪除分支使用 `delete_items_controlled`，可取消、有 items/bytes 進度。
+- `spawn_delete_job` 的回收筒分支在 worker 執行 `ops::recycle_items_controlled`（MVP 0.12）：先以 `tree_stats` 計算每個頂層項目的 entries / bytes 作為總量，再逐項呼叫平台的 `recycle_paths`（Windows `SHFileOperationW`、macOS `~/.Trash`、Linux XDG Trash）；每項之前檢查取消旗標並送出目前項目名稱，完成後把該項的 entries / bytes 加到進度。取消回傳 `OpError::Cancelled`（報告含已移走數量），已移走的項目不還原；I/O 錯誤即停止並回報。逐項邏輯在 `recycle_each`，接受注入的回收函式以便測試不碰真正的垃圾桶。
+- 永久刪除分支使用 `delete_items_controlled`，可取消、有 items/bytes 進度；兩個分支共用同一個 50 ms 節流的進度 callback。
 - `poll_job` 若通道提前斷開，回報 `worker ended unexpectedly`。
 
 ## 5A. ZIP 封存（Phase 3）
@@ -400,7 +400,7 @@ command=notepad.exe
 
 ## 7. 測試策略
 
-目前 80 個測試（`cargo test`）。以下為 MVP 0.9 時的 70 個；MVP 0.10 新增 9 個（listing Unix 屬性 1、platform 3、icons 2、skin 2、UI Mark newer hide same 1），MVP 0.11 新增 `skin::tests::checkbox_toggles_and_reports_state`（擬物化核取方塊點擊切換與 `Role::CheckBox` 無障礙狀態）：
+目前 80 個測試（`cargo test`）。以下為 MVP 0.9 時的 70 個；MVP 0.10 新增 9 個（listing Unix 屬性 1、platform 3、icons 2、skin 2、UI Mark newer hide same 1），MVP 0.11 新增 `skin::tests::checkbox_toggles_and_reports_state`（擬物化核取方塊點擊切換與 `Role::CheckBox` 無障礙狀態），MVP 0.12 新增 `ops::tests::recycle_reports_progress_and_stops_on_cancel`（回收筒逐項進度、第一項後取消保留其餘項目、事先取消不移動；以假回收函式執行，不碰真正的垃圾桶）：
 
 - **核心 / 面板 / 檢視器 50 個**：
   - `wildcard`：`*` `?`、大小寫、`;` 多遮罩、`*.*`、star backtracking。
@@ -453,7 +453,7 @@ command=notepad.exe
 **Phase 2 剩餘小項（可隨時補）**：
 - 每目錄精確捲動位置記憶。
 - 關閉視窗前的進行中工作確認；工作佇列。
-- 回收筒的更細進度 / 取消（改用 `IFileOperation`）。
+- ~~回收筒的更細進度 / 取消~~（MVP 0.12 以逐項移動完成；單一項目內部的進度 / 取消仍需 `IFileOperation`）。
 - 與其他應用更完整的剪貼簿格式互通（例如拖放來源、`FileNameW`）。
 
 > `Shift+F5` 同目錄複製改名（Phase 2 遺留）已於 MVP 0.6 補上，見 5G 節。

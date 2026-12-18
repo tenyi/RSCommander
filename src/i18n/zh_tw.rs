@@ -9,8 +9,8 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("Create ZIP", "建立 ZIP"),
     ("Synchronize", "同步"),
     (
-        "RSCommander 0.11 - F1 Help | Tab switch panel | Insert/Space select",
-        "RSCommander 0.11 - F1 說明 | Tab 切換面板 | Insert/空白鍵 選取",
+        "RSCommander 0.12 - F1 Help | Tab switch panel | Insert/Space select",
+        "RSCommander 0.12 - F1 說明 | Tab 切換面板 | Insert/空白鍵 選取",
     ),
     ("Folder: {}", "資料夾：{}"),
     ("Cannot open folder: {}", "無法開啟資料夾：{}"),
@@ -195,7 +195,6 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("Preparing", "準備中"),
     ("Deleting", "刪除中"),
     ("Recycling", "移至資源回收筒"),
-    ("{} item(s) to the Recycle Bin", "{} 個項目到資源回收筒"),
     ("worker ended unexpectedly", "背景工作意外結束"),
     ("{} cancelled", "{}已取消"),
     ("{} failed", "{}失敗"),

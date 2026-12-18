@@ -58,7 +58,7 @@
 | SHIFT+F6 同目錄改名 | ✅（含大小寫變更，走暫存名稱兩階段） |
 | F6 移動 / 改名 | ✅ 單項可改完整目標；多選移動到目標資料夾；背景進度可取消 |
 | F7 / SHIFT+F7 新目錄 | ✅ 目前面板 / 另一面板 |
-| F8 / DEL 刪除 | ✅ 預設回收筒（背景）；`Shift+F8` 永久刪除（背景、可取消、有進度） |
+| F8 / DEL 刪除 | ✅ 預設回收筒 / 垃圾桶（背景、逐項移動、可取消、有 items / bytes 進度）；`Shift+F8` 永久刪除（背景、可取消、有進度） |
 | ALT+ENTER 內容 | ✅ 唯讀屬性對話框（路徑 / 大小 / 日期 / 屬性） |
 | Ctrl+S 快速篩選 | ✅ 遮罩對話框 |
 | Ctrl+Q Quick View | ✅ 在另一面板預覽游標項目（文字 / UTF-16 / hex / PNG / JPEG / GIF / BMP / WebP / 資料夾 / ZIP 摘要 / 封存 entry） |
@@ -107,7 +107,7 @@
 - **FTP / SFTP**：需非同步網路與進度 / 取消架構，排在背景工作架構（Phase 2）之後。
 - **同步目錄 / 比較**：Compare by content（Alt+C，含多選取完整語意）、Synchronize directories（Alt+S）與 Compare file lists（Shift+F2）已完成基本版；Mark newer 並隱藏相同檔（Ctrl+Shift+F2）已完成；三方同步、規則篩選、undo 尚未做。
 - **多語系**：MVP 介面字串為英文（技術術語）；文件繁中。之後可抽成字串表並提供 zh-TW / en。
-- **資源回收筒**：目前用 `SHFileOperationW`；可升級為 `IFileOperation` 以取得更完整進度 / 錯誤處理。
+- **資源回收筒**：MVP 0.12 起逐項呼叫 `SHFileOperationW` / 垃圾桶搬移，項目之間可取消並回報進度；可升級為 `IFileOperation` 以取得單一項目內的進度 / 取消與更完整的錯誤處理。
 
 
 > Phase 2 完成項目與測試細節見 [`architecture.md`](architecture.md) 第 4、7、8 節。
