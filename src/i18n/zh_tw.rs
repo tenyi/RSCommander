@@ -860,6 +860,16 @@ pub const ENTRIES: &[(&str, &str)] = &[
         "搜尋結果檢視中不支援此操作。請按 F2 或 Backspace 返回資料夾。",
     ),
     ("Cannot open folder", "無法開啟資料夾"),
+    ("Icon theme:", "工具列圖示風格："),
+    ("Crafted (Classic Pro)", "經典精品擬物風"),
+    ("macOS 3D Glass", "現代 3D 玻璃風"),
+    ("Modern Duotone", "雙色微光風"),
+    ("Built-in Classic", "內建經典風"),
+    ("App icon", "應用程式圖示"),
+    ("Rust Copper", "銅橘雙面板"),
+    ("Dual Pane", "深海雙面板"),
+    ("Classic", "經典羅盤"),
+    ("Liquid Glass", "毛玻璃"),
     (crate::keymap::FIXED_KEYS_HELP, FIXED_KEYS_HELP),
 ];
 

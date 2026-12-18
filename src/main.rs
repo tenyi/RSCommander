@@ -1,18 +1,20 @@
 use eframe::egui;
 use rscommander::app::{App, StartupPaths};
+use rscommander::core::config::Config;
 
 fn main() -> eframe::Result {
     let startup = StartupPaths::from_args(std::env::args().skip(1));
+    // 啟動前先讀取設定檔中的 App Icon 樣式，讓視窗與 Dock 一開啟就套用使用者偏好的圖示。
+    let initial_app_icon = Config::load_first(&Config::default_path()).app_icon;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1200.0, 760.0])
             .with_min_inner_size([760.0, 480.0])
             .with_title("RSCommander")
-            .with_icon(std::sync::Arc::new(egui::IconData {
-                rgba: rscommander::icons::app_icon_rgba(256),
-                width: 256,
-                height: 256,
-            })),
+            .with_icon(std::sync::Arc::new(rscommander::icons::app_icon_data(
+                initial_app_icon,
+                256,
+            ))),
         ..Default::default()
     };
     eframe::run_native(

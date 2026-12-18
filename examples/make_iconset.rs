@@ -3,6 +3,7 @@
 //! 透過 `rscommander::icons::app_icon_rgba` 程式化光柵化各解析度圖示，
 //! 再交給 macOS `iconutil -c icns` 轉成 `RSCommander.icns`。
 
+use rscommander::core::config::AppIconStyle;
 use std::fs;
 use std::path::PathBuf;
 
@@ -21,15 +22,22 @@ const ICONSET_SPECS: &[(&str, usize)] = &[
 ];
 
 fn main() {
-    let out_dir = std::env::args_os()
-        .nth(1)
+    let mut args = std::env::args_os().skip(1);
+    let out_dir = args
+        .next()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("target/macos/RSCommander.iconset"));
+    // 可選擇第二個參數指定 App Icon 款式（例如 rust_copper / dual_pane / classic_compass / liquid_glass）。
+    let style = args
+        .next()
+        .and_then(|s| s.into_string().ok())
+        .map(|s| AppIconStyle::from_code(&s))
+        .unwrap_or_default();
 
     fs::create_dir_all(&out_dir).expect("無法建立 iconset 輸出目錄");
 
     for &(filename, size) in ICONSET_SPECS {
-        let rgba = rscommander::icons::app_icon_rgba(size);
+        let rgba = rscommander::icons::app_icon_rgba_for(style, size);
         let path = out_dir.join(filename);
         image::save_buffer(
             &path,
