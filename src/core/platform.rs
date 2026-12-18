@@ -492,6 +492,19 @@ mod windows_impl {
         }
     }
 
+    /// 資源回收筒批次工作階段（Windows 端不需額外狀態，直接轉發至 `SHFileOperationW`）。
+    pub struct TrashBin;
+
+    impl TrashBin {
+        pub fn open() -> io::Result<Self> {
+            Ok(Self)
+        }
+
+        pub fn recycle(&self, paths: &[std::path::PathBuf]) -> io::Result<()> {
+            recycle_paths(paths)
+        }
+    }
+
     pub fn recycle_paths(paths: &[std::path::PathBuf]) -> io::Result<()> {
         if paths.is_empty() {
             return Ok(());
@@ -773,49 +786,107 @@ function run(argv) {
         Ok((base.join("files"), Some(base.join("info"))))
     }
 
+    /// 垃圾桶工作階段（macOS `~/.Trash`；其他 Unix 為 XDG Trash）。
+    /// 開啟時只建立一次目錄，後續逐項搬移不重複查詢或建立目錄。
+    pub struct TrashBin {
+        files_dir: PathBuf,
+        info_dir: Option<PathBuf>,
+    }
+
+    impl TrashBin {
+        pub fn open() -> io::Result<Self> {
+            let (files_dir, info_dir) = trash_dir()?;
+            std::fs::create_dir_all(&files_dir)?;
+            if let Some(info) = &info_dir {
+                std::fs::create_dir_all(info)?;
+            }
+            Ok(Self {
+                files_dir,
+                info_dir,
+            })
+        }
+
+        #[cfg(test)]
+        pub(super) fn with_dirs(files_dir: PathBuf, info_dir: Option<PathBuf>) -> Self {
+            Self {
+                files_dir,
+                info_dir,
+            }
+        }
+
+        /// 把指定路徑移進已開啟的垃圾桶目錄；跨磁碟區時回報錯誤，不會刪除原檔。
+        pub fn recycle(&self, paths: &[PathBuf]) -> io::Result<()> {
+            for path in paths {
+                let name = path
+                    .file_name()
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, tr!("invalid path"))
+                    })?
+                    .to_string_lossy()
+                    .into_owned();
+                let (stem, ext) = match name.rfind('.') {
+                    Some(i) if i > 0 => (&name[..i], &name[i..]),
+                    _ => (name.as_str(), ""),
+                };
+                let mut target_name = name.clone();
+                let mut n = 1;
+                while self.files_dir.join(&target_name).symlink_metadata().is_ok() {
+                    n += 1;
+                    target_name = format!("{stem} {n}{ext}");
+                }
+                // 先寫入 XDG `.trashinfo`（僅非 macOS Unix），若後續 rename 失敗則清掉避免殘留孤兒檔。
+                let trashinfo_path = if let Some(info) = &self.info_dir {
+                    let origin = resolve_trash_origin(path)?;
+                    let content = format!(
+                        "[Trash Info]\nPath={}\nDeletionDate={}\n",
+                        origin.display(),
+                        trash_timestamp()
+                    );
+                    let info_path = info.join(format!("{}.trashinfo", target_name));
+                    std::fs::write(&info_path, content)?;
+                    Some(info_path)
+                } else {
+                    None
+                };
+                if let Err(err) = std::fs::rename(path, self.files_dir.join(&target_name)) {
+                    if let Some(info_path) = trashinfo_path {
+                        let _ = std::fs::remove_file(info_path);
+                    }
+                    if err.raw_os_error() == Some(libc::EXDEV) {
+                        return Err(io::Error::other(tr!(
+                            "{} is on another volume; the Trash only accepts items from the home volume",
+                            path.display()
+                        )));
+                    }
+                    return Err(err);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// 解析要寫入 XDG `.trashinfo` 的原始絕對路徑，不跟隨目標本身的符號連結（壞掉的 symlink 也能處理）。
+    fn resolve_trash_origin(path: &Path) -> io::Result<PathBuf> {
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(path)
+        };
+        if let (Some(parent), Some(file_name)) = (abs.parent(), abs.file_name()) {
+            if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                return Ok(canon_parent.join(file_name));
+            }
+        }
+        Ok(abs)
+    }
+
     /// 把項目移到垃圾桶（macOS `~/.Trash`；其他 Unix 為 XDG Trash）。
     /// 只在同一個檔案系統內搬移；跨磁碟區的項目回報錯誤，不會刪除。
     pub fn recycle_paths(paths: &[PathBuf]) -> io::Result<()> {
-        let (files_dir, info_dir) = trash_dir()?;
-        std::fs::create_dir_all(&files_dir)?;
-        if let Some(info) = &info_dir {
-            std::fs::create_dir_all(info)?;
+        if paths.is_empty() {
+            return Ok(());
         }
-        for path in paths {
-            let name = path
-                .file_name()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, tr!("invalid path")))?
-                .to_string_lossy()
-                .into_owned();
-            let (stem, ext) = match name.rfind('.') {
-                Some(i) if i > 0 => (&name[..i], &name[i..]),
-                _ => (name.as_str(), ""),
-            };
-            let mut target_name = name.clone();
-            let mut n = 1;
-            while files_dir.join(&target_name).symlink_metadata().is_ok() {
-                n += 1;
-                target_name = format!("{stem} {n}{ext}");
-            }
-            if let Some(info) = &info_dir {
-                let abs = std::fs::canonicalize(path)?;
-                let content = format!(
-                    "[Trash Info]\nPath={}\nDeletionDate={}\n",
-                    abs.display(),
-                    trash_timestamp()
-                );
-                std::fs::write(info.join(format!("{}.trashinfo", target_name)), content)?;
-            }
-            std::fs::rename(path, files_dir.join(&target_name)).map_err(|err| {
-                if err.raw_os_error() == Some(libc::EXDEV) {
-                    io::Error::other(tr!(
-                        "{} is on another volume; the Trash only accepts items from the home volume", path.display()))
-                } else {
-                    err
-                }
-            })?;
-        }
-        Ok(())
+        TrashBin::open()?.recycle(paths)
     }
 
     fn trash_timestamp() -> String {
@@ -847,13 +918,15 @@ function run(argv) {
 
 #[cfg(not(windows))]
 pub use unix_impl::{
-    clipboard_clear, clipboard_read_paths, clipboard_write_paths, drives, format_local_datetime,
-    free_space, local_datetime_to_system_time, open_file, recycle_paths, spawn_shell_command,
+    TrashBin, clipboard_clear, clipboard_read_paths, clipboard_write_paths, drives,
+    format_local_datetime, free_space, local_datetime_to_system_time, open_file, recycle_paths,
+    spawn_shell_command,
 };
 #[cfg(windows)]
 pub use windows_impl::{
-    clipboard_clear, clipboard_read_paths, clipboard_write_paths, drives, format_local_datetime,
-    free_space, local_datetime_to_system_time, open_file, recycle_paths, spawn_shell_command,
+    TrashBin, clipboard_clear, clipboard_read_paths, clipboard_write_paths, drives,
+    format_local_datetime, free_space, local_datetime_to_system_time, open_file, recycle_paths,
+    spawn_shell_command,
 };
 
 #[cfg(test)]
@@ -888,5 +961,41 @@ mod tests {
         let (free, total) = free_space(&std::env::temp_dir()).expect("free space");
         assert!(total > 0 && free <= total);
         assert!(!drives().is_empty());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_trash_bin_handles_broken_symlink_and_cleans_orphan_trashinfo() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!(
+            "rscommander_trash_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let files_dir = root.join("trash/files");
+        let info_dir = root.join("trash/info");
+        std::fs::create_dir_all(&files_dir).unwrap();
+        std::fs::create_dir_all(&info_dir).unwrap();
+
+        let bin = unix_impl::TrashBin::with_dirs(files_dir.clone(), Some(info_dir.clone()));
+
+        // 壞掉的 symlink 應可順利移進垃圾桶，且 .trashinfo 保留該 symlink 本身路徑。
+        let broken_link = root.join("dangling.lnk");
+        symlink(root.join("does_not_exist"), &broken_link).unwrap();
+        bin.recycle(std::slice::from_ref(&broken_link)).unwrap();
+        assert!(broken_link.symlink_metadata().is_err());
+        assert!(files_dir.join("dangling.lnk").symlink_metadata().is_ok());
+        let info_text = std::fs::read_to_string(info_dir.join("dangling.lnk.trashinfo")).unwrap();
+        assert!(info_text.contains("dangling.lnk"));
+
+        // rename 失敗（來源不存在）時，不應殘留孤兒 .trashinfo。
+        let missing = root.join("missing.txt");
+        assert!(bin.recycle(std::slice::from_ref(&missing)).is_err());
+        assert!(!info_dir.join("missing.txt.trashinfo").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

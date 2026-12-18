@@ -290,7 +290,7 @@ enum JobEvent {
 }
 
 enum JobFailure {
-    Cancelled,
+    Cancelled(OpReport),
     Message(String),
 }
 
@@ -2041,7 +2041,6 @@ impl App {
         if !self.ensure_not_busy() {
             return;
         }
-        let totals = ops::scan_paths(&targets);
         let kind = if permanent {
             JobKind::Delete
         } else {
@@ -2052,15 +2051,23 @@ impl App {
         } else {
             tr!("Recycling")
         };
-        let (tx, cancel) = self.begin_job(kind, false, phase, totals.entries, totals.bytes);
+        // 不在 UI 主執行緒遞迴掃描子樹：回收筒直接以頂層項目計數，永久刪除交由背景工作計算總量。
+        let initial_items = if permanent { 0 } else { targets.len() as u64 };
+        let (tx, cancel) = self.begin_job(kind, false, phase, initial_items, 0);
         let ctx = ctx.clone();
         thread::spawn(move || {
             let progress_tx = tx.clone();
             let repaint_ctx = ctx.clone();
             let mut last_emit = Instant::now() - Duration::from_secs(1);
+            let mut last_was_preparing = false;
+            let preparing_text = tr!("Preparing...");
             let mut callback = move |p: &JobProgress| {
-                if last_emit.elapsed() >= Duration::from_millis(50) {
+                let is_preparing = p.current == preparing_text;
+                // 從「準備中...」切換到第一個實際項目時立即放行，避免被 50ms 節流吃掉。
+                let left_preparing = last_was_preparing && !is_preparing;
+                if left_preparing || last_emit.elapsed() >= Duration::from_millis(50) {
                     last_emit = Instant::now();
+                    last_was_preparing = is_preparing;
                     let _ = progress_tx.send(JobEvent::Progress(p.clone()));
                     repaint_ctx.request_repaint();
                 }
@@ -2246,8 +2253,8 @@ impl App {
                 }
                 self.set_status(format_job_success(kind, &report));
             }
-            Err(JobFailure::Cancelled) => {
-                self.set_status(tr!("{} cancelled", kind.title()));
+            Err(JobFailure::Cancelled(report)) => {
+                self.set_status(format_job_cancelled(kind, &report));
             }
             Err(JobFailure::Message(message)) => {
                 self.fail(tr!("{} failed", kind.title()), message);
@@ -2287,16 +2294,18 @@ impl App {
                         .show_percentage()
                         .text(items_text),
                 );
-                let bytes_text = format!(
-                    "{} / {}",
-                    format_size_short(progress.bytes_done),
-                    format_size_short(progress.bytes_total)
-                );
-                ui.add(
-                    egui::ProgressBar::new(progress.bytes_ratio())
-                        .show_percentage()
-                        .text(bytes_text),
-                );
+                if progress.bytes_total > 0 {
+                    let bytes_text = format!(
+                        "{} / {}",
+                        format_size_short(progress.bytes_done),
+                        format_size_short(progress.bytes_total)
+                    );
+                    ui.add(
+                        egui::ProgressBar::new(progress.bytes_ratio())
+                            .show_percentage()
+                            .text(bytes_text),
+                    );
+                }
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(tr!("Elapsed: {}s", elapsed))
@@ -4598,8 +4607,24 @@ fn render_quick_preview_ui(ui: &mut egui::Ui, preview: &mut QuickPreview, max_he
 
 fn map_op_error(err: OpError) -> JobFailure {
     match err {
-        OpError::Cancelled(_) => JobFailure::Cancelled,
+        OpError::Cancelled(report) => JobFailure::Cancelled(report),
         OpError::Io(io_err) => JobFailure::Message(io_err.to_string()),
+    }
+}
+
+fn format_job_cancelled(kind: JobKind, report: &OpReport) -> String {
+    match kind {
+        JobKind::Recycle if report.removed > 0 => tr!(
+            "{} cancelled ({} item(s) already moved)",
+            kind.title(),
+            report.removed
+        ),
+        JobKind::Delete if report.removed > 0 => tr!(
+            "{} cancelled ({} item(s) already removed)",
+            kind.title(),
+            report.removed
+        ),
+        _ => tr!("{} cancelled", kind.title()),
     }
 }
 

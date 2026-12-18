@@ -197,6 +197,18 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("Recycling", "移至資源回收筒"),
     ("worker ended unexpectedly", "背景工作意外結束"),
     ("{} cancelled", "{}已取消"),
+    (
+        "{} cancelled ({} item(s) already moved)",
+        "{}已取消（已有 {} 個項目移至資源回收筒）",
+    ),
+    (
+        "{} cancelled ({} item(s) already removed)",
+        "{}已取消（已有 {} 個項目被刪除）",
+    ),
+    (
+        "{} ({} item(s) already moved to the Recycle Bin)",
+        "{}（已有 {} 個項目移至資源回收筒）",
+    ),
     ("{} failed", "{}失敗"),
     ("{} - in progress", "{} - 進行中"),
     ("{}/{} items", "{}/{} 個項目"),

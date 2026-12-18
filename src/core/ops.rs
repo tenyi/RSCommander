@@ -11,11 +11,12 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::platform::{
-    is_same_or_inside, path_key, recycle_paths, same_path, strip_extended_prefix,
-};
+use super::platform::{TrashBin, is_same_or_inside, path_key, same_path, strip_extended_prefix};
 
 const COPY_BUFFER_BYTES: usize = 64 * 1024;
+/// 移到資源回收筒 / 垃圾桶的單批數量：Windows 採小批次減少 `SHFileOperationW` 呼叫與復原碎片；
+/// Unix 的 `rename` 屬輕量 syscall，逐項移動可提供最細取消粒度。
+const RECYCLE_BATCH_SIZE: usize = if cfg!(windows) { 32 } else { 1 };
 
 /// How to resolve existing destination paths during copy / move.
 #[derive(Clone, Debug)]
@@ -680,46 +681,65 @@ fn delete_item(
     }
 }
 
-/// 把項目逐一移到資源回收筒 / 垃圾桶：每個頂層項目之間檢查取消並回報進度。
-/// 已移走的項目不會還原；取消時 `OpError::Cancelled` 的報告記錄已移走的數量。
+/// 把項目移到資源回收筒 / 垃圾桶：以頂層項目計數（不遞迴掃描子樹），
+/// 批次／項目之間檢查取消並回報進度。已移走的項目不會還原；
+/// 取消時 `OpError::Cancelled` 的報告記錄已移走的頂層項目數量。
 pub fn recycle_items_controlled(
     paths: &[PathBuf],
     cancel: &AtomicBool,
     progress: ProgressFn,
 ) -> Result<OpReport, OpError> {
-    recycle_each(paths, cancel, progress, &mut |path| {
-        recycle_paths(&[path.to_path_buf()])
+    if paths.is_empty() {
+        return Ok(OpReport::default());
+    }
+    check_cancel(cancel, &OpReport::default())?;
+    let bin = TrashBin::open()?;
+    recycle_each(paths, RECYCLE_BATCH_SIZE, cancel, progress, &mut |batch| {
+        bin.recycle(batch)
     })
 }
 
 fn recycle_each(
     paths: &[PathBuf],
+    batch_size: usize,
     cancel: &AtomicBool,
     progress: ProgressFn,
-    recycle: &mut dyn FnMut(&Path) -> io::Result<()>,
+    recycle: &mut dyn FnMut(&[PathBuf]) -> io::Result<()>,
 ) -> Result<OpReport, OpError> {
-    let stats: Vec<TreeStats> = paths.iter().map(|path| tree_stats(path)).collect();
     let mut state = JobProgress {
         phase: tr!("Recycling").to_string(),
         current: String::new(),
         items_done: 0,
-        items_total: stats.iter().map(|s| s.entries).sum(),
+        items_total: paths.len() as u64,
         bytes_done: 0,
-        bytes_total: stats.iter().map(|s| s.bytes).sum(),
+        bytes_total: 0,
     };
-    emit(progress, &state, tr!("Preparing..."));
     let mut report = OpReport::default();
-    for (path, item) in paths.iter().zip(&stats) {
+    let step = batch_size.max(1);
+    for chunk in paths.chunks(step) {
         check_cancel(cancel, &report)?;
-        let name = path
+        let first = &chunk[0];
+        let name = first
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            .unwrap_or_else(|| first.to_string_lossy().into_owned());
         emit(progress, &state, &name);
-        recycle(path)?;
-        state.items_done += item.entries;
-        state.bytes_done += item.bytes;
-        report.removed += 1;
+        if let Err(err) = recycle(chunk) {
+            if report.removed > 0 {
+                return Err(OpError::Io(io::Error::new(
+                    err.kind(),
+                    tr!(
+                        "{} ({} item(s) already moved to the Recycle Bin)",
+                        err,
+                        report.removed
+                    ),
+                )));
+            }
+            return Err(OpError::Io(err));
+        }
+        let moved = chunk.len() as u64;
+        state.items_done += moved;
+        report.removed += moved;
         emit(progress, &state, &name);
     }
     emit(progress, &state, "");
@@ -1280,16 +1300,19 @@ mod tests {
         File::create(&second).unwrap().write_all(b"abc").unwrap();
         let paths = vec![first.clone(), second.clone()];
 
-        // 第一個項目移走後按下取消：第二個項目要保留，報告記錄已移走 1 個。
+        // 第一個項目移走後按下取消：第二個項目要保留，報告記錄已移走 1 個；
+        // 以頂層項目計數且不先送 Preparing...（第一筆進度直接顯示第一個項目名稱）。
         let cancel = AtomicBool::new(false);
         let mut snapshots: Vec<JobProgress> = Vec::new();
         let mut progress = |p: &JobProgress| snapshots.push(p.clone());
-        let mut recycle = |path: &Path| {
-            fs::rename(path, trash.join(path.file_name().unwrap()))?;
+        let mut recycle = |batch: &[PathBuf]| {
+            for path in batch {
+                fs::rename(path, trash.join(path.file_name().unwrap()))?;
+            }
             cancel.store(true, Ordering::Relaxed);
             Ok(())
         };
-        let result = recycle_each(&paths, &cancel, &mut progress, &mut recycle);
+        let result = recycle_each(&paths, 1, &cancel, &mut progress, &mut recycle);
         match result {
             Err(OpError::Cancelled(report)) => assert_eq!(report.removed, 1),
             other => panic!("expected cancellation, got {other:?}"),
@@ -1298,15 +1321,41 @@ mod tests {
         assert!(trash.join("dir").join("a.txt").exists());
         assert!(second.exists());
 
+        assert_eq!(snapshots.first().unwrap().current, "dir");
         let last = snapshots.last().unwrap();
         assert_eq!(last.phase, "Recycling");
         assert_eq!(last.current, "dir");
-        assert_eq!((last.items_done, last.items_total), (2, 3));
-        assert_eq!((last.bytes_done, last.bytes_total), (5, 8));
+        assert_eq!((last.items_done, last.items_total), (1, 2));
+        assert_eq!((last.bytes_done, last.bytes_total), (0, 0));
+
+        // 批次模式（batch_size = 2）中途錯誤時，錯誤訊息包含已移走的項目數。
+        let third = root.join("c.txt");
+        let fourth = root.join("d.txt");
+        File::create(&third).unwrap().write_all(b"1").unwrap();
+        File::create(&fourth).unwrap().write_all(b"2").unwrap();
+        let batch_paths = vec![second.clone(), third.clone(), fourth.clone()];
+        let cancel = AtomicBool::new(false);
+        let mut noop = |_: &JobProgress| {};
+        let mut calls = 0usize;
+        let mut fail_second_batch = |batch: &[PathBuf]| {
+            calls += 1;
+            if calls == 1 {
+                assert_eq!(batch.len(), 2);
+                Ok(())
+            } else {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+            }
+        };
+        let err =
+            recycle_each(&batch_paths, 2, &cancel, &mut noop, &mut fail_second_batch).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("2 item(s) already moved to the Recycle Bin"),
+            "unexpected error: {msg}"
+        );
 
         // 事先取消時不會移動任何項目。
         let cancel = AtomicBool::new(true);
-        let mut noop = |_: &JobProgress| {};
         let result = recycle_items_controlled(&[second.clone()], &cancel, &mut noop);
         assert!(matches!(result, Err(OpError::Cancelled(ref r)) if r.removed == 0));
         assert!(second.exists());
