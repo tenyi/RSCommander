@@ -8,7 +8,34 @@ use eframe::egui::{
     TextStyle, Ui, Vec2, WidgetInfo,
 };
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::icons::{Icon, IconSet};
+
+/// 目前是否為深色外觀；由 App 依設定（跟隨系統 / 淺色 / 深色）切換。
+static DARK: AtomicBool = AtomicBool::new(false);
+
+pub fn set_dark(dark: bool) {
+    DARK.store(dark, Ordering::Relaxed);
+}
+
+pub fn is_dark() -> bool {
+    DARK.load(Ordering::Relaxed)
+}
+
+/// 依外觀選色：(淺色, 深色)。
+fn pick(light: u32, dark: u32) -> Color32 {
+    rgb(if is_dark() { dark } else { light })
+}
+
+/// 按鈕下緣的刻痕／浮雕反光色。
+fn emboss() -> Color32 {
+    if is_dark() {
+        Color32::from_white_alpha(14)
+    } else {
+        Color32::from_white_alpha(140)
+    }
+}
 
 /// 光澤按鈕的色調。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +64,7 @@ fn rgb(hex: u32) -> Color32 {
 
 fn palette(tone: Tone) -> Palette {
     let (stops, border, light_text) = match tone {
+        Tone::Silver if is_dark() => ([0x62676F, 0x50555C, 0x43474E, 0x383C42], 0x1C1F23, true),
         Tone::Silver => ([0xFFFFFF, 0xEEF1F5, 0xDCE1E8, 0xC6CDD6], 0x7F8A97, false),
         Tone::Blue => ([0x9CC2F2, 0x6496DC, 0x3F74C8, 0x2B5DAE], 0x1F4483, true),
         Tone::Red => ([0xF7A3A3, 0xE45A5A, 0xCF2C2C, 0xAE1C1C], 0x6E0E0E, true),
@@ -133,9 +161,9 @@ pub fn toolbar_shape(rect: Rect, top_edge: bool) -> Shape {
         rect,
         0.0,
         &[
-            (0.0, rgb(0xF6F8FA)),
-            (0.5, rgb(0xE1E6EC)),
-            (1.0, rgb(0xC3CBD5)),
+            (0.0, pick(0xF6F8FA, 0x4A4E55)),
+            (0.5, pick(0xE1E6EC, 0x3B3F45)),
+            (1.0, pick(0xC3CBD5, 0x2D3035)),
         ],
     )];
     shapes.push(Shape::line_segment(
@@ -143,7 +171,7 @@ pub fn toolbar_shape(rect: Rect, top_edge: bool) -> Shape {
             rect.left_top() + Vec2::new(0.0, 0.5),
             rect.right_top() + Vec2::new(0.0, 0.5),
         ],
-        Stroke::new(1.0, Color32::WHITE),
+        Stroke::new(1.0, emboss_strong()),
     ));
     let edge_y = if top_edge {
         rect.top()
@@ -155,7 +183,7 @@ pub fn toolbar_shape(rect: Rect, top_edge: bool) -> Shape {
             Pos2::new(rect.left(), edge_y),
             Pos2::new(rect.right(), edge_y),
         ],
-        Stroke::new(1.0, rgb(0x7E8894)),
+        Stroke::new(1.0, pick(0x7E8894, 0x141619)),
     ));
     Shape::Vec(shapes)
 }
@@ -174,6 +202,15 @@ pub fn with_toolbar_background<R>(
         Rect::from_x_y_ranges(ui.max_rect().x_range(), ui.min_rect().y_range()).expand(margin);
     ui.painter().set(slot, toolbar_shape(rect, top_edge));
     result
+}
+
+/// 上緣高光線：淺色為純白，深色只留淡淡反光。
+fn emboss_strong() -> Color32 {
+    if is_dark() {
+        Color32::from_white_alpha(40)
+    } else {
+        Color32::WHITE
+    }
 }
 
 fn button_stops(p: &Palette, hovered: bool, pressed: bool) -> Vec<(f32, Color32)> {
@@ -253,18 +290,14 @@ fn glossy_button(
     let radius = 5.0;
     let painter = ui.painter();
     // 底部的白色刻痕，讓按鈕像是嵌在工具列上。
-    painter.rect_filled(
-        rect.translate(Vec2::new(0.0, 1.0)),
-        radius,
-        Color32::from_white_alpha(140),
-    );
+    painter.rect_filled(rect.translate(Vec2::new(0.0, 1.0)), radius, emboss());
     painter.add(gradient_shape(
         rect,
         radius,
         &button_stops(&p, response.hovered(), pressed),
     ));
     if !pressed {
-        let alpha = if tone == Tone::Silver { 255 } else { 110 };
+        let alpha = if tone == Tone::Silver && !is_dark() { 255 } else { 90 };
         painter.line_segment(
             [
                 rect.left_top() + Vec2::new(radius, 1.5),
@@ -335,14 +368,14 @@ pub fn tool_item(ui: &mut Ui, icons: &IconSet, icon: Icon, label: &str, a11y: &s
             rect,
             6.0,
             &[
-                (0.0, Color32::from_white_alpha(170)),
-                (1.0, Color32::from_white_alpha(40)),
+                (0.0, Color32::from_white_alpha(if is_dark() { 50 } else { 170 })),
+                (1.0, Color32::from_white_alpha(if is_dark() { 10 } else { 40 })),
             ],
         ));
         painter.rect_stroke(
             rect,
             6.0,
-            Stroke::new(1.0, Color32::from_white_alpha(200)),
+            Stroke::new(1.0, Color32::from_white_alpha(if is_dark() { 60 } else { 200 })),
             StrokeKind::Inside,
         );
     }
@@ -356,12 +389,13 @@ pub fn tool_item(ui: &mut Ui, icons: &IconSet, icon: Icon, label: &str, a11y: &s
         rect.center().x - galley.size().x * 0.5,
         icon_rect.bottom() + 2.0,
     );
-    painter.galley(
-        pos + Vec2::new(0.0, 1.0),
-        galley.clone(),
-        Color32::from_white_alpha(220),
-    );
-    painter.galley(pos, galley, rgb(0x2A3542));
+    let (shadow, dy) = if is_dark() {
+        (Color32::from_black_alpha(160), -1.0)
+    } else {
+        (Color32::from_white_alpha(220), 1.0)
+    };
+    painter.galley(pos + Vec2::new(0.0, dy), galley.clone(), shadow);
+    painter.galley(pos, galley, pick(0x2A3542, 0xE4E8ED));
     response
 }
 
@@ -375,14 +409,14 @@ pub fn separator(ui: &mut Ui, height: f32) {
             Pos2::new(x, rect.top() + 4.0),
             Pos2::new(x, rect.bottom() - 4.0),
         ],
-        Stroke::new(1.0, rgb(0x9AA3AE)),
+        Stroke::new(1.0, pick(0x9AA3AE, 0x1C1F23)),
     );
     painter.line_segment(
         [
             Pos2::new(x + 1.0, rect.top() + 4.0),
             Pos2::new(x + 1.0, rect.bottom() - 4.0),
         ],
-        Stroke::new(1.0, Color32::WHITE),
+        Stroke::new(1.0, emboss_strong()),
     );
 }
 
@@ -420,11 +454,7 @@ pub fn checkbox(ui: &mut Ui, checked: &mut bool, text: impl AsRef<str>) -> Respo
     );
     let radius = 4.0;
     let painter = ui.painter();
-    painter.rect_filled(
-        box_rect.translate(Vec2::new(0.0, 1.0)),
-        radius,
-        Color32::from_white_alpha(140),
-    );
+    painter.rect_filled(box_rect.translate(Vec2::new(0.0, 1.0)), radius, emboss());
     painter.add(gradient_shape(
         box_rect,
         radius,
@@ -478,7 +508,7 @@ pub fn inset_overlay(rect: Rect, radius: f32) -> Shape {
             shadow,
             0.0,
             &[
-                (0.0, Color32::from_black_alpha(42)),
+                (0.0, Color32::from_black_alpha(if is_dark() { 90 } else { 42 })),
                 (1.0, Color32::TRANSPARENT),
             ],
         ),
@@ -487,12 +517,12 @@ pub fn inset_overlay(rect: Rect, radius: f32) -> Shape {
                 rect.left_bottom() + Vec2::new(radius, 0.5),
                 rect.right_bottom() + Vec2::new(-radius, 0.5),
             ],
-            Stroke::new(1.0, Color32::from_white_alpha(200)),
+            Stroke::new(1.0, Color32::from_white_alpha(if is_dark() { 20 } else { 200 })),
         ),
         Shape::rect_stroke(
             rect,
             radius,
-            Stroke::new(1.0, rgb(0x8E98A4)),
+            Stroke::new(1.0, pick(0x8E98A4, 0x15171A)),
             StrokeKind::Inside,
         ),
     ])
@@ -530,17 +560,21 @@ pub fn status_bar(ui: &mut Ui, text: &str, color: Color32) -> Response {
         rect,
         4.0,
         &[
-            (0.0, rgb(0xC9D0D8)),
-            (0.3, rgb(0xDCE1E7)),
-            (1.0, rgb(0xE8ECF0)),
+            (0.0, pick(0xC9D0D8, 0x1E2024)),
+            (0.3, pick(0xDCE1E7, 0x26292D)),
+            (1.0, pick(0xE8ECF0, 0x2C2F33)),
         ],
     ));
     painter.add(inset_overlay(rect, 4.0));
     let pos = Pos2::new(rect.left() + 6.0, rect.center().y - galley.size().y * 0.5);
     painter.with_clip_rect(rect.shrink(1.0)).galley(
-        pos + Vec2::new(0.0, 1.0),
+        pos + Vec2::new(0.0, if is_dark() { -1.0 } else { 1.0 }),
         galley.clone(),
-        Color32::from_white_alpha(200),
+        if is_dark() {
+            Color32::from_black_alpha(140)
+        } else {
+            Color32::from_white_alpha(200)
+        },
     );
     painter
         .with_clip_rect(rect.shrink(1.0))
@@ -551,10 +585,14 @@ pub fn status_bar(ui: &mut Ui, text: &str, color: Color32) -> Response {
 /// 欄位標題列的金屬漸層。
 pub fn header_shape(rect: Rect) -> Shape {
     Shape::Vec(vec![
-        gradient_shape(rect, 0.0, &[(0.0, rgb(0xFBFCFD)), (1.0, rgb(0xD5DBE3))]),
+        gradient_shape(
+            rect,
+            0.0,
+            &[(0.0, pick(0xFBFCFD, 0x46494F)), (1.0, pick(0xD5DBE3, 0x33363B))],
+        ),
         Shape::line_segment(
             [rect.left_bottom(), rect.right_bottom()],
-            Stroke::new(1.0, rgb(0x9AA3AE)),
+            Stroke::new(1.0, pick(0x9AA3AE, 0x1C1F23)),
         ),
         Shape::line_segment(
             [rect.right_top(), rect.right_bottom()],

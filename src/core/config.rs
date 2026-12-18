@@ -28,6 +28,34 @@ impl Default for TabConfig {
     }
 }
 
+/// 介面外觀：跟隨系統、固定淺色或固定深色。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    pub const ALL: [ThemeMode; 3] = [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            ThemeMode::System => "system",
+            ThemeMode::Light => "light",
+            ThemeMode::Dark => "dark",
+        }
+    }
+
+    pub fn from_code(code: &str) -> ThemeMode {
+        ThemeMode::ALL
+            .into_iter()
+            .find(|m| m.code().eq_ignore_ascii_case(code.trim()))
+            .unwrap_or_default()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub show_hidden: bool,
@@ -51,6 +79,14 @@ pub struct Config {
     pub text_color: String,
     /// 游標／選取高亮色（hex）；空字串代表使用預設色。
     pub selection_color: String,
+    /// 深色外觀的面板背景色（hex）；空字串代表使用預設色。
+    pub dark_panel_bg: String,
+    /// 深色外觀的文字色（hex）。
+    pub dark_text_color: String,
+    /// 深色外觀的選取高亮色（hex）。
+    pub dark_selection_color: String,
+    /// 介面外觀（跟隨系統 / 淺色 / 深色）。
+    pub theme: ThemeMode,
     /// 介面語言。
     pub language: Language,
 }
@@ -80,6 +116,10 @@ impl Default for Config {
             panel_bg: String::new(),
             text_color: String::new(),
             selection_color: String::new(),
+            dark_panel_bg: String::new(),
+            dark_text_color: String::new(),
+            dark_selection_color: String::new(),
+            theme: ThemeMode::default(),
             language: Language::default(),
         }
     }
@@ -212,6 +252,10 @@ impl Config {
                 "panel_bg" => cfg.panel_bg = value.trim().to_string(),
                 "text_color" => cfg.text_color = value.trim().to_string(),
                 "selection_color" => cfg.selection_color = value.trim().to_string(),
+                "dark_panel_bg" => cfg.dark_panel_bg = value.trim().to_string(),
+                "dark_text_color" => cfg.dark_text_color = value.trim().to_string(),
+                "dark_selection_color" => cfg.dark_selection_color = value.trim().to_string(),
+                "theme" => cfg.theme = ThemeMode::from_code(&value),
                 "language" => cfg.language = Language::from_code(&value).unwrap_or_default(),
                 "right_active" => {
                     if let Ok(v) = value.parse::<usize>() {
@@ -314,6 +358,14 @@ impl Config {
             "selection_color={}\n",
             encode_value(self.selection_color.trim())
         ));
+        for (key, value) in [
+            ("dark_panel_bg", &self.dark_panel_bg),
+            ("dark_text_color", &self.dark_text_color),
+            ("dark_selection_color", &self.dark_selection_color),
+        ] {
+            out.push_str(&format!("{key}={}\n", encode_value(value.trim())));
+        }
+        out.push_str(&format!("theme={}\n", self.theme.code()));
         out.push_str(&format!("language={}\n", self.language.code()));
         for tab in &self.left_tabs {
             out.push_str(&format!("left_tab={}\n", encode_value(&tab.path)));
@@ -385,6 +437,8 @@ mod tests {
         cfg.text_color = "141414".to_string();
         cfg.selection_color = "0078d7".to_string();
         cfg.language = Language::TraditionalChinese;
+        cfg.theme = ThemeMode::Dark;
+        cfg.dark_panel_bg = "1e1e1e".to_string();
 
         let text = cfg.serialize();
         let parsed = Config::parse(&text);
@@ -403,6 +457,8 @@ mod tests {
         assert_eq!(parsed.text_color, "141414");
         assert_eq!(parsed.selection_color, "0078d7");
         assert_eq!(parsed.language, Language::TraditionalChinese);
+        assert_eq!(parsed.theme, ThemeMode::Dark);
+        assert_eq!(parsed.dark_panel_bg, "1e1e1e");
     }
 
     #[test]
