@@ -6,30 +6,20 @@ use super::entry::{EntryKind, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_P
 use super::wildcard::matches_mask;
 
 /// Column by which a file panel is sorted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SortColumn {
+    #[default]
     Name,
     Ext,
     Size,
     Date,
 }
 
-impl Default for SortColumn {
-    fn default() -> Self {
-        SortColumn::Name
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SortOrder {
+    #[default]
     Ascending,
     Descending,
-}
-
-impl Default for SortOrder {
-    fn default() -> Self {
-        SortOrder::Ascending
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -65,7 +55,7 @@ pub(crate) fn entry_attributes(
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        meta.map(|m| m.file_attributes()).unwrap_or({
+        meta.map(|m| m.file_attributes()).unwrap_or_else(|| {
             let mut attr = 0;
             if is_dir {
                 attr |= FILE_ATTRIBUTE_DIRECTORY;
@@ -211,7 +201,11 @@ pub fn sort_entries(entries: &mut [FileEntry], options: &ListOptions) {
 }
 
 fn compare_name(a: &FileEntry, b: &FileEntry) -> std::cmp::Ordering {
-    a.name.to_lowercase().cmp(&b.name.to_lowercase())
+    // 逐字元比較小寫，不為每次比較配置兩個字串。
+    a.name
+        .chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.name.chars().flat_map(char::to_lowercase))
 }
 
 pub fn extension_of(name: &str) -> String {

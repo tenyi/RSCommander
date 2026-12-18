@@ -3,7 +3,7 @@
 //! actions with progress and cancellation.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, FileTimes, OpenOptions};
+use std::fs::{self, File, FileTimes};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -222,9 +222,22 @@ pub fn validate_sync_roots(left: &Path, right: &Path) -> io::Result<()> {
 
 #[derive(Clone, Debug)]
 struct FileInfo {
+    /// Relative path with the on-disk spelling of this side.
+    rel: String,
     path: PathBuf,
     size: u64,
     modified: Option<SystemTime>,
+}
+
+/// Map key used to pair files of both sides. On case-insensitive file
+/// systems (Windows, macOS default) `README.md` and `readme.md` are the same
+/// file, so they must pair up instead of showing as two one-sided files.
+fn match_key(rel: &str) -> String {
+    if cfg!(any(windows, target_os = "macos")) {
+        rel.to_lowercase()
+    } else {
+        rel.to_string()
+    }
 }
 
 fn relative_key(prefix: &str, name: &str) -> String {
@@ -235,6 +248,7 @@ fn relative_key(prefix: &str, name: &str) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_files(
     root: &Path,
     dir: &Path,
@@ -292,10 +306,11 @@ fn collect_files(
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
-            let key = relative_key(prefix, &name);
+            let rel = relative_key(prefix, &name);
             files.insert(
-                key,
+                match_key(&rel),
                 FileInfo {
+                    rel,
                     path,
                     size: meta.len(),
                     modified: meta.modified().ok(),
@@ -315,14 +330,31 @@ fn display_relative(path: &Path) -> String {
     if text == "." { String::new() } else { text }
 }
 
-fn files_equal_contents(left: &Path, right: &Path) -> io::Result<bool> {
+/// Fill `buf` as far as possible; returns fewer bytes only at end of file.
+fn read_full(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(filled)
+}
+
+fn files_equal_contents(left: &Path, right: &Path, cancel: &AtomicBool) -> io::Result<bool> {
     let mut left_file = File::open(left)?;
     let mut right_file = File::open(right)?;
     let mut left_buf = vec![0u8; COPY_BUFFER_BYTES];
     let mut right_buf = vec![0u8; COPY_BUFFER_BYTES];
     loop {
-        let left_n = left_file.read(&mut left_buf)?;
-        let right_n = right_file.read(&mut right_buf)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        let left_n = read_full(&mut left_file, &mut left_buf)?;
+        let right_n = read_full(&mut right_file, &mut right_buf)?;
         if left_n != right_n || left_buf[..left_n] != right_buf[..right_n] {
             return Ok(false);
         }
@@ -421,7 +453,7 @@ pub fn scan_sync(
                 let different = if l.size != r.size {
                     true
                 } else if options.compare_content {
-                    match files_equal_contents(&l.path, &r.path) {
+                    match files_equal_contents(&l.path, &r.path, cancel) {
                         Ok(equal) => !equal,
                         Err(_) => true,
                     }
@@ -440,7 +472,7 @@ pub fn scan_sync(
         stats.current = key.clone();
         if let Some(status) = item_status {
             plan.items.push(SyncItem {
-                relative_path: key.clone(),
+                relative_path: left.or(right).map(|f| f.rel.clone()).unwrap_or(key.clone()),
                 left_path: left.map(|f| f.path.clone()),
                 right_path: right.map(|f| f.path.clone()),
                 left_size: left.map(|f| f.size),
@@ -463,8 +495,20 @@ pub fn scan_sync(
     Ok(plan)
 }
 
-fn relative_to_path(relative: &str) -> PathBuf {
-    relative.split('/').collect()
+/// Turn a task's `/`-separated relative path into a path below a root,
+/// refusing anything that could escape it (`..`, absolute paths, drives).
+fn relative_to_path(relative: &str) -> io::Result<PathBuf> {
+    let valid = !relative.is_empty()
+        && relative.split('/').all(|part| {
+            !part.is_empty() && part != "." && part != ".." && !part.contains(['\\', ':'])
+        });
+    if !valid {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            tr!("Invalid relative path: {}", relative),
+        ));
+    }
+    Ok(relative.split('/').collect())
 }
 
 fn emit(progress: &mut dyn FnMut(&JobProgress), state: &JobProgress, current: &str) {
@@ -493,44 +537,60 @@ fn copy_with_progress(
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
-    if fs::symlink_metadata(dest).is_ok() {
-        let dest_meta = fs::symlink_metadata(dest)?;
-        if dest_meta.is_dir() {
-            return Err(OpError::Io(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                tr!("Destination is a folder: {}", dest.display()),
-            )));
-        }
-        ops::remove_path(dest)?;
+    if let Ok(dest_meta) = fs::symlink_metadata(dest)
+        && dest_meta.is_dir()
+    {
+        return Err(OpError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            tr!("Destination is a folder: {}", dest.display()),
+        )));
     }
     let meta = fs::metadata(src)?;
     let mut reader = File::open(src)?;
-    let mut writer = File::create(dest)?;
-    let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            drop(writer);
-            let _ = fs::remove_file(dest);
-            return Err(OpError::Cancelled(report.clone()));
+    // Write next to the destination first and replace it only when the copy
+    // is complete, so a failure or cancel never loses the existing file.
+    let file_name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temp = dest.with_file_name(format!(
+        ".{}.rscommander-{}.tmp",
+        file_name,
+        std::process::id()
+    ));
+    let result = (|| -> Result<(), OpError> {
+        let mut writer = File::create(&temp)?;
+        let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(OpError::Cancelled(report.clone()));
+            }
+            let read = reader.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            writer.write_all(&buffer[..read])?;
+            state.bytes_done += read as u64;
+            emit(progress, state, name);
         }
-        let read = reader.read(&mut buffer)?;
-        if read == 0 {
-            break;
+        // Set the time before the permissions: a read-only file can no longer
+        // be opened for writing.
+        if let Ok(modified) = meta.modified() {
+            let _ = writer.set_times(FileTimes::new().set_modified(modified));
         }
-        writer.write_all(&buffer[..read])?;
-        state.bytes_done += read as u64;
-        emit(progress, state, name);
+        drop(writer);
+        let _ = fs::set_permissions(&temp, meta.permissions());
+        if fs::rename(&temp, dest).is_err() {
+            // Windows cannot replace a read-only file by rename.
+            ops::remove_path(dest)?;
+            fs::rename(&temp, dest)?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = ops::remove_path(&temp);
     }
-    drop(writer);
-    // Best effort: preserve source permissions (readonly files copied from a
-    // source may fail to overwrite later, but matches the source).
-    let _ = fs::set_permissions(dest, meta.permissions().clone());
-    if let Ok(modified) = meta.modified() {
-        if let Ok(file) = OpenOptions::new().write(true).open(dest) {
-            let _ = file.set_times(FileTimes::new().set_modified(modified));
-        }
-    }
-    Ok(())
+    result
 }
 
 /// Execute the selected sync tasks. Returns an operation report; cancellation
@@ -560,7 +620,7 @@ pub fn execute_sync_controlled(
     let mut report = OpReport::default();
     for task in tasks {
         check_cancel(cancel, &report)?;
-        let rel_path = relative_to_path(&task.relative_path);
+        let rel_path = relative_to_path(&task.relative_path)?;
         match task.action {
             SyncAction::Skip => {
                 report.skipped += 1;
@@ -625,6 +685,7 @@ pub fn execute_sync_controlled(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -638,6 +699,55 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn rejects_escaping_task_paths() {
+        for bad in ["../x", "/etc/x", "a/../../x", "", "a//b", "C:/x", "a\\b"] {
+            assert!(relative_to_path(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            relative_to_path("a/b.txt").unwrap(),
+            Path::new("a").join("b.txt")
+        );
+    }
+
+    #[test]
+    fn failed_copy_keeps_existing_destination() {
+        let root = temp_dir("keepdest");
+        let left = root.join("left");
+        let right = root.join("right");
+        fs::create_dir_all(&left).unwrap();
+        fs::create_dir_all(&right).unwrap();
+        fs::write(right.join("a.txt"), "original").unwrap();
+        let tasks = vec![SyncTask {
+            relative_path: "a.txt".into(),
+            action: SyncAction::CopyLeftToRight,
+            size: 0,
+        }];
+        let cancel = AtomicBool::new(false);
+        assert!(execute_sync_controlled(&left, &right, &tasks, &cancel, &mut |_| {}).is_err());
+        assert_eq!(fs::read_to_string(right.join("a.txt")).unwrap(), "original");
+        assert_eq!(fs::read_dir(&right).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn case_only_differences_pair_up() {
+        let root = temp_dir("case");
+        let left = root.join("left");
+        let right = root.join("right");
+        fs::create_dir_all(&left).unwrap();
+        fs::create_dir_all(&right).unwrap();
+        fs::write(left.join("README.md"), "left text").unwrap();
+        fs::write(right.join("readme.md"), "right").unwrap();
+        let cancel = AtomicBool::new(false);
+        let plan = scan_sync(&left, &right, SyncOptions::default(), &cancel, &mut |_| {}).unwrap();
+        assert_eq!(plan.items.len(), 1);
+        assert_eq!(plan.items[0].status, SyncStatus::Different);
+        assert_eq!(plan.items[0].relative_path, "README.md");
+        let _ = fs::remove_dir_all(&root);
     }
 
     fn set_modified(path: &Path, time: SystemTime) {

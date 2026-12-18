@@ -248,12 +248,14 @@ pub fn read_archive_entry(
             continue;
         }
         let size = zf.size();
-        let limit = max_bytes.unwrap_or(size.saturating_add(1));
+        let limit = max_bytes.unwrap_or(u64::MAX - 1);
         let mut bytes = Vec::new();
-        let mut remaining = limit;
+        // Read one byte past the limit: the header size may be forged, so
+        // truncation is judged by the data actually present.
+        let mut remaining = limit.saturating_add(1);
         let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
         while remaining > 0 {
-            let want = buffer.len().min(remaining as usize);
+            let want = remaining.min(buffer.len() as u64) as usize;
             let read = zf.read(&mut buffer[..want])?;
             if read == 0 {
                 break;
@@ -261,7 +263,7 @@ pub fn read_archive_entry(
             bytes.extend_from_slice(&buffer[..read]);
             remaining -= read as u64;
         }
-        let truncated = bytes.len() as u64 >= limit && size > limit;
+        let truncated = bytes.len() as u64 > limit;
         if truncated {
             bytes.truncate(limit as usize);
         }
@@ -371,7 +373,7 @@ pub fn archive_selection_stats(zip_path: &Path, selections: &[String]) -> io::Re
     let mut bytes = 0u64;
     for item in matches {
         entries += 1;
-        bytes += item.size;
+        bytes = bytes.saturating_add(item.size);
     }
     Ok((entries, bytes))
 }
@@ -409,7 +411,7 @@ pub fn extract_archive_selection_controlled(
     let mut total_bytes = 0u64;
     for item in &matches {
         total_entries += 1;
-        total_bytes += item.size;
+        total_bytes = total_bytes.saturating_add(item.size);
     }
     let mut state = JobProgress {
         phase: tr!("Extracting").to_string(),
@@ -421,12 +423,15 @@ pub fn extract_archive_selection_controlled(
     };
     emit(progress, &state, tr!("Preparing..."));
 
-    let file = File::open(zip_path).map_err(|e| OpError::Io(e))?;
+    let file = File::open(zip_path).map_err(OpError::Io)?;
     let mut archive = ZipArchive::new(file).map_err(|e| OpError::Io(zip_err(e)))?;
     let mut report = OpReport::default();
     // Collection of selected entry metadata keyed by normalized name so we
     // can iterate by index and stream each selected file.
-    let selected_names: Vec<String> = matches.iter().map(|m| m.inner.clone()).collect();
+    let selected_names: std::collections::HashSet<String> =
+        matches.iter().map(|m| m.inner.clone()).collect();
+    // Resolve the target once so links inside it can be detected below.
+    let dest_dir = &fs::canonicalize(dest_dir).map_err(OpError::Io)?;
 
     for idx in 0..archive.len() {
         if cancel.load(Ordering::Relaxed) {
@@ -441,7 +446,7 @@ pub fn extract_archive_selection_controlled(
                 continue;
             }
             let is_dir = zf.is_dir() || zf.name().ends_with('/') || zf.name().ends_with('\\');
-            let included = selected_names.iter().any(|sel| sel == &inner);
+            let included = selected_names.contains(&inner);
             if !included {
                 continue;
             }
@@ -452,18 +457,19 @@ pub fn extract_archive_selection_controlled(
         };
         let dest = dest_dir.join(&rel);
         let display_name = rel.to_string_lossy().into_owned();
+        ensure_no_symlink_ancestor(dest_dir, &rel).map_err(OpError::Io)?;
 
         if is_dir {
-            if let Ok(meta) = fs::symlink_metadata(&dest) {
-                if !meta.is_dir() {
-                    if policy.should_overwrite(&dest) {
-                        super::ops::remove_path(&dest).map_err(OpError::Io)?;
-                    } else {
-                        report.skipped += 1;
-                        state.items_done += 1;
-                        emit(progress, &state, &display_name);
-                        continue;
-                    }
+            if let Ok(meta) = fs::symlink_metadata(&dest)
+                && !meta.is_dir()
+            {
+                if policy.should_overwrite(&dest) {
+                    super::ops::remove_path(&dest).map_err(OpError::Io)?;
+                } else {
+                    report.skipped += 1;
+                    state.items_done += 1;
+                    emit(progress, &state, &display_name);
+                    continue;
                 }
             }
             fs::create_dir_all(&dest).map_err(OpError::Io)?;
@@ -487,23 +493,47 @@ pub fn extract_archive_selection_controlled(
             fs::create_dir_all(parent).map_err(OpError::Io)?;
         }
         let mut zf = archive.by_index(idx).map_err(|e| OpError::Io(zip_err(e)))?;
+        #[cfg(unix)]
+        let mode = zf.unix_mode();
         let mut out = File::create(&dest).map_err(OpError::Io)?;
         let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
-        loop {
+        let mut written = 0u64;
+        let result = loop {
             if cancel.load(Ordering::Relaxed) {
-                drop(out);
-                let _ = fs::remove_file(&dest);
-                return Err(OpError::Cancelled(report));
+                break Err(OpError::Cancelled(report.clone()));
             }
-            let read = zf.read(&mut buffer).map_err(|e| OpError::Io(e))?;
+            let read = match zf.read(&mut buffer) {
+                Ok(read) => read,
+                Err(err) => break Err(OpError::Io(err)),
+            };
             if read == 0 {
-                break;
+                break Ok(());
             }
-            out.write_all(&buffer[..read]).map_err(OpError::Io)?;
+            written = written.saturating_add(read as u64);
+            // Zip-bomb guard: never write more than the entry declares.
+            if written > size {
+                break Err(OpError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    tr!("Archive entry is larger than declared: {}", display_name),
+                )));
+            }
+            if let Err(err) = out.write_all(&buffer[..read]) {
+                break Err(OpError::Io(err));
+            }
             state.bytes_done += read as u64;
             emit(progress, &state, &display_name);
-        }
+        };
         drop(out);
+        if let Err(err) = result {
+            let _ = fs::remove_file(&dest);
+            return Err(err);
+        }
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            use std::os::unix::fs::PermissionsExt;
+            // Keep the execute bits; never create world-writable files.
+            let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(mode & 0o755));
+        }
         report.copied_files += 1;
         report.copied_bytes += size;
         state.items_done += 1;
@@ -511,6 +541,26 @@ pub fn extract_archive_selection_controlled(
     }
     emit(progress, &state, "");
     Ok(report)
+}
+
+/// Refuse to extract through a symlink that already exists below `base`
+/// (it could point outside the target folder).
+fn ensure_no_symlink_ancestor(base: &Path, rel: &Path) -> io::Result<()> {
+    let mut current = base.to_path_buf();
+    for part in rel.parent().into_iter().flat_map(|p| p.components()) {
+        current.push(part);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    tr!("Refusing to extract through a link: {}", current.display()),
+                ));
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    Ok(())
 }
 
 /// Synchronous convenience wrapper for extraction.
@@ -533,17 +583,19 @@ struct PackItem {
     path: PathBuf,
     zip_name: String,
     is_dir: bool,
+    is_symlink: bool,
     size: u64,
 }
 
 fn collect_pack_items(path: &Path, zip_name: &str, out: &mut Vec<PackItem>) -> io::Result<()> {
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() {
-        // Treat links as plain files (do not recurse through them).
+        // Store links as links (do not recurse through them).
         out.push(PackItem {
             path: path.to_path_buf(),
             zip_name: zip_name.to_string(),
             is_dir: false,
+            is_symlink: true,
             size: meta.len(),
         });
         return Ok(());
@@ -554,6 +606,7 @@ fn collect_pack_items(path: &Path, zip_name: &str, out: &mut Vec<PackItem>) -> i
             path: path.to_path_buf(),
             zip_name: dir_name,
             is_dir: true,
+            is_symlink: false,
             size: 0,
         });
         let mut children: Vec<fs::DirEntry> = Vec::new();
@@ -574,6 +627,7 @@ fn collect_pack_items(path: &Path, zip_name: &str, out: &mut Vec<PackItem>) -> i
             path: path.to_path_buf(),
             zip_name: zip_name.to_string(),
             is_dir: false,
+            is_symlink: false,
             size: meta.len(),
         });
     }
@@ -648,9 +702,50 @@ pub fn create_zip_controlled(
         collect_pack_items(source, &name, &mut items).map_err(OpError::Io)?;
     }
 
+    // Write to a temporary sibling and replace the target only on success:
+    // a failure or cancel never destroys an existing archive of that name.
+    let file_name = zip_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temp_path = zip_path.with_file_name(format!(
+        ".{}.rscommander-{}.tmp",
+        file_name,
+        std::process::id()
+    ));
+    let mut report = OpReport::default();
+    let result = write_zip_items(
+        &temp_path,
+        &items,
+        compress,
+        cancel,
+        progress,
+        &mut state,
+        &mut report,
+    )
+    .and_then(|()| fs::rename(&temp_path, zip_path).map_err(OpError::Io));
+    if let Err(err) = result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(match err {
+            OpError::Cancelled(_) => OpError::Cancelled(report),
+            other => other,
+        });
+    }
+    emit(progress, &state, "");
+    Ok(report)
+}
+
+fn write_zip_items(
+    zip_path: &Path,
+    items: &[PackItem],
+    compress: bool,
+    cancel: &AtomicBool,
+    progress: ProgressFn,
+    state: &mut JobProgress,
+    report: &mut OpReport,
+) -> Result<(), OpError> {
     let out_file = File::create(zip_path).map_err(OpError::Io)?;
     let mut writer = ZipWriter::new(out_file);
-    let mut report = OpReport::default();
 
     let make_options = |is_dir: bool| {
         let method = if is_dir || !compress {
@@ -663,11 +758,9 @@ pub fn create_zip_controlled(
             .unix_permissions(if is_dir { 0o755 } else { 0o644 })
     };
 
-    for item in &items {
+    for item in items {
         if cancel.load(Ordering::Relaxed) {
-            drop(writer);
-            let _ = fs::remove_file(zip_path);
-            return Err(OpError::Cancelled(report));
+            return Err(OpError::Cancelled(report.clone()));
         }
         let display = item.zip_name.trim_end_matches('/').to_string();
         if item.is_dir {
@@ -675,7 +768,23 @@ pub fn create_zip_controlled(
                 .add_directory(item.zip_name.as_str(), make_options(true))
                 .map_err(|e| OpError::Io(zip_err(e)))?;
             state.items_done += 1;
-            emit(progress, &state, &display);
+            emit(progress, state, &display);
+            continue;
+        }
+        if item.is_symlink {
+            // Store the link itself instead of following it.
+            let target = fs::read_link(&item.path).map_err(OpError::Io)?;
+            writer
+                .add_symlink(
+                    item.zip_name.as_str(),
+                    target.to_string_lossy().as_ref(),
+                    make_options(false),
+                )
+                .map_err(|e| OpError::Io(zip_err(e)))?;
+            report.copied_files += 1;
+            state.items_done += 1;
+            state.bytes_done += item.size;
+            emit(progress, state, &display);
             continue;
         }
         let options = make_options(false).large_file(item.size >= 0xFFFF_FFFF);
@@ -686,9 +795,7 @@ pub fn create_zip_controlled(
         let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
         loop {
             if cancel.load(Ordering::Relaxed) {
-                drop(writer);
-                let _ = fs::remove_file(zip_path);
-                return Err(OpError::Cancelled(report));
+                return Err(OpError::Cancelled(report.clone()));
             }
             let read = src.read(&mut buffer).map_err(OpError::Io)?;
             if read == 0 {
@@ -696,16 +803,15 @@ pub fn create_zip_controlled(
             }
             writer.write_all(&buffer[..read]).map_err(OpError::Io)?;
             state.bytes_done += read as u64;
-            emit(progress, &state, &display);
+            emit(progress, state, &display);
         }
         report.copied_files += 1;
         report.copied_bytes += item.size;
         state.items_done += 1;
-        emit(progress, &state, &display);
+        emit(progress, state, &display);
     }
     writer.finish().map_err(|e| OpError::Io(zip_err(e)))?;
-    emit(progress, &state, "");
-    Ok(report)
+    Ok(())
 }
 
 /// Synchronous convenience wrapper for packing.
@@ -733,6 +839,46 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn cancelled_pack_keeps_existing_archive() {
+        let root = temp_dir("keepzip");
+        let src = root.join("a.txt");
+        fs::write(&src, "a").unwrap();
+        let zip_path = root.join("out.zip");
+        fs::write(&zip_path, "old archive").unwrap();
+        let cancel = AtomicBool::new(true);
+        let mut noop = |_: &JobProgress| {};
+        assert!(create_zip_controlled(&zip_path, &[src], true, &cancel, &mut noop).is_err());
+        assert_eq!(fs::read_to_string(&zip_path).unwrap(), "old archive");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extraction_refuses_existing_links_in_target() {
+        let root = temp_dir("ziplink");
+        let staging = root.join("staging");
+        fs::create_dir_all(staging.join("sub")).unwrap();
+        fs::write(staging.join("sub").join("f.txt"), "payload").unwrap();
+        let zip_path = root.join("x.zip");
+        create_zip(&zip_path, &[staging.join("sub")], true).unwrap();
+        let target = root.join("target");
+        let outside = root.join("outside");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, target.join("sub")).unwrap();
+        let result = extract_archive_selection(
+            &zip_path,
+            &["sub/f.txt".to_string()],
+            &target,
+            ConflictPolicy::Overwrite,
+        );
+        assert!(result.is_err());
+        assert!(!outside.join("f.txt").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

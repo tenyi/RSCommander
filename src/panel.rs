@@ -27,12 +27,16 @@ pub struct SearchFeed {
     pub items: Vec<FileEntry>,
 }
 
+const MAX_DIR_MEMORY: usize = 512;
+
 /// Location inside a ZIP archive.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArchiveLocation {
     pub zip_path: PathBuf,
     /// Normalised internal directory: "" or "sub/dir/" (forward slashes).
     pub inner_dir: String,
+    /// ZIP 檔在開啟／重新整理時的修改時間（Quick View 判斷是否需重建，避免每幀 stat）。
+    pub zip_mtime: Option<std::time::SystemTime>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -273,6 +277,10 @@ impl Tab {
         let key = self.location_key();
         let cursor_name = self.entries.get(self.cursor).map(|e| e.name.clone());
         let selected: Vec<PathBuf> = self.selected.iter().cloned().collect();
+        // 記憶上限：長時間瀏覽大量資料夾時不無限成長。
+        if self.dir_memory.len() >= MAX_DIR_MEMORY && !self.dir_memory.contains_key(&key) {
+            self.dir_memory.clear();
+        }
         self.dir_memory.insert(
             key,
             DirMemory {
@@ -292,10 +300,10 @@ impl Tab {
         let mut selected: HashSet<PathBuf> = HashSet::new();
         let mut scroll_offset_y = None;
         if let Some(saved) = memory.get(key) {
-            if let Some(name) = &saved.cursor_name {
-                if let Some(pos) = entries.iter().position(|e| &e.name == name) {
-                    cursor = pos;
-                }
+            if let Some(name) = &saved.cursor_name
+                && let Some(pos) = entries.iter().position(|e| &e.name == name)
+            {
+                cursor = pos;
             }
             for path in &saved.selected {
                 if entries.iter().any(|e| e.is_selectable() && &e.path == path) {
@@ -316,10 +324,10 @@ impl Tab {
     fn install_entries(&mut self, entries: Vec<FileEntry>, previous_cursor_name: Option<String>) {
         self.entries = entries;
         self.apply_comparison_filter();
-        if let Some(name) = previous_cursor_name {
-            if let Some(pos) = self.entries.iter().position(|e| e.name == name) {
-                self.cursor = pos;
-            }
+        if let Some(name) = previous_cursor_name
+            && let Some(pos) = self.entries.iter().position(|e| e.name == name)
+        {
+            self.cursor = pos;
         }
         if self.cursor >= self.entries.len() {
             self.cursor = self.entries.len().saturating_sub(1);
@@ -335,10 +343,10 @@ impl Tab {
         let previous_name = self.entries.get(self.cursor).map(|e| e.name.clone());
         self.comparison = Some(names.iter().map(|n| n.to_lowercase()).collect());
         self.apply_comparison_filter();
-        if let Some(name) = previous_name {
-            if let Some(pos) = self.entries.iter().position(|e| e.name == name) {
-                self.cursor = pos;
-            }
+        if let Some(name) = previous_name
+            && let Some(pos) = self.entries.iter().position(|e| e.name == name)
+        {
+            self.cursor = pos;
         }
         if self.cursor >= self.entries.len() {
             self.cursor = self.entries.len().saturating_sub(1);
@@ -433,21 +441,33 @@ impl Tab {
     /// Re-read the current directory / archive view, preserving the cursor
     /// (by item name) and selection where possible.
     pub fn reload(&mut self, show_hidden: bool, dirs_first: bool) -> io::Result<()> {
+        self.reload_with(show_hidden, dirs_first, true)
+    }
+
+    /// `restat_feed == false` 時（只改排序／篩選）不重新 stat 搜尋結果。
+    fn reload_with(
+        &mut self,
+        show_hidden: bool,
+        dirs_first: bool,
+        restat_feed: bool,
+    ) -> io::Result<()> {
         let opts = self.options(show_hidden, dirs_first);
         let previous_name = self.entries.get(self.cursor).map(|e| e.name.clone());
         if let Some(feed) = self.search_feed.as_mut() {
             // 保留磁碟上仍存在的搜尋結果項目，並同步最新的檔案大小與修改時間。
-            feed.items
-                .retain_mut(|item| match std::fs::metadata(&item.path) {
-                    Ok(meta) => {
-                        if !item.is_dir() {
-                            item.size = meta.len();
+            if restat_feed {
+                feed.items
+                    .retain_mut(|item| match std::fs::metadata(&item.path) {
+                        Ok(meta) => {
+                            if !item.is_dir() {
+                                item.size = meta.len();
+                            }
+                            item.modified = meta.modified().ok();
+                            true
                         }
-                        item.modified = meta.modified().ok();
-                        true
-                    }
-                    Err(_) => false,
-                });
+                        Err(_) => false,
+                    });
+            }
             let filter = opts.filter.trim();
             let mut entries: Vec<FileEntry> = feed
                 .items
@@ -595,9 +615,13 @@ impl Tab {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(fallback_dir);
+        let zip_mtime = std::fs::metadata(&canonical)
+            .and_then(|m| m.modified())
+            .ok();
         let location = ArchiveLocation {
             zip_path: canonical,
             inner_dir: inner,
+            zip_mtime,
         };
         self.apply_location(
             HistoryLocation::Archive(location.clone()),
@@ -991,12 +1015,12 @@ impl Tab {
             self.sort_column = column;
             self.sort_order = SortOrder::Ascending;
         }
-        let _ = self.reload(show_hidden, dirs_first);
+        let _ = self.reload_with(show_hidden, dirs_first, false);
     }
 
     pub fn set_filter(&mut self, mask: String, show_hidden: bool, dirs_first: bool) {
         self.filter = mask.trim().to_string();
-        let _ = self.reload(show_hidden, dirs_first);
+        let _ = self.reload_with(show_hidden, dirs_first, false);
     }
 }
 

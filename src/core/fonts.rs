@@ -77,14 +77,29 @@ fn is_font_file(path: &Path) -> bool {
     ext == "ttf" || ext == "otf" || ext == "ttc"
 }
 
-/// 掃描一個目錄，回傳其中所有可解析出名稱的字型（同一家族的不同字重都保留）。
+/// 子目錄最多往下掃幾層（Linux 字型多半在 `/usr/share/fonts/truetype/<family>/`）。
+const MAX_FONT_DIR_DEPTH: usize = 6;
+
+/// 掃描一個目錄（含子目錄，不跟隨連結目錄以免循環），回傳其中所有可解析出名稱的字型
+/// （同一家族的不同字重都保留）。
 pub fn scan_font_directory(dir: &Path) -> Vec<FontEntry> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
     let mut out = Vec::new();
+    scan_font_directory_into(dir, 0, &mut out);
+    out
+}
+
+fn scan_font_directory_into(dir: &Path, depth: usize, out: &mut Vec<FontEntry>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
     for entry in entries.flatten() {
         let path = entry.path();
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            if depth < MAX_FONT_DIR_DEPTH {
+                scan_font_directory_into(&path, depth + 1, out);
+            }
+            continue;
+        }
         if !is_font_file(&path) {
             continue;
         }
@@ -97,7 +112,6 @@ pub fn scan_font_directory(dir: &Path) -> Vec<FontEntry> {
             path,
         });
     }
-    out
 }
 
 /// 列出所有已安裝的字型（含同一家族的不同字重，依家族與字重排序）。
@@ -113,6 +127,8 @@ pub fn installed_fonts() -> Vec<FontEntry> {
             .then_with(|| a.subfamily.to_lowercase().cmp(&b.subfamily.to_lowercase()))
             .then_with(|| a.path.cmp(&b.path))
     });
+    // 子目錄遞迴後，同時列出的父子目錄（如 macOS 的 Supplemental）會重複。
+    all.dedup_by(|a, b| a.path == b.path);
     all
 }
 
@@ -180,13 +196,15 @@ pub fn font_names_from_font_file(path: &Path) -> Option<FontNames> {
         0
     };
 
-    file.seek(SeekFrom::Start((base + 4) as u64)).ok()?;
+    file.seek(SeekFrom::Start(base.checked_add(4)? as u64))
+        .ok()?;
     let mut count_bytes = [0u8; 2];
     file.read_exact(&mut count_bytes).ok()?;
     let num_tables = u16::from_be_bytes(count_bytes) as usize;
 
     let mut directory = vec![0u8; num_tables.checked_mul(16)?];
-    file.seek(SeekFrom::Start((base + 12) as u64)).ok()?;
+    file.seek(SeekFrom::Start(base.checked_add(12)? as u64))
+        .ok()?;
     file.read_exact(&mut directory).ok()?;
 
     let (offset, length) = find_name_table(&directory)?;
@@ -207,10 +225,15 @@ pub fn font_names_from_font_bytes(data: &[u8]) -> Option<FontNames> {
     } else {
         0
     };
-    let num_tables = u16::from_be_bytes(data.get(base + 4..base + 6)?.try_into().ok()?) as usize;
-    let directory = data.get(base + 12..base + 12 + num_tables * 16)?;
+    let num_tables = u16::from_be_bytes(
+        data.get(base.checked_add(4)?..base.checked_add(6)?)?
+            .try_into()
+            .ok()?,
+    ) as usize;
+    let dir_start = base.checked_add(12)?;
+    let directory = data.get(dir_start..dir_start.checked_add(num_tables.checked_mul(16)?)?)?;
     let (offset, length) = find_name_table(directory)?;
-    let table = data.get(offset..offset + length)?;
+    let table = data.get(offset..offset.checked_add(length)?)?;
     parse_name_table(table)
 }
 
@@ -221,7 +244,7 @@ pub fn family_from_font_bytes(data: &[u8]) -> Option<String> {
 
 /// 在 sfnt 表格目錄中找出 `name` 表的 (offset, length)。
 fn find_name_table(directory: &[u8]) -> Option<(usize, usize)> {
-    for record in directory.chunks_exact(16) {
+    for record in directory.as_chunks::<16>().0 {
         if &record[0..4] == b"name" {
             let offset = u32::from_be_bytes(record[8..12].try_into().ok()?) as usize;
             let length = u32::from_be_bytes(record[12..16].try_into().ok()?) as usize;
@@ -309,7 +332,9 @@ fn decode_name(platform: u16, bytes: &[u8]) -> String {
     match platform {
         3 | 0 => {
             let units: Vec<u16> = bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|chunk| u16::from_be_bytes([chunk[0], chunk[1]]))
                 .collect();
             String::from_utf16_lossy(&units)

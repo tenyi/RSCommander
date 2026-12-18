@@ -32,6 +32,10 @@ pub fn load_viewer(path: &Path) -> ViewerContent {
     if meta.is_dir() {
         return ViewerContent::Message(tr!("This is a folder.").to_string());
     }
+    if !meta.is_file() {
+        // FIFO、裝置檔等特殊檔案開啟或讀取時可能永遠阻塞。
+        return ViewerContent::Message(tr!("This is not a regular file.").to_string());
+    }
     let file_size = meta.len();
     let mut file = match File::open(path) {
         Ok(f) => f,
@@ -111,7 +115,9 @@ pub fn content_from_bytes(buffer: Vec<u8>, file_size: u64) -> ViewerContent {
 
 fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             if little_endian {
                 u16::from_le_bytes([pair[0], pair[1]])
@@ -124,7 +130,7 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
 }
 
 fn hex_dump(bytes: &[u8]) -> Vec<String> {
-    let mut lines = Vec::with_capacity((bytes.len() + 15) / 16);
+    let mut lines = Vec::with_capacity(bytes.len().div_ceil(16));
     for (row, chunk) in bytes.chunks(16).enumerate() {
         let mut hex = String::with_capacity(48);
         for i in 0..16 {

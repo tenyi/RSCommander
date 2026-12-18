@@ -285,10 +285,11 @@ impl Config {
     ///   避免寫入 `.app` 套件內部破壞簽章或遇到唯讀磁碟映像。
     pub fn default_path_for_exe(exe: Option<&Path>, user_path: Option<PathBuf>) -> PathBuf {
         if let Some(exe_path) = exe {
-            if cfg!(target_os = "macos") && is_inside_macos_app_bundle(exe_path) {
-                if let Some(user) = user_path {
-                    return user;
-                }
+            if cfg!(target_os = "macos")
+                && is_inside_macos_app_bundle(exe_path)
+                && let Some(user) = user_path
+            {
+                return user;
             }
             if let Some(dir) = exe_path.parent() {
                 return dir.join("rscommander.ini");
@@ -323,20 +324,31 @@ impl Config {
     }
 
     pub fn load(path: &Path) -> Config {
-        let text = fs::read_to_string(path).unwrap_or_default();
-        Config::parse(&text)
+        Config::try_load(path).unwrap_or_default()
+    }
+
+    /// Load `path`; a missing file gives the defaults, while an unreadable
+    /// or non-UTF-8 file is an error (so the caller does not overwrite it).
+    pub fn try_load(path: &Path) -> std::io::Result<Config> {
+        match fs::read_to_string(path) {
+            Ok(text) => Ok(Config::parse(&text)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(err) => Err(err),
+        }
     }
 
     pub fn load_first(path: &Path) -> Config {
+        Config::try_load_first(path).unwrap_or_default()
+    }
+
+    /// Like [`Config::load_first`], reporting a file that exists but cannot be read.
+    pub fn try_load_first(path: &Path) -> std::io::Result<Config> {
         if path.exists() {
-            Config::load(path)
-        } else if let Some(user) = Config::user_path() {
-            if user.exists() {
-                return Config::load(&user);
-            }
-            Config::default()
-        } else {
-            Config::default()
+            return Config::try_load(path);
+        }
+        match Config::user_path() {
+            Some(user) if user.exists() => Config::try_load(&user),
+            _ => Ok(Config::default()),
         }
     }
 
@@ -349,36 +361,45 @@ impl Config {
 
         for raw_line in text.lines() {
             let line = raw_line.trim_end_matches('\r');
+            let first = line.trim_start();
+            if first.starts_with('#') || first.starts_with(';') {
+                continue;
+            }
             let Some((key, value)) = line.split_once('=') else {
                 continue;
             };
             let key = key.trim();
+            // Numbers and switches ignore surrounding spaces; text values
+            // (paths, commands) keep them.
+            let flag = value.trim() == "1" || value.trim() == "true";
+            let number = value.trim().parse::<f32>().ok().filter(|v| v.is_finite());
+            let index = value.trim().parse::<usize>().ok();
             let value = value.to_string();
             match key {
-                "show_hidden" => cfg.show_hidden = value == "1" || value == "true",
-                "dirs_first" => cfg.dirs_first = value == "1" || value == "true",
+                "show_hidden" => cfg.show_hidden = flag,
+                "dirs_first" => cfg.dirs_first = flag,
                 "window_width" => {
-                    if let Ok(v) = value.parse::<f32>() {
+                    if let Some(v) = number {
                         cfg.window_width = v.clamp(480.0, 10000.0);
                     }
                 }
                 "window_height" => {
-                    if let Ok(v) = value.parse::<f32>() {
+                    if let Some(v) = number {
                         cfg.window_height = v.clamp(320.0, 10000.0);
                     }
                 }
                 "left_active" => {
-                    if let Ok(v) = value.parse::<usize>() {
+                    if let Some(v) = index {
                         left_active = v;
                     }
                 }
                 "font_family" => cfg.font_family = value.trim().to_string(),
                 "font_size" => {
-                    if let Ok(v) = value.parse::<f32>() {
+                    if let Some(v) = number {
                         cfg.font_size = v.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
                     }
                 }
-                "font_bold" => cfg.font_bold = value == "1" || value == "true",
+                "font_bold" => cfg.font_bold = flag,
                 "panel_bg" => cfg.panel_bg = value.trim().to_string(),
                 "text_color" => cfg.text_color = value.trim().to_string(),
                 "selection_color" => cfg.selection_color = value.trim().to_string(),
@@ -390,7 +411,7 @@ impl Config {
                 "app_icon" => cfg.app_icon = AppIconStyle::from_code(&value),
                 "language" => cfg.language = Language::from_code(&value).unwrap_or_default(),
                 "right_active" => {
-                    if let Ok(v) = value.parse::<usize>() {
+                    if let Some(v) = index {
                         right_active = v;
                     }
                 }
@@ -424,11 +445,11 @@ impl Config {
                             ..TabConfig::default()
                         }),
                         "_sort" => {
-                            if let Some(tab) = side.last_mut() {
-                                if let Some((col, order)) = value.split_once(':') {
-                                    tab.sort_column = sort_column_from_key(col);
-                                    tab.sort_order = sort_order_from_key(order);
-                                }
+                            if let Some(tab) = side.last_mut()
+                                && let Some((col, order)) = value.split_once(':')
+                            {
+                                tab.sort_column = sort_column_from_key(col);
+                                tab.sort_order = sort_order_from_key(order);
                             }
                         }
                         "_filter" => {
@@ -536,20 +557,46 @@ impl Config {
     /// Save to `path`, falling back to the per-user path when the portable
     /// location is not writable.
     pub fn save(&self, path: &Path) -> std::io::Result<PathBuf> {
-        match fs::write(path, self.serialize()) {
+        match self.save_exact(path) {
             Ok(()) => Ok(path.to_path_buf()),
             Err(first_err) => {
                 if let Some(user) = Config::user_path() {
+                    if user == path {
+                        return Err(first_err);
+                    }
                     if let Some(parent) = user.parent() {
                         fs::create_dir_all(parent)?;
                     }
-                    fs::write(&user, self.serialize())?;
+                    self.save_exact(&user)?;
                     Ok(user)
                 } else {
                     Err(first_err)
                 }
             }
         }
+    }
+
+    /// Save to exactly `path` (no fallback). The file is written to a
+    /// temporary sibling, flushed, then renamed over `path`, so a crash or a
+    /// full disk never leaves a truncated settings file.
+    pub fn save_exact(&self, path: &Path) -> std::io::Result<()> {
+        use std::io::Write;
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "rscommander.ini".to_string());
+        let temp = path.with_file_name(format!("{file_name}.{}.tmp", std::process::id()));
+        let result = (|| {
+            let mut file = fs::File::create(&temp)?;
+            file.write_all(self.serialize().as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temp, path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        result
     }
 }
 
@@ -618,6 +665,33 @@ mod tests {
         assert_eq!(parsed.font_size, MAX_FONT_SIZE);
         assert_eq!(parsed.font_family, "");
         assert_eq!(Config::default().font_size, DEFAULT_FONT_SIZE);
+    }
+
+    #[test]
+    fn ignores_nan_and_trims_numbers_and_switches() {
+        let parsed = Config::parse(
+            "window_width=NaN\nfont_size= 14 \nshow_hidden= 1\n# window_height=500\n",
+        );
+        assert_eq!(parsed.window_width, Config::default().window_width);
+        assert_eq!(parsed.font_size, 14.0);
+        assert!(parsed.show_hidden);
+        assert_eq!(parsed.window_height, Config::default().window_height);
+    }
+
+    #[test]
+    fn saves_atomically_and_reports_unreadable_files() {
+        let dir = std::env::temp_dir().join(format!("rscommander_cfg_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rscommander.ini");
+        let mut cfg = Config::default();
+        cfg.show_hidden = true;
+        cfg.save_exact(&path).unwrap();
+        assert!(Config::try_load(&path).unwrap().show_hidden);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(Config::try_load(&path).is_err());
+        assert!(Config::try_load(&dir.join("missing.ini")).is_ok());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

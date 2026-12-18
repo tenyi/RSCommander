@@ -21,13 +21,14 @@ eframe = { version = "0.37.0", default-features = false, features = [
     "clipboard",
 ] }
 egui_extras = "0.37.0"
-egui_commonmark = { version = "0.26", default-features = false, features = ["pulldown_cmark"] }
+# Pinned: the vendored egui_commonmark_backend patch only applies to 0.26.0.
+egui_commonmark = { version = "=0.26.0", default-features = false, features = ["pulldown_cmark"] }
 # Mermaid diagrams in the Markdown Quick View
 fermaid = "0.5.2"
 resvg = "0.45"
-zip = { version = "=8.6.0", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2"] }
 flate2 = "1.1"
-image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
