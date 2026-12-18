@@ -20,12 +20,12 @@
 - 版本：`Cargo.toml` = **0.12.0**（edition 2024）；UI 狀態列顯示 `RSCommander 0.12`。
 - 測試：**113 passed, 0 failed**（macOS：`cargo test --offline`）。`cargo fmt --check` 與 `cargo build --release --offline` 通過；`./scripts/package_macos.sh` 成功產出 `target/macos/RSCommander.app`。
 - macOS 實機驗證：以臨時 `.app` 包裝 debug 執行檔啟動，截圖確認圖示、擬物化工具列 / 功能鍵列、日期、剩餘空間、磁碟區按鈕（`/`、`Recovery` 等）都正常顯示。
-- Git：回收筒進度 / 取消已 commit 並推送至 `origin/feat/trash-progress-cancel`（尚未合併到 `main`）；`main` 停在 `0bf5d4b`。
+- Git：回收筒進度 / 取消（分支 `feat/trash-progress-cancel`）已 fast-forward 合併至 `main` 並推送至 `origin/main`。
 - 未 commit（刻意）：`.gitignore` 新增的排除項、`.projectmem/` 與 `.codegraph/` 資料夾。新工作請先開分支再改。
 
 ## 3. 近期已完成
 
-### 回收筒 / 垃圾桶細部進度與取消（0.12.0，分支 `feat/trash-progress-cancel`）
+### 回收筒 / 垃圾桶細部進度與取消（0.12.0，已合併至 `main`）
 
 - **核心（`src/core/ops.rs`）**：以 `recycle_items_controlled(paths, cancel, progress)` 取代原本一次批次的 `recycle_items`。先用 `tree_stats` 算出每個頂層項目的 entries / bytes 當總量，再逐項呼叫平台 `recycle_paths`（Windows `SHFileOperationW`、macOS `~/.Trash`、Linux XDG Trash）；每項前檢查取消並回報目前項目名稱，完成後累加 items / bytes。取消回傳 `OpError::Cancelled`（報告含已移走數量），已移走的項目留在回收筒不還原；I/O 錯誤立即停止。
 - 逐項邏輯在私有 `recycle_each`，接受注入的回收函式；測試 `recycle_reports_progress_and_stops_on_cancel` 用假回收函式（rename 到 temp 資料夾），不會碰真正的垃圾桶。
