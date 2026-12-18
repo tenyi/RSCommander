@@ -2,8 +2,6 @@
 
 以 **Rust** 重製 Total Commander 的雙面板檔案管理器（clean-room 實作）。本儲存庫只包含自行編寫的原始碼與文件，**不包含** Total Commander 的二進位、圖示、語言檔或說明檔內容。
 
-> 分析對象：`D:\Desktop\TotalCMD\TOTALCMD64.EXE`（Total Commander 11.58.1 x64，SHA-256 `570f455917d991d32329005e259653fb4817716f137297ed82389ec920352f99`）
-
 ## 目前狀態：MVP 0.12（Windows / macOS 可編譯、可啟動、113 個測試通過）
 
 ### 核心瀏覽（Phase 1）
