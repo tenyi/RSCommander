@@ -5,6 +5,9 @@
 //! egui-based desktop front end (`app`, `viewer`).  Keeping the file-system
 //! logic free of UI types makes it directly unit-testable.
 
+#[macro_use]
+pub mod i18n;
+
 pub mod app;
 pub mod core;
 pub mod icons;

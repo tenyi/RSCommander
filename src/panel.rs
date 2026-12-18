@@ -190,7 +190,7 @@ impl Tab {
             }
             let trimmed = arch.inner_dir.trim_end_matches('/');
             let name = trimmed.rsplit('/').next().unwrap_or(trimmed);
-            return format!("{name} [zip]");
+            return format!("{} [zip]", name);
         }
         let text = self.display_path();
         let trimmed = text.trim_end_matches(['\\', '/']);
@@ -377,14 +377,14 @@ impl Tab {
         let normalized = normalize_dir(&resolved).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::NotFound,
-                format!("Folder not found: {}", resolved.display()),
+                tr!("Folder not found: {}", resolved.display()),
             )
         })?;
         let meta = std::fs::metadata(&normalized)?;
         if !meta.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!(
+                tr!(
                     "Not a folder: {}",
                     strip_extended_prefix(&normalized.to_string_lossy())
                 ),

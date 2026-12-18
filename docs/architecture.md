@@ -352,6 +352,17 @@ pub enum ConflictPolicy {
 - 清單內的無框按鈕（磁碟清單、命令歷史、面板分頁）、ComboBox、DragValue、分頁切換標籤維持 egui 預設。
 - 測試注意：光澤按鈕較高，對話框視窗自動調整尺寸需要更多幀；`shift_f5_validates_new_name_and_handles_conflict` 在點 `Overwrite all` 前多跑 4 幀。
 
+## 5O. 多語系（i18n）
+
+- 新模組 `src/i18n/`：`mod.rs`（`Language`、`set_language` / `language`、`tr` / `translate`、`fill`、`tr!` 巨集）與 `zh_tw.rs`（繁中對照表 `ENTRIES`）。
+- 原始碼中的英文字串就是 key：`tr!("Cancel")` 回傳 `&'static str`；`tr!("Copied {} file(s)", n)` 先翻譯樣板再以 `{}` 依序代入，回傳 `String`。譯文必須保留相同數量的 `{}`（不支援 `{:.0}` 等格式規格，需要時先 `format!` 成字串再當參數）。查無譯文時退回英文。
+- 目前語言是全域 `AtomicU8`（背景工作執行緒產生的訊息也跟著語言走）；`App::new_with_config` 讀完設定檔就先 `set_language`，`apply_display_settings` 也會套用，所以設定畫面選語言時即時預覽、Cancel 還原。
+- 翻譯範圍：`app.rs`、`panel.rs`、`viewer.rs` 與 core 中會顯示給使用者的錯誤 / 進度訊息。不翻譯：檔名（`X - Copy`、`archive.zip`、`New Folder` 除外的預設檔名）、內部 id、編碼名稱、`<DIR>`。
+- F1 說明全文是 `app::HELP_TEXT` 常數，以 `i18n::tr(HELP_TEXT)` 翻譯。
+- CJK 字形由 eframe `system_fonts` 的系統字型 fallback 提供，不另外內嵌字型。
+- 測試：`i18n::tests::every_source_string_is_translated` 掃描 `src/` 的所有 `tr!("...")`，缺譯文即失敗；另檢查 `{}` 數量一致與 key 不重複。UI 測試一律在英文下執行（kittest 缺字政策是 Panic，且語言是全域狀態，測試不要切換成中文）。
+- 新增語言：在 `Language` 加列舉值與代碼、新增對照表檔並在 `table()` 接上。
+
 ## 6. 設定檔格式
 
 `rscommander.ini` 為 UTF-8 `key=value` 文字：
@@ -375,12 +386,14 @@ font_bold=0
 panel_bg=ececec
 text_color=141414
 selection_color=0078d7
+language=zh-TW
 command=notepad.exe
 ```
 
 - `left_tab` / `right_tab` 可重複，順序即分頁順序；每個 tab 後接 `*_sort`、`*_filter`。
 - `font_family` 為空字串時使用 egui 內建字型；`font_size` 為字型大小（點），解析時限制在 6–48，預設 13.0。
 - `font_bold` 為 `0/1`（或 `false/true`），預設 0；`panel_bg` / `text_color` / `selection_color` 為 `rrggbb` 十六進位色碼，空字串或格式不正確時使用預設配色。
+- `language` 為介面語言代碼（`en` / `zh-TW`），未設定或不認得時為英文。
 - 值中的 `=` 保留（只以第一個 `=` 分割）；換行替換為空白。
 - 先讀執行檔旁 `rscommander.ini`，不存在再讀 `%APPDATA%\RSCommander\rscommander.ini`；儲存先試可攜式路徑，失敗才 fallback。
 - 與 Total Commander 的 `wincmd.ini` 欄位不同；未來可加 importer。

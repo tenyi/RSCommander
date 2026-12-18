@@ -172,14 +172,17 @@ pub fn build_rename_plan(
             continue;
         }
         let Some(parent) = source.parent() else {
-            errors.push(format!("{old_name}: item has no parent folder"));
+            errors.push(tr!("{}: item has no parent folder", old_name));
             continue;
         };
         let target = parent.join(&new_name);
         let key = path_key(&target);
         if let Some(previous) = seen.get(&key) {
-            errors.push(format!(
-                "{old_name}: new name '{new_name}' collides with '{previous}'"
+            errors.push(tr!(
+                "{}: new name '{}' collides with '{}'",
+                old_name,
+                new_name,
+                previous
             ));
             continue;
         }
@@ -221,13 +224,13 @@ pub fn execute_rename_plan(plan: &[RenamePlanItem]) -> io::Result<OpReport> {
         if !item.from.exists() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
-                format!("Source not found: {}", item.from.display()),
+                tr!("Source not found: {}", item.from.display()),
             ));
         }
         let Some(name) = item.to.file_name() else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Target has no file name.",
+                tr!("Target has no file name."),
             ));
         };
         validate_item_name(&name.to_string_lossy())
@@ -235,26 +238,26 @@ pub fn execute_rename_plan(plan: &[RenamePlanItem]) -> io::Result<OpReport> {
         let Some(parent) = item.to.parent() else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Target has no parent folder.",
+                tr!("Target has no parent folder."),
             ));
         };
         if !parent.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
-                format!("Target folder not found: {}", parent.display()),
+                tr!("Target folder not found: {}", parent.display()),
             ));
         }
         let key = path_key(&item.to);
         if targets.insert(key.clone(), ()).is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                format!("Two or more items would be renamed to '{}'.", item.new_name),
+                tr!("Two or more items would be renamed to '{}'.", item.new_name),
             ));
         }
         if item.to.exists() && !source_keys.contains_key(&key) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                format!("Target already exists: {}", item.to.display()),
+                tr!("Target already exists: {}", item.to.display()),
             ));
         }
     }
@@ -264,7 +267,10 @@ pub fn execute_rename_plan(plan: &[RenamePlanItem]) -> io::Result<OpReport> {
     let mut temps: Vec<Option<PathBuf>> = Vec::with_capacity(active.len());
     for (idx, item) in active.iter().enumerate() {
         let parent = item.from.parent().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "Source has no parent folder.")
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                tr!("Source has no parent folder."),
+            )
         })?;
         let mut temp = parent.join(format!(".rscommander_tmp_{}_{}", pid, idx));
         let mut counter = 0u32;

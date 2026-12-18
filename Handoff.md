@@ -2,7 +2,7 @@
 
 > 更新時間：2026-12-18，MVP 0.11（擬物化對話框按鈕 / 核取方塊 / 文字框 / 狀態列）已 commit、快轉合併到 main 並推上 GitHub。下一個任務建議見第 4 節。
 > 專案根目錄：目前在 macOS `/Users/tenyi/Projects/RSCommander`（git repo，main 分支）；早期 session 在 Windows `D:\Git\RSCommander` 開發。
-> 使用者語言：繁體中文；文件與回覆用繁中，UI 字串用英文且避免非 ASCII 裝飾字元。
+> 使用者語言：繁體中文；文件與回覆用繁中，UI 原始字串用英文（同時是翻譯 key）且避免非 ASCII 裝飾字元；繁中譯文在 `src/i18n/zh_tw.rs`。
 
 ## 1. 專案目標與限制
 
@@ -10,7 +10,7 @@
 - 不複製原版二進位、圖示、語言檔、CHM 內容；只依功能規格、公開慣例與隨附文件重建。圖示一律由 `src/icons.rs` 程式繪製。
 - 未經使用者要求不要執行原版 `TOTALCMD64.EXE`。
 - Clean-room 分析證據（`.analysis/`）只存在 Windows 那台機器，macOS 上沒有；`.gitignore` 已排除。
-- UI 字串只用 ASCII；避免 `↑ ← → ▲ ▼ • … —` 等字元，否則 `egui_kittest` 預設字型缺 glyph 會 panic。
+- UI 原始字串只用 ASCII（繁中譯文不受限，但 UI 測試要在英文下跑）；避免 `↑ ← → ▲ ▼ • … —` 等字元，否則 `egui_kittest` 預設字型缺 glyph 會 panic。
 - 圖形後端是 `wgpu`。
 - 使用者偏好的視覺風格：**3D 寫實 / iOS 5 擬物化**。
 
@@ -19,7 +19,7 @@
 - 版本：`Cargo.toml` = **0.11.0**；UI 狀態列顯示 `RSCommander 0.11`。
 - 測試：**80 passed, 0 failed**（macOS：`cargo test --offline`）。`cargo fmt --check` 通過；`cargo build --release --offline` 成功。
 - macOS 實機驗證：以臨時 `.app` 包裝 debug 執行檔啟動，截圖確認圖示、擬物化工具列 / 功能鍵列、日期、剩餘空間、磁碟區按鈕（`/`、`Recovery` 等）都正常顯示。
-- Git：`main` = MVP 0.11 commit，與 `origin/main`（https://github.com/tenyi/RSCommander.git）一致。`feat/skeuomorphic-dialogs`（只在本機）與 `feat/macos-skeuomorphic-ui`（本機與遠端）都已快轉合併，可刪。
+- Git：`main` = MVP 0.11 commit，與 `origin/main`（https://github.com/tenyi/RSCommander.git）一致。功能分支皆已合併並刪除，目前只有 `main`。
 - 未 commit（刻意）：`.gitignore` 新增的 projectmem 排除項與 `.projectmem/` 資料夾（projectmem 工具產物）。新工作請先開分支再改。
 
 ## 3. 本次 session 已完成

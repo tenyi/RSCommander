@@ -26,9 +26,9 @@ pub enum SyncStatus {
 impl SyncStatus {
     pub fn label(self) -> &'static str {
         match self {
-            SyncStatus::LeftOnly => "Left only",
-            SyncStatus::RightOnly => "Right only",
-            SyncStatus::Different => "Different",
+            SyncStatus::LeftOnly => tr!("Left only"),
+            SyncStatus::RightOnly => tr!("Right only"),
+            SyncStatus::Different => tr!("Different"),
         }
     }
 }
@@ -45,11 +45,11 @@ pub enum SyncAction {
 impl SyncAction {
     pub fn label(self) -> &'static str {
         match self {
-            SyncAction::Skip => "Skip",
-            SyncAction::CopyLeftToRight => "To right",
-            SyncAction::CopyRightToLeft => "To left",
-            SyncAction::DeleteLeft => "Delete left",
-            SyncAction::DeleteRight => "Delete right",
+            SyncAction::Skip => tr!("Skip"),
+            SyncAction::CopyLeftToRight => tr!("To right"),
+            SyncAction::CopyRightToLeft => tr!("To left"),
+            SyncAction::DeleteLeft => tr!("Delete left"),
+            SyncAction::DeleteRight => tr!("Delete right"),
         }
     }
 }
@@ -184,37 +184,37 @@ pub fn validate_sync_roots(left: &Path, right: &Path) -> io::Result<()> {
     let left_meta = fs::metadata(left).map_err(|_| {
         io::Error::new(
             io::ErrorKind::NotFound,
-            format!("Left folder not found: {}", left.display()),
+            tr!("Left folder not found: {}", left.display()),
         )
     })?;
     let right_meta = fs::metadata(right).map_err(|_| {
         io::Error::new(
             io::ErrorKind::NotFound,
-            format!("Right folder not found: {}", right.display()),
+            tr!("Right folder not found: {}", right.display()),
         )
     })?;
     if !left_meta.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Left path is not a folder.",
+            tr!("Left path is not a folder."),
         ));
     }
     if !right_meta.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Right path is not a folder.",
+            tr!("Right path is not a folder."),
         ));
     }
     if same_path(left, right) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Left and right panels point to the same folder.",
+            tr!("Left and right panels point to the same folder."),
         ));
     }
     if is_same_or_inside(left, right) || is_same_or_inside(right, left) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Cannot synchronize folders that are nested inside each other.",
+            tr!("Cannot synchronize folders that are nested inside each other."),
         ));
     }
     Ok(())
@@ -248,7 +248,7 @@ fn collect_files(
     if cancel.load(Ordering::Relaxed) {
         return Ok(false);
     }
-    stats.phase = "Scanning".to_string();
+    stats.phase = tr!("Scanning").to_string();
     stats.current = display_dir(dir, root);
     stats.dirs_scanned += 1;
     progress(stats);
@@ -357,7 +357,7 @@ pub fn scan_sync(
 ) -> io::Result<SyncPlan> {
     validate_sync_roots(left_root, right_root)?;
     let mut stats = SyncProgress {
-        phase: "Scanning".to_string(),
+        phase: tr!("Scanning").to_string(),
         ..Default::default()
     };
     let mut left_files = BTreeMap::new();
@@ -374,7 +374,7 @@ pub fn scan_sync(
         &mut stats,
     )?;
     if !completed {
-        stats.phase = "Cancelled".to_string();
+        stats.phase = tr!("Cancelled").to_string();
         progress(&stats);
         return Ok(SyncPlan {
             scanned_dirs: stats.dirs_scanned,
@@ -393,7 +393,7 @@ pub fn scan_sync(
         &mut stats,
     )?;
     if !completed {
-        stats.phase = "Cancelled".to_string();
+        stats.phase = tr!("Cancelled").to_string();
         progress(&stats);
         return Ok(SyncPlan {
             scanned_dirs: stats.dirs_scanned,
@@ -412,7 +412,7 @@ pub fn scan_sync(
             plan.scanned_dirs = stats.dirs_scanned;
             plan.scanned_files = stats.files_scanned;
             plan.same_files = stats.files_scanned.saturating_sub(plan.items.len() as u64);
-            stats.phase = "Cancelled".to_string();
+            stats.phase = tr!("Cancelled").to_string();
             progress(&stats);
             return Ok(plan);
         }
@@ -461,7 +461,7 @@ pub fn scan_sync(
     }
     plan.scanned_dirs = stats.dirs_scanned;
     plan.scanned_files = stats.files_scanned;
-    stats.phase = "Done".to_string();
+    stats.phase = tr!("Done").to_string();
     stats.current.clear();
     progress(&stats);
     Ok(plan)
@@ -502,7 +502,7 @@ fn copy_with_progress(
         if dest_meta.is_dir() {
             return Err(OpError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("Destination is a folder: {}", dest.display()),
+                tr!("Destination is a folder: {}", dest.display()),
             )));
         }
         ops::remove_path(dest)?;
@@ -553,14 +553,14 @@ pub fn execute_sync_controlled(
         .map(|task| task.size)
         .sum();
     let mut state = JobProgress {
-        phase: "Synchronizing".to_string(),
+        phase: tr!("Synchronizing").to_string(),
         current: String::new(),
         items_done: 0,
         items_total: tasks.len() as u64,
         bytes_done: 0,
         bytes_total,
     };
-    emit(progress, &state, "Preparing...");
+    emit(progress, &state, tr!("Preparing..."));
     let mut report = OpReport::default();
     for task in tasks {
         check_cancel(cancel, &report)?;

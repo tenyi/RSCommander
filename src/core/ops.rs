@@ -99,7 +99,7 @@ impl OpError {
     pub fn into_io(self) -> io::Error {
         match self {
             OpError::Cancelled(_) => {
-                io::Error::new(io::ErrorKind::Interrupted, "Operation cancelled")
+                io::Error::new(io::ErrorKind::Interrupted, tr!("Operation cancelled"))
             }
             OpError::Io(err) => err,
         }
@@ -113,7 +113,7 @@ impl OpError {
 impl std::fmt::Display for OpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            OpError::Cancelled(_) => write!(f, "Operation cancelled"),
+            OpError::Cancelled(_) => f.write_str(tr!("Operation cancelled")),
             OpError::Io(err) => write!(f, "{err}"),
         }
     }
@@ -163,20 +163,20 @@ fn clear_readonly(path: &Path) -> io::Result<()> {
 pub fn validate_item_name(name: &str) -> Result<(), String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
-        return Err("The name must not be empty.".to_string());
+        return Err(tr!("The name must not be empty.").to_string());
     }
     if trimmed == "." || trimmed == ".." {
-        return Err("The name is reserved.".to_string());
+        return Err(tr!("The name is reserved.").to_string());
     }
     if trimmed.ends_with(' ') || trimmed.ends_with('.') {
-        return Err("The name must not end with a space or a dot.".to_string());
+        return Err(tr!("The name must not end with a space or a dot.").to_string());
     }
     const ILLEGAL: &[char] = &['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
     if trimmed
         .chars()
         .any(|c| ILLEGAL.contains(&c) || (c as u32) < 32)
     {
-        return Err("The name contains characters that are not allowed.".to_string());
+        return Err(tr!("The name contains characters that are not allowed.").to_string());
     }
     Ok(())
 }
@@ -283,30 +283,30 @@ pub fn validate_copy(sources: &[PathBuf], dest_dir: &Path) -> io::Result<()> {
     let dest_meta = fs::metadata(dest_dir).map_err(|_| {
         io::Error::new(
             io::ErrorKind::NotFound,
-            format!("Target folder not found: {}", dest_dir.display()),
+            tr!("Target folder not found: {}", dest_dir.display()),
         )
     })?;
     if !dest_meta.is_dir() {
-        return Err(invalid_input("The target is not a folder."));
+        return Err(invalid_input(tr!("The target is not a folder.")));
     }
     for src in sources {
         if !path_exists(src) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
-                format!("Source not found: {}", src.display()),
+                tr!("Source not found: {}", src.display()),
             ));
         }
         let Some(name) = src.file_name() else {
-            return Err(invalid_input("The source has no file name."));
+            return Err(invalid_input(tr!("The source has no file name.")));
         };
         let dest = dest_dir.join(name);
         if same_path(src, &dest) {
-            return Err(invalid_input(
-                "Source and destination are identical. Choose another target folder.",
-            ));
+            return Err(invalid_input(tr!(
+                "Source and destination are identical. Choose another target folder."
+            )));
         }
         if src.is_dir() && is_same_or_inside(src, dest_dir) {
-            return Err(invalid_input("Cannot copy a folder into itself."));
+            return Err(invalid_input(tr!("Cannot copy a folder into itself.")));
         }
     }
     Ok(())
@@ -324,32 +324,32 @@ pub fn validate_copy_to(src: &Path, dest: &Path) -> io::Result<()> {
     if !path_exists(src) {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            format!("Source not found: {}", src.display()),
+            tr!("Source not found: {}", src.display()),
         ));
     }
     let Some(dest_name) = dest.file_name() else {
-        return Err(invalid_input("The destination has no file name."));
+        return Err(invalid_input(tr!("The destination has no file name.")));
     };
     validate_item_name(&dest_name.to_string_lossy()).map_err(|e| invalid_input(&e))?;
     let Some(parent) = dest.parent() else {
-        return Err(invalid_input("The destination folder is missing."));
+        return Err(invalid_input(tr!("The destination folder is missing.")));
     };
     let parent_meta = fs::metadata(parent).map_err(|_| {
         io::Error::new(
             io::ErrorKind::NotFound,
-            format!("Target folder not found: {}", parent.display()),
+            tr!("Target folder not found: {}", parent.display()),
         )
     })?;
     if !parent_meta.is_dir() {
-        return Err(invalid_input("The target is not a folder."));
+        return Err(invalid_input(tr!("The target is not a folder.")));
     }
     if same_path(src, dest) {
-        return Err(invalid_input(
-            "The new name is identical to the current name.",
-        ));
+        return Err(invalid_input(tr!(
+            "The new name is identical to the current name."
+        )));
     }
     if src.is_dir() && is_same_or_inside(src, dest) {
-        return Err(invalid_input("Cannot copy a folder into itself."));
+        return Err(invalid_input(tr!("Cannot copy a folder into itself.")));
     }
     Ok(())
 }
@@ -359,30 +359,30 @@ pub fn validate_move_to_dir(sources: &[PathBuf], dest_dir: &Path) -> io::Result<
     let dest_meta = fs::metadata(dest_dir).map_err(|_| {
         io::Error::new(
             io::ErrorKind::NotFound,
-            format!("Target folder not found: {}", dest_dir.display()),
+            tr!("Target folder not found: {}", dest_dir.display()),
         )
     })?;
     if !dest_meta.is_dir() {
-        return Err(invalid_input("The target is not a folder."));
+        return Err(invalid_input(tr!("The target is not a folder.")));
     }
     for src in sources {
         if !path_exists(src) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
-                format!("Source not found: {}", src.display()),
+                tr!("Source not found: {}", src.display()),
             ));
         }
         let Some(name) = src.file_name() else {
-            return Err(invalid_input("The source has no file name."));
+            return Err(invalid_input(tr!("The source has no file name.")));
         };
         let dest = dest_dir.join(name);
         if same_path(src, &dest) {
-            return Err(invalid_input(
-                "Source and destination are the same folder. Choose another target.",
-            ));
+            return Err(invalid_input(tr!(
+                "Source and destination are the same folder. Choose another target."
+            )));
         }
         if src.is_dir() && is_same_or_inside(src, dest_dir) {
-            return Err(invalid_input("Cannot move a folder into itself."));
+            return Err(invalid_input(tr!("Cannot move a folder into itself.")));
         }
     }
     Ok(())
@@ -411,14 +411,14 @@ pub fn execute_copy_controlled(
     validate_copy(sources, dest_dir)?;
     let totals = scan_paths(sources);
     let mut state = JobProgress {
-        phase: "Copying".to_string(),
+        phase: tr!("Copying").to_string(),
         current: String::new(),
         items_done: 0,
         items_total: totals.entries,
         bytes_done: 0,
         bytes_total: totals.bytes,
     };
-    emit(progress, &state, "Preparing...");
+    emit(progress, &state, tr!("Preparing..."));
     let mut report = OpReport::default();
     for src in sources {
         check_cancel(cancel, &report)?;
@@ -452,14 +452,14 @@ pub fn execute_copy_to_controlled(
     validate_copy_to(src, dest)?;
     let totals = tree_stats(src);
     let mut state = JobProgress {
-        phase: "Copying".to_string(),
+        phase: tr!("Copying").to_string(),
         current: String::new(),
         items_done: 0,
         items_total: totals.entries,
         bytes_done: 0,
         bytes_total: totals.bytes,
     };
-    emit(progress, &state, "Preparing...");
+    emit(progress, &state, tr!("Preparing..."));
     let mut report = OpReport::default();
     check_cancel(cancel, &report)?;
     copy_item(
@@ -486,9 +486,9 @@ fn copy_item(
 ) -> Result<(), OpError> {
     check_cancel(cancel, report)?;
     if same_path(src, dest) {
-        return Err(OpError::Io(invalid_input(
-            "Source and destination are identical.",
-        )));
+        return Err(OpError::Io(invalid_input(tr!(
+            "Source and destination are identical."
+        ))));
     }
     let meta = fs::symlink_metadata(src)?;
     let name = src
@@ -618,14 +618,14 @@ pub fn delete_items_controlled(
 ) -> Result<OpReport, OpError> {
     let totals = scan_paths(paths);
     let mut state = JobProgress {
-        phase: "Deleting".to_string(),
+        phase: tr!("Deleting").to_string(),
         current: String::new(),
         items_done: 0,
         items_total: totals.entries,
         bytes_done: 0,
         bytes_total: totals.bytes,
     };
-    emit(progress, &state, "Preparing...");
+    emit(progress, &state, tr!("Preparing..."));
     let mut report = OpReport::default();
     for path in paths {
         check_cancel(cancel, &report)?;
@@ -702,7 +702,7 @@ pub fn move_item_controlled(
     if !path_exists(src) {
         return Err(OpError::Io(io::Error::new(
             io::ErrorKind::NotFound,
-            format!("Source not found: {}", src.display()),
+            tr!("Source not found: {}", src.display()),
         )));
     }
     if same_path(src, dest) {
@@ -712,7 +712,9 @@ pub fn move_item_controlled(
             return Ok(());
         }
         let Some(parent) = src.parent() else {
-            return Err(OpError::Io(invalid_input("The item has no parent folder.")));
+            return Err(OpError::Io(invalid_input(tr!(
+                "The item has no parent folder."
+            ))));
         };
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -735,39 +737,39 @@ pub fn move_item_controlled(
         };
     }
     if src.is_dir() && is_same_or_inside(src, dest) {
-        return Err(OpError::Io(invalid_input(
-            "Cannot move a folder into itself.",
-        )));
+        return Err(OpError::Io(invalid_input(tr!(
+            "Cannot move a folder into itself."
+        ))));
     }
     if path_exists(dest) && !same_path(src, dest) {
         return Err(OpError::Io(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            format!(
+            tr!(
                 "Target already exists: {}",
                 strip_extended_prefix(&dest.to_string_lossy())
             ),
         )));
     }
     let Some(parent) = dest.parent() else {
-        return Err(OpError::Io(invalid_input(
-            "The target path has no parent folder.",
-        )));
+        return Err(OpError::Io(invalid_input(tr!(
+            "The target path has no parent folder."
+        ))));
     };
     let parent_meta = fs::metadata(parent).map_err(|_| {
         io::Error::new(
             io::ErrorKind::NotFound,
-            format!("Target folder not found: {}", parent.display()),
+            tr!("Target folder not found: {}", parent.display()),
         )
     })?;
     if !parent_meta.is_dir() {
-        return Err(OpError::Io(invalid_input(
-            "The target folder is not a directory.",
-        )));
+        return Err(OpError::Io(invalid_input(tr!(
+            "The target folder is not a directory."
+        ))));
     }
 
     let stats = tree_stats(src);
     let mut state = JobProgress {
-        phase: "Moving".to_string(),
+        phase: tr!("Moving").to_string(),
         current: String::new(),
         items_done: 0,
         items_total: stats.entries.max(1),
@@ -826,14 +828,14 @@ pub fn execute_move_to_dir_controlled(
         total.entries += s.entries;
     }
     let mut state = JobProgress {
-        phase: "Moving".to_string(),
+        phase: tr!("Moving").to_string(),
         current: String::new(),
         items_done: 0,
         items_total: total.entries,
         bytes_done: 0,
         bytes_total: total.bytes,
     };
-    emit(progress, &state, "Preparing...");
+    emit(progress, &state, tr!("Preparing..."));
     let mut report = OpReport::default();
     for (src, stats) in sources.iter().zip(per_source.iter()) {
         check_cancel(cancel, &report)?;
@@ -898,7 +900,7 @@ pub fn rename_in_place(src: &Path, new_name: &str) -> io::Result<PathBuf> {
     validate_item_name(new_name).map_err(|e| invalid_input(&e))?;
     let parent = src
         .parent()
-        .ok_or_else(|| invalid_input("The item has no parent folder."))?;
+        .ok_or_else(|| invalid_input(tr!("The item has no parent folder.")))?;
     let dest = parent.join(new_name.trim());
     move_item(src, &dest)?;
     Ok(dest)
@@ -910,7 +912,7 @@ pub fn create_directory(parent: &Path, name: &str) -> io::Result<PathBuf> {
     if path_exists(&path) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            "An item with this name already exists.",
+            tr!("An item with this name already exists."),
         ));
     }
     fs::create_dir(&path)?;
@@ -923,7 +925,7 @@ pub fn create_empty_file(parent: &Path, name: &str) -> io::Result<PathBuf> {
     if path_exists(&path) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            "An item with this name already exists.",
+            tr!("An item with this name already exists."),
         ));
     }
     fs::OpenOptions::new()
