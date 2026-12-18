@@ -1232,19 +1232,32 @@ mod tests {
 
         let dest = dst_dir.join("a.txt");
         File::create(&dest).unwrap();
-        let conflicts = collect_conflicts(&[src.clone()], &dst_dir);
+        let conflicts = collect_conflicts(std::slice::from_ref(&src), &dst_dir);
         assert_eq!(conflicts, vec![dest.clone()]);
 
-        let report = execute_copy(&[src.clone()], &dst_dir, ConflictPolicy::Skip).unwrap();
+        let report =
+            execute_copy(std::slice::from_ref(&src), &dst_dir, ConflictPolicy::Skip).unwrap();
         assert_eq!(report.skipped, 1);
         assert_eq!(fs::read_to_string(&dest).unwrap(), "");
 
-        let report = execute_copy(&[src.clone()], &dst_dir, ConflictPolicy::Overwrite).unwrap();
+        let report = execute_copy(
+            std::slice::from_ref(&src),
+            &dst_dir,
+            ConflictPolicy::Overwrite,
+        )
+        .unwrap();
         assert_eq!(report.copied_files, 1);
         assert_eq!(fs::read_to_string(&dest).unwrap(), "hello\n");
 
         // Copying a file onto itself is refused.
-        assert!(execute_copy(&[dest.clone()], &dst_dir, ConflictPolicy::Overwrite).is_err());
+        assert!(
+            execute_copy(
+                std::slice::from_ref(&dest),
+                &dst_dir,
+                ConflictPolicy::Overwrite
+            )
+            .is_err()
+        );
 
         // OverwriteExcept: skip one destination and overwrite another.
         let src2 = src_dir.join("b.txt");
@@ -1337,12 +1350,13 @@ mod tests {
         fs::create_dir_all(&dst).unwrap();
         File::create(src.join("sub").join("x.bin")).unwrap();
 
-        let report = execute_copy(&[src.clone()], &dst, ConflictPolicy::Overwrite).unwrap();
+        let report =
+            execute_copy(std::slice::from_ref(&src), &dst, ConflictPolicy::Overwrite).unwrap();
         assert_eq!(report.copied_files, 1);
         assert!(dst.join("source").join("sub").join("x.bin").is_file());
 
         // Copying a folder into itself is refused.
-        assert!(execute_copy(&[src.clone()], &src, ConflictPolicy::Overwrite).is_err());
+        assert!(execute_copy(std::slice::from_ref(&src), &src, ConflictPolicy::Overwrite).is_err());
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1438,7 +1452,7 @@ mod tests {
         let dir = root.join("nested");
         fs::create_dir(&dir).unwrap();
         File::create(dir.join("inner.txt")).unwrap();
-        delete_items(&[dir.clone()]).unwrap();
+        delete_items(std::slice::from_ref(&dir)).unwrap();
         assert!(!dir.exists());
 
         let _ = fs::remove_dir_all(&root);
@@ -1469,10 +1483,15 @@ mod tests {
         );
 
         // Moving all items to the same directory is rejected.
-        assert!(move_to_dir(&[b.clone()], &src_dir, ConflictPolicy::Skip).is_err());
+        assert!(move_to_dir(std::slice::from_ref(&b), &src_dir, ConflictPolicy::Skip).is_err());
 
         // Move the remaining item with overwrite.
-        let report = move_to_dir(&[b.clone()], &dst_dir, ConflictPolicy::Overwrite).unwrap();
+        let report = move_to_dir(
+            std::slice::from_ref(&b),
+            &dst_dir,
+            ConflictPolicy::Overwrite,
+        )
+        .unwrap();
         assert_eq!(report.moved, 1);
         assert_eq!(fs::read_to_string(dst_dir.join("b.txt")).unwrap(), "b");
         assert!(!b.exists());
@@ -1497,11 +1516,11 @@ mod tests {
         fs::write(dest.join("only_dst.txt"), "untouched").unwrap();
         fs::write(dest.join("sub").join("only_dst_deep.txt"), "untouched").unwrap();
 
-        let conflicts = collect_conflicts(&[src.clone()], &dst_dir);
+        let conflicts = collect_conflicts(std::slice::from_ref(&src), &dst_dir);
         assert_eq!(conflicts.len(), 2);
         let policy =
             ConflictPolicy::new_overwrite_except(HashSet::from([path_key(&dest.join("keep.txt"))]));
-        let report = move_to_dir(&[src.clone()], &dst_dir, policy).unwrap();
+        let report = move_to_dir(std::slice::from_ref(&src), &dst_dir, policy).unwrap();
         assert_eq!(report.skipped, 1);
         assert_eq!(
             fs::read_to_string(dest.join("only_dst.txt")).unwrap(),
@@ -1532,7 +1551,12 @@ mod tests {
         assert!(!src.join("over.txt").exists());
 
         // Overwrite-all still merges: existing destination-only files survive.
-        let report = move_to_dir(&[src.clone()], &dst_dir, ConflictPolicy::Overwrite).unwrap();
+        let report = move_to_dir(
+            std::slice::from_ref(&src),
+            &dst_dir,
+            ConflictPolicy::Overwrite,
+        )
+        .unwrap();
         assert_eq!(report.skipped, 0);
         assert!(!src.exists());
         assert_eq!(
@@ -1566,7 +1590,12 @@ mod tests {
         symlink(&target_file, src_dir.join("file_link")).unwrap();
         symlink(root.join("missing"), src_dir.join("broken_link")).unwrap();
 
-        execute_copy(&[src_dir.clone()], &dst_dir, ConflictPolicy::Overwrite).unwrap();
+        execute_copy(
+            std::slice::from_ref(&src_dir),
+            &dst_dir,
+            ConflictPolicy::Overwrite,
+        )
+        .unwrap();
         for name in ["dir_link", "file_link", "broken_link"] {
             let copied = dst_dir.join("src").join(name);
             assert!(
@@ -1613,7 +1642,8 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let mut updates = Vec::new();
         let mut sink = |p: &JobProgress| updates.push(p.clone());
-        let report = delete_items_controlled(&[root.clone()], &cancel, &mut sink).unwrap();
+        let report =
+            delete_items_controlled(std::slice::from_ref(&root), &cancel, &mut sink).unwrap();
         assert_eq!(report.removed, 1);
         assert!(!root.exists());
         assert!(updates.iter().any(|p| p.items_total >= 2));
@@ -1705,7 +1735,7 @@ mod tests {
 
         // 事先取消時不會移動任何項目。
         let cancel = AtomicBool::new(true);
-        let result = recycle_items_controlled(&[second.clone()], &cancel, &mut noop);
+        let result = recycle_items_controlled(std::slice::from_ref(&second), &cancel, &mut noop);
         assert!(matches!(result, Err(OpError::Cancelled(ref r)) if r.removed == 0));
         assert!(second.exists());
 
