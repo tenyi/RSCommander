@@ -1097,6 +1097,41 @@ impl Panel {
             self.active_tab_mut().restore_scroll_offset();
         }
     }
+
+    /// 複製指定分頁並插入於右側，同時切換至新分頁。
+    pub fn duplicate_tab(&mut self, index: usize) {
+        let Some(source) = self.tabs.get(index).cloned() else {
+            return;
+        };
+        let insert_at = index + 1;
+        self.tabs.insert(insert_at, source);
+        self.active = insert_at;
+        self.active_tab_mut().restore_scroll_offset();
+    }
+
+    /// 關閉指定分頁以外的所有分頁。
+    pub fn close_other_tabs(&mut self, keep_index: usize) {
+        if self.tabs.len() <= 1 || keep_index >= self.tabs.len() {
+            return;
+        }
+        let kept = self.tabs.swap_remove(keep_index);
+        self.tabs.clear();
+        self.tabs.push(kept);
+        self.active = 0;
+        self.active_tab_mut().restore_scroll_offset();
+    }
+
+    /// 關閉指定分頁右側的所有分頁。
+    pub fn close_tabs_to_right(&mut self, index: usize) {
+        if index + 1 >= self.tabs.len() {
+            return;
+        }
+        self.tabs.truncate(index + 1);
+        if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        }
+        self.active_tab_mut().restore_scroll_offset();
+    }
 }
 
 pub fn normalize_dir(path: &Path) -> io::Result<PathBuf> {
@@ -1436,6 +1471,52 @@ mod tests {
         assert_eq!(panel.active_tab().pending_scroll_offset_y, Some(95.5));
         panel.set_active(0);
         assert_eq!(panel.active_tab().pending_scroll_offset_y, Some(240.0));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn duplicate_close_other_and_close_right_tabs() {
+        let root = temp_dir("tab_ops");
+        let dir_a = root.join("a");
+        let dir_b = root.join("b");
+        let dir_c = root.join("c");
+        fs::create_dir(&dir_a).unwrap();
+        fs::create_dir(&dir_b).unwrap();
+        fs::create_dir(&dir_c).unwrap();
+
+        let make = |p: &Path| {
+            Tab::new(
+                p,
+                SortColumn::Name,
+                SortOrder::Ascending,
+                String::new(),
+                true,
+                true,
+            )
+        };
+
+        let mut panel = Panel::new(make(&dir_a));
+        panel.duplicate_tab(0);
+        assert_eq!(panel.tabs.len(), 2);
+        assert_eq!(panel.active, 1);
+        assert_eq!(panel.tabs[1].path, dir_a);
+
+        panel.new_tab(make(&dir_b), true);
+        panel.new_tab(make(&dir_c), true);
+        assert_eq!(panel.tabs.len(), 4);
+
+        // 關閉第 1 個分頁右側（移除 dir_b 與 dir_c）。
+        panel.close_tabs_to_right(1);
+        assert_eq!(panel.tabs.len(), 2);
+        assert_eq!(panel.active, 1);
+
+        // 再加一個分頁並保留 index 2，關閉其他分頁。
+        panel.new_tab(make(&dir_c), false);
+        panel.close_other_tabs(2);
+        assert_eq!(panel.tabs.len(), 1);
+        assert_eq!(panel.active, 0);
+        assert_eq!(panel.tabs[0].path, dir_c);
 
         let _ = fs::remove_dir_all(&root);
     }
