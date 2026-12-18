@@ -15,7 +15,7 @@
 | Misc | 33 | 部分 | 內容屬性 / 空間計算 / 版本說明已做；DOS prompt、列印等未做（同步目錄列於 Tools） |
 | Parallel Port | 3 | 未做 | 並列埠直接連線（歷史功能） |
 | Print | 3 | 未做 | 列印目錄 / 檔案 |
-| Mark | 46 | 部分 | 全選 / 全不選 / 反選 / 遮罩選取 / 同副檔名、Compare directories 標記（Shift+F2）已做；spread selection、Mark newer 並隱藏相同檔未做 |
+| Mark | 46 | 部分 | 全選 / 全不選 / 反選 / 遮罩選取 / 同副檔名、Compare directories 標記（Shift+F2）、Mark newer 並隱藏相同檔（Ctrl+Shift+F2）已做；spread selection 未做 |
 | Security | 3 | 未做 | 權限 / 稽核 / 擁有者編輯 |
 | Clipboard | 15 | 部分 | 檔案複製 / 剪下 / 貼上（CF_HDROP + Preferred DropEffect + 內部剪貼簿）已做；複製檔名 / 完整路徑文字未做 |
 | FTP | 9 | 未做 | FTP 連線與傳輸 |
@@ -72,6 +72,7 @@
 | Alt+C Compare by content | ✅ 並排文字 LCS diff、差異跳轉、二進位 offset / 大檔摘要；選取配對依原版四條規則（同側多選取前兩個、單選對目標第一個選取檔、單選 / 游標對同名檔） |
 | Alt+S Synchronize directories | ✅ 背景掃描 / 可取消、Compare file contents、Left/Right only / Different、逐項 Action、背景複製 / 刪除（保留 mtime） |
 | Shift+F2 Compare file lists | ✅ 非遞迴比較兩邊目前資料夾，標記只在單邊 / 較新 / 同時間大小不同的檔案（取代既有選取），狀態列摘要 |
+| Ctrl+Shift+F2 Mark newer, hide same | ✅ 同上並隱藏兩邊相同檔，面板顯示 `Comparison:`；F2 / 切換目錄恢復（見 architecture 5J） |
 | Alt+O 選項 / 設定 | ⚠️ 已實作設定對話框：Display（字型名稱下拉 + 手動輸入、字型大小 6–48 pt、粗體）與 Colors（面板背景 / 文字 / 選取色）分頁、即時預覽、寫入 rscommander.ini；原版其餘選項分頁未做 |
 | Alt+F9 / Alt+F6 | ❌ 封存 / 搜尋相關未做 |
 | Character quick search | ✅ 直接輸入前綴（1.4 秒 timeout） |
@@ -102,7 +103,7 @@
 - **封存 / 解壓**：ZIP 讀寫優先（純 Rust 或呼叫系統工具），7z / RAR / zstd / LZMA 之後；注意原版以外部 DLL plugin 實作，重製不應直接連結原版 DLL（執照與 clean-room 考量）。
 - **外掛**：WLX（Lister）、WCX（Packer）、WFX（File system）、WDX（Content）ABI；先從文件化的 WLX 介面與已安裝的 `mdview` 原始碼（`D:\Git\mdview-for-Total-Commander`）做介面驗證。
 - **FTP / SFTP**：需非同步網路與進度 / 取消架構，排在背景工作架構（Phase 2）之後。
-- **同步目錄 / 比較**：Compare by content（Alt+C，含多選取完整語意）、Synchronize directories（Alt+S）與 Compare file lists（Shift+F2）已完成基本版；三方同步、規則篩選、undo 與 Mark newer 並隱藏相同檔尚未做。
+- **同步目錄 / 比較**：Compare by content（Alt+C，含多選取完整語意）、Synchronize directories（Alt+S）與 Compare file lists（Shift+F2）已完成基本版；Mark newer 並隱藏相同檔（Ctrl+Shift+F2）已完成；三方同步、規則篩選、undo 尚未做。
 - **多語系**：MVP 介面字串為英文（技術術語）；文件繁中。之後可抽成字串表並提供 zh-TW / en。
 - **資源回收筒**：目前用 `SHFileOperationW`；可升級為 `IFileOperation` 以取得更完整進度 / 錯誤處理。
 

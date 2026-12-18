@@ -7,5 +7,7 @@
 
 pub mod app;
 pub mod core;
+pub mod icons;
 pub mod panel;
+pub mod skin;
 pub mod viewer;

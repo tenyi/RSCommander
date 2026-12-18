@@ -4,7 +4,7 @@
 
 > 分析對象：`D:\Desktop\TotalCMD\TOTALCMD64.EXE`（Total Commander 11.58.1 x64，SHA-256 `570f455917d991d32329005e259653fb4817716f137297ed82389ec920352f99`）
 
-## 目前狀態：MVP 0.9（可編譯、可啟動、70 個測試通過）
+## 目前狀態：MVP 0.10（Windows / macOS 可編譯、可啟動、79 個測試通過）
 
 ### 核心瀏覽（Phase 1）
 - **雙面板**：左 / 右面板、可拖曳分隔線、作用中面板高亮、`Tab` 切換。
@@ -73,7 +73,28 @@
 - 比較左右面板目前資料夾的檔案清單（非遞迴，檔名不分大小寫）；先重新整理兩邊面板，再以比較結果**取代**兩邊原有選取。
 - 選取規則（依原版 `cm_CompareDirs` 說明）：只在單邊存在的檔案在該側選取；兩邊都有時選取修改時間較新的一側（差距 2 秒內視為相同）；時間相同但大小不同時兩邊都選取；大小與時間都相同則不選取。
 - 結果摘要顯示在狀態列，例如 `Compare lists: marked N left, M right (X identical)`；之後可直接用 F5 複製被標記的檔案。
-- 限制：只支援兩個檔案系統資料夾（封存不支援）；不比較子資料夾、資料夾名稱與 symlink；被面板 filter 隱藏的檔案不會出現在選取集合；不提供對話框差異清單或 Mark newer, hide same。
+- 限制：只支援兩個檔案系統資料夾（封存不支援）；不比較子資料夾、資料夾名稱與 symlink；被面板 filter 隱藏的檔案不會出現在選取集合；不提供對話框差異清單。隱藏相同檔請用 Ctrl+Shift+F2（見下節）。
+
+### Mark newer, hide same（Ctrl+Shift+F2 / Hide Same 按鈕）
+- 與 Compare file lists 相同的比較與標記規則，另外把兩邊**相同的檔案隱藏**（檔名不分大小寫；資料夾保留），只留下差異檔，方便直接 F5 複製。
+- 比較檢視中兩個面板的路徑列前顯示紅色 `Comparison:` 標籤；狀態列為 `Comparison: marked N left, M right, hid X identical (F2 to restore)`。
+- **F2** 結束比較檢視並重新讀取兩個面板；在某個面板切換目錄只會結束該面板的比較檢視。比較檢視中執行複製等操作後的自動重新整理會保留隱藏狀態。
+
+### 3D 擬物化圖示
+- 檔案列表、磁碟機按鈕與視窗 / Dock 圖示改為 iOS 5 時代風格的 3D 寫實圖示（漸層、光澤、陰影、摺角）。
+- 種類：上層目錄、資料夾、一般檔、文字、程式碼、圖片、音樂、影片、壓縮檔、PDF、文件、試算表、執行檔、磁碟機；符號連結加上左下角箭頭標記，隱藏檔半透明。
+- 圖示全部由 `src/icons.rs` 的小型 CPU SDF 光柵器在啟動時畫出（64 px，GPU mipmap 縮小顯示），不依賴外部圖檔、也不複製任何既有產品圖示。
+
+### 擬物化工具列（iOS 5 風格）
+- 上方工具列：金屬拉絲漸層背景，大圖示（28 px）+ 浮雕文字的工具項目（Help / Settings / Filter / Select / Drives / Quick View / Find / Compare / Sync / Compare Lists / Hide Same），滑過時出現玻璃光暈、按下內凹；群組之間有立體分隔線。
+- 下方功能鍵列：光澤按鈕（F2-F7 銀色、F8 Delete 紅色、Run 綠色），每個按鈕帶小圖示；選取 / 剪貼簿類按鈕只顯示圖示（滑過顯示說明與快捷鍵）。
+- 面板：分頁為光澤按鈕（作用中為藍色）、Up / 上一頁 / 下一頁 / 磁碟按鈕同款；欄位標題為金屬漸層；游標列為玻璃藍高亮（文字轉白，已選取者為淡紅）。
+- 實作在 `src/skin.rs`（以 mesh 畫多段垂直漸層的圓角矩形，再疊高光、描邊與文字陰影）；工具列圖示同樣由 `src/icons.rs` 程式繪製。按鈕的無障礙標籤保留完整名稱與快捷鍵（例如 `Compare (Alt+C)`）。
+
+### macOS 支援
+- 平台層（`core/platform.rs`）在 Unix 上提供：本地時間格式化 / 解析（`localtime_r` / `mktime`）、剩餘空間（`statvfs`）、磁碟區列表（`/` + `/Volumes/*`；Linux 為 `/media/$USER/*`、`/mnt/*`）、`open` 開檔、F4 以 `open -t` 開預設文字編輯器、F8 移到 `~/.Trash`（Linux 為 XDG Trash；跨磁碟區會回報錯誤而不刪除）、透過 `osascript`（JXA / NSPasteboard）與 Finder 互通的檔案剪貼簿。
+- 點開頭的檔案與 Finder 隱藏旗標（`UF_HIDDEN`）視為隱藏檔；無寫入權限視為唯讀；symlink 顯示 `L` 屬性。
+- 路徑比較在 Windows 與 macOS 不分大小寫，其他 Unix 區分大小寫；字型清單掃描 `/System/Library/Fonts`、`/Library/Fonts` 與 `~/Library/Fonts`。
 
 ### 設定畫面（Alt+O）
 - 工具列 `Settings (Alt+O)` 按鈕或 `Alt+O` 開啟設定對話框，分為 **Display** 與 **Colors** 兩個分頁。
@@ -87,15 +108,22 @@
 - 設定會存進 `rscommander.ini`（`font_family` / `font_size` / `font_bold` / `panel_bg` / `text_color` / `selection_color`），下次啟動自動套用；字型已被移除時退回內建字型並在狀態列說明。
 
 ### 檢視 / 編輯 / 其他
-- **F3** 內建檢視器（UTF-8 / UTF-16 BOM、二進位 hex，上限 2 MiB / 64 KiB hex）；**F4** Notepad；**Alt+Enter** 屬性。
+- **F3** 內建檢視器（UTF-8 / UTF-16 BOM、二進位 hex，上限 2 MiB / 64 KiB hex）；**F4** 文字編輯器（Windows Notepad / macOS 預設文字編輯器）；**Alt+Enter** 屬性。
 - **Ctrl+L** 計算選取項目總大小（封存內以 entry 統計）；**Alt+F1 / F2** 磁碟選擇；**F1** 說明；**Ctrl+U** 交換面板目前分頁；**Ctrl+Shift+U** 交換整個面板；**Ctrl+P** 複製目前路徑到命令列。
-- **命令列**：`cd` / `md` / `rd` 內建，其他命令以目前面板目錄為工作目錄透過 `cmd /C start` 啟動；**Alt+F8** 或 **History** 按鈕開啟命令歷史。
-- **設定持久化**：可攜式 `rscommander.ini`（執行檔同層；不可寫時 fallback 到 `%APPDATA%\RSCommander\`），儲存分頁、路徑、排序、filter、隱藏檔 / 資料夾優先、視窗大小、命令歷史與顯示設定（字型名稱 / 大小 / 粗體 / 面板背景 / 文字色 / 選取色）。
+- **命令列**：`cd` / `md` / `rd` 內建，其他命令以目前面板目錄為工作目錄透過 `cmd /C start`（Windows）或 `sh -c`（macOS / Unix）啟動；**Alt+F8** 或 **History** 按鈕開啟命令歷史。
+- **設定持久化**：可攜式 `rscommander.ini`（執行檔同層；不可寫時 fallback 到 `%APPDATA%\RSCommander\`、macOS `~/Library/Application Support/RSCommander/`），儲存分頁、路徑、排序、filter、隱藏檔 / 資料夾優先、視窗大小、命令歷史與顯示設定（字型名稱 / 大小 / 粗體 / 面板背景 / 文字色 / 選取色）。
 - **CJK 字型**：`eframe` 的 `system_fonts` 自動挑選中文字型。
 
 ## 建置與執行
 
-需求：Windows 10/11 x64、Rust 1.95 以上（`eframe 0.37` 使用 edition 2024）、MSVC Build Tools。第一次建置需要網路下載 Cargo 套件（`Cargo.lock` 已鎖定）。
+macOS：
+
+```bash
+cargo test
+cargo run --release -- ~/Desktop ~/Downloads
+```
+
+Windows 需求：Windows 10/11 x64、Rust 1.95 以上（`eframe 0.37` 使用 edition 2024）、MSVC Build Tools。第一次建置需要網路下載 Cargo 套件（`Cargo.lock` 已鎖定）。
 
 ```powershell
 cargo test
@@ -161,7 +189,7 @@ cargo build --release
 cargo test
 ```
 
-目前 **70 個測試**：
+目前 **79 個測試**（macOS 與 Windows 皆可跑；測試暫存目錄會先 canonicalize，避免 macOS `/var` -> `/private/var` 的差異）：
 
 - 核心：wildcard、目錄列表 / 排序 / 篩選、複製 / 衝突策略 / 遞迴目錄、單檔改名複製（validate / 衝突 / 資料夾改名 / 非法與同名拒絕）、受控進度與取消、移動 / 改名 / 多項移動、刪除 / 唯讀清除、建檔建目錄、設定檔 round-trip（含字型、粗體與配色設定）、多重改名規則 / 兩階段交換、**系統字型列舉與 TrueType `name` 表解析（家族名稱與粗體子家族）**。
 - ZIP：pack（Stored / Deflate）、列表（隱含目錄 / 空目錄 / 時間）、讀取 entry / 截斷、選取目錄展開、衝突、進度、取消移除部分 ZIP / 部分目的檔、zip-slip 不安全名稱、禁止在來源資料夾內建封存。
@@ -170,7 +198,8 @@ cargo test
 - 比較：文字 diff（相同 / 變更 / 僅左 / 僅右、UTF-16、換行格式差異）、二進位 offset、>4 MiB 檔案分類；Compare file lists 清單分類（只在單邊 / 左或右較新 / 同時間大小不同 / 大小寫 / 2 秒容忍 / 忽略資料夾）；Compare by content 選取配對（同側多選取前兩個、單選對目標第一個選取檔、同名 fallback、游標與錯誤訊息）。
 - 同步：目錄掃描（子資料夾、內容模式、相同檔案統計、取消）、動作建議 / 循環、執行複製 / 刪除 / 保留 mtime、進度、取消、根目錄驗證。
 - 檢視器、命令列參數解析、相對 / 引號路徑解析。
-- **無頭 UI 測試（`egui_kittest`）**：F5 背景複製、Shift+F5 同目錄複製改名（預設新名稱 / 自訂新名稱 / 同名與非法字元驗證 / 衝突覆寫 / 多選資料夾模式）、F6 多選移動、衝突逐項跳過、Ctrl+M 改名、Ctrl+V 剪下貼上移動與剪貼簿清除、ZIP 瀏覽 / 解壓 / Alt+F5 打包、Quick View 文字與圖片預覽 / 切換、Find Files 內容搜尋 / Go to folder、Compare 文字 diff / Next difference / Close、Compare 同側多選取前兩個、Compare 單選對目標第一個選取檔、Sync Dirs 背景掃描 / 同步執行 / Delete left、Compare file lists 的 Shift+F2 標記與 F5 複製標記檔、**設定畫面（Alt+O 開啟、字型錯誤提示、字型名稱 / 大小 / 粗體寫入設定檔、Colors 分頁配色寫入設定檔）**。
+- 平台：路徑比較 / 包含關係、本地時間 round-trip、剩餘空間與磁碟列表、Unix 隱藏 / 唯讀屬性；圖示：副檔名對應與每個圖示 / App 圖示都能畫出；外觀：漸層取色與漸層網格範圍。
+- **無頭 UI 測試（`egui_kittest`）**：F5 背景複製、Shift+F5 同目錄複製改名（預設新名稱 / 自訂新名稱 / 同名與非法字元驗證 / 衝突覆寫 / 多選資料夾模式）、F6 多選移動、衝突逐項跳過、Ctrl+M 改名、Ctrl+V 剪下貼上移動與剪貼簿清除、ZIP 瀏覽 / 解壓 / Alt+F5 打包、Quick View 文字與圖片預覽 / 切換、Find Files 內容搜尋 / Go to folder、Compare 文字 diff / Next difference / Close、Compare 同側多選取前兩個、Compare 單選對目標第一個選取檔、Sync Dirs 背景掃描 / 同步執行 / Delete left、Compare file lists 的 Shift+F2 標記與 F5 複製標記檔、Mark newer hide same（Ctrl+Shift+F2 隱藏相同檔、F2 恢復、切換目錄結束比較檢視）、**設定畫面（Alt+O 開啟、字型錯誤提示、字型名稱 / 大小 / 粗體寫入設定檔、Colors 分頁配色寫入設定檔）**。
 
 ## 專案結構
 
@@ -214,10 +243,12 @@ docs/
 - Find Files：只搜尋檔案系統（不搜尋封存內）；內容搜尋每檔上限 8 MB；最多 5000 筆結果；不跟隨 symlink；不支援正則表達式、日期 / 大小 / 屬性條件、進階搜尋。
 - Compare by content：只支援兩個檔案系統檔案；一次只顯示一組配對（同側多選取時只比較前兩個選取檔，其餘選取不影響）；文字逐行 diff 每檔上限 4 MiB，超過只檢查位元組是否相等；二進位檔只顯示首個差異 offset，不提供逐位元組或 hex 並排 diff；沒有「忽略空白 / 行尾」選項；不能比較封存內檔案。
 - Synchronize directories：只同步檔案（空資料夾與 symlink 略過，非 UTF-8 檔名略過）；僅左右面板的檔案系統資料夾，不能同步封存；沒有 Compare file lists / 三方同步 / 規則篩選；刪除為永久刪除且無 undo；檔案時間比對容忍 2 秒差異；「Compare file contents」需讀取所有相同大小的檔案，較慢且無進度細項取消時只保留部分掃描結果。
-- Compare file lists（Shift+F2）：只比較目前層級的一般檔案（非遞迴、不比較資料夾與 symlink、略過非 UTF-8 檔名）；受隱藏檔設定影響；被面板 filter 隱藏或因面板顯示範圍之外的檔案不會被選取；以 2 秒容忍判斷 mtime 相同；沒有差異對話框、Mark newer hide same 或遞迴比較。
+- Compare file lists（Shift+F2）：只比較目前層級的一般檔案（非遞迴、不比較資料夾與 symlink、略過非 UTF-8 檔名）；受隱藏檔設定影響；被面板 filter 隱藏或因面板顯示範圍之外的檔案不會被選取；以 2 秒容忍判斷 mtime 相同；沒有差異對話框或遞迴比較。
 - 設定畫面目前提供 Display（字型名稱 / 大小 / 粗體）與 Colors（面板背景 / 文字 / 選取色）兩分頁；原版的滑鼠、螢幕模式、按鈕列、自訂字型集（font set）等分頁尚未實作；不支援斜體或每個面板分別設定。
 - 尚未實作：7z / RAR / zstd 等其他封存格式、FTP、目錄熱清單（`Ctrl+D`）、自訂欄位 / 檢視模式、WLX / WCX / WFX / WDX 外掛介面、`wincmd.ini` 相容匯入、Shell 圖示 / 縮圖、NTFS 權限與長路徑（>260 字元）。
 - 符號連結 / junction 的進階操作與循環防護尚未完整。
+- macOS：尚未提供 `.app` 打包與 `.icns`；檔案剪貼簿每次透過 `osascript` 存取（約 0.1 秒）且沒有「剪下」語意；移到垃圾桶不支援 Finder 的「放回原處」；F 鍵在 Mac 鍵盤上需搭配 fn（或在系統設定改為標準功能鍵）。
+- 對話框（Copy / Settings 等）內的按鈕與核取方塊仍是 egui 預設樣式，尚未套用擬物化外觀。
 
 ## 文件
 

@@ -130,14 +130,22 @@ impl Config {
         PathBuf::from("rscommander.ini")
     }
 
-    /// Fallback per-user location under `%APPDATA%\\RSCommander`.
+    /// Fallback per-user location: `%APPDATA%\\RSCommander` on Windows,
+    /// `~/Library/Application Support/RSCommander` on macOS and
+    /// `$XDG_CONFIG_HOME/RSCommander` (or `~/.config/RSCommander`) elsewhere.
     pub fn user_path() -> Option<PathBuf> {
-        let appdata = std::env::var_os("APPDATA")?;
-        Some(
-            PathBuf::from(appdata)
-                .join("RSCommander")
-                .join("rscommander.ini"),
-        )
+        let base = if cfg!(windows) {
+            PathBuf::from(std::env::var_os("APPDATA")?)
+        } else if cfg!(target_os = "macos") {
+            PathBuf::from(std::env::var_os("HOME")?)
+                .join("Library")
+                .join("Application Support")
+        } else if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            PathBuf::from(xdg)
+        } else {
+            PathBuf::from(std::env::var_os("HOME")?).join(".config")
+        };
+        Some(base.join("RSCommander").join("rscommander.ini"))
     }
 
     pub fn load(path: &Path) -> Config {

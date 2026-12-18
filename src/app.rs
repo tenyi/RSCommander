@@ -26,7 +26,7 @@ use crate::core::compare::{
     RowKind,
 };
 use crate::core::config::{Config, TabConfig, DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE};
-use crate::core::entry::FileEntry;
+use crate::core::entry::{EntryKind, FileEntry};
 use crate::core::fonts::{self, FontEntry};
 use crate::core::format::{
     display_path, format_attributes, format_datetime, format_size, format_size_short,
@@ -40,7 +40,9 @@ use crate::core::sync::{
     execute_sync_controlled, scan_sync, validate_sync_roots, SyncAction, SyncItem, SyncOptions,
     SyncPlan, SyncProgress, SyncStatus, SyncTask,
 };
+use crate::icons::{icon_for_extension, Icon, IconSet};
 use crate::panel::{fallback_dir, ArchiveLocation, Panel, Tab};
+use crate::skin::{self, Tone};
 use crate::viewer::{content_from_bytes, load_viewer, ViewerContent};
 
 const LEFT: usize = 0;
@@ -255,6 +257,8 @@ pub struct App {
     status_is_error: bool,
     config_path: PathBuf,
     drives: Vec<DriveInfo>,
+    /// 3D 擬物化圖示貼圖（檔案列表、磁碟機按鈕）。
+    icons: IconSet,
     quick_search: String,
     quick_search_at: Option<Instant>,
     last_window_size: Vec2,
@@ -366,11 +370,12 @@ impl App {
             show_hidden,
             dirs_first,
             modal: None,
-            status: "RSCommander 0.9 - F1 Help | Tab switch panel | Insert/Space select"
+            status: "RSCommander 0.10 - F1 Help | Tab switch panel | Insert/Space select"
                 .to_string(),
             status_is_error: font_error.is_some(),
             config_path,
             drives: platform::drives(),
+            icons: IconSet::new(ctx),
             quick_search: String::new(),
             quick_search_at: None,
             last_window_size: Vec2::new(cfg.window_width, cfg.window_height),
@@ -524,8 +529,24 @@ impl App {
     }
 
     fn refresh_active_panel(&mut self) {
+        // F2 也會結束 Mark newer, hide same 的比較檢視（兩個面板一起恢復）。
+        if self.panels[LEFT].active_tab().in_comparison()
+            || self.panels[RIGHT].active_tab().in_comparison()
+        {
+            self.clear_comparison_view();
+            self.set_status("Refreshed (comparison view closed)");
+            return;
+        }
         self.refresh_panel(self.active);
         self.set_status("Refreshed");
+    }
+
+    /// 結束比較檢視並重新讀取兩個面板。
+    fn clear_comparison_view(&mut self) {
+        for panel in [LEFT, RIGHT] {
+            self.panels[panel].active_tab_mut().comparison = None;
+        }
+        self.refresh_both_active_panels();
     }
 
     fn refresh_both_active_panels(&mut self) {
@@ -800,12 +821,9 @@ impl App {
             );
             return;
         }
-        match std::process::Command::new("notepad.exe")
-            .arg(&entry.path)
-            .spawn()
-        {
-            Ok(_) => self.set_status(format!("Editing: {}", entry.name)),
-            Err(err) => self.set_error(format!("Cannot start notepad.exe: {err}")),
+        match platform::edit_file(&entry.path) {
+            Ok(()) => self.set_status(format!("Editing: {}", entry.name)),
+            Err(err) => self.set_error(format!("Cannot start the text editor: {err}")),
         }
     }
 
@@ -1570,7 +1588,7 @@ impl App {
     /// Compare file lists（Shift+F2）：比較左右面板目前資料夾的檔案清單，
     /// 直接以選取標記「只在該側存在」「該側較新」「同時間但大小不同」的檔案。
     /// 不開對話框，結果摘要寫入狀態列。
-    fn start_compare_lists(&mut self) {
+    fn start_compare_lists(&mut self, hide_same: bool) {
         if !self.ensure_not_busy() {
             return;
         }
@@ -1582,7 +1600,10 @@ impl App {
             );
             return;
         }
-        // 先重新讀取兩邊目前資料夾，確保標記的項目與磁碟現況一致。
+        // 先結束先前的比較檢視並重新讀取兩邊目前資料夾，確保標記的項目與磁碟現況一致。
+        for panel in [LEFT, RIGHT] {
+            self.panels[panel].active_tab_mut().comparison = None;
+        }
         self.refresh_panel(LEFT);
         self.refresh_panel(RIGHT);
         let left_root = self.panels[LEFT].active_tab().path.clone();
@@ -1602,6 +1623,18 @@ impl App {
         let right_marked = self.panels[RIGHT]
             .active_tab_mut()
             .select_files_by_names(&right_names);
+        if hide_same {
+            for panel in [LEFT, RIGHT] {
+                self.panels[panel]
+                    .active_tab_mut()
+                    .set_comparison_hidden(&comparison.same_names);
+            }
+            self.set_status(format!(
+                "Comparison: marked {left_marked} left, {right_marked} right, hid {} identical (F2 to restore)",
+                comparison.same_files
+            ));
+            return;
+        }
         if left_marked == 0 && right_marked == 0 {
             self.set_status(format!(
                 "Compare lists: no differences ({} identical)",
@@ -2100,9 +2133,10 @@ Selection & view
   Alt+S          Synchronize directories (left and right folders)
   Alt+O          Settings (font, bold, colors)
   Shift+F2       Compare file lists (mark newer / missing files)
+  Ctrl+Shift+F2  Mark newer and hide identical files (F2 restores)
 
 File operations (active panel; selection or cursor)
-  F3             View file          F4      Edit with Notepad
+  F3             View file          F4      Edit in text editor
   Shift+F4       New text file      Shift+F6 Rename in place
   F5             Copy to other panel / extract selected archive entries
   Shift+F5       Copy with a new name in the same folder
@@ -2121,7 +2155,7 @@ Command line
   cd <dir>       Change folder
   md <name>      Create folder
   rd <name>      Remove an empty folder
-  <command>      Run through cmd.exe / Windows shell
+  <command>      Run through the system shell (cmd.exe / sh)
 ";
         self.show_message("RSCommander Help - Keyboard & Commands", text);
     }
@@ -2144,7 +2178,7 @@ Command line
             let arg = command[2..].trim().trim_matches('"');
             let base = self.active_path();
             let target = if arg.is_empty() {
-                std::env::var_os("USERPROFILE")
+                std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
                     .map(PathBuf::from)
                     .unwrap_or_else(fallback_dir)
             } else {
@@ -2290,8 +2324,9 @@ Command line
             Key::F2 => {
                 if m.alt && !m.ctrl {
                     self.start_drive_picker(RIGHT);
-                } else if m.shift && !m.alt && !m.ctrl {
-                    self.start_compare_lists();
+                } else if m.shift && !m.alt {
+                    // Shift+F2：標記較新 / 缺少的檔案；Ctrl+Shift+F2 另外隱藏相同檔案。
+                    self.start_compare_lists(m.ctrl);
                 } else if !m.alt {
                     self.refresh_active_panel();
                 }
@@ -2667,54 +2702,77 @@ Command line
     // ------------------------------------------------------------------
 
     fn top_summary_ui(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("RSCommander").strong().size(15.0));
-            ui.separator();
-            if ui.button("F1 Help").clicked() {
-                self.show_help();
-            }
-            if ui.button("Settings (Alt+O)").clicked() {
-                self.start_settings();
-            }
-            if ui.button("Quick filter (Ctrl+S)").clicked() {
-                self.start_quick_filter();
-            }
-            if ui.button("Select mask (+)").clicked() {
-                self.start_select_mask(true);
-            }
-            if ui.button("Drives (Alt+F1/F2)").clicked() {
-                self.start_drive_picker(self.active);
-            }
-            if ui.button("Quick View (Ctrl+Q)").clicked() {
-                self.toggle_quick_view();
-            }
-            if ui.button("Find Files (Alt+F7)").clicked() {
-                self.start_finder();
-            }
-            if ui.button("Compare (Alt+C)").clicked() {
-                self.start_compare();
-            }
-            if ui.button("Sync Dirs (Alt+S)").clicked() {
-                self.start_sync_dirs();
-            }
-            if ui.button("Compare Lists (Shift+F2)").clicked() {
-                self.start_compare_lists();
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "{} free on active drive",
-                        self.panels[self.active]
-                            .active_tab()
-                            .free_bytes
-                            .map(format_size_short)
-                            .unwrap_or_else(|| "?".to_string())
-                    ))
-                    .small()
-                    .color(text_gray()),
-                );
+        let icons = &self.icons;
+        let mut clicked: Option<Icon> = None;
+        skin::with_toolbar_background(ui, 4.0, false, |ui| {
+            let layout = Layout::left_to_right(Align::Center).with_main_wrap(true);
+            ui.with_layout(layout, |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                let title = RichText::new("RSCommander")
+                    .strong()
+                    .size(15.0)
+                    .color(Color32::from_rgb(52, 64, 80));
+                ui.label(title);
+                skin::separator(ui, 44.0);
+                // (圖示, 顯示文字, 無障礙標籤 / 提示)
+                let items = [
+                    (Icon::Help, "Help", "F1 Help"),
+                    (Icon::Settings, "Settings", "Settings (Alt+O)"),
+                    (Icon::Filter, "Filter", "Quick filter (Ctrl+S)"),
+                    (Icon::SelectMask, "Select", "Select mask (+)"),
+                    (Icon::Drive, "Drives", "Drives (Alt+F1/F2)"),
+                    (Icon::QuickView, "Quick View", "Quick View (Ctrl+Q)"),
+                    (Icon::Find, "Find", "Find Files (Alt+F7)"),
+                    (Icon::Compare, "Compare", "Compare (Alt+C)"),
+                    (Icon::Sync, "Sync", "Sync Dirs (Alt+S)"),
+                    (
+                        Icon::CompareLists,
+                        "Compare Lists",
+                        "Compare Lists (Shift+F2)",
+                    ),
+                    (Icon::HideSame, "Hide Same", "Hide Same (Ctrl+Shift+F2)"),
+                ];
+                for (idx, (icon, label, tip)) in items.into_iter().enumerate() {
+                    if idx == 5 || idx == 7 {
+                        skin::separator(ui, 44.0);
+                    }
+                    if skin::tool_item(ui, icons, icon, label, tip)
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        clicked = Some(icon);
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} free on active drive",
+                            self.panels[self.active]
+                                .active_tab()
+                                .free_bytes
+                                .map(format_size_short)
+                                .unwrap_or_else(|| "?".to_string())
+                        ))
+                        .small()
+                        .color(text_gray()),
+                    );
+                });
             });
         });
+        match clicked {
+            Some(Icon::Help) => self.show_help(),
+            Some(Icon::Settings) => self.start_settings(),
+            Some(Icon::Filter) => self.start_quick_filter(),
+            Some(Icon::SelectMask) => self.start_select_mask(true),
+            Some(Icon::Drive) => self.start_drive_picker(self.active),
+            Some(Icon::QuickView) => self.toggle_quick_view(),
+            Some(Icon::Find) => self.start_finder(),
+            Some(Icon::Compare) => self.start_compare(),
+            Some(Icon::Sync) => self.start_sync_dirs(),
+            Some(Icon::CompareLists) => self.start_compare_lists(false),
+            Some(Icon::HideSame) => self.start_compare_lists(true),
+            _ => {}
+        }
     }
 
     fn panel_ui(&mut self, ui: &mut egui::Ui, panel_idx: usize) {
@@ -2724,6 +2782,7 @@ Command line
         let mut actions: Vec<Action> = Vec::new();
 
         {
+            let icons = &self.icons;
             let panel = &mut self.panels[panel_idx];
             let active_index = panel.active;
 
@@ -2735,7 +2794,14 @@ Command line
                     if !tab.filter.is_empty() {
                         title.push_str(" [*]");
                     }
-                    if ui.selectable_label(idx == active_index, title).clicked() {
+                    let tone = if idx == active_index {
+                        Tone::Blue
+                    } else {
+                        Tone::Silver
+                    };
+                    if skin::bar_button(ui, icons, Some(Icon::Folder), &title, tone, &title)
+                        .clicked()
+                    {
                         actions.push(Action::ActivateTab {
                             panel: panel_idx,
                             idx,
@@ -2769,31 +2835,35 @@ Command line
             // Drive buttons, history and path box
             let tab = panel.active_tab_mut();
             ui.horizontal(|ui| {
-                if ui
-                    .small_button("Up")
+                if skin::bar_button(ui, icons, Some(Icon::Parent), "Up", Tone::Silver, "Up")
                     .on_hover_text("Up (Backspace)")
                     .clicked()
                 {
                     actions.push(Action::GoUp { panel: panel_idx });
                 }
-                if ui
-                    .add_enabled(tab.can_go_back(), egui::Button::new("<"))
-                    .on_hover_text("Back (Alt+Left)")
-                    .clicked()
-                {
+                let back = ui.add_enabled_ui(tab.can_go_back(), |ui| {
+                    skin::bar_button(ui, icons, None, "<", Tone::Silver, "Back")
+                        .on_hover_text("Back (Alt+Left)")
+                });
+                if back.inner.clicked() {
                     actions.push(Action::Back { panel: panel_idx });
                 }
-                if ui
-                    .add_enabled(tab.can_go_forward(), egui::Button::new("->"))
-                    .on_hover_text("Forward (Alt+Right)")
-                    .clicked()
-                {
+                let forward = ui.add_enabled_ui(tab.can_go_forward(), |ui| {
+                    skin::bar_button(ui, icons, None, ">", Tone::Silver, "Forward")
+                        .on_hover_text("Forward (Alt+Right)")
+                });
+                if forward.inner.clicked() {
                     actions.push(Action::Forward { panel: panel_idx });
                 }
                 for drive in &drives {
                     let label = drive.root.trim_end_matches(['\\', '/']);
-                    if ui
-                        .small_button(label)
+                    let label = if label.is_empty() { "/" } else { label };
+                    // 掛載點只顯示最後一段名稱（例如 /Volumes/USB -> USB）。
+                    let label = label
+                        .rsplit(['/', '\\'])
+                        .find(|s| !s.is_empty())
+                        .unwrap_or(label);
+                    if skin::bar_button(ui, icons, Some(Icon::Drive), label, Tone::Silver, label)
                         .on_hover_text(format!("{} ({})", drive.root, drive.kind))
                         .clicked()
                     {
@@ -2802,6 +2872,10 @@ Command line
                             path: PathBuf::from(&drive.root),
                         });
                     }
+                }
+                if tab.in_comparison() {
+                    ui.label(RichText::new("Comparison:").strong().color(error_red()))
+                        .on_hover_text("Identical files are hidden. Press F2 to restore.");
                 }
                 let avail = ui.available_width().max(120.0);
                 let resp = ui.add_sized(
@@ -2867,6 +2941,7 @@ Command line
                         .header(20.0, |mut header| {
                             let mut header_cell =
                                 |ui: &mut egui::Ui, label: &str, col: SortColumn| {
+                                    ui.painter().add(skin::header_shape(ui.max_rect()));
                                     let text = sort_header_label(label, col, sort_col, sort_order);
                                     if ui
                                         .add(
@@ -2887,53 +2962,59 @@ Command line
                             header.col(|ui| header_cell(ui, "Size", SortColumn::Size));
                             header.col(|ui| header_cell(ui, "Date", SortColumn::Date));
                             header.col(|ui| {
+                                ui.painter().add(skin::header_shape(ui.max_rect()));
                                 ui.add(egui::Label::new(RichText::new("Attr").strong()));
                             });
                         })
                         .body(|body| {
-                            body.rows(19.0, entries.len(), |mut row| {
+                            body.rows(ROW_HEIGHT, entries.len(), |mut row| {
                                 let idx = row.index();
                                 let entry = &entries[idx];
                                 let is_cursor = idx == cursor;
                                 let is_selected = selected.contains(&entry.path);
                                 row.set_selected(is_cursor);
-                                let color = if is_selected {
-                                    selected_red()
-                                } else {
-                                    normal_color
+                                let color = match (is_cursor, is_selected) {
+                                    (true, true) => Color32::from_rgb(255, 196, 196),
+                                    (true, false) => Color32::WHITE,
+                                    (false, true) => selected_red(),
+                                    (false, false) => normal_color,
                                 };
 
                                 row.col(|ui| {
+                                    if is_cursor {
+                                        ui.painter().add(skin::selection_shape(
+                                            ui.max_rect().expand2(Vec2::new(3.0, 0.0)),
+                                        ));
+                                    }
                                     let (icon_rect, _) = ui.allocate_exact_size(
-                                        Vec2::splat(12.0),
+                                        Vec2::splat(ROW_ICON_SIZE),
                                         egui::Sense::hover(),
                                     );
-                                    let painter = ui.painter();
-                                    if entry.is_dir() {
-                                        painter.rect_filled(
-                                            icon_rect.shrink(1.0),
-                                            2.0,
-                                            Color32::from_rgb(228, 174, 42),
-                                        );
+                                    let icon = if entry.is_parent() {
+                                        Icon::Parent
+                                    } else if entry.is_dir_like() {
+                                        Icon::Folder
                                     } else {
-                                        painter.rect_filled(
-                                            icon_rect.shrink(2.0),
-                                            1.0,
-                                            Color32::from_rgb(248, 248, 248),
-                                        );
-                                        painter.rect_stroke(
-                                            icon_rect.shrink(2.0),
-                                            1.0,
-                                            Stroke::new(1.0, Color32::from_gray(120)),
-                                            egui::StrokeKind::Inside,
-                                        );
-                                    }
+                                        icon_for_extension(&entry.extension)
+                                    };
+                                    icons.paint(
+                                        ui.painter(),
+                                        icon_rect,
+                                        icon,
+                                        entry.is_hidden(),
+                                        entry.kind == EntryKind::Symlink,
+                                    );
                                     ui.add(
                                         egui::Label::new(RichText::new(&entry.name).color(color))
                                             .truncate(),
                                     );
                                 });
                                 row.col(|ui| {
+                                    if is_cursor {
+                                        ui.painter().add(skin::selection_shape(
+                                            ui.max_rect().expand2(Vec2::new(3.0, 0.0)),
+                                        ));
+                                    }
                                     let ext = if entry.is_dir() {
                                         ""
                                     } else {
@@ -2942,6 +3023,11 @@ Command line
                                     ui.add(egui::Label::new(RichText::new(ext).color(color)));
                                 });
                                 row.col(|ui| {
+                                    if is_cursor {
+                                        ui.painter().add(skin::selection_shape(
+                                            ui.max_rect().expand2(Vec2::new(3.0, 0.0)),
+                                        ));
+                                    }
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         let text = if entry.is_dir() {
                                             "<DIR>".to_string()
@@ -2954,6 +3040,11 @@ Command line
                                     });
                                 });
                                 row.col(|ui| {
+                                    if is_cursor {
+                                        ui.painter().add(skin::selection_shape(
+                                            ui.max_rect().expand2(Vec2::new(3.0, 0.0)),
+                                        ));
+                                    }
                                     ui.add(egui::Label::new(
                                         RichText::new(format_datetime(entry.modified))
                                             .color(color)
@@ -2961,6 +3052,11 @@ Command line
                                     ));
                                 });
                                 row.col(|ui| {
+                                    if is_cursor {
+                                        ui.painter().add(skin::selection_shape(
+                                            ui.max_rect().expand2(Vec2::new(3.0, 0.0)),
+                                        ));
+                                    }
                                     ui.add(egui::Label::new(
                                         RichText::new(format_attributes(entry)).color(color),
                                     ));
@@ -3035,52 +3131,52 @@ Command line
     }
 
     fn bottom_ui(&mut self, ui: &mut egui::Ui) {
+        skin::with_toolbar_background(ui, 4.0, true, |ui| self.bottom_bar_contents(ui));
+    }
+
+    fn bottom_bar_contents(&mut self, ui: &mut egui::Ui) {
         // Function key bar
+        let mut clicked: Option<Icon> = None;
         ui.horizontal_wrapped(|ui| {
-            if ui.button("F2 Refresh").clicked() {
-                self.refresh_active_panel();
+            ui.spacing_mut().item_spacing.x = 3.0;
+            let icons = &self.icons;
+            // (圖示, 文字, 色調)；文字同時作為無障礙標籤。
+            let keys = [
+                (Icon::Refresh, "F2 Refresh", Tone::Silver),
+                (Icon::View, "F3 View", Tone::Silver),
+                (Icon::Edit, "F4 Edit", Tone::Silver),
+                (Icon::Copy, "F5 Copy", Tone::Silver),
+                (Icon::Move, "F6 Move", Tone::Silver),
+                (Icon::NewFolder, "F7 New Folder", Tone::Silver),
+                (Icon::Delete, "F8 Delete", Tone::Red),
+            ];
+            for (icon, label, tone) in keys {
+                if skin::bar_button(ui, icons, Some(icon), label, tone, label).clicked() {
+                    clicked = Some(icon);
+                }
             }
-            if ui.button("F3 View").clicked() {
-                self.view_cursor();
-            }
-            if ui.button("F4 Edit").clicked() {
-                self.edit_cursor();
-            }
-            if ui.button("F5 Copy").clicked() {
-                self.start_copy();
-            }
-            if ui.button("F6 Move").clicked() {
-                self.start_move(false);
-            }
-            if ui.button("F7 New Folder").clicked() {
-                self.start_mkdir(false);
-            }
-            if ui.button("F8 Delete").clicked() {
-                self.start_delete(false);
-            }
-            if ui.button("Select All").clicked() {
-                self.panels[self.active].active_tab_mut().select_all();
-            }
-            if ui.button("Select None").clicked() {
-                self.panels[self.active].active_tab_mut().deselect_all();
-            }
-            if ui.button("Invert").clicked() {
-                self.panels[self.active].active_tab_mut().invert_selection();
-            }
-            if ui.button("Multi Rename").clicked() {
-                self.start_multi_rename();
-            }
-            if ui.button("Cut").clicked() {
-                self.copy_selection_to_clipboard(true);
-            }
-            if ui.button("Copy Files").clicked() {
-                self.copy_selection_to_clipboard(false);
-            }
-            if ui.button("Paste").clicked() {
-                self.paste_clipboard();
-            }
-            if ui.button("Pack ZIP (Alt+F5)").clicked() {
-                self.start_pack();
+            skin::separator(ui, 22.0);
+            // (圖示, 顯示文字, 無障礙標籤 / 提示)；選取與剪貼簿類只顯示圖示，讓整列放得下。
+            let extras = [
+                (Icon::SelectAll, "", "Select All (Ctrl+A)"),
+                (Icon::SelectNone, "", "Select None"),
+                (Icon::Invert, "", "Invert selection"),
+                (Icon::Cut, "", "Cut (Ctrl+X)"),
+                (Icon::CopyClip, "", "Copy Files (Ctrl+C)"),
+                (Icon::Paste, "", "Paste (Ctrl+V)"),
+                (Icon::Rename, "Rename", "Multi Rename (Ctrl+M)"),
+                (Icon::Archive, "Pack", "Pack ZIP (Alt+F5)"),
+            ];
+            for (idx, (icon, label, tip)) in extras.into_iter().enumerate() {
+                if idx == 3 || idx == 6 {
+                    skin::separator(ui, 22.0);
+                }
+                if skin::bar_button(ui, icons, Some(icon), label, Tone::Silver, tip)
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    clicked = Some(icon);
+                }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.checkbox(&mut self.dirs_first, "Folders first").changed() {
@@ -3091,11 +3187,29 @@ Command line
                 }
             });
         });
+        match clicked {
+            Some(Icon::Refresh) => self.refresh_active_panel(),
+            Some(Icon::View) => self.view_cursor(),
+            Some(Icon::Edit) => self.edit_cursor(),
+            Some(Icon::Copy) => self.start_copy(),
+            Some(Icon::Move) => self.start_move(false),
+            Some(Icon::NewFolder) => self.start_mkdir(false),
+            Some(Icon::Delete) => self.start_delete(false),
+            Some(Icon::SelectAll) => self.panels[self.active].active_tab_mut().select_all(),
+            Some(Icon::SelectNone) => self.panels[self.active].active_tab_mut().deselect_all(),
+            Some(Icon::Invert) => self.panels[self.active].active_tab_mut().invert_selection(),
+            Some(Icon::Rename) => self.start_multi_rename(),
+            Some(Icon::Cut) => self.copy_selection_to_clipboard(true),
+            Some(Icon::CopyClip) => self.copy_selection_to_clipboard(false),
+            Some(Icon::Paste) => self.paste_clipboard(),
+            Some(Icon::Archive) => self.start_pack(),
+            _ => {}
+        }
 
         // Command line
         ui.horizontal(|ui| {
             ui.add(egui::Label::new(RichText::new(">").monospace().strong()));
-            let width = (ui.available_width() - 126.0).max(100.0);
+            let width = (ui.available_width() - 180.0).max(100.0);
             let resp = ui.add_sized(
                 [width, 22.0],
                 egui::TextEdit::singleline(&mut self.cmdline)
@@ -3109,10 +3223,22 @@ Command line
                 self.cmdline.clear();
                 resp.surrender_focus();
             }
-            if ui.button("Run").clicked() || enter {
+            if skin::bar_button(ui, &self.icons, Some(Icon::Run), "Run", Tone::Green, "Run")
+                .clicked()
+                || enter
+            {
                 self.execute_command_line();
             }
-            if ui.button("History").clicked() {
+            if skin::bar_button(
+                ui,
+                &self.icons,
+                Some(Icon::History),
+                "History",
+                Tone::Silver,
+                "History",
+            )
+            .clicked()
+            {
                 self.show_command_history();
             }
         });
@@ -3204,7 +3330,7 @@ Command line
                     Ok(path) => {
                         self.refresh_both_active_panels();
                         self.set_status(format!("Created file: {}", display_path(&path)));
-                        let _ = std::process::Command::new("notepad.exe").arg(&path).spawn();
+                        let _ = platform::edit_file(&path);
                     }
                     Err(err) => self.fail("Create file failed", err),
                 }
@@ -3366,20 +3492,12 @@ impl eframe::App for App {
 
         egui::Panel::bottom("rscommander_bottom")
             .resizable(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(236, 236, 236))
-                    .inner_margin(egui::Margin::same(4)),
-            )
+            .frame(egui::Frame::new().inner_margin(egui::Margin::same(4)))
             .show(ui, |ui| self.bottom_ui(ui));
 
         egui::Panel::top("rscommander_top")
             .resizable(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(236, 236, 236))
-                    .inner_margin(egui::Margin::same(4)),
-            )
+            .frame(egui::Frame::new().inner_margin(egui::Margin::same(4)))
             .show(ui, |ui| self.top_summary_ui(ui));
 
         let left_active = self.active == LEFT;
@@ -3549,6 +3667,10 @@ fn set_text_styles(ctx: &egui::Context, size: f32) {
             .insert(TextStyle::Monospace, FontId::monospace(size * 0.96));
     });
 }
+
+/// 檔案列表的列高與圖示大小（圖示需要比純文字列稍高一點才看得出立體感）。
+const ROW_HEIGHT: f32 = 24.0;
+const ROW_ICON_SIZE: f32 = 20.0;
 
 fn sort_header_label(
     label: &str,
@@ -6673,6 +6795,7 @@ mod tests {
         assert_eq!(s.right, None);
     }
 
+    #[cfg(windows)]
     #[test]
     fn resolves_relative_and_quoted_paths() {
         let base = Path::new(r"C:\Work");
@@ -6683,6 +6806,17 @@ mod tests {
         assert_eq!(
             resolve_typed_path(base, r#""C:\Other""#),
             PathBuf::from(r"C:\Other")
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn resolves_relative_and_quoted_paths() {
+        let base = Path::new("/work");
+        assert_eq!(resolve_typed_path(base, "sub"), PathBuf::from("/work/sub"));
+        assert_eq!(
+            resolve_typed_path(base, r#""/other""#),
+            PathBuf::from("/other")
         );
     }
 
@@ -6699,7 +6833,8 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&root).unwrap();
-        root
+        // macOS 的暫存目錄 /var 是 /private/var 的符號連結；面板會 canonicalize。
+        root.canonicalize().unwrap()
     }
 
     fn build_harness(
@@ -7782,6 +7917,80 @@ mod tests {
     }
 
     #[test]
+    fn mark_newer_hide_same_hides_identical_until_f2() {
+        let root = temp_root("hidesame");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(left.join("sub")).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let base = 1_700_000_000u64;
+        let write = |dir: &Path, name: &str, bytes: &[u8], secs: u64| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)),
+            )
+            .unwrap();
+        };
+        write(&left, "same.txt", b"same", base);
+        write(&right, "SAME.txt", b"same", base);
+        write(&left, "newer.txt", b"new left", base + 10);
+        write(&right, "newer.txt", b"old right", base);
+        write(&right, "right_only.txt", b"r", base);
+
+        let names = |tab: &Tab| -> Vec<String> {
+            tab.entries
+                .iter()
+                .filter(|e| e.name != "..")
+                .map(|e| e.name.clone())
+                .collect()
+        };
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        harness.key_press_modifiers(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::F2);
+        harness.step();
+        harness.step();
+        {
+            let app = harness.state();
+            let l = app.panels[LEFT].active_tab();
+            let r = app.panels[RIGHT].active_tab();
+            assert!(l.in_comparison() && r.in_comparison());
+            // 相同檔（大小寫不同也算）被隱藏；資料夾保留。
+            assert_eq!(names(l), vec!["sub", "newer.txt"]);
+            assert_eq!(names(r), vec!["newer.txt", "right_only.txt"]);
+            assert_eq!(l.selected_count(), 1);
+            assert_eq!(r.selected_count(), 1);
+            assert!(app.status.starts_with("Comparison:"));
+        }
+        assert_eq!(harness.query_all_by_label("Comparison:").count(), 2);
+
+        // F2：兩個面板都恢復正常顯示。
+        harness.key_press(Key::F2);
+        harness.step();
+        harness.step();
+        {
+            let app = harness.state();
+            assert!(!app.panels[LEFT].active_tab().in_comparison());
+            assert!(!app.panels[RIGHT].active_tab().in_comparison());
+            assert!(names(app.panels[LEFT].active_tab()).contains(&"same.txt".to_string()));
+            assert!(names(app.panels[RIGHT].active_tab()).contains(&"SAME.txt".to_string()));
+        }
+
+        // 再進入比較檢視後切換目錄，也會結束該面板的比較檢視。
+        harness.key_press_modifiers(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::F2);
+        harness.step();
+        harness.state_mut().navigate_panel(LEFT, &left.join("sub"));
+        harness.step();
+        assert!(!harness.state().panels[LEFT].active_tab().in_comparison());
+        assert!(harness.state().panels[RIGHT].active_tab().in_comparison());
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn settings_dialog_sets_font_family_size_and_bold() {
         let root = temp_root("settings");
         let left = root.join("left");
@@ -7821,6 +8030,8 @@ mod tests {
             "Arial",
             "Consolas",
             "Segoe UI",
+            "Helvetica",
+            "Menlo",
             "Tahoma",
             "Verdana",
             "Calibri",
@@ -7853,8 +8064,10 @@ mod tests {
             dialog.settings.size = 18.0;
             dialog.settings.bold = true;
         }
-        harness.step();
-        harness.step();
+        // 換字型後版面會在後續幾幀才穩定；先多跑幾幀，避免點擊位置落到別的按鈕。
+        for _ in 0..4 {
+            harness.step();
+        }
         harness
             .get_by_role_and_label(egui::Role::Button, "OK")
             .click();

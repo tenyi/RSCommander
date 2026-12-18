@@ -106,7 +106,32 @@ pub fn list_directory(path: &Path, options: &ListOptions) -> io::Result<Vec<File
             })
         };
         #[cfg(not(windows))]
-        let attributes = if is_dir { FILE_ATTRIBUTE_DIRECTORY } else { 0 };
+        let attributes = {
+            use super::entry::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY};
+            let mut attr = if is_dir { FILE_ATTRIBUTE_DIRECTORY } else { 0 };
+            if is_symlink {
+                attr |= FILE_ATTRIBUTE_REPARSE_POINT;
+            }
+            // Unix 慣例：點開頭為隱藏檔；macOS 另有 Finder 隱藏旗標 UF_HIDDEN。
+            if name.starts_with('.') {
+                attr |= FILE_ATTRIBUTE_HIDDEN;
+            }
+            if let Some(m) = meta.as_ref() {
+                use std::os::unix::fs::PermissionsExt;
+                if m.permissions().mode() & 0o200 == 0 {
+                    attr |= FILE_ATTRIBUTE_READONLY;
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    use std::os::macos::fs::MetadataExt;
+                    const UF_HIDDEN: u32 = 0x8000;
+                    if m.st_flags() & UF_HIDDEN != 0 {
+                        attr |= FILE_ATTRIBUTE_HIDDEN;
+                    }
+                }
+            }
+            attr
+        };
 
         let entry = FileEntry {
             extension: if is_dir {
@@ -238,6 +263,36 @@ mod tests {
         assert_eq!(entries.iter().filter(|e| e.is_dir()).count(), 3); // .., adir, zdir
         assert_eq!(entries.iter().filter(|e| !e.is_dir()).count(), 2);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_dotfiles_are_hidden_and_readonly_is_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("unixattr");
+        File::create(dir.join(".secret")).unwrap();
+        File::create(dir.join("ro.txt")).unwrap();
+        fs::set_permissions(dir.join("ro.txt"), fs::Permissions::from_mode(0o444)).unwrap();
+
+        let entries = list_directory(&dir, &ListOptions::default()).unwrap();
+        let secret = entries.iter().find(|e| e.name == ".secret").unwrap();
+        assert!(secret.is_hidden());
+        let ro = entries.iter().find(|e| e.name == "ro.txt").unwrap();
+        assert!(!ro.is_hidden());
+        assert_ne!(
+            ro.attributes & super::super::entry::FILE_ATTRIBUTE_READONLY,
+            0
+        );
+
+        let opts = ListOptions {
+            show_hidden: false,
+            ..ListOptions::default()
+        };
+        let entries = list_directory(&dir, &opts).unwrap();
+        assert!(entries.iter().all(|e| e.name != ".secret"));
+
+        fs::set_permissions(dir.join("ro.txt"), fs::Permissions::from_mode(0o644)).unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -56,6 +56,9 @@ pub struct Tab {
     pub path_input: String,
     pub free_bytes: Option<u64>,
     pub total_bytes: Option<u64>,
+    /// Mark newer, hide same：要隱藏的相同檔名（小寫）。`Some` 表示面板處於
+    /// 比較檢視；切換目錄或明確重新整理（F2）時清除。
+    pub comparison: Option<HashSet<String>>,
 }
 
 impl Tab {
@@ -89,6 +92,7 @@ impl Tab {
             path_input: String::new(),
             free_bytes: None,
             total_bytes: None,
+            comparison: None,
         };
         tab.history.push(HistoryLocation::Fs(tab.path.clone()));
         tab.hist_index = 0;
@@ -264,6 +268,7 @@ impl Tab {
 
     fn install_entries(&mut self, entries: Vec<FileEntry>, previous_cursor_name: Option<String>) {
         self.entries = entries;
+        self.apply_comparison_filter();
         if let Some(name) = previous_cursor_name {
             if let Some(pos) = self.entries.iter().position(|e| e.name == name) {
                 self.cursor = pos;
@@ -274,6 +279,38 @@ impl Tab {
         }
         self.prune_selection();
         self.path_input = self.display_path();
+    }
+
+    /// 進入比較檢視：隱藏名稱（不分大小寫）在 `names` 中的一般檔案。
+    /// 回傳隱藏的項目數。
+    pub fn set_comparison_hidden(&mut self, names: &[String]) -> usize {
+        let before = self.entries.len();
+        let previous_name = self.entries.get(self.cursor).map(|e| e.name.clone());
+        self.comparison = Some(names.iter().map(|n| n.to_lowercase()).collect());
+        self.apply_comparison_filter();
+        if let Some(name) = previous_name {
+            if let Some(pos) = self.entries.iter().position(|e| e.name == name) {
+                self.cursor = pos;
+            }
+        }
+        if self.cursor >= self.entries.len() {
+            self.cursor = self.entries.len().saturating_sub(1);
+        }
+        self.prune_selection();
+        self.scroll_to_cursor = true;
+        before - self.entries.len()
+    }
+
+    /// 是否處於比較檢視（Mark newer, hide same）。
+    pub fn in_comparison(&self) -> bool {
+        self.comparison.is_some()
+    }
+
+    fn apply_comparison_filter(&mut self) {
+        if let Some(hidden) = &self.comparison {
+            self.entries
+                .retain(|e| e.is_dir_like() || !hidden.contains(&e.name.to_lowercase()));
+        }
     }
 
     /// Re-read the current directory / archive view, preserving the cursor
@@ -436,6 +473,7 @@ impl Tab {
     ) {
         let _ = (show_hidden, dirs_first);
         self.save_current_memory();
+        self.comparison = None;
         let new_key = Self::location_key_for(&new_archive, &new_path);
         let (cursor, selected) = Self::memory_for(&self.dir_memory, &new_key, &new_entries);
         self.path = new_path;
@@ -901,7 +939,7 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir_all(&dir).unwrap();
-        dir
+        dir.canonicalize().unwrap()
     }
 
     #[test]

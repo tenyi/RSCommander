@@ -405,6 +405,8 @@ pub struct FileListComparison {
     pub size_diff_same_time: Vec<String>,
     /// 兩邊都有且大小與修改時間皆相同（不選取）。
     pub same_files: u64,
+    /// 相同檔案的檔名（以左側檔名儲存）；Mark newer, hide same 用來隱藏。
+    pub same_names: Vec<String>,
 }
 
 impl FileListComparison {
@@ -541,6 +543,7 @@ pub fn compare_file_lists(
                         result.size_diff_same_time.push(left.name.clone());
                     } else {
                         result.same_files += 1;
+                        result.same_names.push(left.name.clone());
                     }
                 }
             },
@@ -872,6 +875,8 @@ mod tests {
         assert_eq!(cmp.right_newer, vec!["right_newer.txt"]);
         assert_eq!(cmp.size_diff_same_time, vec!["size_diff.txt"]);
         assert_eq!(cmp.same_files, 2); // same.txt + readme.txt（大小寫不同）
+        assert_eq!(cmp.same_names.len(), 2);
+        assert!(cmp.same_names.iter().any(|n| n == "same.txt"));
         assert_eq!(cmp.difference_count(), 6);
 
         let left_names = cmp.left_selection_names();
