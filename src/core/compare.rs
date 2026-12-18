@@ -728,12 +728,14 @@ mod tests {
             } => {
                 assert!(!diff.is_identical());
                 assert!(*diff_count >= 2);
-                assert!(rows
-                    .iter()
-                    .any(|row| row.kind == RowKind::Changed && row.right == "TWO"));
-                assert!(rows
-                    .iter()
-                    .any(|row| row.kind == RowKind::RightOnly && row.right == "four"));
+                assert!(
+                    rows.iter()
+                        .any(|row| row.kind == RowKind::Changed && row.right == "TWO")
+                );
+                assert!(
+                    rows.iter()
+                        .any(|row| row.kind == RowKind::RightOnly && row.right == "four")
+                );
             }
             other => panic!("unexpected {other:?}"),
         }

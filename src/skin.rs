@@ -4,8 +4,8 @@
 //! 再疊上高光線、描邊與文字陰影，做出立體感。
 
 use eframe::egui::{
-    epaint::Mesh, Color32, Pos2, Rect, Response, Role, Sense, Shape, Stroke, StrokeKind, TextEdit,
-    TextStyle, Ui, Vec2, WidgetInfo,
+    Color32, Pos2, Rect, Response, Role, Sense, Shape, Stroke, StrokeKind, TextEdit, TextStyle, Ui,
+    Vec2, WidgetInfo, epaint::Mesh,
 };
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -297,7 +297,11 @@ fn glossy_button(
         &button_stops(&p, response.hovered(), pressed),
     ));
     if !pressed {
-        let alpha = if tone == Tone::Silver && !is_dark() { 255 } else { 90 };
+        let alpha = if tone == Tone::Silver && !is_dark() {
+            255
+        } else {
+            90
+        };
         painter.line_segment(
             [
                 rect.left_top() + Vec2::new(radius, 1.5),
@@ -368,14 +372,23 @@ pub fn tool_item(ui: &mut Ui, icons: &IconSet, icon: Icon, label: &str, a11y: &s
             rect,
             6.0,
             &[
-                (0.0, Color32::from_white_alpha(if is_dark() { 50 } else { 170 })),
-                (1.0, Color32::from_white_alpha(if is_dark() { 10 } else { 40 })),
+                (
+                    0.0,
+                    Color32::from_white_alpha(if is_dark() { 50 } else { 170 }),
+                ),
+                (
+                    1.0,
+                    Color32::from_white_alpha(if is_dark() { 10 } else { 40 }),
+                ),
             ],
         ));
         painter.rect_stroke(
             rect,
             6.0,
-            Stroke::new(1.0, Color32::from_white_alpha(if is_dark() { 60 } else { 200 })),
+            Stroke::new(
+                1.0,
+                Color32::from_white_alpha(if is_dark() { 60 } else { 200 }),
+            ),
             StrokeKind::Inside,
         );
     }
@@ -508,7 +521,10 @@ pub fn inset_overlay(rect: Rect, radius: f32) -> Shape {
             shadow,
             0.0,
             &[
-                (0.0, Color32::from_black_alpha(if is_dark() { 90 } else { 42 })),
+                (
+                    0.0,
+                    Color32::from_black_alpha(if is_dark() { 90 } else { 42 }),
+                ),
                 (1.0, Color32::TRANSPARENT),
             ],
         ),
@@ -517,7 +533,10 @@ pub fn inset_overlay(rect: Rect, radius: f32) -> Shape {
                 rect.left_bottom() + Vec2::new(radius, 0.5),
                 rect.right_bottom() + Vec2::new(-radius, 0.5),
             ],
-            Stroke::new(1.0, Color32::from_white_alpha(if is_dark() { 20 } else { 200 })),
+            Stroke::new(
+                1.0,
+                Color32::from_white_alpha(if is_dark() { 20 } else { 200 }),
+            ),
         ),
         Shape::rect_stroke(
             rect,
@@ -588,7 +607,10 @@ pub fn header_shape(rect: Rect) -> Shape {
         gradient_shape(
             rect,
             0.0,
-            &[(0.0, pick(0xFBFCFD, 0x46494F)), (1.0, pick(0xD5DBE3, 0x33363B))],
+            &[
+                (0.0, pick(0xFBFCFD, 0x46494F)),
+                (1.0, pick(0xD5DBE3, 0x33363B)),
+            ],
         ),
         Shape::line_segment(
             [rect.left_bottom(), rect.right_bottom()],

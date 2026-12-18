@@ -13,9 +13,9 @@ use zip::read::ZipArchive;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
-use super::entry::{EntryKind, FileEntry, FILE_ATTRIBUTE_DIRECTORY};
-use super::listing::{extension_of, sort_entries, ListOptions};
-use super::ops::{scan_paths, ConflictPolicy, JobProgress, OpError, OpReport, ProgressFn};
+use super::entry::{EntryKind, FILE_ATTRIBUTE_DIRECTORY, FileEntry};
+use super::listing::{ListOptions, extension_of, sort_entries};
+use super::ops::{ConflictPolicy, JobProgress, OpError, OpReport, ProgressFn, scan_paths};
 use super::platform::{is_same_or_inside, local_datetime_to_system_time, same_path};
 use super::wildcard::matches_mask;
 

@@ -12,7 +12,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::ops::{validate_item_name, OpReport};
+use super::ops::{OpReport, validate_item_name};
 use super::platform::path_key;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

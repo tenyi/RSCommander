@@ -13,4 +13,4 @@ pub mod sync;
 pub mod wildcard;
 
 pub use entry::{EntryKind, FileEntry};
-pub use listing::{list_directory, ListOptions, SortColumn, SortOrder};
+pub use listing::{ListOptions, SortColumn, SortOrder, list_directory};

@@ -6,9 +6,9 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,11 +22,11 @@ use crate::core::archive::{
     extract_archive_selection_controlled, inner_path_from_entry, is_zip_file, read_archive_entry,
 };
 use crate::core::compare::{
-    compare_file_lists, compare_files, pick_compare_pair, CompareKind, CompareResult, DiffRow,
-    RowKind,
+    CompareKind, CompareResult, DiffRow, RowKind, compare_file_lists, compare_files,
+    pick_compare_pair,
 };
 use crate::core::config::{
-    Config, TabConfig, ThemeMode, DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE,
+    Config, DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE, TabConfig, ThemeMode,
 };
 use crate::core::entry::{EntryKind, FileEntry};
 use crate::core::fonts::{self, FontEntry};
@@ -35,19 +35,19 @@ use crate::core::format::{
 };
 use crate::core::listing::{SortColumn, SortOrder};
 use crate::core::ops::{self, ConflictPolicy, JobProgress, OpError, OpReport};
-use crate::core::platform::{self, is_same_or_inside, path_key, same_path, DriveInfo};
-use crate::core::rename::{build_rename_plan, execute_rename_plan, CaseMode, RenameRules};
-use crate::core::search::{search_files, SearchMatch, SearchProgress, SearchQuery, SearchResult};
+use crate::core::platform::{self, DriveInfo, is_same_or_inside, path_key, same_path};
+use crate::core::rename::{CaseMode, RenameRules, build_rename_plan, execute_rename_plan};
+use crate::core::search::{SearchMatch, SearchProgress, SearchQuery, SearchResult, search_files};
 use crate::core::sync::{
-    execute_sync_controlled, scan_sync, validate_sync_roots, SyncAction, SyncItem, SyncOptions,
-    SyncPlan, SyncProgress, SyncStatus, SyncTask,
+    SyncAction, SyncItem, SyncOptions, SyncPlan, SyncProgress, SyncStatus, SyncTask,
+    execute_sync_controlled, scan_sync, validate_sync_roots,
 };
 use crate::i18n::{self, Language};
-use crate::icons::{icon_for_extension, Icon, IconSet};
+use crate::icons::{Icon, IconSet, icon_for_extension};
 use crate::keymap::{Category, Command, Keymap, Shortcut};
-use crate::panel::{fallback_dir, ArchiveLocation, Panel, Tab};
+use crate::panel::{ArchiveLocation, Panel, Tab, fallback_dir};
 use crate::skin::{self, Tone};
-use crate::viewer::{content_from_bytes, load_viewer, ViewerContent};
+use crate::viewer::{ViewerContent, content_from_bytes, load_viewer};
 
 const LEFT: usize = 0;
 const RIGHT: usize = 1;
@@ -145,26 +145,37 @@ struct DisplaySettings {
 }
 /// 依目前外觀選色：(淺色, 深色)。
 fn by_theme(light: Color32, dark: Color32) -> Color32 {
-    if skin::is_dark() {
-        dark
-    } else {
-        light
-    }
+    if skin::is_dark() { dark } else { light }
 }
 fn text_black() -> Color32 {
-    by_theme(Color32::from_rgb(20, 20, 20), Color32::from_rgb(228, 230, 233))
+    by_theme(
+        Color32::from_rgb(20, 20, 20),
+        Color32::from_rgb(228, 230, 233),
+    )
 }
 fn text_gray() -> Color32 {
-    by_theme(Color32::from_rgb(90, 90, 90), Color32::from_rgb(160, 164, 170))
+    by_theme(
+        Color32::from_rgb(90, 90, 90),
+        Color32::from_rgb(160, 164, 170),
+    )
 }
 fn selected_red() -> Color32 {
-    by_theme(Color32::from_rgb(176, 0, 0), Color32::from_rgb(255, 110, 100))
+    by_theme(
+        Color32::from_rgb(176, 0, 0),
+        Color32::from_rgb(255, 110, 100),
+    )
 }
 fn error_red() -> Color32 {
-    by_theme(Color32::from_rgb(190, 30, 30), Color32::from_rgb(255, 120, 110))
+    by_theme(
+        Color32::from_rgb(190, 30, 30),
+        Color32::from_rgb(255, 120, 110),
+    )
 }
 fn accent_blue() -> Color32 {
-    by_theme(Color32::from_rgb(0, 90, 180), Color32::from_rgb(100, 170, 255))
+    by_theme(
+        Color32::from_rgb(0, 90, 180),
+        Color32::from_rgb(100, 170, 255),
+    )
 }
 
 /// Startup locations parsed from the command line.
@@ -447,7 +458,9 @@ impl App {
             language: cfg.language,
             font_list: None,
             keymap: Keymap::with_overrides(
-                cfg.shortcuts.iter().map(|(id, keys)| (id.as_str(), keys.as_str())),
+                cfg.shortcuts
+                    .iter()
+                    .map(|(id, keys)| (id.as_str(), keys.as_str())),
             ),
         };
         // 字型套用失敗（例如字型已被移除）時在狀態列說明，並沿用內建字型。
@@ -1155,7 +1168,9 @@ impl App {
             if rename_in_place {
                 self.show_message(
                     tr!("Rename"),
-                    tr!("Shift+F6 renames one item at a time. Use Ctrl+M for the multi-rename tool."),
+                    tr!(
+                        "Shift+F6 renames one item at a time. Use Ctrl+M for the multi-rename tool."
+                    ),
                 );
                 return;
             }
@@ -2649,11 +2664,27 @@ impl App {
                 );
                 let items = [
                     (Icon::Help, tr!("Help"), keymap.hint(Command::Help)),
-                    (Icon::Settings, tr!("Settings"), keymap.hint(Command::Settings)),
-                    (Icon::Filter, tr!("Filter"), keymap.hint(Command::QuickFilter)),
-                    (Icon::SelectMask, tr!("Select"), keymap.hint(Command::SelectMask)),
+                    (
+                        Icon::Settings,
+                        tr!("Settings"),
+                        keymap.hint(Command::Settings),
+                    ),
+                    (
+                        Icon::Filter,
+                        tr!("Filter"),
+                        keymap.hint(Command::QuickFilter),
+                    ),
+                    (
+                        Icon::SelectMask,
+                        tr!("Select"),
+                        keymap.hint(Command::SelectMask),
+                    ),
                     (Icon::Drive, tr!("Drives"), drives_hint),
-                    (Icon::QuickView, tr!("Quick View"), keymap.hint(Command::QuickView)),
+                    (
+                        Icon::QuickView,
+                        tr!("Quick View"),
+                        keymap.hint(Command::QuickView),
+                    ),
                     (Icon::Find, tr!("Find"), keymap.hint(Command::FindFiles)),
                     (Icon::Compare, tr!("Compare"), keymap.hint(Command::Compare)),
                     (Icon::Sync, tr!("Sync"), keymap.hint(Command::SyncDirs)),
@@ -2662,7 +2693,11 @@ impl App {
                         tr!("Compare Lists"),
                         keymap.hint(Command::CompareLists),
                     ),
-                    (Icon::HideSame, tr!("Hide Same"), keymap.hint(Command::HideSame)),
+                    (
+                        Icon::HideSame,
+                        tr!("Hide Same"),
+                        keymap.hint(Command::HideSame),
+                    ),
                 ];
                 for (idx, (icon, label, tip)) in items.into_iter().enumerate() {
                     if idx == 5 || idx == 7 {
@@ -2756,11 +2791,7 @@ impl App {
                         }
                     }
                 }
-                if ui
-                    .small_button("+")
-                    .on_hover_text(&new_tab_hint)
-                    .clicked()
-                {
+                if ui.small_button("+").on_hover_text(&new_tab_hint).clicked() {
                     actions.push(Action::NewTab {
                         panel: panel_idx,
                         activate: true,
@@ -3118,7 +3149,11 @@ impl App {
                 (Icon::Cut, "", keymap.hint(Command::CutFiles)),
                 (Icon::CopyClip, "", keymap.hint(Command::CopyFiles)),
                 (Icon::Paste, "", keymap.hint(Command::PasteFiles)),
-                (Icon::Rename, tr!("Rename"), keymap.hint(Command::MultiRename)),
+                (
+                    Icon::Rename,
+                    tr!("Rename"),
+                    keymap.hint(Command::MultiRename),
+                ),
                 (Icon::Archive, tr!("Pack"), keymap.hint(Command::Pack)),
             ];
             for (idx, (icon, label, tip)) in extras.into_iter().enumerate() {
@@ -4308,7 +4343,9 @@ fn render_quick_preview_ui(ui: &mut egui::Ui, preview: &mut QuickPreview, max_he
                 .auto_shrink([false, false])
                 .max_height(height)
                 .show(ui, |ui| {
-                    ui.add(egui::Label::new(RichText::new(text.as_str()).monospace().size(12.0)));
+                    ui.add(egui::Label::new(
+                        RichText::new(text.as_str()).monospace().size(12.0),
+                    ));
                 });
         }
         QuickPreview::Content(content) => {
@@ -6590,99 +6627,112 @@ fn render_settings_dialog(ctx: &egui::Context, dialog: &mut SettingsDialog) -> O
                 // 左側分類欄。
                 let sidebar = egui::Frame::NONE
                     .inner_margin(egui::Margin::symmetric(10, 14))
-                    .show(ui, |ui| ui.vertical(|ui| {
-                        ui.set_width(SETTINGS_SIDEBAR_WIDTH);
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        for (tab, label) in [
-                            (SettingsTab::Display, tr!("Display")),
-                            (SettingsTab::Appearance, tr!("Appearance")),
-                            (SettingsTab::Shortcuts, tr!("Shortcuts")),
-                        ] {
-                            if settings_sidebar_item(ui, &palette, tab, dialog.tab == tab, label)
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(SETTINGS_SIDEBAR_WIDTH);
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            for (tab, label) in [
+                                (SettingsTab::Display, tr!("Display")),
+                                (SettingsTab::Appearance, tr!("Appearance")),
+                                (SettingsTab::Shortcuts, tr!("Shortcuts")),
+                            ] {
+                                if settings_sidebar_item(
+                                    ui,
+                                    &palette,
+                                    tab,
+                                    dialog.tab == tab,
+                                    label,
+                                )
                                 .clicked()
-                            {
-                                dialog.tab = tab;
+                                {
+                                    dialog.tab = tab;
+                                }
                             }
-                        }
-                    }));
+                        })
+                    });
                 sidebar_right = sidebar.response.rect.right();
 
                 // 右側內容。
                 egui::Frame::NONE
                     .inner_margin(egui::Margin::symmetric(18, 16))
-                    .show(ui, |ui| ui.vertical(|ui| {
-                        ui.set_width(SETTINGS_CONTENT_WIDTH);
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        // 字型很大時內容可能超出畫面：卡片區可捲動，底部按鈕固定可見。
-                        let max_height = (ctx.content_rect().height() - 140.0).max(160.0);
-                        egui::ScrollArea::vertical()
-                            .max_height(max_height)
-                            .show(ui, |ui| {
-                                ui.set_width(SETTINGS_CONTENT_WIDTH);
-                                settings_header(ui, &palette, dialog.tab);
-                                match dialog.tab {
-                                    SettingsTab::Display => {
-                                        render_settings_display_tab(ui, &palette, dialog)
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(SETTINGS_CONTENT_WIDTH);
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            // 字型很大時內容可能超出畫面：卡片區可捲動，底部按鈕固定可見。
+                            let max_height = (ctx.content_rect().height() - 140.0).max(160.0);
+                            egui::ScrollArea::vertical()
+                                .max_height(max_height)
+                                .show(ui, |ui| {
+                                    ui.set_width(SETTINGS_CONTENT_WIDTH);
+                                    settings_header(ui, &palette, dialog.tab);
+                                    match dialog.tab {
+                                        SettingsTab::Display => {
+                                            render_settings_display_tab(ui, &palette, dialog)
+                                        }
+                                        SettingsTab::Appearance => {
+                                            render_settings_colors_tab(ui, &palette, dialog)
+                                        }
+                                        SettingsTab::Shortcuts => {
+                                            render_settings_shortcuts_tab(ui, &palette, dialog)
+                                        }
                                     }
-                                    SettingsTab::Appearance => {
-                                        render_settings_colors_tab(ui, &palette, dialog)
-                                    }
-                                    SettingsTab::Shortcuts => {
-                                        render_settings_shortcuts_tab(ui, &palette, dialog)
-                                    }
-                                }
-                            });
+                                });
 
-                        if let Some(err) = &dialog.error {
-                            ui.colored_label(error_red(), err);
-                        }
-                        if let Some(notice) = &dialog.notice {
-                            ui.colored_label(palette.secondary, notice);
-                        }
-
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            if skin::button(ui, tr!("Restore defaults")).clicked() {
-                                // 只還原目前分頁的設定。
-                                if dialog.tab == SettingsTab::Shortcuts {
-                                    dialog.keymap = Keymap::default();
-                                    dialog.capturing = None;
-                                    dialog.notice = None;
-                                } else {
-                                    dialog.settings.family.clear();
-                                    dialog.settings.size = DEFAULT_FONT_SIZE;
-                                    dialog.settings.bold = false;
-                                    dialog.settings.theme = ThemeSettings::default();
-                                    dialog.settings.dark_theme = ThemeSettings::dark_default();
-                                    dialog.settings.theme_mode = ThemeMode::System;
-                                }
+                            if let Some(err) = &dialog.error {
+                                ui.colored_label(error_red(), err);
                             }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if skin::button_tone(ui, tr!("OK"), Tone::Blue).clicked() {
-                                    let settings = dialog.settings.clone();
-                                    if settings.family.trim().is_empty()
-                                        || fonts::find_font_file(&dialog.fonts, &settings.family)
-                                            .is_some()
-                                    {
-                                        outcome = Outcome::Settings {
-                                            settings,
-                                            keymap: dialog.keymap.clone(),
-                                        };
+                            if let Some(notice) = &dialog.notice {
+                                ui.colored_label(palette.secondary, notice);
+                            }
+
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if skin::button(ui, tr!("Restore defaults")).clicked() {
+                                    // 只還原目前分頁的設定。
+                                    if dialog.tab == SettingsTab::Shortcuts {
+                                        dialog.keymap = Keymap::default();
+                                        dialog.capturing = None;
+                                        dialog.notice = None;
                                     } else {
-                                        dialog.error = Some(tr!(
-                                            "Font not found: {}",
-                                            settings.family.trim()
-                                        ));
+                                        dialog.settings.family.clear();
+                                        dialog.settings.size = DEFAULT_FONT_SIZE;
+                                        dialog.settings.bold = false;
+                                        dialog.settings.theme = ThemeSettings::default();
+                                        dialog.settings.dark_theme = ThemeSettings::dark_default();
+                                        dialog.settings.theme_mode = ThemeMode::System;
                                     }
                                 }
-                                if skin::button(ui, tr!("Cancel")).clicked() {
-                                    // 還原開啟對話框前的設定。
-                                    restore_original_settings(ctx, dialog);
-                                    outcome = Outcome::Close;
-                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if skin::button_tone(ui, tr!("OK"), Tone::Blue).clicked() {
+                                        let settings = dialog.settings.clone();
+                                        if settings.family.trim().is_empty()
+                                            || fonts::find_font_file(
+                                                &dialog.fonts,
+                                                &settings.family,
+                                            )
+                                            .is_some()
+                                        {
+                                            outcome = Outcome::Settings {
+                                                settings,
+                                                keymap: dialog.keymap.clone(),
+                                            };
+                                        } else {
+                                            dialog.error = Some(tr!(
+                                                "Font not found: {}",
+                                                settings.family.trim()
+                                            ));
+                                        }
+                                    }
+                                    if skin::button(ui, tr!("Cancel")).clicked() {
+                                        // 還原開啟對話框前的設定。
+                                        restore_original_settings(ctx, dialog);
+                                        outcome = Outcome::Close;
+                                    }
+                                });
                             });
-                        });
-                    }));
+                        })
+                    });
             });
             let window = ui.min_rect();
             let rect = egui::Rect::from_x_y_ranges(window.left()..=sidebar_right, window.y_range());
@@ -6690,7 +6740,12 @@ fn render_settings_dialog(ctx: &egui::Context, dialog: &mut SettingsDialog) -> O
                 sidebar_bg,
                 egui::Shape::rect_filled(
                     rect,
-                    egui::CornerRadius { nw: 12, sw: 12, ne: 0, se: 0 },
+                    egui::CornerRadius {
+                        nw: 12,
+                        sw: 12,
+                        ne: 0,
+                        se: 0,
+                    },
                     palette.sidebar,
                 ),
             );
@@ -6752,11 +6807,24 @@ fn settings_label(text: &str) -> &str {
 fn paint_settings_icon(painter: &egui::Painter, rect: egui::Rect, tab: SettingsTab) {
     let radius = rect.width() * 0.24;
     let (top, bottom) = match tab {
-        SettingsTab::Display => (Color32::from_rgb(0x6C, 0xB4, 0xFF), Color32::from_rgb(0x1F, 0x6F, 0xEB)),
-        SettingsTab::Appearance => (Color32::from_rgb(0xC9, 0x8B, 0xFF), Color32::from_rgb(0x84, 0x3F, 0xE0)),
-        SettingsTab::Shortcuts => (Color32::from_rgb(0x9A, 0xA3, 0xAE), Color32::from_rgb(0x5A, 0x62, 0x6C)),
+        SettingsTab::Display => (
+            Color32::from_rgb(0x6C, 0xB4, 0xFF),
+            Color32::from_rgb(0x1F, 0x6F, 0xEB),
+        ),
+        SettingsTab::Appearance => (
+            Color32::from_rgb(0xC9, 0x8B, 0xFF),
+            Color32::from_rgb(0x84, 0x3F, 0xE0),
+        ),
+        SettingsTab::Shortcuts => (
+            Color32::from_rgb(0x9A, 0xA3, 0xAE),
+            Color32::from_rgb(0x5A, 0x62, 0x6C),
+        ),
     };
-    painter.add(skin::gradient_shape(rect, radius, &[(0.0, top), (1.0, bottom)]));
+    painter.add(skin::gradient_shape(
+        rect,
+        radius,
+        &[(0.0, top), (1.0, bottom)],
+    ));
     match tab {
         SettingsTab::Display => {
             painter.text(
@@ -6803,8 +6871,10 @@ fn settings_sidebar_item(
     label: &str,
 ) -> egui::Response {
     let height = ui.text_style_height(&TextStyle::Body).max(20.0) + 12.0;
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), height), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), height),
+        egui::Sense::click(),
+    );
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, label));
     let painter = ui.painter();
     if selected {
@@ -6889,8 +6959,11 @@ fn settings_row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui))
 fn settings_row_separator(ui: &mut egui::Ui, palette: &SettingsPalette) {
     let (rect, _) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
-    ui.painter()
-        .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, palette.separator));
+    ui.painter().hline(
+        rect.x_range(),
+        rect.center().y,
+        Stroke::new(1.0, palette.separator),
+    );
 }
 
 /// 設定畫面 → Display 分頁：語言、字型家族、大小與粗體。
@@ -6905,7 +6978,11 @@ fn render_settings_display_tab(
                 .selected_text(dialog.settings.language.native_name())
                 .show_ui(ui, |ui| {
                     for lang in Language::ALL {
-                        ui.selectable_value(&mut dialog.settings.language, lang, lang.native_name());
+                        ui.selectable_value(
+                            &mut dialog.settings.language,
+                            lang,
+                            lang.native_name(),
+                        );
                     }
                 });
         });
@@ -7030,7 +7107,11 @@ fn render_settings_shortcuts_tab(
                 ));
             } else {
                 dialog.notice = dialog.keymap.add(command, shortcut).map(|previous| {
-                    tr!("{} was removed from \"{}\".", shortcut.label(), previous.name())
+                    tr!(
+                        "{} was removed from \"{}\".",
+                        shortcut.label(),
+                        previous.name()
+                    )
                 });
                 dialog.capturing = None;
             }
@@ -7038,10 +7119,16 @@ fn render_settings_shortcuts_tab(
     }
 
     for category in Category::ALL {
-        ui.label(RichText::new(category.title()).strong().color(palette.secondary));
+        ui.label(
+            RichText::new(category.title())
+                .strong()
+                .color(palette.secondary),
+        );
         ui.add_space(4.0);
         settings_card(ui, palette, |ui| {
-            let commands = Command::ALL.into_iter().filter(|c| c.category() == category);
+            let commands = Command::ALL
+                .into_iter()
+                .filter(|c| c.category() == category);
             for (i, command) in commands.enumerate() {
                 if i > 0 {
                     settings_row_separator(ui, palette);
@@ -7160,19 +7247,28 @@ fn theme_mode_tile(
 ) -> egui::Response {
     let thumb = Vec2::new(64.0, 42.0);
     let text_h = ui.text_style_height(&TextStyle::Body);
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(thumb.x, thumb.y + 6.0 + text_h), egui::Sense::click());
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, label)
-    });
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(thumb.x, thumb.y + 6.0 + text_h),
+        egui::Sense::click(),
+    );
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, label));
     let painter = ui.painter();
     let thumb_rect = egui::Rect::from_min_size(rect.min, thumb);
     let paint_window = |painter: &egui::Painter, clip: egui::Rect, dark: bool| {
         let painter = painter.with_clip_rect(clip);
         let (bg, bar, card) = if dark {
-            (Color32::from_gray(40), Color32::from_gray(64), Color32::from_gray(80))
+            (
+                Color32::from_gray(40),
+                Color32::from_gray(64),
+                Color32::from_gray(80),
+            )
         } else {
-            (Color32::from_gray(236), Color32::from_gray(205), Color32::WHITE)
+            (
+                Color32::from_gray(236),
+                Color32::from_gray(205),
+                Color32::WHITE,
+            )
         };
         painter.rect_filled(thumb_rect, 6.0, bg);
         let bar_rect = egui::Rect::from_min_size(
@@ -8086,11 +8182,13 @@ mod tests {
                 assert!(dialog.finished);
                 assert_eq!(dialog.results.len(), 2);
                 assert_eq!(dialog.results[0].line_number, Some(2));
-                assert!(dialog.results[0]
-                    .line_preview
-                    .as_deref()
-                    .unwrap()
-                    .contains("Hello Needle"));
+                assert!(
+                    dialog.results[0]
+                        .line_preview
+                        .as_deref()
+                        .unwrap()
+                        .contains("Hello Needle")
+                );
                 dialog.results.len()
             }
             _ => panic!("finder dialog closed unexpectedly"),
@@ -8144,9 +8242,10 @@ mod tests {
                         } => {
                             assert_eq!(*diff_count, 2);
                             assert_eq!(dialog.diff_rows.len(), 2);
-                            assert!(rows
-                                .iter()
-                                .any(|row| row.kind == RowKind::Changed && row.right == "BETA"));
+                            assert!(
+                                rows.iter()
+                                    .any(|row| row.kind == RowKind::Changed && row.right == "BETA")
+                            );
                         }
                         other => panic!("expected text comparison, got {other:?}"),
                     }
@@ -8777,7 +8876,10 @@ mod tests {
                     dialog.keymap.lookup(Shortcut::key(Key::F2)),
                     Some(Command::RenameInPlace)
                 );
-                assert_eq!(dialog.notice.as_deref(), Some("F2 was removed from \"Refresh\"."));
+                assert_eq!(
+                    dialog.notice.as_deref(),
+                    Some("F2 was removed from \"Refresh\".")
+                );
             }
             _ => panic!("settings dialog closed"),
         }
@@ -8798,8 +8900,16 @@ mod tests {
             Some(Command::RenameInPlace)
         );
         let ini = std::fs::read_to_string(root.join("test.ini")).unwrap();
-        assert!(ini.contains("shortcut.Refresh=Ctrl+R\n"), "{ini}");
-        assert!(ini.contains("shortcut.RenameInPlace=Shift+F6 F2\n"), "{ini}");
+        let expected_refresh = if cfg!(target_os = "macos") {
+            "shortcut.Refresh=Ctrl+R Cmd+R\n"
+        } else {
+            "shortcut.Refresh=Ctrl+R\n"
+        };
+        assert!(ini.contains(expected_refresh), "{ini}");
+        assert!(
+            ini.contains("shortcut.RenameInPlace=Shift+F6 F2\n"),
+            "{ini}"
+        );
 
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
