@@ -5,12 +5,281 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
-use super::platform::path_key;
+use super::entry::{
+    FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
+    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM,
+};
+use super::listing::entry_attributes;
+use super::platform::{local_datetime_to_system_time, path_key};
 use super::wildcard::matches_mask;
 
 const MAX_CONTENT_SCAN_BYTES: u64 = 8 * 1024 * 1024;
+
+/// 檔案大小篩選單位（二進位 1024 進位，與 Total Commander 慣例一致）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SizeUnit {
+    Bytes,
+    #[default]
+    Kilobytes,
+    Megabytes,
+    Gigabytes,
+}
+
+impl SizeUnit {
+    /// 全部單位順序，供 UI 下拉選單使用。
+    pub const ALL: [SizeUnit; 4] = [
+        SizeUnit::Bytes,
+        SizeUnit::Kilobytes,
+        SizeUnit::Megabytes,
+        SizeUnit::Gigabytes,
+    ];
+
+    /// 對應的位元組乘數。
+    pub fn multiplier(self) -> u64 {
+        match self {
+            SizeUnit::Bytes => 1,
+            SizeUnit::Kilobytes => 1024,
+            SizeUnit::Megabytes => 1024 * 1024,
+            SizeUnit::Gigabytes => 1024 * 1024 * 1024,
+        }
+    }
+
+    /// 單位短名稱（ASCII，供 UI 顯示）。
+    pub fn label(self) -> &'static str {
+        match self {
+            SizeUnit::Bytes => "B",
+            SizeUnit::Kilobytes => "KB",
+            SizeUnit::Megabytes => "MB",
+            SizeUnit::Gigabytes => "GB",
+        }
+    }
+
+    /// 將使用者輸入的數值換算為位元組，溢位時回傳 `None`。
+    pub fn to_bytes(self, value: u64) -> Option<u64> {
+        value.checked_mul(self.multiplier())
+    }
+}
+
+/// 「不早於（最近 N 單位）」時間長度單位。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AgeUnit {
+    Minutes,
+    Hours,
+    #[default]
+    Days,
+    Weeks,
+    Months,
+    Years,
+}
+
+impl AgeUnit {
+    /// 全部時間單位順序，供 UI 下拉選單使用。
+    pub const ALL: [AgeUnit; 6] = [
+        AgeUnit::Minutes,
+        AgeUnit::Hours,
+        AgeUnit::Days,
+        AgeUnit::Weeks,
+        AgeUnit::Months,
+        AgeUnit::Years,
+    ];
+
+    /// 單位對應的秒數（月以 30 天、年以 365 天計）。
+    pub fn seconds_per_unit(self) -> u64 {
+        match self {
+            AgeUnit::Minutes => 60,
+            AgeUnit::Hours => 3600,
+            AgeUnit::Days => 86_400,
+            AgeUnit::Weeks => 7 * 86_400,
+            AgeUnit::Months => 30 * 86_400,
+            AgeUnit::Years => 365 * 86_400,
+        }
+    }
+
+    /// 換算為 `Duration`，溢位時回傳 `None`。
+    pub fn to_duration(self, value: u64) -> Option<Duration> {
+        value
+            .checked_mul(self.seconds_per_unit())
+            .map(Duration::from_secs)
+    }
+
+    /// 單位顯示名稱（依目前語言翻譯）。
+    pub fn label(self) -> &'static str {
+        match self {
+            AgeUnit::Minutes => tr!("Minute(s)"),
+            AgeUnit::Hours => tr!("Hour(s)"),
+            AgeUnit::Days => tr!("Day(s)"),
+            AgeUnit::Weeks => tr!("Week(s)"),
+            AgeUnit::Months => tr!("Month(s)"),
+            AgeUnit::Years => tr!("Year(s)"),
+        }
+    }
+}
+
+/// 單一檔案屬性的三態篩選條件。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AttrState {
+    /// 不限制此屬性。
+    #[default]
+    Any,
+    /// 項目必須具備此屬性。
+    Required,
+    /// 項目不得具備此屬性。
+    Excluded,
+}
+
+impl AttrState {
+    /// 依序循環切換：`Any -> Required -> Excluded -> Any`。
+    pub fn cycle(self) -> Self {
+        match self {
+            AttrState::Any => AttrState::Required,
+            AttrState::Required => AttrState::Excluded,
+            AttrState::Excluded => AttrState::Any,
+        }
+    }
+
+    /// 檢查項目的布林屬性是否符合條件。
+    pub fn matches(self, present: bool) -> bool {
+        match self {
+            AttrState::Any => true,
+            AttrState::Required => present,
+            AttrState::Excluded => !present,
+        }
+    }
+
+    /// 狀態簡稱（依目前語言翻譯）。
+    pub fn label(self) -> &'static str {
+        match self {
+            AttrState::Any => tr!("Any"),
+            AttrState::Required => tr!("Yes"),
+            AttrState::Excluded => tr!("No"),
+        }
+    }
+}
+
+/// 檔案屬性進階篩選集合。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AttrFilter {
+    /// 目錄屬性（`FILE_ATTRIBUTE_DIRECTORY`）。
+    pub directory: AttrState,
+    /// 隱藏屬性（`FILE_ATTRIBUTE_HIDDEN`；Unix 為點開頭檔名或 macOS `UF_HIDDEN`）。
+    pub hidden: AttrState,
+    /// 唯讀屬性（`FILE_ATTRIBUTE_READONLY`）。
+    pub readonly: AttrState,
+    /// 封存屬性（`FILE_ATTRIBUTE_ARCHIVE`，Windows 有效）。
+    pub archive: AttrState,
+    /// 系統屬性（`FILE_ATTRIBUTE_SYSTEM`，Windows 有效）。
+    pub system: AttrState,
+}
+
+impl AttrFilter {
+    /// 任一屬性條件不為 `Any` 時回傳 `true`。
+    pub fn is_active(&self) -> bool {
+        self.directory != AttrState::Any
+            || self.hidden != AttrState::Any
+            || self.readonly != AttrState::Any
+            || self.archive != AttrState::Any
+            || self.system != AttrState::Any
+    }
+
+    /// 檢查計算後的 `FILE_ATTRIBUTE_*` 位元遮罩是否符合全部條件。
+    pub fn matches(&self, attrs: u32) -> bool {
+        self.directory
+            .matches(attrs & FILE_ATTRIBUTE_DIRECTORY != 0)
+            && self.hidden.matches(attrs & FILE_ATTRIBUTE_HIDDEN != 0)
+            && self.readonly.matches(attrs & FILE_ATTRIBUTE_READONLY != 0)
+            && self.archive.matches(attrs & FILE_ATTRIBUTE_ARCHIVE != 0)
+            && self.system.matches(attrs & FILE_ATTRIBUTE_SYSTEM != 0)
+    }
+}
+
+/// 判斷西元年份是否為閏年。
+fn is_leap_year(year: u16) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+/// 回傳指定年月的最大天數。
+fn days_in_month(year: u16, month: u16) -> u16 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// 解析 `YYYY-MM-DD` 日期字串並驗證年、月、日合法性。
+pub fn parse_date_ymd(text: &str) -> Result<(u16, u16, u16), String> {
+    let trimmed = text.trim();
+    let mut parts = trimmed.split('-');
+    let (Some(y_str), Some(m_str), Some(d_str), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(tr!("Invalid date '{}' (use YYYY-MM-DD).", trimmed));
+    };
+    if y_str.len() != 4
+        || m_str.is_empty()
+        || m_str.len() > 2
+        || d_str.is_empty()
+        || d_str.len() > 2
+    {
+        return Err(tr!("Invalid date '{}' (use YYYY-MM-DD).", trimmed));
+    }
+    let year: u16 = y_str
+        .parse()
+        .map_err(|_| tr!("Invalid date '{}' (use YYYY-MM-DD).", trimmed))?;
+    let month: u16 = m_str
+        .parse()
+        .map_err(|_| tr!("Invalid date '{}' (use YYYY-MM-DD).", trimmed))?;
+    let day: u16 = d_str
+        .parse()
+        .map_err(|_| tr!("Invalid date '{}' (use YYYY-MM-DD).", trimmed))?;
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return Err(tr!("Invalid date '{}' (use YYYY-MM-DD).", trimmed));
+    }
+    let max_day = days_in_month(year, month);
+    if day < 1 || day > max_day {
+        return Err(tr!("Invalid date '{}' (use YYYY-MM-DD).", trimmed));
+    }
+    Ok((year, month, day))
+}
+
+/// 將選填的起始與結束日期字串（`YYYY-MM-DD`）轉換為本地時區的 `[after, before]` `SystemTime` 邊界。
+pub fn parse_date_range(
+    from_text: &str,
+    to_text: &str,
+) -> Result<(Option<SystemTime>, Option<SystemTime>), String> {
+    let from = if from_text.trim().is_empty() {
+        None
+    } else {
+        let (y, m, d) = parse_date_ymd(from_text)?;
+        let time = local_datetime_to_system_time(y, m, d, 0, 0, 0)
+            .ok_or_else(|| tr!("Date '{}' is out of supported range.", from_text.trim()))?;
+        Some(time)
+    };
+    let to = if to_text.trim().is_empty() {
+        None
+    } else {
+        let (y, m, d) = parse_date_ymd(to_text)?;
+        let time = local_datetime_to_system_time(y, m, d, 23, 59, 59)
+            .map(|t| t + Duration::from_nanos(999_999_999))
+            .ok_or_else(|| tr!("Date '{}' is out of supported range.", to_text.trim()))?;
+        Some(time)
+    };
+    if let (Some(a), Some(b)) = (from, to) {
+        if a > b {
+            return Err(tr!("Start date must not be after end date.").to_string());
+        }
+    }
+    Ok((from, to))
+}
 
 #[derive(Clone, Debug)]
 pub struct SearchQuery {
@@ -22,6 +291,16 @@ pub struct SearchQuery {
     pub case_sensitive: bool,
     pub include_subdirs: bool,
     pub max_results: usize,
+    /// 檔案最小大小（含邊界，單位 byte）；設定時不將資料夾列入結果。
+    pub min_size: Option<u64>,
+    /// 檔案最大大小（含邊界，單位 byte）；設定時不將資料夾列入結果。
+    pub max_size: Option<u64>,
+    /// 修改時間下限（含邊界，`>= modified_after`）。
+    pub modified_after: Option<SystemTime>,
+    /// 修改時間上限（含邊界，`<= modified_before`）。
+    pub modified_before: Option<SystemTime>,
+    /// 檔案屬性三態篩選條件。
+    pub attributes: AttrFilter,
 }
 
 impl Default for SearchQuery {
@@ -33,7 +312,55 @@ impl Default for SearchQuery {
             case_sensitive: false,
             include_subdirs: true,
             max_results: 5000,
+            min_size: None,
+            max_size: None,
+            modified_after: None,
+            modified_before: None,
+            attributes: AttrFilter::default(),
         }
+    }
+}
+
+impl SearchQuery {
+    /// 是否啟用了檔案大小篩選。
+    fn has_size_filter(&self) -> bool {
+        self.min_size.is_some() || self.max_size.is_some()
+    }
+
+    /// 檢查檔案大小是否符合上下限條件。
+    fn matches_size(&self, size: u64) -> bool {
+        if let Some(min) = self.min_size {
+            if size < min {
+                return false;
+            }
+        }
+        if let Some(max) = self.max_size {
+            if size > max {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 檢查修改時間是否符合區間條件（有設日期條件但讀不到修改時間時不符）。
+    fn matches_modified(&self, modified: Option<SystemTime>) -> bool {
+        if self.modified_after.is_none() && self.modified_before.is_none() {
+            return true;
+        }
+        let Some(mtime) = modified else {
+            return false;
+        };
+        if let Some(after) = self.modified_after {
+            if mtime < after {
+                return false;
+            }
+        }
+        if let Some(before) = self.modified_before {
+            if mtime > before {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -178,20 +505,30 @@ pub fn search_files(
                 continue;
             }
             if file_type.is_dir() {
-                if !content_search && matches_mask(&query.mask, &name) && !name.is_empty() {
-                    let key = path_key(&path);
-                    if seen.insert(key) {
-                        result.matches.push(SearchMatch {
-                            path: path.clone(),
-                            name: name.clone(),
-                            is_dir: true,
-                            size: 0,
-                            modified: entry.metadata().ok().and_then(|m| m.modified().ok()),
-                            line_number: None,
-                            line_preview: None,
-                        });
-                        stats.matches = result.matches.len() as u64;
-                        progress(stats);
+                // 設定了內容搜尋或檔案大小條件時，目錄不列入結果（仍會依 include_subdirs 繼續遞迴）。
+                if !content_search
+                    && !query.has_size_filter()
+                    && matches_mask(&query.mask, &name)
+                    && !name.is_empty()
+                {
+                    let meta = entry.metadata().ok();
+                    let modified = meta.as_ref().and_then(|m| m.modified().ok());
+                    let attrs = entry_attributes(&name, &path, true, false, meta.as_ref());
+                    if query.matches_modified(modified) && query.attributes.matches(attrs) {
+                        let key = path_key(&path);
+                        if seen.insert(key) {
+                            result.matches.push(SearchMatch {
+                                path: path.clone(),
+                                name: name.clone(),
+                                is_dir: true,
+                                size: 0,
+                                modified,
+                                line_number: None,
+                                line_preview: None,
+                            });
+                            stats.matches = result.matches.len() as u64;
+                            progress(stats);
+                        }
                     }
                 }
                 if query.include_subdirs {
@@ -224,6 +561,17 @@ pub fn search_files(
                 continue;
             }
             let meta = entry.metadata().ok();
+            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let modified = meta.as_ref().and_then(|m| m.modified().ok());
+            if !query.matches_size(size) || !query.matches_modified(modified) {
+                continue;
+            }
+            if query.attributes.is_active() {
+                let attrs = entry_attributes(&name, &path, false, false, meta.as_ref());
+                if !query.attributes.matches(attrs) {
+                    continue;
+                }
+            }
             if content_search {
                 match search_content(&path, content_needle, query.case_sensitive) {
                     Ok(Some((line_number, line_preview))) => {
@@ -233,8 +581,8 @@ pub fn search_files(
                                 path: path.clone(),
                                 name: name.clone(),
                                 is_dir: false,
-                                size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
-                                modified: meta.as_ref().and_then(|m| m.modified().ok()),
+                                size,
+                                modified,
                                 line_number: Some(line_number),
                                 line_preview: Some(line_preview),
                             });
@@ -252,8 +600,8 @@ pub fn search_files(
                         path: path.clone(),
                         name: name.clone(),
                         is_dir: false,
-                        size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
-                        modified: meta.as_ref().and_then(|m| m.modified().ok()),
+                        size,
+                        modified,
                         line_number: None,
                         line_preview: None,
                     });
@@ -358,6 +706,7 @@ mod tests {
             case_sensitive: false,
             include_subdirs: true,
             max_results: 100,
+            ..Default::default()
         };
         let cancel = AtomicBool::new(false);
         let mut noop = |_p: &SearchProgress| {};
@@ -424,6 +773,203 @@ mod tests {
         };
         assert!(search_files(&missing, &AtomicBool::new(false), &mut noop).is_err());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn filters_by_size_range_and_excludes_directories() {
+        let root = temp_dir("size");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("tiny.bin"), vec![0u8; 10]).unwrap();
+        fs::write(root.join("mid.bin"), vec![0u8; 500]).unwrap();
+        fs::write(root.join("sub").join("large.bin"), vec![0u8; 2048]).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let mut noop = |_p: &SearchProgress| {};
+
+        // 區間 [100, 1024] 只應符合 mid.bin，且不應包含資料夾 sub。
+        let range_query = SearchQuery {
+            root: root.clone(),
+            min_size: Some(100),
+            max_size: Some(1024),
+            ..Default::default()
+        };
+        let res = search_files(&range_query, &cancel, &mut noop).unwrap();
+        assert_eq!(names(&res), vec!["mid.bin"]);
+
+        // 僅下限 >= 1 KB（1024 bytes）應找到子資料夾內的 large.bin。
+        let min_only = SearchQuery {
+            root: root.clone(),
+            min_size: SizeUnit::Kilobytes.to_bytes(1),
+            ..Default::default()
+        };
+        let res = search_files(&min_only, &cancel, &mut noop).unwrap();
+        assert_eq!(names(&res), vec!["large.bin"]);
+
+        // 僅上限 <= 50 bytes 應只找到 tiny.bin。
+        let max_only = SearchQuery {
+            root: root.clone(),
+            max_size: Some(50),
+            ..Default::default()
+        };
+        let res = search_files(&max_only, &cancel, &mut noop).unwrap();
+        assert_eq!(names(&res), vec!["tiny.bin"]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn filters_by_modified_date_and_parses_date_strings() {
+        assert_eq!(parse_date_ymd("2024-02-29").unwrap(), (2024, 2, 29));
+        assert!(parse_date_ymd("2023-02-29").is_err());
+        assert!(parse_date_ymd("2024-13-01").is_err());
+        assert!(parse_date_ymd("24-01-01").is_err());
+        assert!(parse_date_range("2025-05-10", "2025-05-01").is_err());
+
+        let root = temp_dir("date");
+        let old_path = root.join("old.txt");
+        let mid_path = root.join("mid.txt");
+        let new_path = root.join("new.txt");
+        fs::write(&old_path, b"old").unwrap();
+        fs::write(&mid_path, b"mid").unwrap();
+        fs::write(&new_path, b"new").unwrap();
+
+        let t_old = local_datetime_to_system_time(2022, 3, 15, 12, 0, 0).unwrap();
+        let t_mid = local_datetime_to_system_time(2024, 6, 20, 12, 0, 0).unwrap();
+        let t_new = local_datetime_to_system_time(2026, 1, 10, 12, 0, 0).unwrap();
+        File::options()
+            .write(true)
+            .open(&old_path)
+            .unwrap()
+            .set_modified(t_old)
+            .unwrap();
+        File::options()
+            .write(true)
+            .open(&mid_path)
+            .unwrap()
+            .set_modified(t_mid)
+            .unwrap();
+        File::options()
+            .write(true)
+            .open(&new_path)
+            .unwrap()
+            .set_modified(t_new)
+            .unwrap();
+
+        let (after, before) = parse_date_range("2024-01-01", "2024-12-31").unwrap();
+        let query = SearchQuery {
+            root: root.clone(),
+            modified_after: after,
+            modified_before: before,
+            ..Default::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let mut noop = |_p: &SearchProgress| {};
+        let res = search_files(&query, &cancel, &mut noop).unwrap();
+        assert_eq!(names(&res), vec!["mid.txt"]);
+
+        let (after_only, _) = parse_date_range("2025-01-01", "").unwrap();
+        let query = SearchQuery {
+            root: root.clone(),
+            modified_after: after_only,
+            ..Default::default()
+        };
+        let res = search_files(&query, &cancel, &mut noop).unwrap();
+        assert_eq!(names(&res), vec!["new.txt"]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn filters_by_attributes() {
+        let root = temp_dir("attrs");
+        fs::create_dir_all(root.join("folder")).unwrap();
+        let normal = root.join("normal.txt");
+        let ro_file = root.join("readonly.txt");
+        let hidden_file = root.join(".secret.txt");
+        fs::write(&normal, b"a").unwrap();
+        fs::write(&ro_file, b"b").unwrap();
+        fs::write(&hidden_file, b"c").unwrap();
+
+        let mut perms = fs::metadata(&ro_file).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro_file, perms).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let mut noop = |_p: &SearchProgress| {};
+
+        // 僅資料夾
+        let dirs_only = SearchQuery {
+            root: root.clone(),
+            attributes: AttrFilter {
+                directory: AttrState::Required,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            names(&search_files(&dirs_only, &cancel, &mut noop).unwrap()),
+            vec!["folder"]
+        );
+
+        // 僅唯讀檔
+        let ro_only = SearchQuery {
+            root: root.clone(),
+            attributes: AttrFilter {
+                readonly: AttrState::Required,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            names(&search_files(&ro_only, &cancel, &mut noop).unwrap()),
+            vec!["readonly.txt"]
+        );
+
+        // 排除資料夾與唯讀檔
+        let mut query_no_dir_no_ro = SearchQuery {
+            root: root.clone(),
+            attributes: AttrFilter {
+                directory: AttrState::Excluded,
+                readonly: AttrState::Excluded,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        #[cfg(not(windows))]
+        {
+            // Unix 上點開頭檔為隱藏檔：測試必須隱藏與排除隱藏。
+            let hidden_only = SearchQuery {
+                root: root.clone(),
+                attributes: AttrFilter {
+                    hidden: AttrState::Required,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert_eq!(
+                names(&search_files(&hidden_only, &cancel, &mut noop).unwrap()),
+                vec![".secret.txt"]
+            );
+            query_no_dir_no_ro.attributes.hidden = AttrState::Excluded;
+            assert_eq!(
+                names(&search_files(&query_no_dir_no_ro, &cancel, &mut noop).unwrap()),
+                vec!["normal.txt"]
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                names(&search_files(&query_no_dir_no_ro, &cancel, &mut noop).unwrap()),
+                vec![".secret.txt", "normal.txt"]
+            );
+        }
+
+        // 還原唯讀權限以便清理暫存目錄。
+        let mut perms = fs::metadata(&ro_file).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        let _ = fs::set_permissions(&ro_file, perms);
         let _ = fs::remove_dir_all(&root);
     }
 }

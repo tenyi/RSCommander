@@ -23,7 +23,7 @@
 | Help | 6 | 部分 | 內建 F1 快捷鍵說明；CHM、註冊、官網未做 |
 | Window | 4 | 部分 | 關閉由視窗框架處理；最小化 / 最大化 / 還原快捷鍵未註冊 |
 | Command Line | 7 | 部分 | 命令列可執行、`cd` / `md` / `rd` 內建、歷史儲存與 Alt+F8 歷史清單；插入檔名快捷鍵未做 |
-| Tools | 15 | 部分 | 空間計算、多重改名工具（Ctrl+M）、Find Files（Alt+F7，名稱 / 內容搜尋、Go to folder / View）、Synchronize directories（Alt+S，背景掃描、逐項動作、內容比較）、Compare file lists（Shift+F2，標記較新 / 單邊檔案）已做；系統資訊未做 |
+| Tools | 15 | 部分 | 空間計算、多重改名工具（Ctrl+M）、Find Files（Alt+F7，名稱 / 內容 / 大小 / 日期 / 屬性搜尋、Feed to listbox、Go to folder / View）、Synchronize directories（Alt+S，背景掃描、逐項動作、內容比較）、Compare file lists（Shift+F2，標記較新 / 單邊檔案）已做；系統資訊未做 |
 | View | 51 | 部分 | 固定 full 欄位檢視、Quick View（Ctrl+Q，文字 / hex / 圖片 / 資料夾 / ZIP 摘要）已做；按鈕列 / 樹 / 縮圖 / 自訂檢視切換未做 |
 | User | 10 | 未做 | 使用者自訂選單（`usermenu.ini` / `cm_UserMenuN`） |
 | Tabs | 69 | 核心部分 | 新分頁 / 背景分頁 / 關閉 / 切換 / 複製分頁路徑已做；鎖定分頁、改名、記住位置、關閉其他分頁未做 |
@@ -62,7 +62,7 @@
 | ALT+ENTER 內容 | ✅ 唯讀屬性對話框（路徑 / 大小 / 日期 / 屬性） |
 | Ctrl+S 快速篩選 | ✅ 遮罩對話框 |
 | Ctrl+Q Quick View | ✅ 在另一面板預覽游標項目（文字 / UTF-16 / hex / PNG / JPEG / GIF / BMP / WebP / 資料夾 / ZIP 摘要 / 封存 entry） |
-| Ctrl+F 搜尋 / Alt+F7 Find Files | ⚠️ Alt+F7 已實作 Find Files（名稱遮罩 / 內容文字 / 大小寫 / 子資料夾 / 進度取消 / Go to folder / View）；Ctrl+F FTP 連線未做 |
+| Ctrl+F 搜尋 / Alt+F7 Find Files | ⚠️ Alt+F7 已實作 Find Files（名稱遮罩 / 內容文字 / 大小 / 日期 / 屬性 / 大小寫 / 子資料夾 / 進度取消 / Feed to listbox / Go to folder / View）；Ctrl+F FTP 連線未做 |
 | Ctrl+M 多重改名 | ✅ Pattern / Search / Replace / Prefix / Suffix / Case / Counter，即時預覽，兩階段執行 |
 | Ctrl+D 目錄熱清單 | ❌ 規劃 Phase 4 |
 | Ctrl+C/X/V 剪貼簿檔案操作 | ✅ CF_HDROP + Preferred DropEffect + 內部狀態；剪下貼上成功後清除 |

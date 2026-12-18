@@ -198,12 +198,12 @@ pub enum ConflictPolicy {
 
 ## 5C. Find Files（Phase 3）
 
-- `core/search.rs`：`SearchQuery { root, mask, contains, case_sensitive, include_subdirs, max_results }`；`search_files(query, cancel, progress) -> io::Result<SearchResult>`。
+- `core/search.rs`：`SearchQuery { root, mask, contains, case_sensitive, include_subdirs, max_results, min_size, max_size, modified_after, modified_before, attributes }`；支援大小區間（B / KB / MB / GB）、修改日期區間（`YYYY-MM-DD`）或相對時間「不早於」、五項三態屬性（Directory / Hidden / Read-only / Archive / System，共用 `listing::entry_attributes`）；`search_files(query, cancel, progress) -> io::Result<SearchResult>`。
 - 遞迴 `walk`：依照名稱排序子項、跳過 symlink、不跟隨目錄連結；資料夾在無內容搜尋且符合遮罩時納入結果；檔案先比對遮罩，如有 `contains` 則讀取最多 8 MB 做字串搜尋（不分大小寫時以 `to_lowercase()` 比對，行號由 haystack 前綴換行數計算，預覽取自原始文字對應行）。
 - `SearchResult { matches: Vec<SearchMatch>, cancelled, truncated, dirs_scanned, files_scanned }`；`max_results` 到達時停止並標示 `truncated`。
 - UI：`FinderDialog` 保存欄位、`running: Option<FinderRunning { receiver, cancel }>`、結果與選取；`start_finder_search` 開背景執行緒，每 80 ms 節流送出 `SearchProgress`；`render_finder_dialog` 每幀 `try_recv` 更新進度 / 完成結果；搜尋中視窗高度固定（底部保留 56 px「Selected」操作區）避免結果出現後按鈕被裁切；關閉或按 Escape 會設定 cancel 旗標。
 - 結果操作：雙擊或 **Go to folder** → `Outcome::SearchGoTo` → `App::goto_search_result` 導覽父資料夾並設定游標；**View** → `Outcome::SearchView` → 內建 Viewer。
-- 限制：只搜尋檔案系統、每檔內容 8 MB、5000 筆結果、跳過 symlink、不支援進階條件 / 正規表示式。
+- 限制：只搜尋檔案系統、每檔內容 8 MB、5000 筆結果、跳過 symlink、不支援正規表示式。
 
 ## 5D. Compare by content（Phase 3）
 
