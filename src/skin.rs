@@ -4,8 +4,8 @@
 //! 再疊上高光線、描邊與文字陰影，做出立體感。
 
 use eframe::egui::{
-    Color32, Pos2, Rect, Response, Role, Sense, Shape, Stroke, StrokeKind, TextEdit, TextStyle, Ui,
-    Vec2, WidgetInfo, epaint::Mesh,
+    Color32, Context, CornerRadius, Pos2, Rect, Response, Role, Sense, Shadow, Shape, Stroke,
+    StrokeKind, TextEdit, TextStyle, Ui, Vec2, Visuals, WidgetInfo, epaint::Mesh,
 };
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -643,6 +643,173 @@ pub fn selection_shape(rect: Rect) -> Shape {
     ])
 }
 
+/// 套用全域擬物化捲軸與間距參數（啟動時呼叫一次）。
+pub fn apply_chrome_style(ctx: &Context) {
+    ctx.all_styles_mut(|style| {
+        style.spacing.scroll.floating = false;
+        style.spacing.scroll.bar_width = 9.0;
+        style.spacing.scroll.handle_min_length = 24.0;
+        style.spacing.scroll.bar_inner_margin = 3.0;
+        style.spacing.scroll.bar_outer_margin = 2.0;
+    });
+}
+
+/// 將視窗外框、捲軸、ComboBox、DragValue 與彈出選單的視覺細節對齊擬物化風格。
+pub fn apply_chrome_visuals(visuals: &mut Visuals) {
+    let dark = is_dark();
+    visuals.window_corner_radius = CornerRadius::same(8);
+    visuals.window_fill = pick(0xECEFF3, 0x2B2E33);
+    visuals.window_stroke = Stroke::new(1.0, pick(0x8D97A4, 0x1A1D21));
+    visuals.window_shadow = Shadow {
+        offset: [0, 6],
+        blur: 18,
+        spread: 0,
+        color: Color32::from_black_alpha(if dark { 145 } else { 72 }),
+    };
+    visuals.popup_shadow = Shadow {
+        offset: [0, 4],
+        blur: 12,
+        spread: 0,
+        color: Color32::from_black_alpha(if dark { 130 } else { 58 }),
+    };
+
+    // 讓 ComboBox、DragValue、捲軸滑塊與彈出選單呈現柔和圓角與金屬邊框。
+    let r = CornerRadius::same(4);
+    visuals.widgets.noninteractive.corner_radius = r;
+    visuals.widgets.noninteractive.bg_fill = pick(0xE1E5EB, 0x26292E);
+    visuals.widgets.noninteractive.weak_bg_fill = pick(0xE6E9EE, 0x2D3036);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, pick(0xB8C0CA, 0x3D4148));
+
+    visuals.widgets.inactive.corner_radius = r;
+    visuals.widgets.inactive.bg_fill = pick(0xE7EBF0, 0x3A3E45);
+    visuals.widgets.inactive.weak_bg_fill = pick(0xEAEEF3, 0x3E424A);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, pick(0x8E98A6, 0x202328));
+
+    visuals.widgets.hovered.corner_radius = r;
+    visuals.widgets.hovered.bg_fill = pick(0xF3F6FA, 0x4A4F58);
+    visuals.widgets.hovered.weak_bg_fill = pick(0xDCE8F8, 0x454A53);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, pick(0x4A83D6, 0x5B92E5));
+
+    visuals.widgets.active.corner_radius = r;
+    visuals.widgets.active.bg_fill = pick(0xC9D6E8, 0x2F5EA8);
+    visuals.widgets.active.weak_bg_fill = pick(0xC9D6E8, 0x2F5EA8);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, pick(0x2B5DAE, 0x76A8F5));
+
+    visuals.widgets.open.corner_radius = r;
+    visuals.widgets.open.bg_fill = pick(0xDCE4EF, 0x454A53);
+    visuals.widgets.open.weak_bg_fill = pick(0xDCE4EF, 0x454A53);
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0, pick(0x4A83D6, 0x5B92E5));
+}
+
+/// 緊湊型圓角銀色光澤按鈕（用於分頁列 `x` / `+` 等小型控制鈕）。
+pub fn small_button(ui: &mut Ui, label: &str) -> Response {
+    let font = TextStyle::Small.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
+    let size = Vec2::new(
+        (galley.size().x + 10.0).max(19.0),
+        (galley.size().y + 5.0).max(19.0),
+    );
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), label));
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let pal = palette(Tone::Silver);
+    let mut stops = pal.stops;
+    let mut dy = 0.0;
+    if response.is_pointer_button_down_on() {
+        stops.reverse();
+        for c in &mut stops {
+            *c = lerp_color(*c, Color32::BLACK, 0.14);
+        }
+        dy = 1.0;
+    } else if response.hovered() {
+        for c in &mut stops {
+            *c = lerp_color(*c, Color32::WHITE, 0.15);
+        }
+    }
+    let painter = ui.painter();
+    painter.add(gradient_shape(
+        rect,
+        4.0,
+        &[
+            (0.0, stops[0]),
+            (0.49, stops[1]),
+            (0.51, stops[2]),
+            (1.0, stops[3]),
+        ],
+    ));
+    painter.rect_stroke(
+        rect.shrink(0.5),
+        4.0,
+        Stroke::new(1.0, pal.border),
+        StrokeKind::Inside,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(rect.left() + 3.0, rect.top() + 1.5),
+            Pos2::new(rect.right() - 3.0, rect.top() + 1.5),
+        ],
+        Stroke::new(
+            1.0,
+            Color32::from_white_alpha(if is_dark() { 30 } else { 155 }),
+        ),
+    );
+    let text_pos = Pos2::new(
+        rect.center().x - galley.size().x * 0.5,
+        rect.center().y - galley.size().y * 0.5 + dy,
+    );
+    painter.galley(
+        text_pos + Vec2::new(0.0, pal.shadow_dy),
+        galley.clone(),
+        pal.text_shadow,
+    );
+    painter.galley(text_pos, galley, pal.text);
+    response
+}
+
+/// 擬物化清單選項列（用於 Find Files 搜尋結果等單行選取清單）。
+pub fn selectable_row(ui: &mut Ui, selected: bool, text: &str) -> Response {
+    let font = TextStyle::Monospace.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font, Color32::PLACEHOLDER);
+    let height = (galley.size().y + 5.0).max(20.0);
+    // 寬度跟隨父容器，避免超長路徑把垂直 ScrollArea 與外層對話框撐爆。
+    let width = ui.available_width().max(80.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    response.widget_info(|| WidgetInfo::selected(Role::Button, ui.is_enabled(), selected, text));
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let painter = ui.painter();
+    if selected {
+        painter.add(selection_shape(rect));
+    } else if response.hovered() {
+        painter.rect_filled(
+            rect,
+            3.0,
+            if is_dark() {
+                Color32::from_rgba_unmultiplied(90, 145, 225, 48)
+            } else {
+                Color32::from_rgba_unmultiplied(47, 125, 225, 34)
+            },
+        );
+    }
+    let text_color = if selected {
+        Color32::WHITE
+    } else {
+        ui.visuals().text_color()
+    };
+    let text_pos = Pos2::new(rect.left() + 6.0, rect.center().y - galley.size().y * 0.5);
+    painter
+        .with_clip_rect(rect.shrink(1.0))
+        .galley(text_pos, galley, text_color);
+    response
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -690,5 +857,27 @@ mod tests {
             .click();
         harness.run();
         assert!(!*harness.state());
+    }
+
+    #[test]
+    fn small_button_and_selectable_row_respond_to_clicks() {
+        use egui_kittest::kittest::Queryable;
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui, state: &mut (usize, bool)| {
+                if small_button(ui, "+").clicked() {
+                    state.0 += 1;
+                }
+                if selectable_row(ui, state.1, "src/main.rs").clicked() {
+                    state.1 = !state.1;
+                }
+            },
+            (0usize, false),
+        );
+        harness.get_by_role_and_label(Role::Button, "+").click();
+        harness
+            .get_by_role_and_label(Role::Button, "src/main.rs")
+            .click();
+        harness.run();
+        assert_eq!(*harness.state(), (1, true));
     }
 }

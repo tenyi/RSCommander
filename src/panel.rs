@@ -10,10 +10,22 @@ use crate::core::archive::{
 };
 use crate::core::compare::{CompareFile, CompareSide, CursorTarget};
 use crate::core::config::TabConfig;
-use crate::core::entry::FileEntry;
-use crate::core::listing::{ListOptions, SortColumn, SortOrder, list_directory};
+use crate::core::entry::{EntryKind, FileEntry};
+use crate::core::listing::{ListOptions, SortColumn, SortOrder, list_directory, sort_entries};
 use crate::core::platform::{free_space, path_key, strip_extended_prefix};
+use crate::core::search::SearchMatch;
 use crate::core::wildcard::matches_mask;
+
+/// Find Files「Feed to listbox」所產生的虛擬搜尋結果清單。
+#[derive(Clone, Debug)]
+pub struct SearchFeed {
+    /// 搜尋時的根目錄（顯示相對路徑與退出搜尋清單時返回的位置）。
+    pub root: PathBuf,
+    /// 搜尋條件摘要（例如 `*.rs` 或 `*.rs | TODO`）。
+    pub query_label: String,
+    /// 搜尋命中的所有項目（真實完整路徑保留在 `FileEntry::path`）。
+    pub items: Vec<FileEntry>,
+}
 
 /// Location inside a ZIP archive.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +45,8 @@ enum HistoryLocation {
 struct DirMemory {
     cursor_name: Option<String>,
     selected: Vec<PathBuf>,
+    /// 離開目錄時記錄的表格垂直捲動偏移量（邏輯像素）。
+    scroll_offset_y: Option<f32>,
 }
 
 #[derive(Clone, Debug)]
@@ -52,6 +66,10 @@ pub struct Tab {
     pub error: Option<String>,
     dir_memory: HashMap<String, DirMemory>,
     pub scroll_to_cursor: bool,
+    /// 目前檔案清單的垂直捲動偏移量（由 UI 每幀回寫，供離開目錄或切換分頁時記憶）。
+    pub scroll_offset_y: f32,
+    /// 下一幀要套用的精確垂直捲動偏移量（回到曾造訪的目錄或切換分頁時使用）。
+    pub pending_scroll_offset_y: Option<f32>,
     /// Path text box contents (kept in sync with `display_path` by the UI).
     pub path_input: String,
     pub free_bytes: Option<u64>,
@@ -59,6 +77,8 @@ pub struct Tab {
     /// Mark newer, hide same：要隱藏的相同檔名（小寫）。`Some` 表示面板處於
     /// 比較檢視；切換目錄或明確重新整理（F2）時清除。
     pub comparison: Option<HashSet<String>>,
+    /// Find Files「Feed to listbox」的虛擬搜尋結果清單；切換目錄、按 F2 或 Backspace 時清除。
+    pub search_feed: Option<SearchFeed>,
 }
 
 impl Tab {
@@ -89,10 +109,13 @@ impl Tab {
             error: None,
             dir_memory: HashMap::new(),
             scroll_to_cursor: false,
+            scroll_offset_y: 0.0,
+            pending_scroll_offset_y: None,
             path_input: String::new(),
             free_bytes: None,
             total_bytes: None,
             comparison: None,
+            search_feed: None,
         };
         tab.history.push(HistoryLocation::Fs(tab.path.clone()));
         tab.hist_index = 0;
@@ -161,7 +184,19 @@ impl Tab {
         self.archive.is_some()
     }
 
+    /// 是否處於 Find Files「Feed to listbox」搜尋結果檢視。
+    pub fn in_search_feed(&self) -> bool {
+        self.search_feed.is_some()
+    }
+
     pub fn display_path(&self) -> String {
+        if let Some(feed) = &self.search_feed {
+            return format!(
+                "Search: {} [{}]",
+                feed.query_label,
+                strip_extended_prefix(&feed.root.to_string_lossy())
+            );
+        }
         match &self.archive {
             Some(arch) => {
                 let base = strip_extended_prefix(&arch.zip_path.to_string_lossy());
@@ -180,6 +215,9 @@ impl Tab {
     }
 
     pub fn tab_title(&self) -> String {
+        if let Some(feed) = &self.search_feed {
+            return format!("Search: {}", feed.query_label);
+        }
         if let Some(arch) = &self.archive {
             if arch.inner_dir.is_empty() {
                 return arch
@@ -240,6 +278,7 @@ impl Tab {
             DirMemory {
                 cursor_name,
                 selected,
+                scroll_offset_y: Some(self.scroll_offset_y),
             },
         );
     }
@@ -248,9 +287,10 @@ impl Tab {
         memory: &HashMap<String, DirMemory>,
         key: &str,
         entries: &[FileEntry],
-    ) -> (usize, HashSet<PathBuf>) {
+    ) -> (usize, HashSet<PathBuf>, Option<f32>) {
         let mut cursor = 0usize;
         let mut selected: HashSet<PathBuf> = HashSet::new();
+        let mut scroll_offset_y = None;
         if let Some(saved) = memory.get(key) {
             if let Some(name) = &saved.cursor_name {
                 if let Some(pos) = entries.iter().position(|e| &e.name == name) {
@@ -262,8 +302,15 @@ impl Tab {
                     selected.insert(path.clone());
                 }
             }
+            scroll_offset_y = saved.scroll_offset_y;
         }
-        (cursor, selected)
+        (cursor, selected, scroll_offset_y)
+    }
+
+    /// 排程在下一幀還原此分頁最後記錄的垂直捲動偏移量（切換分頁或對調面板時使用）。
+    pub fn restore_scroll_offset(&mut self) {
+        self.pending_scroll_offset_y = Some(self.scroll_offset_y);
+        self.scroll_to_cursor = false;
     }
 
     fn install_entries(&mut self, entries: Vec<FileEntry>, previous_cursor_name: Option<String>) {
@@ -298,6 +345,7 @@ impl Tab {
         }
         self.prune_selection();
         self.scroll_to_cursor = true;
+        self.pending_scroll_offset_y = None;
         before - self.entries.len()
     }
 
@@ -313,12 +361,115 @@ impl Tab {
         }
     }
 
+    /// 將 Find Files 的搜尋結果載入為面板虛擬清單（Feed to listbox）。
+    pub fn set_search_feed(
+        &mut self,
+        root: PathBuf,
+        query_label: String,
+        matches: &[SearchMatch],
+        show_hidden: bool,
+        dirs_first: bool,
+    ) -> usize {
+        self.save_current_memory();
+        self.comparison = None;
+        self.archive = None;
+        let normalized_root = normalize_dir(&root).unwrap_or(root);
+        let items: Vec<FileEntry> = matches
+            .iter()
+            .map(|m| {
+                let display_name = m
+                    .path
+                    .strip_prefix(&normalized_root)
+                    .ok()
+                    .map(|rel| rel.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| strip_extended_prefix(&m.path.to_string_lossy()));
+                let extension = if m.is_dir {
+                    String::new()
+                } else {
+                    Path::new(&m.name)
+                        .extension()
+                        .map(|e| e.to_string_lossy().to_lowercase())
+                        .unwrap_or_default()
+                };
+                FileEntry {
+                    name: display_name,
+                    path: m.path.clone(),
+                    kind: if m.is_dir {
+                        EntryKind::Directory
+                    } else {
+                        EntryKind::File
+                    },
+                    size: m.size,
+                    modified: m.modified,
+                    attributes: 0,
+                    extension,
+                }
+            })
+            .collect();
+        self.path = normalized_root.clone();
+        self.search_feed = Some(SearchFeed {
+            root: normalized_root,
+            query_label,
+            items,
+        });
+        self.cursor = 0;
+        self.selected.clear();
+        self.scroll_offset_y = 0.0;
+        self.pending_scroll_offset_y = None;
+        self.scroll_to_cursor = true;
+        let _ = self.reload(show_hidden, dirs_first);
+        self.entries.len()
+    }
+
+    /// 退出搜尋結果清單並返回搜尋根目錄。
+    pub fn clear_search_feed(&mut self, show_hidden: bool, dirs_first: bool) -> io::Result<()> {
+        let Some(feed) = self.search_feed.take() else {
+            return Ok(());
+        };
+        self.navigate_internal(&feed.root, show_hidden, dirs_first, false)
+    }
+
     /// Re-read the current directory / archive view, preserving the cursor
     /// (by item name) and selection where possible.
     pub fn reload(&mut self, show_hidden: bool, dirs_first: bool) -> io::Result<()> {
         let opts = self.options(show_hidden, dirs_first);
         let previous_name = self.entries.get(self.cursor).map(|e| e.name.clone());
-        if let Some(arch) = self.archive.clone() {
+        if let Some(feed) = self.search_feed.as_mut() {
+            // 保留磁碟上仍存在的搜尋結果項目，並同步最新的檔案大小與修改時間。
+            feed.items
+                .retain_mut(|item| match std::fs::metadata(&item.path) {
+                    Ok(meta) => {
+                        if !item.is_dir() {
+                            item.size = meta.len();
+                        }
+                        item.modified = meta.modified().ok();
+                        true
+                    }
+                    Err(_) => false,
+                });
+            let filter = opts.filter.trim();
+            let mut entries: Vec<FileEntry> = feed
+                .items
+                .iter()
+                .filter(|e| {
+                    if filter.is_empty() || filter == "*" || filter == "*.*" {
+                        true
+                    } else {
+                        let base = e
+                            .path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| e.name.clone());
+                        matches_mask(&base, filter)
+                    }
+                })
+                .cloned()
+                .collect();
+            sort_entries(&mut entries, &opts);
+            self.install_entries(entries, previous_name);
+            self.update_free_space();
+        } else if let Some(arch) = self.archive.clone() {
             let mut entries = list_archive_directory(&arch.zip_path, &arch.inner_dir)?;
             post_process_archive_entries(&mut entries, &opts);
             self.install_entries(entries, previous_name);
@@ -474,14 +625,24 @@ impl Tab {
         let _ = (show_hidden, dirs_first);
         self.save_current_memory();
         self.comparison = None;
+        self.search_feed = None;
         let new_key = Self::location_key_for(&new_archive, &new_path);
-        let (cursor, selected) = Self::memory_for(&self.dir_memory, &new_key, &new_entries);
+        let (cursor, selected, saved_scroll) =
+            Self::memory_for(&self.dir_memory, &new_key, &new_entries);
         self.path = new_path;
         self.archive = new_archive;
         self.entries = new_entries;
         self.cursor = cursor.min(self.entries.len().saturating_sub(1));
         self.selected = selected;
-        self.scroll_to_cursor = true;
+        if let Some(offset_y) = saved_scroll {
+            self.scroll_offset_y = offset_y;
+            self.pending_scroll_offset_y = Some(offset_y);
+            self.scroll_to_cursor = false;
+        } else {
+            self.scroll_offset_y = 0.0;
+            self.pending_scroll_offset_y = None;
+            self.scroll_to_cursor = true;
+        }
         self.error = None;
         if self.archive.is_some() {
             self.free_bytes = None;
@@ -508,6 +669,9 @@ impl Tab {
     }
 
     pub fn go_up(&mut self, show_hidden: bool, dirs_first: bool) -> io::Result<()> {
+        if self.search_feed.is_some() {
+            return self.clear_search_feed(show_hidden, dirs_first);
+        }
         if let Some(arch) = self.archive.clone() {
             if !arch.inner_dir.is_empty() {
                 let parent_inner = parent_inner_dir(&arch.inner_dir);
@@ -535,6 +699,7 @@ impl Tab {
             if let Some(pos) = self.entries.iter().position(|e| e.name == zip_name) {
                 self.cursor = pos;
                 self.scroll_to_cursor = true;
+                self.pending_scroll_offset_y = None;
             }
             return Ok(());
         }
@@ -610,6 +775,7 @@ impl Tab {
         if new_cursor != self.cursor {
             self.cursor = new_cursor;
             self.scroll_to_cursor = true;
+            self.pending_scroll_offset_y = None;
         }
     }
 
@@ -623,6 +789,7 @@ impl Tab {
         if next != self.cursor {
             self.cursor = next;
             self.scroll_to_cursor = true;
+            self.pending_scroll_offset_y = None;
         }
     }
 
@@ -865,10 +1032,18 @@ impl Panel {
         &mut self.tabs[idx]
     }
 
+    pub fn set_active(&mut self, index: usize) {
+        if index < self.tabs.len() && index != self.active {
+            self.active = index;
+            self.active_tab_mut().restore_scroll_offset();
+        }
+    }
+
     pub fn new_tab(&mut self, tab: Tab, activate: bool) {
         self.tabs.push(tab);
         if activate {
             self.active = self.tabs.len() - 1;
+            self.active_tab_mut().restore_scroll_offset();
         }
     }
 
@@ -882,17 +1057,20 @@ impl Panel {
         } else if index < self.active {
             self.active -= 1;
         }
+        self.active_tab_mut().restore_scroll_offset();
     }
 
     pub fn next_tab(&mut self) {
-        if !self.tabs.is_empty() {
+        if self.tabs.len() > 1 {
             self.active = (self.active + 1) % self.tabs.len();
+            self.active_tab_mut().restore_scroll_offset();
         }
     }
 
     pub fn prev_tab(&mut self) {
-        if !self.tabs.is_empty() {
+        if self.tabs.len() > 1 {
             self.active = (self.active + self.tabs.len() - 1) % self.tabs.len();
+            self.active_tab_mut().restore_scroll_offset();
         }
     }
 }
@@ -1185,6 +1363,55 @@ mod tests {
             .collect();
         assert_eq!(files, vec!["large.txt", "small.txt"]);
         assert!(tab.entries.iter().any(|e| e.is_parent()));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remembers_scroll_offset_per_directory_and_tab() {
+        let root = temp_dir("scroll_mem");
+        let dir_a = root.join("a");
+        let dir_b = root.join("b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        fs::write(dir_a.join("file1.txt"), b"1").unwrap();
+        fs::write(dir_b.join("file2.txt"), b"2").unwrap();
+
+        let mut tab = Tab::new(
+            &dir_a,
+            SortColumn::Name,
+            SortOrder::Ascending,
+            String::new(),
+            true,
+            true,
+        );
+        // 模擬使用者在目錄 A 向下捲動到 240 px。
+        tab.scroll_offset_y = 240.0;
+        tab.navigate(&dir_b, true, true).unwrap();
+        assert_eq!(tab.scroll_offset_y, 0.0);
+        assert_eq!(tab.pending_scroll_offset_y, None);
+        assert!(tab.scroll_to_cursor);
+
+        // 回到目錄 A，應排程還原精確的 240 px 偏移量而非以游標置中覆寫。
+        tab.go_back(true, true).unwrap();
+        assert_eq!(tab.pending_scroll_offset_y, Some(240.0));
+        assert!(!tab.scroll_to_cursor);
+
+        // 切換分頁也應保留各自捲動偏移量。
+        let mut tab2 = Tab::new(
+            &dir_b,
+            SortColumn::Name,
+            SortOrder::Ascending,
+            String::new(),
+            true,
+            true,
+        );
+        tab2.scroll_offset_y = 95.5;
+        let mut panel = Panel::new(tab);
+        panel.new_tab(tab2, true);
+        assert_eq!(panel.active_tab().pending_scroll_offset_y, Some(95.5));
+        panel.set_active(0);
+        assert_eq!(panel.active_tab().pending_scroll_offset_y, Some(240.0));
 
         let _ = fs::remove_dir_all(&root);
     }

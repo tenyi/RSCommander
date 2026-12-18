@@ -166,15 +166,54 @@ fn encode_value(value: &str) -> String {
     value.replace('\r', "").replace('\n', " ")
 }
 
+/// 判斷執行檔是否位於 macOS `.app` 套件內部（`<Name>.app/Contents/MacOS/<bin>`）。
+pub fn is_inside_macos_app_bundle(exe: &Path) -> bool {
+    let Some(macos_dir) = exe.parent() else {
+        return false;
+    };
+    if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
+        return false;
+    }
+    let Some(contents_dir) = macos_dir.parent() else {
+        return false;
+    };
+    if contents_dir.file_name().and_then(|n| n.to_str()) != Some("Contents") {
+        return false;
+    }
+    let Some(app_dir) = contents_dir.parent() else {
+        return false;
+    };
+    app_dir
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.eq_ignore_ascii_case("app"))
+        .unwrap_or(false)
+}
+
 impl Config {
-    /// Default portable location: a file next to the running executable.
-    pub fn default_path() -> PathBuf {
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
+    /// 依執行檔路徑決定預設設定檔位置：
+    /// - 一般情況（可攜式）：執行檔旁邊的 `rscommander.ini`。
+    /// - macOS `.app` 打包啟動：改用 `user_path`（`~/Library/Application Support/RSCommander/rscommander.ini`），
+    ///   避免寫入 `.app` 套件內部破壞簽章或遇到唯讀磁碟映像。
+    pub fn default_path_for_exe(exe: Option<&Path>, user_path: Option<PathBuf>) -> PathBuf {
+        if let Some(exe_path) = exe {
+            if cfg!(target_os = "macos") && is_inside_macos_app_bundle(exe_path) {
+                if let Some(user) = user_path {
+                    return user;
+                }
+            }
+            if let Some(dir) = exe_path.parent() {
                 return dir.join("rscommander.ini");
             }
         }
         PathBuf::from("rscommander.ini")
+    }
+
+    /// Default portable location: a file next to the running executable (or
+    /// `Config::user_path()` when launched from inside a macOS `.app` bundle).
+    pub fn default_path() -> PathBuf {
+        let exe = std::env::current_exe().ok();
+        Self::default_path_for_exe(exe.as_deref(), Self::user_path())
     }
 
     /// Fallback per-user location: `%APPDATA%\\RSCommander` on Windows,
@@ -491,5 +530,30 @@ mod tests {
         assert!(parsed.show_hidden);
         assert_eq!(parsed.left_tabs.len(), 1);
         assert_eq!(parsed.left_tabs[0].sort_column, SortColumn::Name);
+    }
+
+    #[test]
+    fn detects_macos_app_bundle_and_uses_user_path() {
+        let bundled = Path::new("/Applications/RSCommander.app/Contents/MacOS/rscommander");
+        let standalone = Path::new("/usr/local/bin/rscommander");
+        assert!(is_inside_macos_app_bundle(bundled));
+        assert!(!is_inside_macos_app_bundle(standalone));
+
+        let user_ini =
+            PathBuf::from("/Users/demo/Library/Application Support/RSCommander/rscommander.ini");
+        let picked_bundled = Config::default_path_for_exe(Some(bundled), Some(user_ini.clone()));
+        if cfg!(target_os = "macos") {
+            assert_eq!(picked_bundled, user_ini);
+        } else {
+            assert_eq!(
+                picked_bundled,
+                PathBuf::from("/Applications/RSCommander.app/Contents/MacOS/rscommander.ini")
+            );
+        }
+        let picked_standalone = Config::default_path_for_exe(Some(standalone), Some(user_ini));
+        assert_eq!(
+            picked_standalone,
+            PathBuf::from("/usr/local/bin/rscommander.ini")
+        );
     }
 }

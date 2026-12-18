@@ -313,6 +313,10 @@ pub struct App {
     quick_search_at: Option<Instant>,
     last_window_size: Vec2,
     job: Option<BackgroundJob>,
+    /// 背景工作進行中時收到關閉視窗請求，顯示防呆確認對話框。
+    confirm_close_job: bool,
+    /// 使用者已確認在背景工作進行中仍要中止並關閉視窗。
+    allow_close_with_job: bool,
     clipboard: Option<FileClipboard>,
     quick_view: Option<QuickViewState>,
     /// 使用者選擇的字型家族名稱；空字串代表使用內建字型。
@@ -447,6 +451,8 @@ impl App {
             quick_search_at: None,
             last_window_size: Vec2::new(cfg.window_width, cfg.window_height),
             job: None,
+            confirm_close_job: false,
+            allow_close_with_job: false,
             clipboard: None,
             quick_view: None,
             font_family,
@@ -618,6 +624,19 @@ impl App {
             self.set_status(tr!("Refreshed (comparison view closed)"));
             return;
         }
+        // F2 也會退出 Find Files 的搜尋結果清單檢視，回到搜尋根目錄。
+        if self.panels[self.active].active_tab().in_search_feed() {
+            let show_hidden = self.show_hidden;
+            let dirs_first = self.dirs_first;
+            match self.panels[self.active]
+                .active_tab_mut()
+                .clear_search_feed(show_hidden, dirs_first)
+            {
+                Ok(()) => self.set_status(tr!("Refreshed (search results closed)")),
+                Err(err) => self.fail(tr!("Cannot open folder"), err),
+            }
+            return;
+        }
         self.refresh_panel(self.active);
         self.set_status(tr!("Refreshed"));
     }
@@ -763,12 +782,16 @@ impl App {
         self.panels[other].tabs.insert(idx_b, tab_a);
         self.panels[active].active = idx_a.min(self.panels[active].tabs.len() - 1);
         self.panels[other].active = idx_b.min(self.panels[other].tabs.len() - 1);
+        self.panels[active].active_tab_mut().restore_scroll_offset();
+        self.panels[other].active_tab_mut().restore_scroll_offset();
     }
 
     fn swap_panels(&mut self) {
         self.quick_view = None;
         self.panels.swap(0, 1);
         self.active = 1 - self.active;
+        self.panels[LEFT].active_tab_mut().restore_scroll_offset();
+        self.panels[RIGHT].active_tab_mut().restore_scroll_offset();
     }
 
     fn sort_active(&mut self, column: SortColumn) {
@@ -1221,6 +1244,13 @@ impl App {
             self.set_error(tr!("Creating folders inside an archive is not supported."));
             return;
         }
+        let target_panel = if in_other_panel { 1 - active } else { active };
+        if self.panels[target_panel].active_tab().in_search_feed() {
+            self.set_error(tr!(
+                "This action is not available in search results. Press F2 or Backspace to exit."
+            ));
+            return;
+        }
         let parent = if in_other_panel {
             self.panels[1 - active].active_tab().path.clone()
         } else {
@@ -1241,6 +1271,12 @@ impl App {
         let active = self.active;
         if self.panels[active].active_tab().is_archive() {
             self.set_error(tr!("Creating files inside an archive is not supported."));
+            return;
+        }
+        if self.panels[active].active_tab().in_search_feed() {
+            self.set_error(tr!(
+                "This action is not available in search results. Press F2 or Backspace to exit."
+            ));
             return;
         }
         let parent = self.panels[active].active_tab().path.clone();
@@ -1610,6 +1646,27 @@ impl App {
         {
             self.panels[panel].active_tab_mut().set_cursor(pos);
         }
+    }
+
+    /// 將 Find Files 的搜尋結果送進指定面板（Feed to listbox）。
+    fn feed_search_results(
+        &mut self,
+        panel: usize,
+        root: PathBuf,
+        query_label: String,
+        results: Vec<SearchMatch>,
+    ) {
+        self.active = panel;
+        let show_hidden = self.show_hidden;
+        let dirs_first = self.dirs_first;
+        let count = self.panels[panel].active_tab_mut().set_search_feed(
+            root,
+            query_label,
+            &results,
+            show_hidden,
+            dirs_first,
+        );
+        self.set_status(tr!("Search results: {} item(s) fed to panel", count));
     }
 
     fn start_compare(&mut self) {
@@ -2153,6 +2210,8 @@ impl App {
             return;
         };
         self.job = None;
+        self.confirm_close_job = false;
+        self.allow_close_with_job = false;
         self.refresh_both_active_panels();
         match result {
             Ok(report) => {
@@ -2238,6 +2297,68 @@ impl App {
             self.set_status(tr!("Cancelling..."));
         }
         ctx.request_repaint_after(Duration::from_millis(100));
+    }
+
+    /// 攔截視窗關閉請求：若仍有背景工作在執行，先取消關閉並跳出確認對話框。
+    fn handle_close_request(&mut self, ctx: &egui::Context) {
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        if self.job.is_some() && !self.allow_close_with_job {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm_close_job = true;
+        }
+    }
+
+    /// 背景工作進行中嘗試關閉視窗時的確認對話框。
+    fn close_confirm_ui(&mut self, ctx: &egui::Context) {
+        if !self.confirm_close_job {
+            return;
+        }
+        let Some((kind_title, cancel)) = self
+            .job
+            .as_ref()
+            .map(|job| (job.kind.title(), job.cancel.clone()))
+        else {
+            self.confirm_close_job = false;
+            return;
+        };
+        let mut keep_running = ctx.input(|i| i.key_pressed(Key::Escape));
+        let mut cancel_and_exit = false;
+        egui::Window::new(tr!("Close RSCommander?"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .order(egui::Order::Foreground)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                ui.label(tr!(
+                    "A background operation ({}) is still in progress. Closing now will cancel it.",
+                    kind_title
+                ));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if skin::button(ui, tr!("Continue running")).clicked() {
+                        keep_running = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if skin::button_tone(ui, tr!("Cancel job and exit"), skin::Tone::Red)
+                            .clicked()
+                        {
+                            cancel_and_exit = true;
+                        }
+                    });
+                });
+            });
+        if cancel_and_exit {
+            cancel.store(true, Ordering::Relaxed);
+            self.allow_close_with_job = true;
+            self.confirm_close_job = false;
+            self.set_status(tr!("Cancelling..."));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if keep_running {
+            self.confirm_close_job = false;
+        }
     }
 
     fn show_help(&mut self) {
@@ -2576,9 +2697,7 @@ impl App {
             }
             Action::ActivateTab { panel, idx } => {
                 self.active = panel;
-                if idx < self.panels[panel].tabs.len() {
-                    self.panels[panel].active = idx;
-                }
+                self.panels[panel].set_active(idx);
             }
             Action::CloseTab { panel, idx } => {
                 self.active = panel;
@@ -2779,8 +2898,7 @@ impl App {
                         });
                     }
                     if tab_count > 1 {
-                        if ui
-                            .small_button("x")
+                        if skin::small_button(ui, "x")
                             .on_hover_text(&close_tab_hint)
                             .clicked()
                         {
@@ -2791,7 +2909,10 @@ impl App {
                         }
                     }
                 }
-                if ui.small_button("+").on_hover_text(&new_tab_hint).clicked() {
+                if skin::small_button(ui, "+")
+                    .on_hover_text(&new_tab_hint)
+                    .clicked()
+                {
                     actions.push(Action::NewTab {
                         panel: panel_idx,
                         activate: true,
@@ -2887,6 +3008,7 @@ impl App {
             let cursor = tab.cursor;
             let selected = &tab.selected;
             let need_scroll = tab.scroll_to_cursor;
+            let pending_scroll = tab.pending_scroll_offset_y.take();
             let sort_col = tab.sort_column;
             let sort_order = tab.sort_order;
             // 一般文字色跟著設定畫面的配色走（未選取列不另外指定顏色）。
@@ -2896,6 +3018,7 @@ impl App {
             } else {
                 "file_table_right"
             };
+            let mut latest_scroll_y = tab.scroll_offset_y;
 
             ui.allocate_ui_with_layout(
                 Vec2::new(ui.available_width(), table_height),
@@ -2915,10 +3038,12 @@ impl App {
                         .column(Column::initial(88.0).clip(true))
                         .column(Column::initial(126.0).clip(true))
                         .column(Column::initial(52.0).clip(true));
-                    if need_scroll {
+                    if let Some(offset_y) = pending_scroll {
+                        builder = builder.vertical_scroll_offset(offset_y);
+                    } else if need_scroll {
                         builder = builder.scroll_to_row(cursor, Some(Align::Center));
                     }
-                    builder
+                    let scroll_out = builder
                         .header(20.0, |mut header| {
                             let mut header_cell =
                                 |ui: &mut egui::Ui, label: &str, col: SortColumn| {
@@ -3058,8 +3183,10 @@ impl App {
                                 }
                             });
                         });
+                    latest_scroll_y = scroll_out.state.clamped_offset().y;
                 },
             );
+            tab.scroll_offset_y = latest_scroll_y;
             if need_scroll {
                 tab.scroll_to_cursor = false;
             }
@@ -3431,6 +3558,14 @@ impl App {
                     content,
                 }));
             }
+            Outcome::SearchFeed {
+                panel,
+                root,
+                query_label,
+                results,
+            } => {
+                self.feed_search_results(panel, root, query_label, results);
+            }
             Outcome::Sync {
                 left_root,
                 right_root,
@@ -3481,11 +3616,13 @@ impl eframe::App for App {
         self.last_window_size = ui.max_rect().size();
         self.follow_system_theme(ui.ctx());
         self.poll_job();
+        self.handle_close_request(ui.ctx());
         self.handle_keyboard(ui.ctx());
         if self.job.is_none() {
             self.modal_ui(ui.ctx());
         }
         self.job_ui(ui.ctx());
+        self.close_confirm_ui(ui.ctx());
         self.refresh_quick_view(ui.ctx());
 
         let total_width = ui.available_width();
@@ -3574,6 +3711,7 @@ fn configure_style(ctx: &egui::Context) {
             .text_styles
             .insert(TextStyle::Monospace, FontId::monospace(12.5));
     });
+    skin::apply_chrome_style(ctx);
 }
 
 /// 套用字型設定（字型名稱 + 字型大小 + 粗體）。
@@ -3659,6 +3797,7 @@ fn base_visuals(dark: bool) -> egui::Visuals {
 
 fn apply_theme(ctx: &egui::Context, theme: &ThemeSettings) {
     let mut visuals = (*ctx.style_of(ctx.theme())).visuals.clone();
+    skin::apply_chrome_visuals(&mut visuals);
     visuals.panel_fill = theme.panel_bg;
     visuals.selection.bg_fill = theme.selection;
     visuals.override_text_color = Some(theme.text);
@@ -4117,6 +4256,12 @@ enum Outcome {
     },
     SearchView {
         path: PathBuf,
+    },
+    SearchFeed {
+        panel: usize,
+        root: PathBuf,
+        query_label: String,
+        results: Vec<SearchMatch>,
     },
     Sync {
         left_root: PathBuf,
@@ -5863,10 +6008,8 @@ fn render_finder_dialog(ctx: &egui::Context, dialog: &mut FinderDialog) -> Outco
                         } else {
                             format!("{}  ({})", display_path(&item.path), format_size(item.size))
                         };
-                        let response = ui.selectable_label(
-                            dialog.selected == Some(idx),
-                            RichText::new(label).monospace().size(12.0),
-                        );
+                        let response =
+                            skin::selectable_row(ui, dialog.selected == Some(idx), &label);
                         if response.clicked() {
                             clicked_idx = Some(idx);
                         }
@@ -5894,33 +6037,16 @@ fn render_finder_dialog(ctx: &egui::Context, dialog: &mut FinderDialog) -> Outco
                 Vec2::new(ui.available_width(), 56.0),
                 Layout::top_down(Align::Min),
                 |ui| {
-                    if let Some(idx) = dialog.selected {
-                        if let Some(item) = dialog.results.get(idx) {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(tr!("Selected: {}", display_path(&item.path)))
-                                        .small()
-                                        .color(text_gray()),
-                                )
-                                .truncate(),
-                            );
-                            ui.horizontal(|ui| {
-                                if skin::button(ui, tr!("Go to folder")).clicked() {
-                                    outcome = Outcome::SearchGoTo {
-                                        panel: dialog.panel,
-                                        path: item.path.clone(),
-                                        is_dir: item.is_dir,
-                                    };
-                                }
-                                if skin::enabled_button(ui, !item.is_dir, tr!("View"), Tone::Silver)
-                                    .clicked()
-                                {
-                                    outcome = Outcome::SearchView {
-                                        path: item.path.clone(),
-                                    };
-                                }
-                            });
-                        }
+                    let selected_item = dialog.selected.and_then(|idx| dialog.results.get(idx));
+                    if let Some(item) = selected_item {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(tr!("Selected: {}", display_path(&item.path)))
+                                    .small()
+                                    .color(text_gray()),
+                            )
+                            .truncate(),
+                        );
                     } else {
                         ui.label(
                             RichText::new(tr!("Run a search and select a result."))
@@ -5928,6 +6054,47 @@ fn render_finder_dialog(ctx: &egui::Context, dialog: &mut FinderDialog) -> Outco
                                 .color(text_gray()),
                         );
                     }
+                    ui.horizontal(|ui| {
+                        let has_selected = selected_item.is_some();
+                        let is_file = selected_item.map(|item| !item.is_dir).unwrap_or(false);
+                        if skin::enabled_button(ui, has_selected, tr!("Go to folder"), Tone::Silver)
+                            .clicked()
+                            && let Some(item) = selected_item
+                        {
+                            outcome = Outcome::SearchGoTo {
+                                panel: dialog.panel,
+                                path: item.path.clone(),
+                                is_dir: item.is_dir,
+                            };
+                        }
+                        if skin::enabled_button(ui, is_file, tr!("View"), Tone::Silver).clicked()
+                            && let Some(item) = selected_item
+                        {
+                            outcome = Outcome::SearchView {
+                                path: item.path.clone(),
+                            };
+                        }
+                        let can_feed = !running && !dialog.results.is_empty();
+                        if skin::enabled_button(ui, can_feed, tr!("Feed to listbox"), Tone::Blue)
+                            .clicked()
+                        {
+                            let root = resolve_typed_path(&dialog.base_dir, dialog.root.trim());
+                            let mask = dialog.mask.trim();
+                            let mask = if mask.is_empty() { "*.*" } else { mask };
+                            let contains = dialog.contains.trim();
+                            let query_label = if contains.is_empty() {
+                                mask.to_string()
+                            } else {
+                                format!("{mask} | {contains}")
+                            };
+                            outcome = Outcome::SearchFeed {
+                                panel: dialog.panel,
+                                root,
+                                query_label,
+                                results: dialog.results.clone(),
+                            };
+                        }
+                    });
                 },
             );
         });
@@ -8955,6 +9122,146 @@ mod tests {
         assert!(ini.contains("panel_bg=282c34"), "{ini}");
         assert!(ini.contains("text_color=dcdfe4"), "{ini}");
         assert!(ini.contains("selection_color=e06c75"), "{ini}");
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn closing_window_during_background_job_prompts_confirmation() {
+        let root = temp_root("close_confirm_job");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+
+        // 注入一個進行中的背景工作。
+        let (_tx, rx) = mpsc::channel::<JobEvent>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        harness.state_mut().job = Some(BackgroundJob {
+            kind: JobKind::Copy,
+            receiver: rx,
+            cancel: cancel.clone(),
+            progress: JobProgress::default(),
+            clear_cut_on_success: false,
+            started: Instant::now(),
+        });
+
+        // 模擬視窗關閉請求：應攔截並彈出確認視窗。
+        harness
+            .input_mut()
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+        harness.step();
+        harness.step();
+
+        assert!(harness.state().confirm_close_job);
+        assert!(!harness.state().allow_close_with_job);
+        assert!(!cancel.load(Ordering::Relaxed));
+
+        // 點「Continue running」應關閉確認視窗並維持工作執行。
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Continue running")
+            .click();
+        harness.step();
+        harness.step();
+        assert!(!harness.state().confirm_close_job);
+        assert!(!cancel.load(Ordering::Relaxed));
+
+        // 再次觸發關閉並點「Cancel job and exit」：應設取消旗標並放行關閉。
+        harness
+            .input_mut()
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+        harness.step();
+        harness.step();
+        assert!(harness.state().confirm_close_job);
+
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Cancel job and exit")
+            .click();
+        harness.step();
+        harness.step();
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(harness.state().allow_close_with_job);
+        assert!(!harness.state().confirm_close_job);
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finder_feed_to_listbox_populates_panel_and_exits_on_refresh() {
+        let root = temp_root("finder_feed");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(left.join("sub1")).unwrap();
+        std::fs::create_dir_all(left.join("sub2")).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("sub1/alpha.txt"), b"alpha").unwrap();
+        std::fs::write(left.join("sub2/beta.txt"), b"beta").unwrap();
+        std::fs::write(left.join("ignore.log"), b"log").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+
+        // Alt+F7 開啟 Find Files，設定遮罩 *.txt 並開始搜尋。
+        harness.key_press_modifiers(egui::Modifiers::ALT, Key::F7);
+        harness.step();
+        harness.step();
+        if let Some(Modal::Finder(dialog)) = harness.state_mut().modal.as_mut() {
+            dialog.mask = "*.txt".to_string();
+        }
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Search")
+            .click();
+        // 等待背景搜尋執行緒完成。
+        for _ in 0..80 {
+            harness.step();
+            let done = matches!(
+                harness.state().modal.as_ref(),
+                Some(Modal::Finder(d)) if d.finished && d.running.is_none()
+            );
+            if done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        // 點「Feed to listbox」送進左面板。
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Feed to listbox")
+            .click();
+        harness.step();
+        harness.step();
+
+        assert!(harness.state().modal.is_none());
+        let tab = harness.state().panels[LEFT].active_tab();
+        assert!(tab.in_search_feed());
+        assert_eq!(tab.entries.len(), 2);
+        assert!(tab.tab_title().contains("*.txt"));
+
+        // 刪除其中一個檔案後 reload，應保留在搜尋結果檢視且自動移除消失的檔案。
+        std::fs::remove_file(left.join("sub1/alpha.txt")).unwrap();
+        harness.state_mut().refresh_both_active_panels();
+        assert!(harness.state().panels[LEFT].active_tab().in_search_feed());
+        assert_eq!(harness.state().panels[LEFT].active_tab().entries.len(), 1);
+
+        // 按 F2 退出搜尋結果清單，返回原始 left 目錄。
+        harness.key_press(Key::F2);
+        harness.step();
+        harness.step();
+        assert!(!harness.state().panels[LEFT].active_tab().in_search_feed());
 
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);

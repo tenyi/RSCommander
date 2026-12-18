@@ -839,6 +839,27 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("Properties", "內容"),
     ("Sync Dirs", "同步資料夾"),
     ("Close Quick View", "關閉快速檢視"),
+    ("Close RSCommander?", "關閉 RSCommander？"),
+    (
+        "A background operation ({}) is still in progress. Closing now will cancel it.",
+        "背景作業（{}）仍在執行中。現在關閉將會取消該作業。",
+    ),
+    ("Continue running", "繼續執行"),
+    ("Cancel job and exit", "取消作業並離開"),
+    ("Feed to listbox", "送至面板清單"),
+    (
+        "Search results: {} item(s) fed to panel",
+        "搜尋結果：已送出 {} 個項目至面板",
+    ),
+    (
+        "Refreshed (search results closed)",
+        "已重新整理（已關閉搜尋結果）",
+    ),
+    (
+        "This action is not available in search results. Press F2 or Backspace to exit.",
+        "搜尋結果檢視中不支援此操作。請按 F2 或 Backspace 返回資料夾。",
+    ),
+    ("Cannot open folder", "無法開啟資料夾"),
     (crate::keymap::FIXED_KEYS_HELP, FIXED_KEYS_HELP),
 ];
 

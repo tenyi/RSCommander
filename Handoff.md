@@ -1,6 +1,6 @@
 # RSCommander Handoff
 
-> 更新時間：2026-12-18，已於 MVP 0.11 之後完成繁體中文 i18n、Rust 2024、macOS 風格設定畫面（深淺色外觀 + Shortcuts 快速鍵分頁）、Quick View Markdown / Mermaid 預覽與點擊檔名選取修正。下一個任務建議見第 4 節。
+> 更新時間：2026-12-18，已完成繁體中文 i18n、Rust 2024、macOS 風格設定畫面（深淺色外觀 + Shortcuts 分頁）、Quick View Markdown / Mermaid 預覽、macOS 預設 Cmd 快速鍵、關閉視窗背景作業確認、捲動位置記憶、Find Files Feed to listbox、擬物化外觀收尾與 macOS `.app` 打包。下一個任務建議見第 4 節。
 > 專案根目錄：目前在 macOS `/Users/tenyi/Projects/RSCommander`（git repo，main 分支）；早期 session 在 Windows `D:\Git\RSCommander` 開發。
 > 使用者語言：繁體中文；文件與回覆用繁中，UI 原始字串用英文（同時是翻譯 key）且避免非 ASCII 裝飾字元；繁中譯文在 `src/i18n/zh_tw.rs`。
 
@@ -17,14 +17,25 @@
 ## 2. 目前狀態
 
 - 版本：`Cargo.toml` = **0.11.0**（edition 2024）；UI 狀態列顯示 `RSCommander 0.11`。
-- 測試：**102 passed, 0 failed**（macOS：`cargo test --offline`）。`cargo fmt --check` 通過；`cargo build --release --offline` 成功。
+- 測試：**107 passed, 0 failed**（macOS：`cargo test --offline`）。`cargo fmt --check` 通過；`./scripts/package_macos.sh` 成功產出 `target/macos/RSCommander.app`。
 - macOS 實機驗證：以臨時 `.app` 包裝 debug 執行檔啟動，截圖確認圖示、擬物化工具列 / 功能鍵列、日期、剩餘空間、磁碟區按鈕（`/`、`Recovery` 等）都正常顯示。
-- Git：`main` = `9bc6c5b`（領先 `origin/main` 2 個 commit：Quick View Markdown / Mermaid 與 Shortcuts 分頁）。功能分支皆已合併並刪除，目前只有 `main`。
+- Git：`main` 分支（本輪 commit 前為 `a9a323c`，領先 `origin/main` 3 個 commit；本次 commit 後領先 4 個 commit）。功能分支皆已合併並刪除，目前只有 `main`。
 - 未 commit（刻意）：`.gitignore` 新增的排除項、`.projectmem/` 與 `.codegraph/` 資料夾。新工作請先開分支再改。
 
 ## 3. 近期已完成
 
-### macOS 預設 Cmd 快速鍵
+### 關閉確認、捲動記憶、Feed to listbox、擬物化收尾與 macOS `.app` 打包
+
+- **背景工作進行中關閉視窗確認**：`src/app.rs` 攔截 `viewport().close_requested()`，有背景工作時送出 `ViewportCommand::CancelClose` 並跳出置中確認視窗（`Continue running` / `Cancel job and exit`）；確認取消後設 `cancel` 旗標並關閉視窗。
+- **精確捲動位置記憶**：`src/panel.rs` 的 `DirMemory` 與 `Tab` 記錄 `scroll_offset_y` / `pending_scroll_offset_y`，離開目錄、切換分頁或對調面板時精確還原垂直捲動位置；`src/app.rs` 改由 `TableBuilder::vertical_scroll_offset` 套用並透過 `scroll_out.state.clamped_offset().y` 回寫。
+- **Find Files → Feed to listbox**：`src/panel.rs` 新增 `SearchFeed` 虛擬清單模式（`set_search_feed` / `clear_search_feed`），`Find Files` 新增 `Feed to listbox` 按鈕直接把搜尋結果送進面板，支援排序、篩選、檢視、複製 / 移動 / 刪除 / 改名 / 壓縮；刪除後刷新仍保留剩餘結果，按 `F2` 或 `Backspace` 返回搜尋根目錄。
+- **擬物化外觀收尾**：`src/skin.rs` 新增 `apply_chrome_style`、`apply_chrome_visuals`（統一視窗外框、陰影、捲軸、ComboBox、DragValue 與彈出選單樣式）、`small_button`（分頁列 `x` / `+`）與 `selectable_row`（Find Files 結果列）。
+- **macOS `.app` 打包與設定檔路徑切換**：
+  - `src/core/config.rs` 新增 `is_inside_macos_app_bundle` 與 `Config::default_path_for_exe`：從 `.app/Contents/MacOS/` 啟動時自動改用 `Config::user_path()`（`~/Library/Application Support/RSCommander/rscommander.ini`）。
+  - 新增 `examples/make_iconset.rs`（以 `icons::app_icon_rgba` 輸出 10 種尺寸 PNG）與 `scripts/package_macos.sh`（一鍵建置 release、`iconutil` 產出 `.icns`、組裝 `target/macos/RSCommander.app` 與 ad-hoc 簽章）。
+- 測試：新增 5 個測試（`remembers_scroll_offset_per_directory_and_tab`、`closing_window_during_background_job_prompts_confirmation`、`finder_feed_to_listbox_populates_panel_and_exits_on_refresh`、`small_button_and_selectable_row_respond_to_clicks`、`detects_macos_app_bundle_and_uses_user_path`），總計 107 passed。
+
+### macOS 預設 Cmd 快速鍵（`a9a323c`）
 
 - `src/keymap.rs`：`Keymap::default()` 在 `cfg!(target_os = "macos")` 下補齊常用 Cmd 對應（附於主要按鍵之後，保留原本工具列提示與 F 鍵習慣，避開系統保留的 `Cmd+Q` / `Cmd+H` / `Cmd+M`）：
   - 導覽：`Cmd+Left` / `Cmd+Right`（上/下一頁）、`Cmd+Up`（上層）、`Cmd+Down`（開啟）、`Cmd+T` / `Cmd+Shift+T` / `Cmd+W`（分頁）。
@@ -168,11 +179,10 @@
 
 ## 4. 後續待辦（建議順序）
 
-1. **macOS 打包**：產生 `.app` 與 `.icns`（可用 `icons::app_icon_rgba` 輸出多尺寸 PNG 再 `iconutil`）；設定檔預設位置在 `.app` 內不適合，打包後應改用 `Config::user_path()`。
-2. **擬物化外觀延伸**（工具列 / 功能鍵 / 面板 / 對話框按鈕 / 核取方塊 / 文字框 / 狀態列與深色樣式已完成）：剩 ComboBox、DragValue、分頁切換標籤、捲軸、對話框視窗標題列；新增圖示沿用 `icons.rs` 的 `Canvas`。
-3. **Phase 2 遺留**：關閉視窗時進行中工作確認、精確捲動位置記憶、回收筒細進度 / 取消。
-4. **Phase 3 其他剩餘**：7z / RAR / zstd 解壓、Quick View 獨立視窗、Find Files 進階條件 / Feed to listbox、自訂欄位。
-5. **設定畫面擴充**（Display / Appearance / Colors / Shortcuts 已完成）：剩滑鼠、螢幕模式、按鈕列、字型集、斜體、每面板分別設定。
+1. **Phase 2 遺留**：回收筒細進度 / 取消。
+2. **Phase 3 其他剩餘**：7z / RAR / zstd 解壓、Quick View 獨立視窗、Find Files 進階條件（大小 / 日期 / 屬性）、自訂欄位。
+3. **設定畫面擴充**（Display / Appearance / Colors / Shortcuts 已完成）：剩滑鼠、螢幕模式、按鈕列、字型集、斜體、每面板分別設定。
+4. **擬物化細節延伸**（視需要）：自訂對話框漸層標題列；新增圖示沿用 `icons.rs` 的 `Canvas`。
 
 ## 5. 重要程式位置 / 架構速查
 
