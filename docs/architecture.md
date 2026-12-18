@@ -308,6 +308,39 @@ pub enum ConflictPolicy {
 - `app.rs::start_compare`：移除內嵌的 `single_selected` / 同名搜尋流程，改呼叫 `pick_compare_pair`；錯誤訊息透過 `ComparePickError::to_string()` 寫入狀態列，其餘 metadata 檢查、`compare_files` 與 `CompareDialog` 流程不變。
 - 限制：一次只顯示一組配對（多選取只比較前兩個）；同名比對沿用 `eq_ignore_ascii_case`。
 
+## 5J. Mark newer, hide same（MVP 0.10）
+
+- `core/compare.rs::FileListComparison` 新增 `same_names`（相同檔的左側檔名）。
+- `panel.rs::Tab.comparison: Option<HashSet<String>>`（小寫檔名）：`Some` 代表比較檢視。`set_comparison_hidden(names)` 進入並立即過濾；`install_entries`（`reload` 時）會再套用過濾，所以操作後的自動重新整理保留隱藏狀態；`apply_location`（切換目錄 / 封存 / 歷史）清除。資料夾永遠不隱藏。
+- `app.rs::start_compare_lists(hide_same)`：Shift+F2 為 `false`、Ctrl+Shift+F2 與 `Hide Same` 按鈕為 `true`；先清除兩邊比較檢視再重新整理與比較。`refresh_active_panel`（F2）在任一面板處於比較檢視時呼叫 `clear_comparison_view` 恢復兩邊。
+- 面板路徑列前在比較檢視時顯示紅色 `Comparison:` 標籤。
+
+## 5K. 3D 擬物化圖示（MVP 0.10）
+
+- `src/icons.rs`：`Canvas`（預乘 alpha 浮點畫布）+ SDF 基本形（圓角矩形、圓、橢圓、膠囊線段、任意多邊形）+ 漸層 / 光澤 / 柔和陰影 / 描邊；設計座標 64 x 64。
+- `Icon` 列舉 15 種；`icon_for_extension(ext)` 依副檔名對應；`IconSet::new(ctx)` 啟動時畫成 64 px 貼圖（Linear + mipmap）；`IconSet::paint` 畫在檔案列表（20 px，列高 24），隱藏檔降低 alpha、symlink 疊上 `LinkBadge`；`IconSet::image` 給按鈕使用（磁碟機按鈕）。
+- `app_icon_rgba(size)` 產生未預乘的 RGBA，`main.rs` 以 `ViewportBuilder::with_icon` 設為視窗 / Dock 圖示。
+
+## 5L. macOS / Unix 平台層（MVP 0.10）
+
+- `core/platform.rs::unix_impl`：`format_local_datetime`（`localtime_r`）、`local_datetime_to_system_time`（`mktime`）、`free_space`（`statvfs`）、`drives`（`/` + `/Volumes/*` 等，略過與 `/` 同一裝置的開機磁碟連結）、`open_file`（`open` / `xdg-open`）、`recycle_paths`（`~/.Trash`；XDG Trash 另寫 `.trashinfo`；`EXDEV` 轉為可讀錯誤）、macOS 檔案剪貼簿（`osascript -l JavaScript` 讀寫 NSPasteboard 的 file URL）。
+- 共用：`edit_file`（F4 / Shift+F4）、`path_key` 依平台決定分隔字元與大小寫（Windows / macOS 不分大小寫）。
+- `core/listing.rs`：Unix 上點開頭與 `UF_HIDDEN` 視為隱藏、無擁有者寫入權限視為唯讀、symlink 加 `REPARSE_POINT`。
+- `core/config.rs::user_path` 依平台選擇設定檔 fallback 目錄；`core/fonts.rs::font_directories` 加入 macOS / Linux 字型目錄。
+- `Cargo.toml`：`[target.'cfg(unix)'.dependencies] libc = "0.2"`。
+
+## 5M. 擬物化工具列（MVP 0.10）
+
+- `src/skin.rs`：
+  - `gradient_shape(rect, radius, stops)`：以 `epaint::Mesh` 沿 y 取樣（圓角處加密）產生左右頂點、逐點內插顏色，畫出多段垂直漸層的圓角矩形；描邊另以 `rect_stroke` 提供抗鋸齒。
+  - `bar_button(ui, icons, icon, text, Tone, a11y)`：iOS 5 光澤按鈕（`Tone::{Silver, Blue, Red, Green}`），含底部白色刻痕、上緣高光、按下反轉漸層、文字陰影；`text` 為空時只顯示圖示。
+  - `tool_item(ui, icons, icon, label, a11y)`：大圖示 + 浮雕文字的工具列項目。
+  - `with_toolbar_background(ui, margin, top_edge, content)`：先 `painter.add(Shape::Noop)` 保留繪圖順序，內容排版後再 `painter.set` 填入金屬背景，背景才會位於按鈕下方。
+  - `header_shape` / `selection_shape` / `separator`：欄位標題、游標列玻璃藍、立體分隔線。
+  - 自訂元件以 `response.widget_info(WidgetInfo::labeled(Role::Button, ..., a11y))` 提供無障礙標籤，`egui_kittest` 可用原本的按鈕名稱查詢。
+- `src/icons.rs`：`Canvas::transformed` 支援平移 / 縮放以重用既有圖示（小頁面、徽章）；新增 26 個工具列圖示（`draw_tool_icon`）。
+- `app.rs`：`top_summary_ui` / `bottom_ui`（`bottom_bar_contents`）以圖示 enum 回報點擊再分派動作；頂部 / 底部 Panel 的 Frame 不再填色。
+
 ## 6. 設定檔格式
 
 `rscommander.ini` 為 UTF-8 `key=value` 文字：

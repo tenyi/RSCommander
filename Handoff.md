@@ -1,28 +1,36 @@
 # RSCommander Handoff
 
-> 更新時間：MVP 0.9（Compare by content 多選取完整語意；另補記 0.8 設定畫面粗體與配色）完成並驗證後整理；下一個任務建議見第 4 節。
-> 專案根目錄：`D:\Git\RSCommander`（不是 git repo）。
+> 更新時間：2026-12-18，MVP 0.10（macOS 支援、Mark newer hide same、3D 擬物化圖示）完成並驗證後整理；下一個任務建議見第 4 節。
+> 專案根目錄：目前在 macOS `/Users/tenyi/Projects/RSCommander`（git repo，main 分支）；早期 session 在 Windows `D:\Git\RSCommander` 開發。
 > 使用者語言：繁體中文；文件與回覆用繁中，UI 字串用英文且避免非 ASCII 裝飾字元。
 
 ## 1. 專案目標與限制
 
-- 以 **Rust** 乾淨室重製本機安裝的 Total Commander（`D:\Desktop\TotalCMD`）。
-- 不複製原版二進位、圖示、語言檔、CHM 內容；只依功能規格、公開慣例與隨附文件重建。
-- 安裝目錄的 `FreeTrial/` 與 `FreeTrial.exe` 為第三方前導程式，**不納入**重製範圍。
+- 以 **Rust** 乾淨室重製 Total Commander 風格的雙面板檔案管理器；現在同時支援 Windows 與 macOS。
+- 不複製原版二進位、圖示、語言檔、CHM 內容；只依功能規格、公開慣例與隨附文件重建。圖示一律由 `src/icons.rs` 程式繪製。
 - 未經使用者要求不要執行原版 `TOTALCMD64.EXE`。
-- Clean-room 分析證據已存於 `.analysis/rea-evidence-bundle.json`（已列入 `.gitignore`）；`.analysis/CHM/` 有已解出的 CHM HTML，可查閱原版說明（例如 `proc_copy.htm`、`options_compare.htm`、`compare_by_content.htm`、`keyboard.htm`）。
+- Clean-room 分析證據（`.analysis/`）只存在 Windows 那台機器，macOS 上沒有；`.gitignore` 已排除。
 - UI 字串只用 ASCII；避免 `↑ ← → ▲ ▼ • … —` 等字元，否則 `egui_kittest` 預設字型缺 glyph 會 panic。
-- 圖形後端是 `wgpu`（不是 glow；本機 glow 啟動失敗）。
+- 圖形後端是 `wgpu`。
+- 使用者偏好的視覺風格：**3D 寫實 / iOS 5 擬物化**。
 
 ## 2. 目前狀態
 
-- 版本：`Cargo.toml` = **0.9.0**；UI 狀態列顯示 `RSCommander 0.9`。
-- 測試：**70 passed, 0 failed**（最近一次驗證：`cargo test --offline`，70 passed / 0 failed）。
-- 最近一次 release 建置與煙霧測試已通過：`cargo build --release --offline` 成功；`target/release/rscommander.exe` 啟動 alive=True, title=RSCommander, responding=True；測試後已刪除 `target/release/rscommander.ini`。
-- `cargo fmt --check` 已通過。
-- `.analysis/CHM/` 與 `.analysis/rea-evidence-bundle.json` 屬分析產物，不要提交到版控（`.gitignore` 已排除）。
+- 版本：`Cargo.toml` = **0.10.0**；UI 狀態列顯示 `RSCommander 0.10`。
+- 測試：**79 passed, 0 failed**（macOS：`cargo test --offline`）。`cargo fmt --check` 通過；`cargo build --release --offline` 成功。
+- macOS 實機驗證：以臨時 `.app` 包裝 debug 執行檔啟動，視窗截圖確認圖示、日期、剩餘空間、磁碟區按鈕（`/`、`Recovery` 等）都正常顯示。
 
 ## 3. 本次 session 已完成
+
+### MVP 0.10（macOS）
+
+- **macOS 測試修正**：原本 10 個測試失敗。原因：macOS 暫存目錄 `/var` 是 `/private/var` 的 symlink（測試 helper `temp_root` / panel `temp_dir` 改為回傳 canonicalize 後路徑）、`resolves_relative_and_quoted_paths` 用 Windows 路徑（拆成 `cfg(windows)` / `cfg(not(windows))` 兩版）、字型目錄只掃 Windows、設定畫面測試換字型後版面下一幀才穩定導致點到 Cancel（點 OK 前多跑 4 幀）。
+- **Unix / macOS 平台層**（`core/platform.rs::unix_impl`，見 architecture 5L）：日期、剩餘空間、磁碟區、`open`、`~/.Trash`、NSPasteboard 檔案剪貼簿（osascript JXA）、`edit_file`（F4 / Shift+F4，取代寫死的 `notepad.exe`）、`path_key` 依平台處理分隔字元與大小寫；`listing.rs` Unix 隱藏 / 唯讀 / symlink 屬性；`config.rs::user_path`、`fonts.rs::font_directories` 加 macOS / Linux 路徑；`cd` 無參數用 `HOME`。新增相依 `libc`（僅 unix）。
+- **Mark newer, hide same**（Ctrl+Shift+F2 / `Hide Same` 按鈕，見 architecture 5J）：`FileListComparison.same_names`、`Tab.comparison`、`start_compare_lists(hide_same)`、`clear_comparison_view`、面板 `Comparison:` 標籤。
+- **3D 擬物化圖示**（見 architecture 5K）：新模組 `src/icons.rs`；檔案列表列高 24 / 圖示 20 px；磁碟機按鈕加圖示；`main.rs` 設定 App 圖示。
+- **擬物化工具列**（見 architecture 5M）：新模組 `src/skin.rs`；上方大圖示工具列、下方光澤功能鍵（F8 紅、Run 綠）、面板分頁 / 導覽 / 磁碟按鈕、金屬欄位標題、玻璃藍游標列；`icons.rs` 新增 26 個工具列圖示與 `Canvas::transformed`。測試新增 `skin::tests` 2 個。
+- 測試新增 7 個：`listing::unix_dotfiles_are_hidden_and_readonly_is_reported`、`platform::tests` 3 個、`icons::tests` 2 個、UI `mark_newer_hide_same_hides_identical_until_f2`；compare 核心測試補 `same_names` 斷言。
+
 
 ### Compare by content 多選取完整語意（MVP 0.9）
 
@@ -119,17 +127,12 @@
 
 ## 4. 後續待辦（建議順序）
 
-1. **Mark newer, hide same（`.analysis/CHM/options_marknewer.htm`）**
-   - 與 Compare file lists 共用 `compare_file_lists` 結果；差異在只顯示差異檔（相同檔隱藏）、面板路徑前綴 `Comparison: `，F2 / 切換目錄後恢復正常顯示；需要 `Tab` 的暫時過濾狀態。
-2. **Phase 3 其他剩餘**
-   - 7z / RAR / zstd 解壓（離線 `Cargo.lock` 目前沒有相關 crate，需先確認能否加入相依或改用系統工具）、Quick View 獨立視窗、Find Files 進階條件 / Feed to listbox、Shell icon / 縮圖、自訂欄位。
-3. **設定畫面擴充（MVP 0.8 已完成粗體與 Colors 配色）**
-   - 原版 `Configuration` 尚缺分頁：滑鼠、螢幕模式、按鈕列、自訂字型集（font set）等；另有斜體、每面板分別設定未做。
-   - 建議做法：沿著既有 `SettingsTab` 分頁與同一組 `Modal` / `Outcome` 機制新增分頁；`core/config.rs` 已是 key-value 格式，新增欄位即可。
-4. **Phase 2 其他遺留**
-   - 精確捲動位置記憶、關閉視窗進行中工作確認、回收筒細進度 / 取消（改用 `IFileOperation`）。
-5. **Compare by content 延伸（可選）**
-   - 目前一次只顯示一組配對（同側多選取只比較前兩個）；若要比較多組可擴充 `CompareDialog` 或改為逐組列出，並沿用 `pick_compare_pair` 的配對結果。
+1. **擬物化外觀延伸**（使用者喜歡 3D 寫實 / iOS 5 風格；工具列 / 功能鍵 / 面板已完成）：對話框按鈕與核取方塊改用 `skin::bar_button`、捲軸與文字框的內凹樣式、狀態列；新增圖示沿用 `icons.rs` 的 `Canvas`。
+2. **macOS 打包**：產生 `.app` 與 `.icns`（可用 `icons::app_icon_rgba` 輸出多尺寸 PNG 再 `iconutil`）；設定檔預設位置在 `.app` 內不適合，打包後應改用 `Config::user_path()`。
+3. **macOS 鍵盤**：F 鍵需 fn；考慮加 Cmd 對應（例如 Cmd+C / Cmd+V、Cmd+Backspace 刪除）。
+4. **Phase 3 其他剩餘**：7z / RAR / zstd 解壓、Quick View 獨立視窗、Find Files 進階條件 / Feed to listbox、自訂欄位。
+5. **設定畫面擴充**：滑鼠、螢幕模式、按鈕列、字型集等分頁。
+6. **Phase 2 遺留**：精確捲動位置記憶、關閉視窗進行中工作確認、回收筒細進度 / 取消。
 
 ## 5. 重要程式位置 / 架構速查
 
@@ -138,6 +141,8 @@ src/
   app.rs            ~7900 行：egui UI、快捷鍵、對話框、背景工作、Quick View、Finder、Compare、Sync、Compare file lists、Shift+F5、設定畫面（Display / Colors）
   panel.rs          Tab / Panel 狀態、ZIP 封存瀏覽、歷史、每目錄游標 / 選取記憶（含 select_files_by_names、compare_side）
   viewer.rs         F3 / Quick View 文字與 hex 載入
+  icons.rs          3D 擬物化圖示：CPU SDF 光柵器、IconSet 貼圖、App 圖示、工具列圖示
+  skin.rs           擬物化外觀：漸層 mesh、光澤按鈕、工具列項目與背景
   core/
     mod.rs          匯出模組
     entry.rs        FileEntry / EntryKind / 屬性常數
@@ -173,6 +178,18 @@ docs/
 - 新增 Modal 要同時更新：`enum Modal`、`render_modal` dispatch、Escape 取消邏輯（若有背景執行緒）、`modal_ui` outcome 處理、測試。
 
 ## 6. 建置 / 測試環境
+
+macOS（目前）：
+
+```bash
+cargo fmt --check
+cargo test --offline
+cargo build --release --offline
+```
+
+- macOS 上要用桌面自動化截圖時，未打包的執行檔不會出現在應用程式清單；可臨時建一個 `.app`（`Contents/MacOS/rscommander` + 含 `CFBundleIdentifier` 的 `Info.plist`）再用 `open -n` 啟動。
+
+Windows（早期 session）：
 
 Git Bash 必須先把 MSVC `link.exe` 放到 PATH 最前面，否則會找到 Git 的 `/usr/bin/link.exe`：
 
@@ -213,7 +230,9 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 - 桌面自動化（Computer Use）注意：`computer_app_state` 的視窗截圖與實際畫面有約 17–20 px 的垂直偏移（視窗含標題列），用視窗截圖座標點擊會偏高而點不到按鈕；改用 `computer_desktop_state` 的整個桌面截圖（1920x1080，與實際螢幕 1:1）以 `scope: "desktop"` 點擊才準確。
 - 同一點：`SendInput` 送出的按鍵會遺失 Alt/Ctrl 修飾鍵（Alt+O 變成純字元 o，觸發 quick search）；要驗證快捷鍵得改用程式內狀態或改由按鈕點擊驗證。
 
-## 8. 目前測試分佈（70）
+## 8. 目前測試分佈（77）
+
+- MVP 0.10 新增：listing 1（Unix 屬性）、platform 3、icons 2、app UI 1（Mark newer hide same）。以下為 0.9 時的 70 個分佈：
 
 - core 43：archive 5、compare 8、config 3、fonts 3、format 1、listing 1、ops 8、rename 4、search 3、sync 4、wildcard 3。
 - panel 6、viewer 1、app 非 UI 2、app UI 18（F5 copy、Shift+F5 改名 / 驗證與衝突 / 多選資料夾模式共 3 個、F6 multi move、paste cut、multi rename、conflict skip、ZIP browse/extract/pack、Quick View、Find Files、Compare by content（原有 diff 導覽 + 同側多選取前兩個 + 單選對目標第一個選取檔）、Sync Dirs、Compare file lists、Settings 設定畫面（字型大小粗體 + Colors 配色各 1 個））。
@@ -229,12 +248,7 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 
 ## 10. 建議給下一個 session 的開場
 
-以下整段可直接貼到新 session 的第一則訊息：
-
-> 請接手 `D:\Git\RSCommander`（Rust 乾淨室重製 Total Commander，非 git repo，Shell 用 PowerShell 7，回覆、思考與文件一律用繁體中文，UI 字串只用 ASCII）。
-> 目前版本 0.9.0、`cargo test --offline` 70 passed / 0 failed，已完成 Compare by content（Alt+C，含多選取完整語意）、Synchronize directories（Alt+S）、Compare file lists（Shift+F2）、Shift+F5 同目錄複製改名與設定畫面（Alt+O：字型名稱 / 大小 / 粗體、Colors 配色）。
-> 先讀 `Handoff.md`（尤其第 4 節待辦、第 7 節 egui_kittest 注意事項），再讀 `src/core/compare.rs` 的 `pick_compare_pair`、`src/app.rs` 的 `start_compare` 與 `.analysis/CHM/options_marknewer.htm`。
-> 下一個任務建議實作 **Mark newer, hide same**：與 Compare file lists 共用 `compare_file_lists` 結果，只顯示差異檔（相同檔隱藏）、面板路徑前綴 `Comparison: `，F2 / 切換目錄後恢復正常顯示；需要 `Tab` 的暫時過濾狀態。
-> 保留現有 70 個測試並新增 core / UI 測試；完成後更新 README、`docs/architecture.md`、`docs/features.md`、`Handoff.md` 與 `Cargo.toml` / `Cargo.lock` 版本號。
-> 驗證指令：`cargo fmt --check`、`cargo test --offline`、`cargo build --release --offline`，再加一次 release 煙霧測試（啟動後 alive / title / responding），測完刪除 `target/release/rscommander.ini`。
-
+> 請接手 `/Users/tenyi/Projects/RSCommander`（Rust 乾淨室重製 Total Commander 風格檔案管理器，git repo，macOS；回覆、思考與文件一律用繁體中文，UI 字串只用 ASCII）。
+> 目前版本 0.10.0、`cargo test --offline` 79 passed。先讀 `Handoff.md`（第 4 節待辦、第 7 節 egui_kittest 注意事項）與 `src/icons.rs`。
+> 使用者偏好 3D 寫實 / iOS 5 擬物化風格；工具列 / 功能鍵列 / 面板已完成（`src/skin.rs`），下一步可延伸到對話框。
+> 完成後更新 README、`docs/architecture.md`、`docs/features.md`、`Handoff.md` 與版本號；驗證 `cargo fmt --check`、`cargo test --offline`、`cargo build --release --offline`。

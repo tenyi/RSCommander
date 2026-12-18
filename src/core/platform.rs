@@ -1,5 +1,5 @@
-//! Thin Windows platform helpers (drive list, free space, shell open,
-//! recycle bin, local time formatting) with portable fallbacks.
+//! Thin platform helpers (drive list, free space, shell open, recycle bin /
+//! Trash, file clipboard, local time formatting) for Windows and Unix/macOS.
 
 use std::path::Path;
 
@@ -24,18 +24,28 @@ pub fn strip_extended_prefix(path: &str) -> String {
     }
 }
 
-/// Key used for path equality comparisons on Windows (case-insensitive,
-/// separators normalised, extended prefix removed).
+/// Key used for path equality comparisons (case-insensitive on Windows and
+/// macOS, separators normalised, extended prefix removed).
 pub fn path_key(path: &Path) -> String {
     let text = strip_extended_prefix(&path.to_string_lossy());
-    let text = text.replace('/', "\\");
-    let text = text.trim_end_matches('\\');
-    if text.is_empty() {
-        text.to_string()
+    let text = if cfg!(windows) {
+        text.replace('/', "\\")
     } else {
+        text
+    };
+    let text = text.trim_end_matches(KEY_SEP);
+    // Windows 與 macOS（APFS 預設）檔名不分大小寫；其他 Unix 區分大小寫。
+    if cfg!(any(windows, target_os = "macos")) {
         text.to_lowercase()
+    } else {
+        text.to_string()
     }
 }
+
+#[cfg(windows)]
+const KEY_SEP: char = '\\';
+#[cfg(not(windows))]
+const KEY_SEP: char = '/';
 
 pub fn same_path(a: &Path, b: &Path) -> bool {
     path_key(a) == path_key(b)
@@ -45,7 +55,7 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
 pub fn is_same_or_inside(parent: &Path, child: &Path) -> bool {
     let p = path_key(parent);
     let c = path_key(child);
-    c == p || c.starts_with(&format!("{}\\", p.trim_end_matches('\\')))
+    c == p || c.starts_with(&format!("{p}{KEY_SEP}"))
 }
 
 #[cfg(windows)]
@@ -530,30 +540,132 @@ mod windows_impl {
     }
 }
 
+/// 用文字編輯器開啟檔案（F4）：Windows 為 Notepad，macOS 為預設文字編輯器
+/// （`open -t`），其他 Unix 依 `xdg-open`。
+pub fn edit_file(path: &Path) -> std::io::Result<()> {
+    let mut cmd = if cfg!(windows) {
+        std::process::Command::new("notepad.exe")
+    } else if cfg!(target_os = "macos") {
+        let mut c = std::process::Command::new("open");
+        c.arg("-t");
+        c
+    } else {
+        std::process::Command::new("xdg-open")
+    };
+    cmd.arg(path).spawn().map(|_| ())
+}
+
 #[cfg(not(windows))]
 mod unix_impl {
     use super::DriveInfo;
+    use std::ffi::CString;
     use std::io;
+    use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
-    use std::time::SystemTime;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+    // macOS：透過 JXA（osascript -l JavaScript）讀寫 NSPasteboard 的檔案 URL，
+    // 讓 Finder 可以互相貼上。其他 Unix 沒有統一的檔案剪貼簿，只用程式內剪貼簿。
+    #[cfg(target_os = "macos")]
+    const PB_WRITE: &str = r#"ObjC.import("AppKit");
+function run(argv) {
+  var pb = $.NSPasteboard.generalPasteboard;
+  pb.clearContents;
+  var items = $.NSMutableArray.array;
+  for (var i = 0; i < argv.length; i++) { items.addObject($.NSURL.fileURLWithPath(argv[i])); }
+  if (argv.length > 0) { pb.writeObjects(items); }
+  return "";
+}"#;
+
+    #[cfg(target_os = "macos")]
+    const PB_READ: &str = r#"ObjC.import("AppKit");
+function run(argv) {
+  var pb = $.NSPasteboard.generalPasteboard;
+  var urls = pb.readObjectsForClassesOptions($([$.NSURL]), $({}));
+  var out = [];
+  if (urls) {
+    for (var i = 0; i < urls.count; i++) {
+      var u = urls.objectAtIndex(i);
+      if (u.isFileURL) { out.push(ObjC.unwrap(u.path)); }
+    }
+  }
+  return out.join("\n");
+}"#;
+
+    #[cfg(target_os = "macos")]
+    fn run_jxa(script: &str, args: &[&std::ffi::OsStr]) -> io::Result<String> {
+        let output = Command::new("osascript")
+            .args(["-l", "JavaScript", "-e", script])
+            .args(args)
+            .stdin(Stdio::null())
+            .output()?;
+        if !output.status.success() {
+            return Err(io::Error::other(
+                String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            ));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn clipboard_clear() -> io::Result<()> {
+        run_jxa(PB_WRITE, &[]).map(|_| ())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn clipboard_write_paths(paths: &[PathBuf], _cut: bool) -> io::Result<()> {
+        let args: Vec<&std::ffi::OsStr> = paths.iter().map(|p| p.as_os_str()).collect();
+        run_jxa(PB_WRITE, &args).map(|_| ())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn clipboard_read_paths() -> io::Result<(Vec<PathBuf>, Option<bool>)> {
+        let text = run_jxa(PB_READ, &[])?;
+        let paths = text
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        // macOS 剪貼簿沒有「剪下」語意。
+        Ok((paths, None))
+    }
+
+    #[cfg(not(target_os = "macos"))]
     pub fn clipboard_clear() -> io::Result<()> {
         Ok(())
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub fn clipboard_write_paths(_paths: &[PathBuf], _cut: bool) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "file clipboard is only implemented on Windows",
+            "file clipboard is not implemented on this platform",
         ))
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub fn clipboard_read_paths() -> io::Result<(Vec<PathBuf>, Option<bool>)> {
         Ok((Vec::new(), None))
     }
 
-    pub fn format_local_datetime(_time: SystemTime) -> String {
-        "-".to_string()
+    pub fn format_local_datetime(time: SystemTime) -> String {
+        let secs = match time.duration_since(UNIX_EPOCH) {
+            Ok(d) => d.as_secs() as libc::time_t,
+            Err(e) => -(e.duration().as_secs() as libc::time_t),
+        };
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
+            return "-".to_string();
+        }
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min
+        )
     }
 
     pub fn local_datetime_to_system_time(
@@ -564,52 +676,170 @@ mod unix_impl {
         minute: u16,
         second: u16,
     ) -> Option<SystemTime> {
-        use std::time::{Duration, UNIX_EPOCH};
-        let y = i64::from(year) - if month <= 2 { 1 } else { 0 };
-        let era = if y >= 0 { y } else { y - 399 } / 400;
-        let yoe = y - era * 400;
-        let mp = (i64::from(month) + 9) % 12;
-        let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
-        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        let days = era * 146_097 + doe - 719_468;
-        let secs =
-            days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second);
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        tm.tm_year = i32::from(year) - 1900;
+        tm.tm_mon = i32::from(month) - 1;
+        tm.tm_mday = i32::from(day);
+        tm.tm_hour = i32::from(hour);
+        tm.tm_min = i32::from(minute);
+        tm.tm_sec = i32::from(second);
+        tm.tm_isdst = -1;
+        let secs = unsafe { libc::mktime(&mut tm) };
+        if secs == -1 {
+            return None;
+        }
         if secs >= 0 {
-            UNIX_EPOCH.checked_add(Duration::new(secs as u64, 0))
+            UNIX_EPOCH.checked_add(Duration::from_secs(secs as u64))
         } else {
-            UNIX_EPOCH.checked_sub(Duration::new((-secs) as u64, 0))
+            UNIX_EPOCH.checked_sub(Duration::from_secs(secs.unsigned_abs()))
         }
     }
 
-    pub fn free_space(_path: &Path) -> Option<(u64, u64)> {
-        None
+    pub fn free_space(path: &Path) -> Option<(u64, u64)> {
+        let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c_path.as_ptr(), &mut st) } != 0 {
+            return None;
+        }
+        let frsize = st.f_frsize as u64;
+        Some((st.f_bavail as u64 * frsize, st.f_blocks as u64 * frsize))
     }
 
+    fn drive(root: String, kind: &'static str) -> DriveInfo {
+        let space = free_space(Path::new(&root));
+        DriveInfo {
+            root,
+            kind,
+            free_bytes: space.map(|s| s.0),
+            total_bytes: space.map(|s| s.1),
+        }
+    }
+
+    /// 掛載點：根目錄 + macOS `/Volumes/*`（略過指回 `/` 的開機磁碟連結）、
+    /// Linux `/media/<user>/*` 與 `/mnt/*`。
     pub fn drives() -> Vec<DriveInfo> {
-        vec![DriveInfo {
-            root: "/".to_string(),
-            kind: "Filesystem",
-            free_bytes: None,
-            total_bytes: None,
-        }]
+        let mut out = vec![drive("/".to_string(), "Fixed")];
+        let mut bases = vec![PathBuf::from("/Volumes"), PathBuf::from("/mnt")];
+        if let Some(user) = std::env::var_os("USER") {
+            bases.push(PathBuf::from("/media").join(user));
+        }
+        let root_dev = std::fs::metadata("/").ok().map(|m| {
+            use std::os::unix::fs::MetadataExt;
+            m.dev()
+        });
+        for base in bases {
+            let Ok(entries) = std::fs::read_dir(&base) else {
+                continue;
+            };
+            let mut mounts: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    use std::os::unix::fs::MetadataExt;
+                    match std::fs::metadata(p) {
+                        Ok(m) => m.is_dir() && Some(m.dev()) != root_dev,
+                        Err(_) => false,
+                    }
+                })
+                .collect();
+            mounts.sort();
+            for mount in mounts {
+                out.push(drive(format!("{}/", mount.display()), "Volume"));
+            }
+        }
+        out
     }
 
     pub fn open_file(path: &Path) -> io::Result<()> {
-        std::process::Command::new("xdg-open")
-            .arg(path)
-            .spawn()
-            .map(|_| ())
+        let opener = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        Command::new(opener).arg(path).spawn().map(|_| ())
     }
 
-    pub fn recycle_paths(_paths: &[PathBuf]) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "recycle bin is only available on Windows",
-        ))
+    fn trash_dir() -> io::Result<(PathBuf, Option<PathBuf>)> {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is not set"))?;
+        if cfg!(target_os = "macos") {
+            return Ok((home.join(".Trash"), None));
+        }
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local/share"))
+            .join("Trash");
+        Ok((base.join("files"), Some(base.join("info"))))
+    }
+
+    /// 把項目移到垃圾桶（macOS `~/.Trash`；其他 Unix 為 XDG Trash）。
+    /// 只在同一個檔案系統內搬移；跨磁碟區的項目回報錯誤，不會刪除。
+    pub fn recycle_paths(paths: &[PathBuf]) -> io::Result<()> {
+        let (files_dir, info_dir) = trash_dir()?;
+        std::fs::create_dir_all(&files_dir)?;
+        if let Some(info) = &info_dir {
+            std::fs::create_dir_all(info)?;
+        }
+        for path in paths {
+            let name = path
+                .file_name()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid path"))?
+                .to_string_lossy()
+                .into_owned();
+            let (stem, ext) = match name.rfind('.') {
+                Some(i) if i > 0 => (&name[..i], &name[i..]),
+                _ => (name.as_str(), ""),
+            };
+            let mut target_name = name.clone();
+            let mut n = 1;
+            while files_dir.join(&target_name).symlink_metadata().is_ok() {
+                n += 1;
+                target_name = format!("{stem} {n}{ext}");
+            }
+            if let Some(info) = &info_dir {
+                let abs = std::fs::canonicalize(path)?;
+                let content = format!(
+                    "[Trash Info]\nPath={}\nDeletionDate={}\n",
+                    abs.display(),
+                    trash_timestamp()
+                );
+                std::fs::write(info.join(format!("{target_name}.trashinfo")), content)?;
+            }
+            std::fs::rename(path, files_dir.join(&target_name)).map_err(|err| {
+                if err.raw_os_error() == Some(libc::EXDEV) {
+                    io::Error::other(format!(
+                        "{} is on another volume; the Trash only accepts items from the home volume",
+                        path.display()
+                    ))
+                } else {
+                    err
+                }
+            })?;
+        }
+        Ok(())
+    }
+
+    fn trash_timestamp() -> String {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as libc::time_t)
+            .unwrap_or(0);
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        unsafe { libc::localtime_r(&secs, &mut tm) };
+        format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec
+        )
     }
 
     pub fn spawn_shell_command(command: &str, cwd: &Path) -> io::Result<()> {
-        std::process::Command::new("sh")
+        Command::new("sh")
             .current_dir(cwd)
             .args(["-c", &format!("{} &", command)])
             .spawn()
@@ -627,3 +857,38 @@ pub use windows_impl::{
     clipboard_clear, clipboard_read_paths, clipboard_write_paths, drives, format_local_datetime,
     free_space, local_datetime_to_system_time, open_file, recycle_paths, spawn_shell_command,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn path_key_normalises_trailing_separator_and_nesting() {
+        #[cfg(windows)]
+        let (parent, child, other) = (r"C:\Work\", r"c:\work\sub", r"C:\Workshop");
+        #[cfg(not(windows))]
+        let (parent, child, other) = ("/work/", "/work/sub", "/workshop");
+        assert!(same_path(
+            Path::new(parent),
+            &PathBuf::from(parent.trim_end_matches(['/', '\\']))
+        ));
+        assert!(is_same_or_inside(Path::new(parent), Path::new(child)));
+        assert!(!is_same_or_inside(Path::new(parent), Path::new(other)));
+        #[cfg(not(windows))]
+        assert!(is_same_or_inside(Path::new("/"), Path::new("/any/thing")));
+    }
+
+    #[test]
+    fn local_datetime_round_trips() {
+        let t = local_datetime_to_system_time(2024, 7, 15, 13, 45, 0).unwrap();
+        assert_eq!(format_local_datetime(t), "2024-07-15 13:45");
+    }
+
+    #[test]
+    fn reports_free_space_and_drives() {
+        let (free, total) = free_space(&std::env::temp_dir()).expect("free space");
+        assert!(total > 0 && free <= total);
+        assert!(!drives().is_empty());
+    }
+}

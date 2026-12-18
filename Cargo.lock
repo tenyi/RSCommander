@@ -2538,13 +2538,14 @@ dependencies = [
 
 [[package]]
 name = "rscommander"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "eframe",
  "egui_extras",
  "egui_kittest",
  "flate2",
  "image",
+ "libc",
  "zip",
 ]
 
