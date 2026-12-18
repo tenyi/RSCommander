@@ -17,9 +17,14 @@ use eframe::egui::{
 };
 use egui_extras::{Column, TableBuilder};
 
+use crate::context_menu::{
+    BackgroundMenuContext, ContextMenuAction, EntryMenuContext, PathMenuContext, TabMenuContext,
+    render_background_menu, render_entry_menu, render_path_menu, render_tab_menu,
+};
 use crate::core::archive::{
     archive_selection_stats, collect_archive_conflicts, create_zip_controlled,
-    extract_archive_selection_controlled, inner_path_from_entry, is_zip_file, read_archive_entry,
+    extract_archive_selection_controlled, inner_path_from_entry, is_zip_file,
+    list_archive_directory, read_archive_entry,
 };
 use crate::core::compare::{
     CompareKind, CompareResult, DiffRow, RowKind, compare_file_lists, compare_files,
@@ -355,6 +360,8 @@ pub struct App {
     font_list: Option<Vec<FontEntry>>,
     /// 快速鍵對照表。
     keymap: Keymap,
+    /// 右鍵路徑列「編輯路徑」後，於下一幀將游標聚焦至指定面板的路徑輸入框。
+    focus_path_input: Option<usize>,
 }
 
 impl App {
@@ -509,6 +516,7 @@ impl App {
                     .iter()
                     .map(|(id, keys)| (id.as_str(), keys.as_str())),
             ),
+            focus_path_input: None,
         };
         // 字型套用失敗（例如字型已被移除）時在狀態列說明，並沿用內建字型。
         if let Some(err) = font_error {
@@ -1673,17 +1681,18 @@ impl App {
     }
 
     fn start_finder(&mut self) {
+        self.start_finder_in(None);
+    }
+
+    fn start_finder_in(&mut self, root_override: Option<PathBuf>) {
         if !self.ensure_not_busy() {
             return;
         }
         let active = self.active;
         let (root_display, base_dir, filter) = {
             let tab = self.panels[active].active_tab();
-            (
-                display_path(&tab.path),
-                tab.path.clone(),
-                tab.filter.clone(),
-            )
+            let base = root_override.unwrap_or_else(|| tab.path.clone());
+            (display_path(&base), base, tab.filter.clone())
         };
         let mask = if filter.trim().is_empty() {
             "*.*".to_string()
@@ -2794,10 +2803,476 @@ impl App {
                 self.active = panel;
                 self.panels[panel].active_tab_mut().set_cursor(idx);
             }
+            Action::RowContextClicked { panel, idx } => {
+                self.active = panel;
+                let tab = self.panels[panel].active_tab_mut();
+                if let Some(entry) = tab.entries.get(idx) {
+                    let keep_selection =
+                        entry.is_selectable() && tab.selected.contains(&entry.path);
+                    if !keep_selection {
+                        tab.selected.clear();
+                    }
+                    tab.set_cursor(idx);
+                }
+            }
             Action::RowActivated { panel, idx } => {
                 self.activate_row(panel, idx);
             }
         }
+    }
+
+    /// 執行右鍵選單點選的動作。
+    fn apply_context_menu_action(&mut self, ctx: &egui::Context, action: ContextMenuAction) {
+        match action {
+            ContextMenuAction::Open { panel } => {
+                self.active = panel;
+                self.open_cursor(false, false);
+            }
+            ContextMenuAction::OpenWithSystem { panel } => {
+                self.active = panel;
+                if let Some(entry) = self.panels[panel].active_tab().cursor_entry().cloned() {
+                    match platform::open_file(&entry.path) {
+                        Ok(()) => self.set_status(tr!("Opened: {}", entry.name)),
+                        Err(err) => self.set_error(tr!("Cannot open {}: {}", entry.name, err)),
+                    }
+                }
+            }
+            ContextMenuAction::OpenInNewTab { panel } => {
+                self.active = panel;
+                self.open_cursor(true, false);
+            }
+            ContextMenuAction::OpenInOtherPanel { panel } => {
+                self.active = panel;
+                self.open_cursor_in_other_panel();
+            }
+            ContextMenuAction::RevealInFileManager { panel } => {
+                self.active = panel;
+                if let Some(entry) = self.panels[panel].active_tab().cursor_entry().cloned() {
+                    match platform::reveal_in_file_manager(&entry.path) {
+                        Ok(()) => self.set_status(tr!("Revealed: {}", entry.name)),
+                        Err(err) => self.set_error(tr!("Cannot reveal {}: {}", entry.name, err)),
+                    }
+                }
+            }
+            ContextMenuAction::OpenTerminal { panel } => {
+                self.active = panel;
+                let dir = self.panels[panel]
+                    .active_tab()
+                    .cursor_entry()
+                    .map(|entry| {
+                        if entry.is_dir_like() {
+                            entry.path.clone()
+                        } else {
+                            entry
+                                .path
+                                .parent()
+                                .map(Path::to_path_buf)
+                                .unwrap_or_else(|| self.panels[panel].active_tab().path.clone())
+                        }
+                    })
+                    .unwrap_or_else(|| self.panels[panel].active_tab().path.clone());
+                match platform::open_terminal(&dir) {
+                    Ok(()) => self.set_status(tr!("Opened terminal in {}", display_path(&dir))),
+                    Err(err) => self.set_error(tr!("Cannot open terminal: {}", err)),
+                }
+            }
+            ContextMenuAction::View { panel } => {
+                self.active = panel;
+                self.view_cursor();
+            }
+            ContextMenuAction::QuickView { panel } => {
+                self.active = panel;
+                self.toggle_quick_view();
+            }
+            ContextMenuAction::Edit { panel } => {
+                self.active = panel;
+                self.edit_cursor();
+            }
+            ContextMenuAction::Cut { panel } => {
+                self.active = panel;
+                self.copy_selection_to_clipboard(true);
+            }
+            ContextMenuAction::CopyFiles { panel } => {
+                self.active = panel;
+                self.copy_selection_to_clipboard(false);
+            }
+            ContextMenuAction::Paste { panel } => {
+                self.active = panel;
+                self.paste_clipboard();
+            }
+            ContextMenuAction::CopyName { panel } => {
+                self.active = panel;
+                if let Some(entry) = self.panels[panel].active_tab().cursor_entry().cloned() {
+                    self.copy_text_to_clipboard(
+                        ctx,
+                        entry.name.clone(),
+                        tr!("Copied name: {}", entry.name),
+                    );
+                }
+            }
+            ContextMenuAction::CopyFullPath { panel } => {
+                self.active = panel;
+                if let Some(entry) = self.panels[panel].active_tab().cursor_entry().cloned() {
+                    let path_text = display_path(&entry.path);
+                    self.copy_text_to_clipboard(
+                        ctx,
+                        path_text.clone(),
+                        tr!("Copied path: {}", path_text),
+                    );
+                }
+            }
+            ContextMenuAction::CopyParentDir { panel } => {
+                self.active = panel;
+                let dir = self.panels[panel]
+                    .active_tab()
+                    .cursor_entry()
+                    .and_then(|e| e.path.parent().map(Path::to_path_buf))
+                    .unwrap_or_else(|| self.panels[panel].active_tab().path.clone());
+                let path_text = display_path(&dir);
+                self.copy_text_to_clipboard(
+                    ctx,
+                    path_text.clone(),
+                    tr!("Copied folder path: {}", path_text),
+                );
+            }
+            ContextMenuAction::CopySelectedPaths { panel } => {
+                self.active = panel;
+                let paths: Vec<String> = self.panels[panel]
+                    .active_tab()
+                    .target_paths()
+                    .iter()
+                    .map(|p| display_path(p))
+                    .collect();
+                if !paths.is_empty() {
+                    let count = paths.len();
+                    self.copy_text_to_clipboard(
+                        ctx,
+                        paths.join("\n"),
+                        tr!("Copied {} path(s) to clipboard", count),
+                    );
+                }
+            }
+            ContextMenuAction::CopyPathToCommandLine { panel } => {
+                self.active = panel;
+                let path = self.panels[panel]
+                    .active_tab()
+                    .cursor_entry()
+                    .map(|e| e.path.clone())
+                    .unwrap_or_else(|| self.active_path());
+                self.cmdline = display_path(&path);
+                self.set_status(tr!("Current path copied to command line."));
+            }
+            ContextMenuAction::RenameInPlace { panel } => {
+                self.active = panel;
+                self.start_move(true);
+            }
+            ContextMenuAction::MultiRename { panel } => {
+                self.active = panel;
+                self.start_multi_rename();
+            }
+            ContextMenuAction::CopyToOtherPanel { panel } => {
+                self.active = panel;
+                self.start_copy();
+            }
+            ContextMenuAction::CopyInPlace { panel } => {
+                self.active = panel;
+                self.start_copy_in_place();
+            }
+            ContextMenuAction::Move { panel } => {
+                self.active = panel;
+                self.start_move(false);
+            }
+            ContextMenuAction::Delete { panel } => {
+                self.active = panel;
+                self.start_delete(false);
+            }
+            ContextMenuAction::DeletePermanently { panel } => {
+                self.active = panel;
+                self.start_delete(true);
+            }
+            ContextMenuAction::PackZip { panel } => {
+                self.active = panel;
+                self.start_pack();
+            }
+            ContextMenuAction::ExtractToOtherPanel { panel } => {
+                self.active = panel;
+                self.start_extract_zip_file(false);
+            }
+            ContextMenuAction::ExtractHere { panel } => {
+                self.active = panel;
+                self.start_extract_zip_file(true);
+            }
+            ContextMenuAction::CompareByContent { panel } => {
+                self.active = panel;
+                self.start_compare();
+            }
+            ContextMenuAction::FindInFolder { panel } => {
+                self.active = panel;
+                let root = self.panels[panel]
+                    .active_tab()
+                    .cursor_entry()
+                    .filter(|e| e.is_selectable() && e.is_dir_like())
+                    .map(|e| e.path.clone());
+                self.start_finder_in(root);
+            }
+            ContextMenuAction::SyncDirs { panel } => {
+                self.active = panel;
+                self.start_sync_dirs();
+            }
+            ContextMenuAction::CalculateSpace { panel } => {
+                self.active = panel;
+                self.calculate_space();
+            }
+            ContextMenuAction::Properties { panel } => {
+                self.active = panel;
+                self.show_properties();
+            }
+            ContextMenuAction::Refresh { panel } => {
+                self.active = panel;
+                self.refresh_active_panel();
+            }
+            ContextMenuAction::NewFolder { panel } => {
+                self.active = panel;
+                self.start_mkdir(false);
+            }
+            ContextMenuAction::NewFolderInOtherPanel { panel } => {
+                self.active = panel;
+                self.start_mkdir(true);
+            }
+            ContextMenuAction::NewFile { panel } => {
+                self.active = panel;
+                self.start_new_file();
+            }
+            ContextMenuAction::Sort { panel, column } => {
+                self.active = panel;
+                self.sort_active(column);
+            }
+            ContextMenuAction::ToggleDirsFirst => {
+                self.dirs_first = !self.dirs_first;
+                self.refresh_both_active_panels();
+            }
+            ContextMenuAction::ToggleShowHidden => {
+                self.show_hidden = !self.show_hidden;
+                self.refresh_both_active_panels();
+            }
+            ContextMenuAction::SelectAll { panel } => {
+                self.active = panel;
+                self.panels[panel].active_tab_mut().select_all();
+            }
+            ContextMenuAction::DeselectAll { panel } => {
+                self.active = panel;
+                self.panels[panel].active_tab_mut().deselect_all();
+            }
+            ContextMenuAction::InvertSelection { panel } => {
+                self.active = panel;
+                self.panels[panel].active_tab_mut().invert_selection();
+            }
+            ContextMenuAction::SelectSameExt { panel } => {
+                self.active = panel;
+                self.panels[panel]
+                    .active_tab_mut()
+                    .select_same_extension(true);
+            }
+            ContextMenuAction::DeselectSameExt { panel } => {
+                self.active = panel;
+                self.panels[panel]
+                    .active_tab_mut()
+                    .select_same_extension(false);
+            }
+            ContextMenuAction::SelectMask { panel } => {
+                self.active = panel;
+                self.start_select_mask(true);
+            }
+            ContextMenuAction::QuickFilter { panel } => {
+                self.active = panel;
+                self.start_quick_filter();
+            }
+            ContextMenuAction::CompareLists { panel, hide_same } => {
+                self.active = panel;
+                self.start_compare_lists(hide_same);
+            }
+            ContextMenuAction::CopyCurrentDirPath { panel } => {
+                self.active = panel;
+                let path_text = self.panels[panel].active_tab().display_path();
+                self.copy_text_to_clipboard(
+                    ctx,
+                    path_text.clone(),
+                    tr!("Copied folder path: {}", path_text),
+                );
+            }
+            ContextMenuAction::RevealCurrentDir { panel } => {
+                self.active = panel;
+                let dir = self.panels[panel].active_tab().path.clone();
+                match platform::reveal_in_file_manager(&dir) {
+                    Ok(()) => self.set_status(tr!("Revealed: {}", display_path(&dir))),
+                    Err(err) => {
+                        self.set_error(tr!("Cannot reveal {}: {}", display_path(&dir), err))
+                    }
+                }
+            }
+            ContextMenuAction::OpenTerminalCurrentDir { panel } => {
+                self.active = panel;
+                let dir = self.panels[panel].active_tab().path.clone();
+                match platform::open_terminal(&dir) {
+                    Ok(()) => self.set_status(tr!("Opened terminal in {}", display_path(&dir))),
+                    Err(err) => self.set_error(tr!("Cannot open terminal: {}", err)),
+                }
+            }
+            ContextMenuAction::CurrentDirProperties { panel } => {
+                self.active = panel;
+                self.show_current_dir_properties();
+            }
+            ContextMenuAction::NewTab { panel } => {
+                self.active = panel;
+                self.new_tab_panel(panel, true, None);
+            }
+            ContextMenuAction::DuplicateTab { panel, idx } => {
+                self.active = panel;
+                self.panels[panel].duplicate_tab(idx);
+            }
+            ContextMenuAction::OpenTabInOtherPanel { panel, idx } => {
+                self.active = panel;
+                let other = 1 - panel;
+                if let Some(tab) = self.panels[panel].tabs.get(idx).cloned() {
+                    if let Some(arch) = tab.archive {
+                        self.open_archive_panel(other, &arch.zip_path, &arch.inner_dir);
+                    } else {
+                        self.navigate_panel(other, &tab.path);
+                    }
+                }
+            }
+            ContextMenuAction::CloseTab { panel, idx } => {
+                self.active = panel;
+                self.close_tab_panel(panel, idx);
+            }
+            ContextMenuAction::CloseOtherTabs { panel, idx } => {
+                self.active = panel;
+                self.panels[panel].close_other_tabs(idx);
+            }
+            ContextMenuAction::CloseTabsToRight { panel, idx } => {
+                self.active = panel;
+                self.panels[panel].close_tabs_to_right(idx);
+            }
+            ContextMenuAction::CopyTabPath { panel, idx } => {
+                self.active = panel;
+                if let Some(tab) = self.panels[panel].tabs.get(idx) {
+                    let path_text = tab.display_path();
+                    self.copy_text_to_clipboard(
+                        ctx,
+                        path_text.clone(),
+                        tr!("Copied path: {}", path_text),
+                    );
+                }
+            }
+            ContextMenuAction::EditPath { panel } => {
+                self.active = panel;
+                self.focus_path_input = Some(panel);
+            }
+        }
+    }
+
+    fn copy_text_to_clipboard(&mut self, ctx: &egui::Context, text: String, status: String) {
+        ctx.copy_text(text);
+        self.set_status(status);
+    }
+
+    fn open_cursor_in_other_panel(&mut self) {
+        let active = self.active;
+        let other = 1 - active;
+        let (entry, archive) = {
+            let tab = self.panels[active].active_tab();
+            (tab.cursor_entry().cloned(), tab.archive.clone())
+        };
+        let Some(entry) = entry else { return };
+        if entry.is_dir_like() {
+            if let Some(arch) = archive {
+                if let Some(inner) = inner_path_from_entry(&arch.zip_path, &entry.path) {
+                    let inner_dir = format!("{}/", inner.trim_matches('/'));
+                    self.open_archive_panel(other, &arch.zip_path, &inner_dir);
+                }
+            } else {
+                self.navigate_panel(other, &entry.path);
+            }
+        } else if archive.is_none() && is_zip_file(&entry.path) {
+            self.open_archive_panel(other, &entry.path, "");
+        }
+    }
+
+    fn start_extract_zip_file(&mut self, into_subfolder: bool) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        let active = self.active;
+        let Some(entry) = self.panels[active].active_tab().cursor_entry().cloned() else {
+            return;
+        };
+        if !is_zip_file(&entry.path) {
+            return;
+        }
+        let entries = match list_archive_directory(&entry.path, "") {
+            Ok(list) => list,
+            Err(err) => {
+                self.set_error(tr!("Cannot open archive {}: {}", entry.name, err));
+                return;
+            }
+        };
+        let selections: Vec<String> = entries
+            .iter()
+            .filter(|e| e.is_selectable())
+            .map(|e| {
+                if e.is_dir_like() {
+                    format!("{}/", e.name.trim_matches('/'))
+                } else {
+                    e.name.clone()
+                }
+            })
+            .collect();
+        if selections.is_empty() {
+            self.set_error(tr!("Archive is empty."));
+            return;
+        }
+        let base_dir = self.panels[active].active_tab().path.clone();
+        let dest = if into_subfolder {
+            let stem = entry
+                .path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "extracted".to_string());
+            base_dir.join(stem)
+        } else {
+            self.panels[1 - active].active_tab().path.clone()
+        };
+        self.modal = Some(Modal::Extract(ExtractDialog {
+            panel: active,
+            zip_path: entry.path,
+            selections,
+            base_dir,
+            dest_dir: display_path(&dest),
+            conflicts: None,
+            overwrite_flags: Vec::new(),
+            error: None,
+        }));
+    }
+
+    fn show_current_dir_properties(&mut self) {
+        let active = self.active;
+        let tab = self.panels[active].active_tab();
+        let dir = tab.path.clone();
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| display_path(&dir));
+        let item_count = tab.entries.iter().filter(|e| e.is_selectable()).count();
+        let mut text = String::new();
+        text.push_str(&tr!("Name: {}\n", name));
+        text.push_str(&tr!("Path: {}\n", display_path(&dir)));
+        text.push_str(&tr!("Type: {}\n", tr!("Folder")));
+        text.push_str(&tr!("Items: {}\n", item_count));
+        if let Some(free) = tab.free_bytes {
+            text.push_str(&tr!("Free space: {}\n", format_size_short(free)));
+        }
+        self.show_message(tr!("Properties - {}", name), text);
     }
 
     // ------------------------------------------------------------------
@@ -2904,13 +3379,21 @@ impl App {
         let quick_search = self.quick_search.clone();
         let quick_search_active = !quick_search.is_empty();
         let mut actions: Vec<Action> = Vec::new();
+        let mut menu_actions: Vec<ContextMenuAction> = Vec::new();
         let close_tab_hint = self.keymap.hint(Command::CloseTab);
         let new_tab_hint = self.keymap.hint(Command::NewTab);
         let back_hint = self.keymap.hint(Command::Back);
         let forward_hint = self.keymap.hint(Command::Forward);
+        let dirs_first = self.dirs_first;
+        let show_hidden = self.show_hidden;
+        let focus_this_path = self.focus_path_input == Some(panel_idx);
+        if focus_this_path {
+            self.focus_path_input = None;
+        }
 
         {
             let icons = &self.icons;
+            let keymap = &self.keymap;
             let panel = &mut self.panels[panel_idx];
             let active_index = panel.active;
 
@@ -2927,14 +3410,31 @@ impl App {
                     } else {
                         Tone::Silver
                     };
-                    if skin::bar_button(ui, icons, Some(Icon::Folder), &title, tone, &title)
-                        .clicked()
-                    {
+                    let tab_resp =
+                        skin::bar_button(ui, icons, Some(Icon::Folder), &title, tone, &title);
+                    if tab_resp.clicked() {
                         actions.push(Action::ActivateTab {
                             panel: panel_idx,
                             idx,
                         });
                     }
+                    if tab_resp.secondary_clicked() {
+                        actions.push(Action::ActivatePanel(panel_idx));
+                    }
+                    tab_resp.context_menu(|ui| {
+                        if let Some(act) = render_tab_menu(
+                            ui,
+                            icons,
+                            keymap,
+                            TabMenuContext {
+                                panel: panel_idx,
+                                idx,
+                                tab_count,
+                            },
+                        ) {
+                            menu_actions.push(act);
+                        }
+                    });
                     if tab_count > 1
                         && skin::small_button(ui, "x")
                             .on_hover_text(&close_tab_hint)
@@ -3014,6 +3514,7 @@ impl App {
                     .on_hover_text(tr!("Identical files are hidden. Press F2 to restore."));
                 }
                 let avail = ui.available_width().max(120.0);
+                let in_archive_path = tab.is_archive();
                 let resp = skin::field_sized(
                     ui,
                     [avail, 21.0],
@@ -3021,9 +3522,24 @@ impl App {
                         .font(TextStyle::Monospace)
                         .hint_text(tr!("Path - press Enter to go")),
                 );
-                if resp.clicked() || resp.has_focus() {
+                if focus_this_path {
+                    resp.request_focus();
+                }
+                if resp.clicked() || resp.has_focus() || resp.secondary_clicked() {
                     actions.push(Action::ActivatePanel(panel_idx));
                 }
+                resp.context_menu(|ui| {
+                    if let Some(act) = render_path_menu(
+                        ui,
+                        icons,
+                        PathMenuContext {
+                            panel: panel_idx,
+                            in_archive: in_archive_path,
+                        },
+                    ) {
+                        menu_actions.push(act);
+                    }
+                });
                 if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     actions.push(Action::NavigateText {
                         panel: panel_idx,
@@ -3048,6 +3564,17 @@ impl App {
             let pending_scroll = tab.pending_scroll_offset_y.take();
             let sort_col = tab.sort_column;
             let sort_order = tab.sort_order;
+            let in_archive = tab.is_archive();
+            let in_search_feed = tab.in_search_feed();
+            let bg_ctx = BackgroundMenuContext {
+                panel: panel_idx,
+                in_archive,
+                in_search_feed,
+                sort_column: sort_col,
+                sort_order,
+                dirs_first,
+                show_hidden,
+            };
             // 一般文字色跟著設定畫面的配色走（未選取列不另外指定顏色）。
             let normal_color = ui.visuals().text_color();
             let table_id = if panel_idx == LEFT {
@@ -3212,15 +3739,84 @@ impl App {
                                         idx,
                                     });
                                 }
+                                if response.secondary_clicked() {
+                                    if entry.is_parent() {
+                                        actions.push(Action::ActivatePanel(panel_idx));
+                                    } else {
+                                        actions.push(Action::RowContextClicked {
+                                            panel: panel_idx,
+                                            idx,
+                                        });
+                                    }
+                                }
                                 if response.double_clicked() {
                                     actions.push(Action::RowActivated {
                                         panel: panel_idx,
                                         idx,
                                     });
                                 }
+                                response.context_menu(|ui| {
+                                    if entry.is_parent() {
+                                        if let Some(act) =
+                                            render_background_menu(ui, icons, keymap, bg_ctx)
+                                        {
+                                            menu_actions.push(act);
+                                        }
+                                    } else {
+                                        let target_count = if selected.contains(&entry.path) {
+                                            selected.len().max(1)
+                                        } else {
+                                            1
+                                        };
+                                        let entry_ctx = EntryMenuContext {
+                                            panel: panel_idx,
+                                            is_dir: entry.is_dir_like(),
+                                            is_zip: !in_archive
+                                                && !entry.is_dir_like()
+                                                && is_zip_file(&entry.path),
+                                            in_archive,
+                                            in_search_feed,
+                                            target_count,
+                                            has_extension: !entry.is_dir_like()
+                                                && !entry.extension.is_empty(),
+                                        };
+                                        if let Some(act) =
+                                            render_entry_menu(ui, icons, keymap, entry_ctx)
+                                        {
+                                            menu_actions.push(act);
+                                        }
+                                    }
+                                });
                             });
                         });
                     latest_scroll_y = scroll_out.state.clamped_offset().y;
+                    // 列表資料列下方的空白區域支援右鍵背景選單，不遮擋任何檔案列。
+                    let table_rect = ui.max_rect();
+                    let content_bottom =
+                        table_rect.min.y + 20.0 + (entries.len() as f32 * ROW_HEIGHT)
+                            - latest_scroll_y;
+                    if content_bottom < table_rect.max.y - 2.0 {
+                        let bg_rect = egui::Rect::from_min_max(
+                            egui::Pos2::new(
+                                table_rect.min.x,
+                                content_bottom.max(table_rect.min.y + 20.0),
+                            ),
+                            table_rect.max,
+                        );
+                        let bg_resp = ui.interact(
+                            bg_rect,
+                            ui.make_persistent_id((table_id, "empty_bg")),
+                            egui::Sense::click(),
+                        );
+                        if bg_resp.secondary_clicked() {
+                            actions.push(Action::ActivatePanel(panel_idx));
+                        }
+                        bg_resp.context_menu(|ui| {
+                            if let Some(act) = render_background_menu(ui, icons, keymap, bg_ctx) {
+                                menu_actions.push(act);
+                            }
+                        });
+                    }
                 },
             );
             tab.scroll_offset_y = latest_scroll_y;
@@ -3273,6 +3869,9 @@ impl App {
 
         for action in actions {
             self.apply_action(action);
+        }
+        for action in menu_actions {
+            self.apply_context_menu_action(ui.ctx(), action);
         }
     }
 
@@ -4024,6 +4623,7 @@ enum Action {
     NavigateText { panel: usize, text: String },
     Sort { panel: usize, column: SortColumn },
     RowClicked { panel: usize, idx: usize },
+    RowContextClicked { panel: usize, idx: usize },
     RowActivated { panel: usize, idx: usize },
 }
 
@@ -10172,6 +10772,101 @@ mod tests {
             }
             _ => panic!("expected finder dialog"),
         }
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn context_menu_on_file_renames_and_opens_folder_in_other_panel() {
+        let root = temp_root("ctx_menu_file");
+        let left = root.join("left");
+        let right = root.join("right");
+        let sub = left.join("docs");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("hello.txt"), b"hi").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+
+        // 在檔案 hello.txt 上按右鍵 → 應彈出檔案選單並可點選 Rename 開啟就地更名視窗。
+        harness.get_by_label("hello.txt").click_secondary();
+        harness.step();
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Rename Shift+F6")
+            .click();
+        harness.step();
+        harness.step();
+        harness.step();
+
+        match &harness.state().modal {
+            Some(Modal::Move(dialog)) => {
+                assert!(dialog.rename_in_place);
+                assert!(dialog.target.ends_with("hello.txt"));
+            }
+            _ => panic!("expected rename modal"),
+        }
+
+        // 取消更名對話框。
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Cancel")
+            .click();
+        harness.step();
+        harness.step();
+        assert!(harness.state().modal.is_none());
+
+        // 在資料夾 docs 上按右鍵 → 點選 Open in other panel → 右側面板應切換到 left/docs。
+        harness.get_by_label("docs").click_secondary();
+        harness.step();
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Open in other panel")
+            .click();
+        harness.step();
+        harness.step();
+        assert_eq!(harness.state().panels[RIGHT].active_tab().path, sub);
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn context_menu_on_tab_duplicates_and_closes_other_tabs() {
+        let root = temp_root("ctx_menu_tab");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.run();
+        assert_eq!(harness.state().panels[LEFT].tabs.len(), 1);
+
+        // 在左側分頁按鈕 "left" 上按右鍵 → Duplicate tab。
+        harness
+            .get_by_role_and_label(egui::Role::Button, "left")
+            .click_secondary();
+        harness.run();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Duplicate tab")
+            .click();
+        harness.run();
+        assert_eq!(harness.state().panels[LEFT].tabs.len(), 2);
+
+        // 再次右鍵第一個分頁 → Close other tabs。
+        harness
+            .get_all_by_role_and_label(egui::Role::Button, "left")
+            .next()
+            .expect("left tab button")
+            .click_secondary();
+        harness.run();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Close other tabs")
+            .click();
+        harness.run();
+        assert_eq!(harness.state().panels[LEFT].tabs.len(), 1);
 
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);

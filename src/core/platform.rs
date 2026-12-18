@@ -581,6 +581,37 @@ mod windows_impl {
             .spawn()
             .map(|_| ())
     }
+
+    /// 在 Windows 檔案總管中顯示並選取指定檔案或目錄。
+    pub fn reveal_in_file_manager(path: &Path) -> io::Result<()> {
+        use std::process::Command;
+        let clean = super::strip_extended_prefix(&path.to_string_lossy());
+        let mut cmd = Command::new("explorer.exe");
+        if path.parent().is_none() {
+            cmd.arg(&clean);
+        } else {
+            cmd.arg(format!("/select,{clean}"));
+        }
+        cmd.spawn().map(|_| ())
+    }
+
+    /// 在指定目錄開啟系統終端機（Windows 命令提示字元）。
+    pub fn open_terminal(dir: &Path) -> io::Result<()> {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let target = if dir.is_dir() {
+            dir
+        } else {
+            dir.parent().unwrap_or(dir)
+        };
+        Command::new("cmd")
+            .current_dir(target)
+            .args(["/C", "start", "", "cmd"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(|_| ())
+    }
 }
 
 /// 用文字編輯器開啟檔案（F4）：Windows 為 Notepad，macOS 為預設文字編輯器
@@ -993,19 +1024,68 @@ function run(argv) {
             .spawn()
             .map(|_| ())
     }
+
+    /// 在系統檔案管理員中顯示指定項目（macOS 使用 `open -R` 定位項目；Linux 以 `xdg-open` 開啟目錄）。
+    pub fn reveal_in_file_manager(path: &Path) -> io::Result<()> {
+        if cfg!(target_os = "macos") {
+            Command::new("open").arg("-R").arg(path).spawn().map(|_| ())
+        } else {
+            let dir = if path.is_dir() {
+                path
+            } else {
+                path.parent().unwrap_or(path)
+            };
+            Command::new("xdg-open").arg(dir).spawn().map(|_| ())
+        }
+    }
+
+    /// 在指定目錄開啟系統終端機（macOS 開啟 Terminal.app；Linux 依序嘗試常見終端機）。
+    pub fn open_terminal(dir: &Path) -> io::Result<()> {
+        let target = if dir.is_dir() {
+            dir
+        } else {
+            dir.parent().unwrap_or(dir)
+        };
+        if cfg!(target_os = "macos") {
+            return Command::new("open")
+                .args(["-a", "Terminal"])
+                .arg(target)
+                .spawn()
+                .map(|_| ());
+        }
+        let candidates = [
+            "x-terminal-emulator",
+            "gnome-terminal",
+            "konsole",
+            "xfce4-terminal",
+            "alacritty",
+            "kitty",
+            "xterm",
+        ];
+        let mut last_err = None;
+        for term in candidates {
+            match Command::new(term).current_dir(target).spawn() {
+                Ok(_) => return Ok(()),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, tr!("No terminal emulator found"))
+        }))
+    }
 }
 
 #[cfg(not(windows))]
 pub use unix_impl::{
     TrashBin, clipboard_clear, clipboard_read_paths, clipboard_write_paths, drives,
-    format_local_datetime, free_space, local_datetime_to_system_time, open_file, recycle_paths,
-    spawn_shell_command,
+    format_local_datetime, free_space, local_datetime_to_system_time, open_file, open_terminal,
+    recycle_paths, reveal_in_file_manager, spawn_shell_command,
 };
 #[cfg(windows)]
 pub use windows_impl::{
     TrashBin, clipboard_clear, clipboard_read_paths, clipboard_write_paths, drives,
-    format_local_datetime, free_space, local_datetime_to_system_time, open_file, recycle_paths,
-    spawn_shell_command,
+    format_local_datetime, free_space, local_datetime_to_system_time, open_file, open_terminal,
+    recycle_paths, reveal_in_file_manager, spawn_shell_command,
 };
 
 #[cfg(test)]
