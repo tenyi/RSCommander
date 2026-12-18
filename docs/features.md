@@ -10,7 +10,7 @@
 | Left | 24 | 部分 | 左面板有相同能力；沒有獨立 left-only 快捷鍵 |
 | Right | 24 | 部分 | 同上 |
 | File Operations | 37 | 大部分核心 | 複製 / 同目錄複製改名（Shift+F5）/ 移動 / 改名 / 刪除 / 新目錄 / 檢視 / 編輯 / ZIP 瀏覽 / 解壓 / 打包 / Compare by content 已做（背景進度、可取消、逐項衝突、zip-slip 防護）；7z / RAR 等其他格式、分割 / 合併、屬性編輯未做 |
-| Configuration | 36 | 部分 | 設定畫面（Alt+O）已提供 Display（字型名稱 / 大小 / 粗體）與 Colors（面板背景 / 文字 / 選取色）兩分頁（即時套用、寫入 rscommander.ini）；hidden / folders-first 開關與可攜式設定；其餘選項分頁（滑鼠、螢幕模式、按鈕列等）未做 |
+| Configuration | 36 | 部分 | 設定畫面（Alt+O）已提供 Display（字型名稱 / 大小 / 粗體）與 Colors（面板背景 / 文字 / 選取色）兩分頁（即時套用、寫入 rscommander.ini），以及 Shortcuts 分頁（自訂快速鍵，只存與預設不同者：`shortcut.<指令>=<按鍵…>`）；hidden / folders-first 開關與可攜式設定；其餘選項分頁（滑鼠、螢幕模式、按鈕列等）未做 |
 | Network | 6 | 未做 | 網路磁碟連線 / 分享 |
 | Misc | 33 | 部分 | 內容屬性 / 空間計算 / 版本說明已做；DOS prompt、列印等未做（同步目錄列於 Tools） |
 | Parallel Port | 3 | 未做 | 並列埠直接連線（歷史功能） |
@@ -73,7 +73,7 @@
 | Alt+S Synchronize directories | ✅ 背景掃描 / 可取消、Compare file contents、Left/Right only / Different、逐項 Action、背景複製 / 刪除（保留 mtime） |
 | Shift+F2 Compare file lists | ✅ 非遞迴比較兩邊目前資料夾，標記只在單邊 / 較新 / 同時間大小不同的檔案（取代既有選取），狀態列摘要 |
 | Ctrl+Shift+F2 Mark newer, hide same | ✅ 同上並隱藏兩邊相同檔，面板顯示 `Comparison:`；F2 / 切換目錄恢復（見 architecture 5J） |
-| Alt+O 選項 / 設定 | ⚠️ 已實作設定對話框：Display（字型名稱下拉 + 手動輸入、字型大小 6–48 pt、粗體）與 Colors（面板背景 / 文字 / 選取色）分頁、即時預覽、寫入 rscommander.ini；原版其餘選項分頁未做 |
+| Alt+O 選項 / 設定 | ⚠️ 已實作設定對話框：Display（字型名稱下拉 + 手動輸入、字型大小 6–48 pt、粗體）與 Colors（面板背景 / 文字 / 選取色）分頁、即時預覽、寫入 rscommander.ini；Shortcuts 分頁可新增 / 移除 / 還原各指令快速鍵（搶用時從原指令移除並提示；無修飾鍵的一般鍵保留給導覽與快速搜尋）；原版其餘選項分頁未做 |
 | Alt+F9 / Alt+F6 | ❌ 封存 / 搜尋相關未做 |
 | Character quick search | ✅ 直接輸入前綴（1.4 秒 timeout） |
 | Command line cd / md / rd | ✅ 內建；其他命令走 `cmd /C start` |
@@ -93,7 +93,7 @@
 - Quick Filter
 - Drive picker
 - Message / Help / Properties
-- Settings（Display：字型名稱 / 字型大小 / 粗體；Colors：面板配色）
+- Settings（Display：字型名稱 / 字型大小 / 粗體；Colors：面板配色；Shortcuts：自訂快速鍵）
 
 對話框的按鈕、核取方塊、文字框與狀態列自 MVP 0.11 起使用 `src/skin.rs` 的擬物化元件（見 architecture 5N）。
 

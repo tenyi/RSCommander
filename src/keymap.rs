@@ -1,7 +1,7 @@
 //! 快速鍵對照表：按鍵組合 → 指令。
 //!
-//! 鍵盤處理、工具列提示、功能鍵列與 F1 說明都從同一張表取得快速鍵，
-//! 之後開放使用者自訂時只需替換這張表。
+//! 鍵盤處理、工具列提示、功能鍵列與 F1 說明都從同一張表取得快速鍵。
+//! 使用者可在設定畫面修改；設定檔只存與預設不同的指令（`shortcut.<指令>=<按鍵…>`）。
 //! 游標移動、Enter、Tab、Esc 等基本導覽鍵不在表內（固定不變）。
 
 use eframe::egui::{Key, Modifiers};
@@ -215,6 +215,15 @@ impl Command {
         }
     }
 
+    /// 設定檔使用的識別字（列舉名稱，例如 `RenameInPlace`）。
+    pub fn id(self) -> String {
+        format!("{self:?}")
+    }
+
+    pub fn from_id(id: &str) -> Option<Command> {
+        Command::ALL.into_iter().find(|c| c.id() == id.trim())
+    }
+
     pub fn category(self) -> Category {
         use Command::*;
         match self {
@@ -304,6 +313,44 @@ impl Shortcut {
                 | Key::F11
                 | Key::F12
         )
+    }
+
+    /// 能否讓使用者綁定：沒有 Ctrl / Alt / Cmd 的一般鍵保留給導覽與快速搜尋，
+    /// 只有功能鍵、Delete 與 +/- 例外。
+    pub fn is_bindable(&self) -> bool {
+        self.ctrl
+            || self.alt
+            || self.cmd
+            || self.is_function_key()
+            || matches!(self.key, Key::Delete | Key::Plus | Key::Minus)
+    }
+
+    /// 解析 [`Shortcut::label`] 產生的文字。
+    pub fn parse(text: &str) -> Option<Shortcut> {
+        let mut parts: Vec<&str> = text.trim().split('+').collect();
+        let key = match parts.pop()? {
+            "Left" => Key::ArrowLeft,
+            "Right" => Key::ArrowRight,
+            "Up" => Key::ArrowUp,
+            "Down" => Key::ArrowDown,
+            "PgUp" => Key::PageUp,
+            "PgDn" => Key::PageDown,
+            "Plus" => Key::Plus,
+            "Minus" => Key::Minus,
+            "," => Key::Comma,
+            name => Key::from_name(name)?,
+        };
+        let mut shortcut = Shortcut::key(key);
+        for part in parts {
+            match part {
+                "Ctrl" => shortcut.ctrl = true,
+                "Alt" => shortcut.alt = true,
+                "Shift" => shortcut.shift = true,
+                "Cmd" => shortcut.cmd = true,
+                _ => return None,
+            }
+        }
+        Some(shortcut)
     }
 
     /// 顯示用文字，例如 `Ctrl+Shift+F2`。
@@ -421,6 +468,60 @@ impl Default for Keymap {
 }
 
 impl Keymap {
+    /// 預設表套用設定檔中的自訂值：(指令識別字, 以空白分隔的按鍵文字)。
+    /// 無法辨識的指令或按鍵直接略過。
+    pub fn with_overrides<'a>(overrides: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
+        let mut keymap = Keymap::default();
+        for (id, keys) in overrides {
+            let Some(command) = Command::from_id(id) else {
+                continue;
+            };
+            keymap.bindings.retain(|(_, c)| *c != command);
+            for shortcut in keys.split_whitespace().filter_map(Shortcut::parse) {
+                keymap.add(command, shortcut);
+            }
+        }
+        keymap
+    }
+
+    /// 與預設不同的指令，格式同 [`Keymap::with_overrides`]；空字串代表沒有按鍵。
+    pub fn overrides(&self) -> Vec<(String, String)> {
+        let defaults = Keymap::default();
+        Command::ALL
+            .into_iter()
+            .filter(|c| !self.shortcuts(*c).eq(defaults.shortcuts(*c)))
+            .map(|c| {
+                let keys: Vec<String> = self.shortcuts(c).map(|s| s.label()).collect();
+                (c.id(), keys.join(" "))
+            })
+            .collect()
+    }
+
+    /// 替指令加一組按鍵；若原本屬於其他指令，從該指令移除並回傳它。
+    pub fn add(&mut self, command: Command, shortcut: Shortcut) -> Option<Command> {
+        let previous = self.lookup(shortcut);
+        self.bindings.retain(|(s, _)| *s != shortcut);
+        self.bindings.push((shortcut, command));
+        previous.filter(|p| *p != command)
+    }
+
+    pub fn remove(&mut self, command: Command, shortcut: Shortcut) {
+        self.bindings
+            .retain(|(s, c)| !(*s == shortcut && *c == command));
+    }
+
+    /// 指令恢復預設按鍵（被其他指令占用的會搶回來）。
+    pub fn reset(&mut self, command: Command) {
+        self.bindings.retain(|(_, c)| *c != command);
+        for shortcut in Keymap::default().shortcuts(command).collect::<Vec<_>>() {
+            self.add(command, shortcut);
+        }
+    }
+
+    pub fn is_default(&self, command: Command) -> bool {
+        self.shortcuts(command).eq(Keymap::default().shortcuts(command))
+    }
+
     pub fn lookup(&self, shortcut: Shortcut) -> Option<Command> {
         self.bindings
             .iter()
@@ -556,6 +657,50 @@ mod tests {
             )),
             Some(Command::SelectAll)
         );
+    }
+
+    #[test]
+    fn labels_parse_back() {
+        let keymap = Keymap::default();
+        for (shortcut, _) in &keymap.bindings {
+            assert_eq!(Shortcut::parse(&shortcut.label()), Some(*shortcut));
+        }
+        assert_eq!(Shortcut::parse("Ctrl+Nope"), None);
+    }
+
+    #[test]
+    fn overrides_round_trip_and_steal_keys() {
+        let mut keymap = Keymap::default();
+        assert_eq!(
+            keymap.add(Command::RenameInPlace, Shortcut::key(Key::F2)),
+            Some(Command::Refresh)
+        );
+        let overrides = keymap.overrides();
+        assert_eq!(
+            overrides,
+            vec![
+                ("Refresh".to_string(), "Ctrl+R".to_string()),
+                ("RenameInPlace".to_string(), "Shift+F6 F2".to_string()),
+            ]
+        );
+        let loaded =
+            Keymap::with_overrides(overrides.iter().map(|(a, b)| (a.as_str(), b.as_str())));
+        assert_eq!(loaded.overrides(), overrides);
+        assert_eq!(loaded.lookup(Shortcut::key(Key::F2)), Some(Command::RenameInPlace));
+
+        keymap.reset(Command::Refresh);
+        assert_eq!(keymap.lookup(Shortcut::key(Key::F2)), Some(Command::Refresh));
+        assert!(keymap.is_default(Command::Refresh));
+        assert!(keymap.is_default(Command::RenameInPlace));
+        assert!(keymap.overrides().is_empty());
+    }
+
+    #[test]
+    fn plain_letters_are_not_bindable() {
+        assert!(!Shortcut::key(Key::A).is_bindable());
+        assert!(!Shortcut::key(Key::Enter).shift().is_bindable());
+        assert!(Shortcut::key(Key::A).ctrl().is_bindable());
+        assert!(Shortcut::key(Key::F2).is_bindable());
     }
 
     #[test]
