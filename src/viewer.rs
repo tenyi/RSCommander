@@ -25,6 +25,12 @@ pub enum ViewerContent {
 }
 
 pub fn load_viewer(path: &Path) -> ViewerContent {
+    load_viewer_with_limit(path, MAX_TEXT_BYTES)
+}
+
+/// 依指定位元組上限讀取檔案供 F3 檢視器／Quick View 顯示。
+pub fn load_viewer_with_limit(path: &Path, max_bytes: usize) -> ViewerContent {
+    let limit = max_bytes.max(64 * 1024);
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
         Err(err) => return ViewerContent::Message(tr!("Cannot open file: {}", err)),
@@ -48,8 +54,8 @@ pub fn load_viewer(path: &Path) -> ViewerContent {
             Ok(0) => break,
             Ok(n) => {
                 buffer.extend_from_slice(&chunk[..n]);
-                if buffer.len() >= MAX_TEXT_BYTES {
-                    buffer.truncate(MAX_TEXT_BYTES);
+                if buffer.len() >= limit {
+                    buffer.truncate(limit);
                     break;
                 }
             }

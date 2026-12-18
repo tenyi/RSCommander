@@ -3,6 +3,8 @@
 
 use std::path::Path;
 
+use super::config::DateFormat;
+
 #[derive(Clone, Debug)]
 pub struct DriveInfo {
     /// Root path including trailing separator, e.g. `C:\`.
@@ -361,6 +363,10 @@ mod windows_impl {
     }
 
     pub fn format_local_datetime(time: SystemTime) -> String {
+        format_local_datetime_with(time, super::DateFormat::Standard)
+    }
+
+    pub fn format_local_datetime_with(time: SystemTime, format: super::DateFormat) -> String {
         let Ok(dur) = time.duration_since(UNIX_EPOCH) else {
             return "-".to_string();
         };
@@ -381,10 +387,19 @@ mod windows_impl {
                 return "-".to_string();
             }
         }
-        format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}",
-            st.year, st.month, st.day, st.hour, st.minute
-        )
+        match format {
+            super::DateFormat::Standard => format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}",
+                st.year, st.month, st.day, st.hour, st.minute
+            ),
+            super::DateFormat::WithSeconds => format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                st.year, st.month, st.day, st.hour, st.minute, st.second
+            ),
+            super::DateFormat::DateOnly => {
+                format!("{:04}-{:02}-{:02}", st.year, st.month, st.day)
+            }
+        }
     }
 
     pub fn local_datetime_to_system_time(
@@ -614,6 +629,43 @@ mod windows_impl {
     }
 }
 
+/// 解析自訂命令列字串為執行檔與參數陣列（支援單／雙引號包住含空白的路徑）。
+pub(crate) fn split_command_tokens(cmd: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut in_token = false;
+
+    for ch in cmd.chars() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+            }
+            Some(_) => {
+                current.push(ch);
+            }
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                in_token = true;
+            }
+            None if ch.is_whitespace() => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            None => {
+                current.push(ch);
+                in_token = true;
+            }
+        }
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    tokens
+}
+
 /// 用文字編輯器開啟檔案（F4）：Windows 為 Notepad，macOS 為預設文字編輯器
 /// （`open -t`），其他 Unix 依 `xdg-open`。
 pub fn edit_file(path: &Path) -> std::io::Result<()> {
@@ -627,6 +679,60 @@ pub fn edit_file(path: &Path) -> std::io::Result<()> {
         std::process::Command::new("xdg-open")
     };
     cmd.arg(path).spawn().map(|_| ())
+}
+
+/// 以自訂命令列或系統預設編輯器開啟檔案；`custom_cmd` 支援 `%1` 代表目標檔案路徑。
+pub fn edit_file_with(path: &Path, custom_cmd: &str) -> std::io::Result<()> {
+    let trimmed = custom_cmd.trim();
+    if trimmed.is_empty() {
+        return edit_file(path);
+    }
+    let tokens = split_command_tokens(trimmed);
+    let Some((prog, rest)) = tokens.split_first() else {
+        return edit_file(path);
+    };
+    let path_str = path.to_string_lossy();
+    let mut replaced = false;
+    let mut args = Vec::with_capacity(rest.len() + 1);
+    for arg in rest {
+        if arg.contains("%1") {
+            replaced = true;
+            args.push(arg.replace("%1", &path_str));
+        } else {
+            args.push(arg.clone());
+        }
+    }
+    if !replaced {
+        args.push(path_str.into_owned());
+    }
+    std::process::Command::new(prog)
+        .args(&args)
+        .spawn()
+        .map(|_| ())
+}
+
+/// 以自訂命令列或系統預設終端機在指定目錄開啟；`custom_cmd` 支援 `%d` 代表目標目錄路徑。
+pub fn open_terminal_with(dir: &Path, custom_cmd: &str) -> std::io::Result<()> {
+    let trimmed = custom_cmd.trim();
+    if trimmed.is_empty() {
+        return open_terminal(dir);
+    }
+    let target = if dir.is_dir() {
+        dir
+    } else {
+        dir.parent().unwrap_or(dir)
+    };
+    let tokens = split_command_tokens(trimmed);
+    let Some((prog, rest)) = tokens.split_first() else {
+        return open_terminal(dir);
+    };
+    let dir_str = target.to_string_lossy();
+    let args: Vec<String> = rest.iter().map(|a| a.replace("%d", &dir_str)).collect();
+    std::process::Command::new(prog)
+        .current_dir(target)
+        .args(&args)
+        .spawn()
+        .map(|_| ())
 }
 
 #[cfg(not(windows))]
@@ -726,6 +832,10 @@ function run(argv) {
     }
 
     pub fn format_local_datetime(time: SystemTime) -> String {
+        format_local_datetime_with(time, super::DateFormat::Standard)
+    }
+
+    pub fn format_local_datetime_with(time: SystemTime, format: super::DateFormat) -> String {
         let secs = match time.duration_since(UNIX_EPOCH) {
             Ok(d) => d.as_secs() as libc::time_t,
             Err(e) => -(e.duration().as_secs() as libc::time_t),
@@ -734,14 +844,31 @@ function run(argv) {
         if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
             return "-".to_string();
         }
-        format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}",
-            tm.tm_year + 1900,
-            tm.tm_mon + 1,
-            tm.tm_mday,
-            tm.tm_hour,
-            tm.tm_min
-        )
+        match format {
+            super::DateFormat::Standard => format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}",
+                tm.tm_year + 1900,
+                tm.tm_mon + 1,
+                tm.tm_mday,
+                tm.tm_hour,
+                tm.tm_min
+            ),
+            super::DateFormat::WithSeconds => format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                tm.tm_year + 1900,
+                tm.tm_mon + 1,
+                tm.tm_mday,
+                tm.tm_hour,
+                tm.tm_min,
+                tm.tm_sec
+            ),
+            super::DateFormat::DateOnly => format!(
+                "{:04}-{:02}-{:02}",
+                tm.tm_year + 1900,
+                tm.tm_mon + 1,
+                tm.tm_mday
+            ),
+        }
     }
 
     pub fn local_datetime_to_system_time(
@@ -1078,14 +1205,14 @@ function run(argv) {
 #[cfg(not(windows))]
 pub use unix_impl::{
     TrashBin, clipboard_clear, clipboard_read_paths, clipboard_write_paths, drives,
-    format_local_datetime, free_space, local_datetime_to_system_time, open_file, open_terminal,
-    recycle_paths, reveal_in_file_manager, spawn_shell_command,
+    format_local_datetime, format_local_datetime_with, free_space, local_datetime_to_system_time,
+    open_file, open_terminal, recycle_paths, reveal_in_file_manager, spawn_shell_command,
 };
 #[cfg(windows)]
 pub use windows_impl::{
     TrashBin, clipboard_clear, clipboard_read_paths, clipboard_write_paths, drives,
-    format_local_datetime, free_space, local_datetime_to_system_time, open_file, open_terminal,
-    recycle_paths, reveal_in_file_manager, spawn_shell_command,
+    format_local_datetime, format_local_datetime_with, free_space, local_datetime_to_system_time,
+    open_file, open_terminal, recycle_paths, reveal_in_file_manager, spawn_shell_command,
 };
 
 #[cfg(test)]
@@ -1159,6 +1286,21 @@ mod tests {
     }
 
     #[cfg(not(windows))]
+    #[test]
+    fn split_command_tokens_respects_quotes() {
+        assert_eq!(
+            split_command_tokens(r#"code -g "%1""#),
+            vec!["code", "-g", "%1"]
+        );
+        assert_eq!(
+            split_command_tokens(r#""/Applications/Sublime Text.app/Contents/SharedSupport/bin/subl" '%1'"#),
+            vec![
+                "/Applications/Sublime Text.app/Contents/SharedSupport/bin/subl",
+                "%1"
+            ]
+        );
+    }
+
     #[test]
     fn trashinfo_paths_are_percent_encoded() {
         let encoded = unix_impl::percent_encode_path(Path::new("/tmp/a b/中\n.txt"));

@@ -15,5 +15,6 @@ pub mod icons;
 pub mod keymap;
 pub mod mdview;
 pub mod panel;
+pub(crate) mod settings_ui;
 pub mod skin;
 pub mod viewer;

@@ -1,8 +1,9 @@
 use std::path::Path;
 use std::time::SystemTime;
 
+use super::config::{DateFormat, SizeFormat};
 use super::entry::FileEntry;
-use super::platform::{format_local_datetime, strip_extended_prefix};
+use super::platform::{format_local_datetime_with, strip_extended_prefix};
 
 /// Format an integer with comma thousands separators (`1234567` -> `1,234,567`).
 pub fn format_number(value: u64) -> String {
@@ -24,6 +25,21 @@ pub fn format_size(bytes: u64) -> String {
     format_number(bytes)
 }
 
+/// 依使用者選擇的格式顯示檔案大小。
+pub fn format_size_with(bytes: u64, format: SizeFormat) -> String {
+    match format {
+        SizeFormat::Exact => format_number(bytes),
+        SizeFormat::Auto => format_size_short(bytes),
+        SizeFormat::Kilobytes => {
+            if bytes == 0 {
+                "0 KB".to_string()
+            } else {
+                format!("{} KB", format_number(bytes.div_ceil(1024)))
+            }
+        }
+    }
+}
+
 /// Human friendly size used in status lines.
 pub fn format_size_short(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
@@ -41,8 +57,13 @@ pub fn format_size_short(bytes: u64) -> String {
 }
 
 pub fn format_datetime(time: Option<SystemTime>) -> String {
+    format_datetime_with(time, DateFormat::Standard)
+}
+
+/// 依使用者選擇的日期時間格式顯示時間。
+pub fn format_datetime_with(time: Option<SystemTime>, format: DateFormat) -> String {
     match time {
-        Some(t) => format_local_datetime(t),
+        Some(t) => format_local_datetime_with(t, format),
         None => "".to_string(),
     }
 }
@@ -94,5 +115,9 @@ mod tests {
         assert_eq!(format_number(1000), "1,000");
         assert_eq!(format_number(1234567), "1,234,567");
         assert_eq!(format_size_short(1536), "1.5 KB");
+        assert_eq!(format_size_with(1536, SizeFormat::Exact), "1,536");
+        assert_eq!(format_size_with(1536, SizeFormat::Auto), "1.5 KB");
+        assert_eq!(format_size_with(1536, SizeFormat::Kilobytes), "2 KB");
+        assert_eq!(format_size_with(0, SizeFormat::Kilobytes), "0 KB");
     }
 }

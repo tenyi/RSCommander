@@ -138,17 +138,235 @@ impl AppIconStyle {
     }
 }
 
+/// 檔案大小顯示格式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SizeFormat {
+    /// 精確位元組（含千分位逗號，例如 `1,234,567`）。
+    #[default]
+    Exact,
+    /// 自動單位（例如 `1.2 MB`）。
+    Auto,
+    /// 固定以 KB 顯示（例如 `1,206 KB`）。
+    Kilobytes,
+}
+
+impl SizeFormat {
+    pub const ALL: [SizeFormat; 3] = [SizeFormat::Exact, SizeFormat::Auto, SizeFormat::Kilobytes];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            SizeFormat::Exact => "exact",
+            SizeFormat::Auto => "auto",
+            SizeFormat::Kilobytes => "kb",
+        }
+    }
+
+    pub fn from_code(code: &str) -> SizeFormat {
+        SizeFormat::ALL
+            .into_iter()
+            .find(|m| m.code().eq_ignore_ascii_case(code.trim()))
+            .unwrap_or_default()
+    }
+}
+
+/// 日期時間顯示格式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DateFormat {
+    /// 標準格式：`YYYY-MM-DD HH:MM`。
+    #[default]
+    Standard,
+    /// 含秒數：`YYYY-MM-DD HH:MM:SS`。
+    WithSeconds,
+    /// 僅日期：`YYYY-MM-DD`。
+    DateOnly,
+}
+
+impl DateFormat {
+    pub const ALL: [DateFormat; 3] = [
+        DateFormat::Standard,
+        DateFormat::WithSeconds,
+        DateFormat::DateOnly,
+    ];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            DateFormat::Standard => "standard",
+            DateFormat::WithSeconds => "seconds",
+            DateFormat::DateOnly => "date_only",
+        }
+    }
+
+    pub fn from_code(code: &str) -> DateFormat {
+        DateFormat::ALL
+            .into_iter()
+            .find(|m| m.code().eq_ignore_ascii_case(code.trim()))
+            .unwrap_or_default()
+    }
+}
+
+/// 檔案清單列高密度。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RowDensity {
+    /// 緊湊（較多列同時可見）。
+    Compact,
+    /// 標準（預設）。
+    #[default]
+    Normal,
+    /// 寬鬆（較好點擊與閱讀）。
+    Comfortable,
+}
+
+impl RowDensity {
+    pub const ALL: [RowDensity; 3] = [
+        RowDensity::Compact,
+        RowDensity::Normal,
+        RowDensity::Comfortable,
+    ];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            RowDensity::Compact => "compact",
+            RowDensity::Normal => "normal",
+            RowDensity::Comfortable => "comfortable",
+        }
+    }
+
+    pub fn from_code(code: &str) -> RowDensity {
+        RowDensity::ALL
+            .into_iter()
+            .find(|m| m.code().eq_ignore_ascii_case(code.trim()))
+            .unwrap_or_default()
+    }
+
+    /// 對應表格每列高度（邏輯像素）。
+    pub fn row_height(self) -> f32 {
+        match self {
+            RowDensity::Compact => 20.0,
+            RowDensity::Normal => 24.0,
+            RowDensity::Comfortable => 30.0,
+        }
+    }
+}
+
+/// 複製／移動遇到同名檔案時的預設處理方式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DefaultConflictPolicy {
+    /// 每次詢問（顯示衝突清單讓使用者決定）。
+    #[default]
+    Ask,
+    /// 直接覆寫目標檔案。
+    Overwrite,
+    /// 略過已存在的檔案。
+    Skip,
+}
+
+impl DefaultConflictPolicy {
+    pub const ALL: [DefaultConflictPolicy; 3] = [
+        DefaultConflictPolicy::Ask,
+        DefaultConflictPolicy::Overwrite,
+        DefaultConflictPolicy::Skip,
+    ];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            DefaultConflictPolicy::Ask => "ask",
+            DefaultConflictPolicy::Overwrite => "overwrite",
+            DefaultConflictPolicy::Skip => "skip",
+        }
+    }
+
+    pub fn from_code(code: &str) -> DefaultConflictPolicy {
+        DefaultConflictPolicy::ALL
+            .into_iter()
+            .find(|m| m.code().eq_ignore_ascii_case(code.trim()))
+            .unwrap_or_default()
+    }
+}
+
+/// 雙擊／按 Enter 開啟壓縮檔的行為。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ArchiveOpenAction {
+    /// 像資料夾一樣進入瀏覽（預設）。
+    #[default]
+    Browse,
+    /// 跳出解壓縮對話框。
+    Extract,
+    /// 交由系統預設程式開啟。
+    SystemOpen,
+}
+
+impl ArchiveOpenAction {
+    pub const ALL: [ArchiveOpenAction; 3] = [
+        ArchiveOpenAction::Browse,
+        ArchiveOpenAction::Extract,
+        ArchiveOpenAction::SystemOpen,
+    ];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            ArchiveOpenAction::Browse => "browse",
+            ArchiveOpenAction::Extract => "extract",
+            ArchiveOpenAction::SystemOpen => "system_open",
+        }
+    }
+
+    pub fn from_code(code: &str) -> ArchiveOpenAction {
+        ArchiveOpenAction::ALL
+            .into_iter()
+            .find(|m| m.code().eq_ignore_ascii_case(code.trim()))
+            .unwrap_or_default()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub show_hidden: bool,
     pub dirs_first: bool,
+    /// 資料夾永遠依名稱排序（不隨目前排序欄位變化）。
+    pub dirs_sort_by_name: bool,
+    /// 啟用自然排序（`file2` 排在 `file10` 之前）。
+    pub natural_sort: bool,
     pub left_tabs: Vec<TabConfig>,
     pub right_tabs: Vec<TabConfig>,
     pub left_active: usize,
     pub right_active: usize,
     pub command_history: Vec<String>,
+    /// 指令歷史記錄上限（10..=500）。
+    pub command_history_limit: usize,
     pub window_width: f32,
     pub window_height: f32,
+    /// 啟動時是否還原上次開啟的分頁與路徑。
+    pub restore_tabs_on_startup: bool,
+    /// 未還原分頁時的左面板預設起始目錄（空字串＝系統預設）。
+    pub default_left_path: String,
+    /// 未還原分頁時的右面板預設起始目錄（空字串＝系統預設）。
+    pub default_right_path: String,
+    /// 結束時是否自動儲存視窗大小與分頁狀態。
+    pub save_on_exit: bool,
+    /// 是否顯示上方工具列。
+    pub show_toolbar: bool,
+    /// 是否顯示各面板磁碟機列按鈕。
+    pub show_drive_bar: bool,
+    /// 是否顯示底部命令列。
+    pub show_command_line: bool,
+    /// 是否顯示底部功能鍵列。
+    pub show_function_bar: bool,
+    /// 僅單一分頁時是否隱藏分頁列。
+    pub hide_single_tab: bool,
+    /// 檔案大小顯示格式。
+    pub size_format: SizeFormat,
+    /// 日期時間顯示格式。
+    pub date_format: DateFormat,
+    /// 顯示副檔名欄位。
+    pub show_col_ext: bool,
+    /// 顯示大小欄位。
+    pub show_col_size: bool,
+    /// 顯示日期欄位。
+    pub show_col_date: bool,
+    /// 顯示屬性欄位。
+    pub show_col_attr: bool,
+    /// 檔案清單列高密度。
+    pub row_density: RowDensity,
     /// 使用者選擇的字型家族名稱；空字串代表使用內建字型。
     pub font_family: String,
     /// 字型大小（點）。
@@ -161,12 +379,20 @@ pub struct Config {
     pub text_color: String,
     /// 游標／選取高亮色（hex）；空字串代表使用預設色。
     pub selection_color: String,
+    /// 淺色外觀的標記檔案文字色（hex）；空字串代表使用預設紅色。
+    pub marked_color: String,
     /// 深色外觀的面板背景色（hex）；空字串代表使用預設色。
     pub dark_panel_bg: String,
     /// 深色外觀的文字色（hex）。
     pub dark_text_color: String,
     /// 深色外觀的選取高亮色（hex）。
     pub dark_selection_color: String,
+    /// 深色外觀的標記檔案文字色（hex）；空字串代表使用預設紅色。
+    pub dark_marked_color: String,
+    /// 是否顯示交錯列背景色（斑馬紋）。
+    pub striped_rows: bool,
+    /// 檔案清單是否顯示檔案／資料夾圖示。
+    pub show_file_icons: bool,
     /// 介面外觀（跟隨系統 / 淺色 / 深色）。
     pub theme: ThemeMode,
     /// 工具列與資料夾圖示風格。
@@ -175,6 +401,38 @@ pub struct Config {
     pub app_icon: AppIconStyle,
     /// 介面語言。
     pub language: Language,
+    /// 刪除預設是否移至垃圾桶／回收筒（false 則預設永久刪除）。
+    pub delete_to_trash: bool,
+    /// 刪除（移至垃圾桶）前是否顯示確認對話框；永久刪除一律確認以防呆。
+    pub confirm_delete: bool,
+    /// 複製／移動遇到同名檔時的預設處理方式。
+    pub default_conflict_policy: DefaultConflictPolicy,
+    /// F5/F6 複製／移動前是否顯示確認對話框。
+    pub confirm_transfer: bool,
+    /// 是否啟用單擊開啟資料夾／檔案（預設雙擊）。
+    pub single_click_open: bool,
+    /// Total Commander 滑鼠模式：右鍵標記／取消選取項目。
+    pub right_click_select: bool,
+    /// 自訂外部編輯器命令列（空字串＝系統預設，可用 `%1` 代表檔案路徑）。
+    pub external_editor: String,
+    /// 自訂外部終端機命令列（空字串＝系統預設，可用 `%d` 代表目錄路徑）。
+    pub external_terminal: String,
+    /// F3 檢視器與 Quick View 是否預設自動換行。
+    pub viewer_word_wrap: bool,
+    /// 檢視器等寬字型大小覆寫（0.0 代表跟隨介面字型）。
+    pub viewer_font_size: f32,
+    /// 檢視器 Tab 展開寬度（2 / 4 / 8）。
+    pub viewer_tab_width: usize,
+    /// Quick View 是否啟用 Markdown 與 Mermaid 圖表預覽。
+    pub quick_view_markdown: bool,
+    /// 檢視器文字預覽檔案大小上限（MB，1..=64）。
+    pub viewer_max_mb: usize,
+    /// 封存（Pack）對話框預設是否啟用壓縮（Deflate）；false 為僅儲存（Store）。
+    pub zip_compress_default: bool,
+    /// 雙擊／Enter 開啟壓縮檔的行為。
+    pub archive_open_action: ArchiveOpenAction,
+    /// 解壓縮預設是否建立與壓縮檔同名的子資料夾。
+    pub extract_to_subfolder: bool,
     /// 自訂快速鍵：(指令識別字, 以空白分隔的按鍵)，只含與預設不同的指令。
     pub shortcuts: Vec<(String, String)>,
 }
@@ -185,32 +443,79 @@ pub const MIN_FONT_SIZE: f32 = 6.0;
 pub const MAX_FONT_SIZE: f32 = 48.0;
 /// 未設定時使用的預設字型大小。
 pub const DEFAULT_FONT_SIZE: f32 = 13.0;
+/// 指令歷史記錄上限範圍與預設值。
+pub const MIN_HISTORY_LIMIT: usize = 10;
+pub const MAX_HISTORY_LIMIT: usize = 500;
+pub const DEFAULT_HISTORY_LIMIT: usize = 50;
+/// 檢視器文字預覽上限（MB）範圍與預設值。
+pub const MIN_VIEWER_MAX_MB: usize = 1;
+pub const MAX_VIEWER_MAX_MB: usize = 64;
+pub const DEFAULT_VIEWER_MAX_MB: usize = 2;
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             show_hidden: true,
             dirs_first: true,
+            dirs_sort_by_name: false,
+            natural_sort: false,
             left_tabs: Vec::new(),
             right_tabs: Vec::new(),
             left_active: 0,
             right_active: 0,
             command_history: Vec::new(),
+            command_history_limit: DEFAULT_HISTORY_LIMIT,
             window_width: 1200.0,
             window_height: 760.0,
+            restore_tabs_on_startup: true,
+            default_left_path: String::new(),
+            default_right_path: String::new(),
+            save_on_exit: true,
+            show_toolbar: true,
+            show_drive_bar: true,
+            show_command_line: true,
+            show_function_bar: true,
+            hide_single_tab: false,
+            size_format: SizeFormat::default(),
+            date_format: DateFormat::default(),
+            show_col_ext: true,
+            show_col_size: true,
+            show_col_date: true,
+            show_col_attr: true,
+            row_density: RowDensity::default(),
             font_family: String::new(),
             font_size: DEFAULT_FONT_SIZE,
             font_bold: false,
             panel_bg: String::new(),
             text_color: String::new(),
             selection_color: String::new(),
+            marked_color: String::new(),
             dark_panel_bg: String::new(),
             dark_text_color: String::new(),
             dark_selection_color: String::new(),
+            dark_marked_color: String::new(),
+            striped_rows: true,
+            show_file_icons: true,
             theme: ThemeMode::default(),
             icon_theme: IconTheme::default(),
             app_icon: AppIconStyle::default(),
             language: Language::default(),
+            delete_to_trash: true,
+            confirm_delete: true,
+            default_conflict_policy: DefaultConflictPolicy::default(),
+            confirm_transfer: true,
+            single_click_open: false,
+            right_click_select: false,
+            external_editor: String::new(),
+            external_terminal: String::new(),
+            viewer_word_wrap: false,
+            viewer_font_size: 0.0,
+            viewer_tab_width: 4,
+            quick_view_markdown: true,
+            viewer_max_mb: DEFAULT_VIEWER_MAX_MB,
+            zip_compress_default: true,
+            archive_open_action: ArchiveOpenAction::default(),
+            extract_to_subfolder: false,
             shortcuts: Vec::new(),
         }
     }
@@ -378,6 +683,29 @@ impl Config {
             match key {
                 "show_hidden" => cfg.show_hidden = flag,
                 "dirs_first" => cfg.dirs_first = flag,
+                "dirs_sort_by_name" => cfg.dirs_sort_by_name = flag,
+                "natural_sort" => cfg.natural_sort = flag,
+                "restore_tabs_on_startup" => cfg.restore_tabs_on_startup = flag,
+                "default_left_path" => cfg.default_left_path = value.trim().to_string(),
+                "default_right_path" => cfg.default_right_path = value.trim().to_string(),
+                "save_on_exit" => cfg.save_on_exit = flag,
+                "command_history_limit" => {
+                    if let Some(v) = index {
+                        cfg.command_history_limit = v.clamp(MIN_HISTORY_LIMIT, MAX_HISTORY_LIMIT);
+                    }
+                }
+                "show_toolbar" => cfg.show_toolbar = flag,
+                "show_drive_bar" => cfg.show_drive_bar = flag,
+                "show_command_line" => cfg.show_command_line = flag,
+                "show_function_bar" => cfg.show_function_bar = flag,
+                "hide_single_tab" => cfg.hide_single_tab = flag,
+                "size_format" => cfg.size_format = SizeFormat::from_code(&value),
+                "date_format" => cfg.date_format = DateFormat::from_code(&value),
+                "show_col_ext" => cfg.show_col_ext = flag,
+                "show_col_size" => cfg.show_col_size = flag,
+                "show_col_date" => cfg.show_col_date = flag,
+                "show_col_attr" => cfg.show_col_attr = flag,
+                "row_density" => cfg.row_density = RowDensity::from_code(&value),
                 "window_width" => {
                     if let Some(v) = number {
                         cfg.window_width = v.clamp(480.0, 10000.0);
@@ -403,13 +731,57 @@ impl Config {
                 "panel_bg" => cfg.panel_bg = value.trim().to_string(),
                 "text_color" => cfg.text_color = value.trim().to_string(),
                 "selection_color" => cfg.selection_color = value.trim().to_string(),
+                "marked_color" => cfg.marked_color = value.trim().to_string(),
                 "dark_panel_bg" => cfg.dark_panel_bg = value.trim().to_string(),
                 "dark_text_color" => cfg.dark_text_color = value.trim().to_string(),
                 "dark_selection_color" => cfg.dark_selection_color = value.trim().to_string(),
+                "dark_marked_color" => cfg.dark_marked_color = value.trim().to_string(),
+                "striped_rows" => cfg.striped_rows = flag,
+                "show_file_icons" => cfg.show_file_icons = flag,
                 "theme" => cfg.theme = ThemeMode::from_code(&value),
                 "icon_theme" => cfg.icon_theme = IconTheme::from_code(&value),
                 "app_icon" => cfg.app_icon = AppIconStyle::from_code(&value),
                 "language" => cfg.language = Language::from_code(&value).unwrap_or_default(),
+                "delete_to_trash" => cfg.delete_to_trash = flag,
+                "confirm_delete" => cfg.confirm_delete = flag,
+                "default_conflict_policy" => {
+                    cfg.default_conflict_policy = DefaultConflictPolicy::from_code(&value)
+                }
+                "confirm_transfer" => cfg.confirm_transfer = flag,
+                "single_click_open" => cfg.single_click_open = flag,
+                "right_click_select" => cfg.right_click_select = flag,
+                "external_editor" => cfg.external_editor = value.trim().to_string(),
+                "external_terminal" => cfg.external_terminal = value.trim().to_string(),
+                "viewer_word_wrap" => cfg.viewer_word_wrap = flag,
+                "viewer_font_size" => {
+                    if let Some(v) = number {
+                        cfg.viewer_font_size = if v <= 0.0 {
+                            0.0
+                        } else {
+                            v.clamp(8.0, 36.0)
+                        };
+                    }
+                }
+                "viewer_tab_width" => {
+                    if let Some(v) = index {
+                        cfg.viewer_tab_width = match v {
+                            2 => 2,
+                            8 => 8,
+                            _ => 4,
+                        };
+                    }
+                }
+                "quick_view_markdown" => cfg.quick_view_markdown = flag,
+                "viewer_max_mb" => {
+                    if let Some(v) = index {
+                        cfg.viewer_max_mb = v.clamp(MIN_VIEWER_MAX_MB, MAX_VIEWER_MAX_MB);
+                    }
+                }
+                "zip_compress_default" => cfg.zip_compress_default = flag,
+                "archive_open_action" => {
+                    cfg.archive_open_action = ArchiveOpenAction::from_code(&value)
+                }
+                "extract_to_subfolder" => cfg.extract_to_subfolder = flag,
                 "right_active" => {
                     if let Some(v) = index {
                         right_active = v;
@@ -473,8 +845,11 @@ impl Config {
         cfg.right_active = right_active.min(right_tabs.len() - 1);
         cfg.left_tabs = left_tabs;
         cfg.right_tabs = right_tabs;
-        if cfg.command_history.len() > 50 {
-            let drain = cfg.command_history.len() - 50;
+        let limit = cfg
+            .command_history_limit
+            .clamp(MIN_HISTORY_LIMIT, MAX_HISTORY_LIMIT);
+        if cfg.command_history.len() > limit {
+            let drain = cfg.command_history.len() - limit;
             cfg.command_history.drain(0..drain);
         }
         cfg
@@ -483,14 +858,44 @@ impl Config {
     pub fn serialize(&self) -> String {
         let mut out = String::new();
         out.push_str("# RSCommander settings (generated)\n");
+        let bool_line = |out: &mut String, key: &str, val: bool| {
+            out.push_str(&format!("{key}={}\n", if val { 1 } else { 0 }));
+        };
+        bool_line(&mut out, "show_hidden", self.show_hidden);
+        bool_line(&mut out, "dirs_first", self.dirs_first);
+        bool_line(&mut out, "dirs_sort_by_name", self.dirs_sort_by_name);
+        bool_line(&mut out, "natural_sort", self.natural_sort);
+        bool_line(
+            &mut out,
+            "restore_tabs_on_startup",
+            self.restore_tabs_on_startup,
+        );
         out.push_str(&format!(
-            "show_hidden={}\n",
-            if self.show_hidden { 1 } else { 0 }
+            "default_left_path={}\n",
+            encode_value(self.default_left_path.trim())
         ));
         out.push_str(&format!(
-            "dirs_first={}\n",
-            if self.dirs_first { 1 } else { 0 }
+            "default_right_path={}\n",
+            encode_value(self.default_right_path.trim())
         ));
+        bool_line(&mut out, "save_on_exit", self.save_on_exit);
+        out.push_str(&format!(
+            "command_history_limit={}\n",
+            self.command_history_limit
+                .clamp(MIN_HISTORY_LIMIT, MAX_HISTORY_LIMIT)
+        ));
+        bool_line(&mut out, "show_toolbar", self.show_toolbar);
+        bool_line(&mut out, "show_drive_bar", self.show_drive_bar);
+        bool_line(&mut out, "show_command_line", self.show_command_line);
+        bool_line(&mut out, "show_function_bar", self.show_function_bar);
+        bool_line(&mut out, "hide_single_tab", self.hide_single_tab);
+        out.push_str(&format!("size_format={}\n", self.size_format.code()));
+        out.push_str(&format!("date_format={}\n", self.date_format.code()));
+        bool_line(&mut out, "show_col_ext", self.show_col_ext);
+        bool_line(&mut out, "show_col_size", self.show_col_size);
+        bool_line(&mut out, "show_col_date", self.show_col_date);
+        bool_line(&mut out, "show_col_attr", self.show_col_attr);
+        out.push_str(&format!("row_density={}\n", self.row_density.code()));
         out.push_str(&format!("window_width={:.1}\n", self.window_width));
         out.push_str(&format!("window_height={:.1}\n", self.window_height));
         out.push_str(&format!("left_active={}\n", self.left_active));
@@ -500,33 +905,57 @@ impl Config {
             encode_value(self.font_family.trim())
         ));
         out.push_str(&format!("font_size={:.1}\n", self.font_size));
-        out.push_str(&format!(
-            "font_bold={}\n",
-            if self.font_bold { 1 } else { 0 }
-        ));
-        out.push_str(&format!(
-            "panel_bg={}\n",
-            encode_value(self.panel_bg.trim())
-        ));
-        out.push_str(&format!(
-            "text_color={}\n",
-            encode_value(self.text_color.trim())
-        ));
-        out.push_str(&format!(
-            "selection_color={}\n",
-            encode_value(self.selection_color.trim())
-        ));
+        bool_line(&mut out, "font_bold", self.font_bold);
         for (key, value) in [
+            ("panel_bg", &self.panel_bg),
+            ("text_color", &self.text_color),
+            ("selection_color", &self.selection_color),
+            ("marked_color", &self.marked_color),
             ("dark_panel_bg", &self.dark_panel_bg),
             ("dark_text_color", &self.dark_text_color),
             ("dark_selection_color", &self.dark_selection_color),
+            ("dark_marked_color", &self.dark_marked_color),
         ] {
             out.push_str(&format!("{key}={}\n", encode_value(value.trim())));
         }
+        bool_line(&mut out, "striped_rows", self.striped_rows);
+        bool_line(&mut out, "show_file_icons", self.show_file_icons);
         out.push_str(&format!("theme={}\n", self.theme.code()));
         out.push_str(&format!("icon_theme={}\n", self.icon_theme.code()));
         out.push_str(&format!("app_icon={}\n", self.app_icon.code()));
         out.push_str(&format!("language={}\n", self.language.code()));
+        bool_line(&mut out, "delete_to_trash", self.delete_to_trash);
+        bool_line(&mut out, "confirm_delete", self.confirm_delete);
+        out.push_str(&format!(
+            "default_conflict_policy={}\n",
+            self.default_conflict_policy.code()
+        ));
+        bool_line(&mut out, "confirm_transfer", self.confirm_transfer);
+        bool_line(&mut out, "single_click_open", self.single_click_open);
+        bool_line(&mut out, "right_click_select", self.right_click_select);
+        out.push_str(&format!(
+            "external_editor={}\n",
+            encode_value(self.external_editor.trim())
+        ));
+        out.push_str(&format!(
+            "external_terminal={}\n",
+            encode_value(self.external_terminal.trim())
+        ));
+        bool_line(&mut out, "viewer_word_wrap", self.viewer_word_wrap);
+        out.push_str(&format!("viewer_font_size={:.1}\n", self.viewer_font_size));
+        out.push_str(&format!("viewer_tab_width={}\n", self.viewer_tab_width));
+        bool_line(&mut out, "quick_view_markdown", self.quick_view_markdown);
+        out.push_str(&format!(
+            "viewer_max_mb={}\n",
+            self.viewer_max_mb
+                .clamp(MIN_VIEWER_MAX_MB, MAX_VIEWER_MAX_MB)
+        ));
+        bool_line(&mut out, "zip_compress_default", self.zip_compress_default);
+        out.push_str(&format!(
+            "archive_open_action={}\n",
+            self.archive_open_action.code()
+        ));
+        bool_line(&mut out, "extract_to_subfolder", self.extract_to_subfolder);
         for (id, keys) in &self.shortcuts {
             out.push_str(&format!("shortcut.{id}={}\n", encode_value(keys)));
         }
@@ -659,6 +1088,97 @@ mod tests {
         assert_eq!(parsed.icon_theme, IconTheme::MacOs3D);
         assert_eq!(parsed.app_icon, AppIconStyle::LiquidGlass);
         assert_eq!(parsed.dark_panel_bg, "1e1e1e");
+    }
+
+    #[test]
+    fn round_trips_extended_settings() {
+        let cfg = Config {
+            dirs_sort_by_name: true,
+            natural_sort: true,
+            restore_tabs_on_startup: false,
+            default_left_path: "/tmp/left".to_string(),
+            default_right_path: "/tmp/right".to_string(),
+            save_on_exit: false,
+            command_history_limit: 120,
+            show_toolbar: false,
+            show_drive_bar: false,
+            show_command_line: false,
+            show_function_bar: false,
+            hide_single_tab: true,
+            size_format: SizeFormat::Auto,
+            date_format: DateFormat::WithSeconds,
+            show_col_ext: false,
+            show_col_size: false,
+            show_col_date: false,
+            show_col_attr: false,
+            row_density: RowDensity::Comfortable,
+            marked_color: "cc2200".to_string(),
+            dark_marked_color: "ff8877".to_string(),
+            striped_rows: false,
+            show_file_icons: false,
+            delete_to_trash: false,
+            confirm_delete: false,
+            default_conflict_policy: DefaultConflictPolicy::Overwrite,
+            confirm_transfer: false,
+            single_click_open: true,
+            right_click_select: true,
+            external_editor: "code -g \"%1\"".to_string(),
+            external_terminal: "open -a iTerm \"%d\"".to_string(),
+            viewer_word_wrap: true,
+            viewer_font_size: 15.0,
+            viewer_tab_width: 2,
+            quick_view_markdown: false,
+            viewer_max_mb: 16,
+            zip_compress_default: false,
+            archive_open_action: ArchiveOpenAction::Extract,
+            extract_to_subfolder: true,
+            ..Config::default()
+        };
+
+        let text = cfg.serialize();
+        let parsed = Config::parse(&text);
+        assert!(parsed.dirs_sort_by_name);
+        assert!(parsed.natural_sort);
+        assert!(!parsed.restore_tabs_on_startup);
+        assert_eq!(parsed.default_left_path, "/tmp/left");
+        assert_eq!(parsed.default_right_path, "/tmp/right");
+        assert!(!parsed.save_on_exit);
+        assert_eq!(parsed.command_history_limit, 120);
+        assert!(!parsed.show_toolbar);
+        assert!(!parsed.show_drive_bar);
+        assert!(!parsed.show_command_line);
+        assert!(!parsed.show_function_bar);
+        assert!(parsed.hide_single_tab);
+        assert_eq!(parsed.size_format, SizeFormat::Auto);
+        assert_eq!(parsed.date_format, DateFormat::WithSeconds);
+        assert!(!parsed.show_col_ext);
+        assert!(!parsed.show_col_size);
+        assert!(!parsed.show_col_date);
+        assert!(!parsed.show_col_attr);
+        assert_eq!(parsed.row_density, RowDensity::Comfortable);
+        assert_eq!(parsed.marked_color, "cc2200");
+        assert_eq!(parsed.dark_marked_color, "ff8877");
+        assert!(!parsed.striped_rows);
+        assert!(!parsed.show_file_icons);
+        assert!(!parsed.delete_to_trash);
+        assert!(!parsed.confirm_delete);
+        assert_eq!(
+            parsed.default_conflict_policy,
+            DefaultConflictPolicy::Overwrite
+        );
+        assert!(!parsed.confirm_transfer);
+        assert!(parsed.single_click_open);
+        assert!(parsed.right_click_select);
+        assert_eq!(parsed.external_editor, "code -g \"%1\"");
+        assert_eq!(parsed.external_terminal, "open -a iTerm \"%d\"");
+        assert!(parsed.viewer_word_wrap);
+        assert_eq!(parsed.viewer_font_size, 15.0);
+        assert_eq!(parsed.viewer_tab_width, 2);
+        assert!(!parsed.quick_view_markdown);
+        assert_eq!(parsed.viewer_max_mb, 16);
+        assert!(!parsed.zip_compress_default);
+        assert_eq!(parsed.archive_open_action, ArchiveOpenAction::Extract);
+        assert!(parsed.extract_to_subfolder);
     }
 
     #[test]

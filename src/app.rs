@@ -31,13 +31,14 @@ use crate::core::compare::{
     pick_compare_pair,
 };
 use crate::core::config::{
-    AppIconStyle, Config, DEFAULT_FONT_SIZE, IconTheme, MAX_FONT_SIZE, MIN_FONT_SIZE, TabConfig,
-    ThemeMode,
+    AppIconStyle, ArchiveOpenAction, Config, DefaultConflictPolicy, IconTheme, MAX_FONT_SIZE,
+    MIN_FONT_SIZE, TabConfig, ThemeMode,
 };
 use crate::core::entry::{EntryKind, FileEntry};
 use crate::core::fonts::{self, FontEntry};
 use crate::core::format::{
-    display_path, format_attributes, format_datetime, format_size, format_size_short,
+    display_path, format_attributes, format_datetime, format_datetime_with, format_size,
+    format_size_short, format_size_with,
 };
 use crate::core::listing::{SortColumn, SortOrder};
 use crate::core::ops::{self, ConflictPolicy, JobProgress, OpError, OpReport};
@@ -53,10 +54,14 @@ use crate::core::sync::{
 };
 use crate::i18n::{self, Language};
 use crate::icons::{self, Icon, IconSet, icon_for_extension};
-use crate::keymap::{Category, Command, Keymap, Shortcut};
+use crate::keymap::{Command, Keymap, Shortcut};
 use crate::panel::{ArchiveLocation, Panel, Tab, fallback_dir};
+use crate::settings_ui::{
+    AppPrefs, DisplaySettings, SettingsDialog, SettingsOutcome, SettingsSave, SettingsTab,
+    ThemeSettings, color_to_hex, render_settings_dialog as render_settings_ui,
+};
 use crate::skin::{self, Tone};
-use crate::viewer::{ViewerContent, content_from_bytes, load_viewer};
+use crate::viewer::{ViewerContent, content_from_bytes, load_viewer_with_limit};
 
 const LEFT: usize = 0;
 const RIGHT: usize = 1;
@@ -73,89 +78,6 @@ fn panel_bg(active: bool, base: Color32) -> Color32 {
     }
 }
 
-/// 使用者可設定的配色（設定畫面 → Colors 分頁）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ThemeSettings {
-    /// 面板背景色。
-    panel_bg: Color32,
-    /// 一般文字色。
-    text: Color32,
-    /// 游標／選取高亮色。
-    selection: Color32,
-}
-
-impl Default for ThemeSettings {
-    fn default() -> Self {
-        Self {
-            panel_bg: Color32::from_rgb(236, 236, 236),
-            text: Color32::from_rgb(20, 20, 20),
-            selection: Color32::from_rgb(0, 120, 215),
-        }
-    }
-}
-
-impl ThemeSettings {
-    /// 深色外觀的預設配色。
-    fn dark_default() -> Self {
-        Self {
-            panel_bg: Color32::from_rgb(32, 33, 36),
-            text: Color32::from_rgb(228, 230, 233),
-            selection: Color32::from_rgb(10, 100, 200),
-        }
-    }
-
-    /// 由設定檔的 hex 字串建立配色；空白或格式錯誤時用 `fallback` 的對應色。
-    fn from_hex(panel_bg: &str, text: &str, selection: &str, fallback: ThemeSettings) -> Self {
-        Self {
-            panel_bg: hex_to_color(panel_bg, fallback.panel_bg),
-            text: hex_to_color(text, fallback.text),
-            selection: hex_to_color(selection, fallback.selection),
-        }
-    }
-}
-
-/// 顏色轉成 `rrggbb` 十六進位字串（寫進設定檔）。
-fn color_to_hex(color: Color32) -> String {
-    format!("{:02x}{:02x}{:02x}", color.r(), color.g(), color.b())
-}
-
-/// 由 `rrggbb` 十六進位字串解析顏色；格式不正確時用預設色。
-fn hex_to_color(text: &str, fallback: Color32) -> Color32 {
-    let trimmed = text.trim();
-    if trimmed.len() == 6
-        && let Ok(value) = u32::from_str_radix(trimmed, 16)
-    {
-        return Color32::from_rgb(
-            ((value >> 16) & 0xff) as u8,
-            ((value >> 8) & 0xff) as u8,
-            (value & 0xff) as u8,
-        );
-    }
-    fallback
-}
-
-/// 一組可套用的顯示設定（字型 + 配色）。
-#[derive(Clone, Debug, PartialEq)]
-struct DisplaySettings {
-    /// 字型家族名稱；空字串代表內建字型。
-    family: String,
-    /// 字型大小（點）。
-    size: f32,
-    /// 是否使用粗體字重。
-    bold: bool,
-    /// 淺色外觀的配色。
-    theme: ThemeSettings,
-    /// 深色外觀的配色。
-    dark_theme: ThemeSettings,
-    /// 外觀：跟隨系統 / 淺色 / 深色。
-    theme_mode: ThemeMode,
-    /// 工具列與資料夾圖示風格。
-    icon_theme: IconTheme,
-    /// 應用程式視窗／Dock 圖示樣式。
-    app_icon: AppIconStyle,
-    /// 介面語言。
-    language: Language,
-}
 /// 依目前外觀選色：(淺色, 深色)。
 fn by_theme(light: Color32, dark: Color32) -> Color32 {
     if skin::is_dark() { dark } else { light }
@@ -356,12 +278,16 @@ pub struct App {
     app_icon: AppIconStyle,
     /// 介面語言。
     language: Language,
+    /// 其餘分頁的所有行為與介面偏好設定。
+    prefs: AppPrefs,
     /// 已安裝字型清單快取（開啟設定畫面時掃描一次即可）。
     font_list: Option<Vec<FontEntry>>,
     /// 快速鍵對照表。
     keymap: Keymap,
     /// 右鍵路徑列「編輯路徑」後，於下一幀將游標聚焦至指定面板的路徑輸入框。
     focus_path_input: Option<usize>,
+    /// 跳過確認對話框時（例如關閉刪除／複製確認），暫存待下一幀執行的動作。
+    pending_outcome: Option<Outcome>,
 }
 
 impl App {
@@ -396,6 +322,7 @@ impl App {
         i18n::set_language(cfg.language);
         let show_hidden = cfg.show_hidden;
         let dirs_first = cfg.dirs_first;
+        let prefs = AppPrefs::from_config(&cfg);
         let font_family = cfg.font_family.clone();
         let font_size = cfg.font_size;
         let font_bold = cfg.font_bold;
@@ -403,12 +330,14 @@ impl App {
             &cfg.panel_bg,
             &cfg.text_color,
             &cfg.selection_color,
+            &cfg.marked_color,
             ThemeSettings::default(),
         );
         let dark_theme = ThemeSettings::from_hex(
             &cfg.dark_panel_bg,
             &cfg.dark_text_color,
             &cfg.dark_selection_color,
+            &cfg.dark_marked_color,
             ThemeSettings::dark_default(),
         );
         // 套用設定檔中的字型（字型名稱 + 大小 + 粗體）與配色。
@@ -425,10 +354,27 @@ impl App {
         apply_appearance(ctx, cfg.theme, &theme, &dark_theme);
         apply_app_icon(ctx, cfg.app_icon);
 
-        let make_tabs = |tabs_cfg: &[TabConfig], override_path: &Option<PathBuf>| -> Vec<Tab> {
-            if let Some(path) = override_path {
+        let make_tabs = |tabs_cfg: &[TabConfig],
+                         override_path: &Option<PathBuf>,
+                         default_path: &str|
+         -> Vec<Tab> {
+            let mut tabs = if let Some(path) = override_path {
                 vec![Tab::new(
                     path,
+                    SortColumn::Name,
+                    SortOrder::Ascending,
+                    String::new(),
+                    show_hidden,
+                    dirs_first,
+                )]
+            } else if !prefs.restore_tabs_on_startup {
+                let start = if !default_path.trim().is_empty() {
+                    PathBuf::from(default_path.trim())
+                } else {
+                    fallback_dir()
+                };
+                vec![Tab::new(
+                    &start,
                     SortColumn::Name,
                     SortOrder::Ascending,
                     String::new(),
@@ -451,17 +397,26 @@ impl App {
                     ));
                 }
                 tabs
+            };
+            // 套用全域排序偏好（資料夾永遠依名稱排序／自然排序）。
+            for tab in &mut tabs {
+                tab.dirs_sort_by_name = prefs.dirs_sort_by_name;
+                tab.natural_sort = prefs.natural_sort;
+                if prefs.dirs_sort_by_name || prefs.natural_sort {
+                    let _ = tab.reload(show_hidden, dirs_first);
+                }
             }
+            tabs
         };
 
-        let left_tabs = make_tabs(&cfg.left_tabs, &startup.left);
-        let right_tabs = make_tabs(&cfg.right_tabs, &startup.right);
-        let left_active = if startup.left.is_some() {
+        let left_tabs = make_tabs(&cfg.left_tabs, &startup.left, &prefs.default_left_path);
+        let right_tabs = make_tabs(&cfg.right_tabs, &startup.right, &prefs.default_right_path);
+        let left_active = if startup.left.is_some() || !prefs.restore_tabs_on_startup {
             0
         } else {
             cfg.left_active.min(left_tabs.len() - 1)
         };
-        let right_active = if startup.right.is_some() {
+        let right_active = if startup.right.is_some() || !prefs.restore_tabs_on_startup {
             0
         } else {
             cfg.right_active.min(right_tabs.len() - 1)
@@ -510,6 +465,7 @@ impl App {
             icon_theme: cfg.icon_theme,
             app_icon: cfg.app_icon,
             language: cfg.language,
+            prefs,
             font_list,
             keymap: Keymap::with_overrides(
                 cfg.shortcuts
@@ -517,6 +473,7 @@ impl App {
                     .map(|(id, keys)| (id.as_str(), keys.as_str())),
             ),
             focus_path_input: None,
+            pending_outcome: None,
         };
         // 字型套用失敗（例如字型已被移除）時在狀態列說明，並沿用內建字型。
         if let Some(err) = font_error {
@@ -531,27 +488,99 @@ impl App {
         Config {
             show_hidden: self.show_hidden,
             dirs_first: self.dirs_first,
+            dirs_sort_by_name: self.prefs.dirs_sort_by_name,
+            natural_sort: self.prefs.natural_sort,
             left_tabs: left.tabs.iter().map(Tab::to_config).collect(),
             right_tabs: right.tabs.iter().map(Tab::to_config).collect(),
             left_active: left.active,
             right_active: right.active,
             command_history: self.cmd_history.clone(),
+            command_history_limit: self.prefs.command_history_limit,
             window_width: self.last_window_size.x,
             window_height: self.last_window_size.y,
+            restore_tabs_on_startup: self.prefs.restore_tabs_on_startup,
+            default_left_path: self.prefs.default_left_path.clone(),
+            default_right_path: self.prefs.default_right_path.clone(),
+            save_on_exit: self.prefs.save_on_exit,
+            show_toolbar: self.prefs.show_toolbar,
+            show_drive_bar: self.prefs.show_drive_bar,
+            show_command_line: self.prefs.show_command_line,
+            show_function_bar: self.prefs.show_function_bar,
+            hide_single_tab: self.prefs.hide_single_tab,
+            size_format: self.prefs.size_format,
+            date_format: self.prefs.date_format,
+            show_col_ext: self.prefs.show_col_ext,
+            show_col_size: self.prefs.show_col_size,
+            show_col_date: self.prefs.show_col_date,
+            show_col_attr: self.prefs.show_col_attr,
+            row_density: self.prefs.row_density,
             font_family: self.font_family.clone(),
             font_size: self.font_size,
             font_bold: self.font_bold,
             panel_bg: color_to_hex(self.theme.panel_bg),
             text_color: color_to_hex(self.theme.text),
             selection_color: color_to_hex(self.theme.selection),
+            marked_color: color_to_hex(self.theme.marked),
             dark_panel_bg: color_to_hex(self.dark_theme.panel_bg),
             dark_text_color: color_to_hex(self.dark_theme.text),
             dark_selection_color: color_to_hex(self.dark_theme.selection),
+            dark_marked_color: color_to_hex(self.dark_theme.marked),
+            striped_rows: self.prefs.striped_rows,
+            show_file_icons: self.prefs.show_file_icons,
             theme: self.theme_mode,
             icon_theme: self.icon_theme,
             app_icon: self.app_icon,
             language: self.language,
+            delete_to_trash: self.prefs.delete_to_trash,
+            confirm_delete: self.prefs.confirm_delete,
+            default_conflict_policy: self.prefs.default_conflict_policy,
+            confirm_transfer: self.prefs.confirm_transfer,
+            single_click_open: self.prefs.single_click_open,
+            right_click_select: self.prefs.right_click_select,
+            external_editor: self.prefs.external_editor.clone(),
+            external_terminal: self.prefs.external_terminal.clone(),
+            viewer_word_wrap: self.prefs.viewer_word_wrap,
+            viewer_font_size: self.prefs.viewer_font_size,
+            viewer_tab_width: self.prefs.viewer_tab_width,
+            quick_view_markdown: self.prefs.quick_view_markdown,
+            viewer_max_mb: self.prefs.viewer_max_mb,
+            zip_compress_default: self.prefs.zip_compress_default,
+            archive_open_action: self.prefs.archive_open_action,
+            extract_to_subfolder: self.prefs.extract_to_subfolder,
             shortcuts: self.keymap.overrides(),
+        }
+    }
+
+    /// 取得目前生效的偏好設定：設定對話框開啟中優先使用編輯中的值以提供即時預覽。
+    fn effective_prefs(&self) -> &AppPrefs {
+        match &self.modal {
+            Some(Modal::Settings(dialog)) => &dialog.settings.prefs,
+            _ => &self.prefs,
+        }
+    }
+
+    /// 取得目前外觀下的標記選取檔文字色（支援設定畫面即時預覽）。
+    fn effective_marked_color(&self) -> Color32 {
+        let (light, dark) = match &self.modal {
+            Some(Modal::Settings(dialog)) => (&dialog.settings.theme, &dialog.settings.dark_theme),
+            _ => (&self.theme, &self.dark_theme),
+        };
+        if skin::is_dark() {
+            dark.marked
+        } else {
+            light.marked
+        }
+    }
+
+    /// 將全域排序偏好同步到所有分頁。
+    fn sync_tab_sort_prefs(&mut self) {
+        let dirs_sort_by_name = self.prefs.dirs_sort_by_name;
+        let natural_sort = self.prefs.natural_sort;
+        for panel in &mut self.panels {
+            for tab in &mut panel.tabs {
+                tab.dirs_sort_by_name = dirs_sort_by_name;
+                tab.natural_sort = natural_sort;
+            }
         }
     }
 
@@ -732,7 +761,7 @@ impl App {
                 source.path.clone(),
             )
         };
-        let tab = if let Some(target_path) = path {
+        let mut tab = if let Some(target_path) = path {
             Tab::new(&target_path, col, order, filter, show_hidden, dirs_first)
         } else if let Some(arch) = source_archive {
             Tab::from_archive(
@@ -747,6 +776,11 @@ impl App {
         } else {
             Tab::new(&source_path, col, order, filter, show_hidden, dirs_first)
         };
+        tab.dirs_sort_by_name = self.prefs.dirs_sort_by_name;
+        tab.natural_sort = self.prefs.natural_sort;
+        if tab.dirs_sort_by_name || tab.natural_sort {
+            let _ = tab.reload(show_hidden, dirs_first);
+        }
         self.panels[panel].new_tab(tab, activate);
         if activate {
             self.active = panel;
@@ -896,10 +930,21 @@ impl App {
         } else if let Some(arch) = archive {
             self.view_archive_entry(&arch.zip_path, &entry);
         } else if is_zip_file(&entry.path) && !via_shell {
-            if new_tab {
-                self.new_archive_tab_panel(active, &entry.path, "", true);
-            } else {
-                self.open_archive_panel(active, &entry.path, "");
+            match self.prefs.archive_open_action {
+                ArchiveOpenAction::Browse => {
+                    if new_tab {
+                        self.new_archive_tab_panel(active, &entry.path, "", true);
+                    } else {
+                        self.open_archive_panel(active, &entry.path, "");
+                    }
+                }
+                ArchiveOpenAction::Extract => {
+                    self.start_extract_zip_file(self.prefs.extract_to_subfolder);
+                }
+                ArchiveOpenAction::SystemOpen => match platform::open_file(&entry.path) {
+                    Ok(()) => self.set_status(tr!("Opened: {}", entry.name)),
+                    Err(err) => self.set_error(tr!("Cannot open {}: {}", entry.name, err)),
+                },
             }
         } else {
             match platform::open_file(&entry.path) {
@@ -930,7 +975,17 @@ impl App {
         } else if let Some(arch) = archive {
             self.view_archive_entry(&arch.zip_path, &entry);
         } else if is_zip_file(&entry.path) {
-            self.open_archive_panel(panel, &entry.path, "");
+            match self.prefs.archive_open_action {
+                ArchiveOpenAction::Browse => self.open_archive_panel(panel, &entry.path, ""),
+                ArchiveOpenAction::Extract => {
+                    self.panels[panel].active_tab_mut().set_cursor(idx);
+                    self.start_extract_zip_file(self.prefs.extract_to_subfolder);
+                }
+                ArchiveOpenAction::SystemOpen => match platform::open_file(&entry.path) {
+                    Ok(()) => self.set_status(tr!("Opened: {}", entry.name)),
+                    Err(err) => self.set_error(tr!("Cannot open {}: {}", entry.name, err)),
+                },
+            }
         } else {
             match platform::open_file(&entry.path) {
                 Ok(()) => self.set_status(tr!("Opened: {}", entry.name)),
@@ -970,7 +1025,8 @@ impl App {
             self.view_archive_entry(&arch.zip_path, &entry);
             return;
         }
-        let content = load_viewer(&entry.path);
+        let limit_bytes = self.prefs.viewer_max_mb.saturating_mul(1024 * 1024);
+        let content = load_viewer_with_limit(&entry.path, limit_bytes);
         self.modal = Some(Modal::Viewer(ViewerDialog {
             title: tr!("View - {}", entry.name),
             content,
@@ -991,7 +1047,7 @@ impl App {
             ));
             return;
         }
-        match platform::edit_file(&entry.path) {
+        match platform::edit_file_with(&entry.path, &self.prefs.external_editor) {
             Ok(()) => self.set_status(tr!("Editing: {}", entry.name)),
             Err(err) => self.set_error(tr!("Cannot start the text editor: {}", err)),
         }
@@ -1126,7 +1182,16 @@ impl App {
                 return;
             }
             let base_dir = self.panels[active].active_tab().path.clone();
-            let dest = self.panels[1 - active].active_tab().path.clone();
+            let mut dest = self.panels[1 - active].active_tab().path.clone();
+            if self.prefs.extract_to_subfolder
+                && let Some(stem) = arch
+                    .zip_path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+            {
+                dest = dest.join(stem);
+            }
             self.modal = Some(Modal::Extract(ExtractDialog {
                 panel: active,
                 zip_path: arch.zip_path,
@@ -1146,6 +1211,29 @@ impl App {
         }
         let base_dir = self.panels[active].active_tab().path.clone();
         let dest = self.panels[1 - active].active_tab().path.clone();
+        // 若使用者關閉「複製／移動前確認」，且目標無需詢問衝突，直接開始傳輸。
+        if !self.prefs.confirm_transfer && !same_path(&base_dir, &dest) {
+            let conflicts = ops::collect_conflicts(&targets, &dest);
+            let auto_policy = match self.prefs.default_conflict_policy {
+                DefaultConflictPolicy::Overwrite => Some(ConflictPolicy::Overwrite),
+                DefaultConflictPolicy::Skip => Some(ConflictPolicy::Skip),
+                DefaultConflictPolicy::Ask => {
+                    conflicts.is_empty().then_some(ConflictPolicy::Overwrite)
+                }
+            };
+            if let Some(policy) = auto_policy {
+                self.pending_outcome = Some(Outcome::Transfer {
+                    kind: TransferKind::Copy,
+                    panel: active,
+                    sources: targets,
+                    dest_dir: dest,
+                    policy,
+                    cut_after_success: false,
+                    rename_to: None,
+                });
+                return;
+            }
+        }
         self.modal = Some(Modal::Transfer(TransferDialog {
             kind: TransferKind::Copy,
             panel: active,
@@ -1251,7 +1339,7 @@ impl App {
             sources,
             base_dir,
             zip_path: display_path(&zip_path),
-            compress: true,
+            compress: self.prefs.zip_compress_default,
             error: None,
         }));
     }
@@ -1390,7 +1478,19 @@ impl App {
             self.set_error(tr!("No file or folder selected to delete."));
             return;
         }
-        self.modal = Some(Modal::Delete(DeleteDialog { targets, permanent }));
+        let effective_permanent = permanent || !self.prefs.delete_to_trash;
+        // 移至垃圾桶且關閉確認時直接執行；永久刪除一律保留確認對話框以防呆。
+        if !effective_permanent && !self.prefs.confirm_delete {
+            self.pending_outcome = Some(Outcome::Delete {
+                targets,
+                permanent: false,
+            });
+            return;
+        }
+        self.modal = Some(Modal::Delete(DeleteDialog {
+            targets,
+            permanent: effective_permanent,
+        }));
     }
 
     fn start_select_mask(&mut self, select: bool) {
@@ -1486,7 +1586,7 @@ impl App {
         }
     }
 
-    /// 開啟設定畫面（字型與配色）。
+    /// 開啟設定畫面（七大分頁）。
     fn start_settings(&mut self) {
         // 已安裝字型只掃描一次，之後開啟設定畫面直接沿用快取。
         let installed = self
@@ -1503,8 +1603,11 @@ impl App {
             icon_theme: self.icon_theme,
             app_icon: self.app_icon,
             language: self.language,
+            show_hidden: self.show_hidden,
+            dirs_first: self.dirs_first,
+            prefs: self.prefs.clone(),
         };
-        self.modal = Some(Modal::Settings(SettingsDialog {
+        self.modal = Some(Modal::Settings(Box::new(SettingsDialog {
             tab: SettingsTab::Display,
             settings: settings.clone(),
             fonts: installed,
@@ -1514,7 +1617,10 @@ impl App {
             notice: None,
             keymap: self.keymap.clone(),
             capturing: None,
-        }));
+            shortcut_filter: String::new(),
+            clear_history: false,
+            history_count: self.cmd_history.len(),
+        })));
     }
 
     fn copy_selection_to_clipboard(&mut self, cut: bool) {
@@ -1623,17 +1729,21 @@ impl App {
         let Some(qv) = self.quick_view.as_ref() else {
             return;
         };
+        let render_md = self.effective_prefs().quick_view_markdown;
+        let max_bytes = self.effective_prefs().viewer_max_mb.saturating_mul(1024 * 1024);
         let tab = self.panels[qv.source_panel].active_tab();
-        // The theme is part of the identity: Markdown diagrams use its palette.
+        // The theme, markdown toggle and max size are part of the identity.
         let identity = format!(
-            "{}|{}",
+            "{}|{}|{}|{}",
             quick_view_identity(tab, tab.cursor_entry()),
-            ctx.global_style().visuals.dark_mode
+            ctx.global_style().visuals.dark_mode,
+            render_md,
+            max_bytes,
         );
         if identity == qv.identity {
             return;
         }
-        let (_, preview) = build_quick_preview(ctx, tab, tab.cursor_entry());
+        let (_, preview) = build_quick_preview(ctx, tab, tab.cursor_entry(), render_md, max_bytes);
         if let Some(qv) = self.quick_view.as_mut() {
             qv.identity = identity;
             qv.preview = preview;
@@ -1671,8 +1781,9 @@ impl App {
             });
         });
         ui.separator();
+        let viewer_opts = ViewerRenderOpts::from_prefs(self.effective_prefs());
         if let Some(qv) = self.quick_view.as_mut() {
-            render_quick_preview_ui(ui, &mut qv.preview, ui.available_height());
+            render_quick_preview_ui(ui, &mut qv.preview, ui.available_height(), viewer_opts);
         }
         if close {
             self.quick_view = None;
@@ -2442,8 +2553,9 @@ impl App {
         }
         if self.cmd_history.last().map(|s| s.as_str()) != Some(command.as_str()) {
             self.cmd_history.push(command.clone());
-            if self.cmd_history.len() > 50 {
-                let drain = self.cmd_history.len() - 50;
+            let limit = self.prefs.command_history_limit.max(1);
+            if self.cmd_history.len() > limit {
+                let drain = self.cmd_history.len() - limit;
                 self.cmd_history.drain(0..drain);
             }
         }
@@ -2802,11 +2914,17 @@ impl App {
             Action::RowClicked { panel, idx } => {
                 self.active = panel;
                 self.panels[panel].active_tab_mut().set_cursor(idx);
+                if self.prefs.single_click_open {
+                    self.activate_row(panel, idx);
+                }
             }
             Action::RowContextClicked { panel, idx } => {
                 self.active = panel;
                 let tab = self.panels[panel].active_tab_mut();
-                if let Some(entry) = tab.entries.get(idx) {
+                if self.prefs.right_click_select {
+                    tab.set_cursor(idx);
+                    let _ = tab.toggle_select(idx);
+                } else if let Some(entry) = tab.entries.get(idx) {
                     let keep_selection =
                         entry.is_selectable() && tab.selected.contains(&entry.path);
                     if !keep_selection {
@@ -2871,7 +2989,7 @@ impl App {
                         }
                     })
                     .unwrap_or_else(|| self.panels[panel].active_tab().path.clone());
-                match platform::open_terminal(&dir) {
+                match platform::open_terminal_with(&dir, &self.prefs.external_terminal) {
                     Ok(()) => self.set_status(tr!("Opened terminal in {}", display_path(&dir))),
                     Err(err) => self.set_error(tr!("Cannot open terminal: {}", err)),
                 }
@@ -3113,7 +3231,7 @@ impl App {
             ContextMenuAction::OpenTerminalCurrentDir { panel } => {
                 self.active = panel;
                 let dir = self.panels[panel].active_tab().path.clone();
-                match platform::open_terminal(&dir) {
+                match platform::open_terminal_with(&dir, &self.prefs.external_terminal) {
                     Ok(()) => self.set_status(tr!("Opened terminal in {}", display_path(&dir))),
                     Err(err) => self.set_error(tr!("Cannot open terminal: {}", err)),
                 }
@@ -3386,6 +3504,9 @@ impl App {
         let forward_hint = self.keymap.hint(Command::Forward);
         let dirs_first = self.dirs_first;
         let show_hidden = self.show_hidden;
+        let prefs = self.effective_prefs().clone();
+        let marked_color = self.effective_marked_color();
+        let row_height = prefs.row_density.row_height();
         let focus_this_path = self.focus_path_input == Some(panel_idx);
         if focus_this_path {
             self.focus_path_input = None;
@@ -3397,65 +3518,67 @@ impl App {
             let panel = &mut self.panels[panel_idx];
             let active_index = panel.active;
 
-            // Folder tab bar
-            ui.horizontal_wrapped(|ui| {
-                let tab_count = panel.tabs.len();
-                for (idx, tab) in panel.tabs.iter().enumerate() {
-                    let mut title = tab.tab_title();
-                    if !tab.filter.is_empty() {
-                        title.push_str(" [*]");
-                    }
-                    let tone = if idx == active_index {
-                        Tone::Blue
-                    } else {
-                        Tone::Silver
-                    };
-                    let tab_resp =
-                        skin::bar_button(ui, icons, Some(Icon::Folder), &title, tone, &title);
-                    if tab_resp.clicked() {
-                        actions.push(Action::ActivateTab {
-                            panel: panel_idx,
-                            idx,
-                        });
-                    }
-                    if tab_resp.secondary_clicked() {
-                        actions.push(Action::ActivatePanel(panel_idx));
-                    }
-                    tab_resp.context_menu(|ui| {
-                        if let Some(act) = render_tab_menu(
-                            ui,
-                            icons,
-                            keymap,
-                            TabMenuContext {
+            // Folder tab bar（若設定僅單一分頁時隱藏則略過）
+            if !prefs.hide_single_tab || panel.tabs.len() > 1 {
+                ui.horizontal_wrapped(|ui| {
+                    let tab_count = panel.tabs.len();
+                    for (idx, tab) in panel.tabs.iter().enumerate() {
+                        let mut title = tab.tab_title();
+                        if !tab.filter.is_empty() {
+                            title.push_str(" [*]");
+                        }
+                        let tone = if idx == active_index {
+                            Tone::Blue
+                        } else {
+                            Tone::Silver
+                        };
+                        let tab_resp =
+                            skin::bar_button(ui, icons, Some(Icon::Folder), &title, tone, &title);
+                        if tab_resp.clicked() {
+                            actions.push(Action::ActivateTab {
                                 panel: panel_idx,
                                 idx,
-                                tab_count,
-                            },
-                        ) {
-                            menu_actions.push(act);
+                            });
                         }
-                    });
-                    if tab_count > 1
-                        && skin::small_button(ui, "x")
-                            .on_hover_text(&close_tab_hint)
-                            .clicked()
+                        if tab_resp.secondary_clicked() {
+                            actions.push(Action::ActivatePanel(panel_idx));
+                        }
+                        tab_resp.context_menu(|ui| {
+                            if let Some(act) = render_tab_menu(
+                                ui,
+                                icons,
+                                keymap,
+                                TabMenuContext {
+                                    panel: panel_idx,
+                                    idx,
+                                    tab_count,
+                                },
+                            ) {
+                                menu_actions.push(act);
+                            }
+                        });
+                        if tab_count > 1
+                            && skin::small_button(ui, "x")
+                                .on_hover_text(&close_tab_hint)
+                                .clicked()
+                        {
+                            actions.push(Action::CloseTab {
+                                panel: panel_idx,
+                                idx,
+                            });
+                        }
+                    }
+                    if skin::small_button(ui, "+")
+                        .on_hover_text(&new_tab_hint)
+                        .clicked()
                     {
-                        actions.push(Action::CloseTab {
+                        actions.push(Action::NewTab {
                             panel: panel_idx,
-                            idx,
+                            activate: true,
                         });
                     }
-                }
-                if skin::small_button(ui, "+")
-                    .on_hover_text(&new_tab_hint)
-                    .clicked()
-                {
-                    actions.push(Action::NewTab {
-                        panel: panel_idx,
-                        activate: true,
-                    });
-                }
-            });
+                });
+            }
 
             // Drive buttons, history and path box
             let tab = panel.active_tab_mut();
@@ -3487,22 +3610,31 @@ impl App {
                 if forward.inner.clicked() {
                     actions.push(Action::Forward { panel: panel_idx });
                 }
-                for drive in &drives {
-                    let label = drive.root.trim_end_matches(['\\', '/']);
-                    let label = if label.is_empty() { "/" } else { label };
-                    // 掛載點只顯示最後一段名稱（例如 /Volumes/USB -> USB）。
-                    let label = label
-                        .rsplit(['/', '\\'])
-                        .find(|s| !s.is_empty())
-                        .unwrap_or(label);
-                    if skin::bar_button(ui, icons, Some(Icon::Drive), label, Tone::Silver, label)
+                if prefs.show_drive_bar {
+                    for drive in &drives {
+                        let label = drive.root.trim_end_matches(['\\', '/']);
+                        let label = if label.is_empty() { "/" } else { label };
+                        // 掛載點只顯示最後一段名稱（例如 /Volumes/USB -> USB）。
+                        let label = label
+                            .rsplit(['/', '\\'])
+                            .find(|s| !s.is_empty())
+                            .unwrap_or(label);
+                        if skin::bar_button(
+                            ui,
+                            icons,
+                            Some(Icon::Drive),
+                            label,
+                            Tone::Silver,
+                            label,
+                        )
                         .on_hover_text(format!("{} ({})", drive.root, drive.kind))
                         .clicked()
-                    {
-                        actions.push(Action::NavigatePath {
-                            panel: panel_idx,
-                            path: PathBuf::from(&drive.root),
-                        });
+                        {
+                            actions.push(Action::NavigatePath {
+                                panel: panel_idx,
+                                path: PathBuf::from(&drive.root),
+                            });
+                        }
                     }
                 }
                 if tab.in_comparison() {
@@ -3591,17 +3723,36 @@ impl App {
                     // 檔名等文字不可選取，點擊才會落到整列（選取檔案）而不是開始選文字。
                     ui.style_mut().interaction.selectable_labels = false;
                     let mut builder = TableBuilder::new(ui)
-                        .id_salt(table_id)
-                        .striped(true)
+                        .id_salt((
+                            table_id,
+                            prefs.show_col_ext,
+                            prefs.show_col_size,
+                            prefs.show_col_date,
+                            prefs.show_col_attr,
+                        ))
+                        .striped(prefs.striped_rows)
                         .resizable(false)
                         .sense(egui::Sense::click())
                         .cell_layout(Layout::left_to_right(Align::Center))
                         .auto_shrink(egui::Vec2b::new(false, false))
-                        .column(Column::remainder().at_least(120.0).clip(true))
-                        .column(Column::initial(54.0).clip(true))
-                        .column(Column::initial(88.0).clip(true))
-                        .column(Column::initial(126.0).clip(true))
-                        .column(Column::initial(52.0).clip(true));
+                        .column(Column::remainder().at_least(120.0).clip(true));
+                    if prefs.show_col_ext {
+                        builder = builder.column(Column::initial(54.0).clip(true));
+                    }
+                    if prefs.show_col_size {
+                        builder = builder.column(Column::initial(88.0).clip(true));
+                    }
+                    if prefs.show_col_date {
+                        let date_width = match prefs.date_format {
+                            crate::core::config::DateFormat::WithSeconds => 144.0,
+                            crate::core::config::DateFormat::DateOnly => 84.0,
+                            crate::core::config::DateFormat::Standard => 126.0,
+                        };
+                        builder = builder.column(Column::initial(date_width).clip(true));
+                    }
+                    if prefs.show_col_attr {
+                        builder = builder.column(Column::initial(52.0).clip(true));
+                    }
                     if let Some(offset_y) = pending_scroll {
                         builder = builder.vertical_scroll_offset(offset_y);
                     } else if need_scroll {
@@ -3628,16 +3779,24 @@ impl App {
                                     }
                                 };
                             header.col(|ui| header_cell(ui, tr!("Name"), SortColumn::Name));
-                            header.col(|ui| header_cell(ui, tr!("Ext"), SortColumn::Ext));
-                            header.col(|ui| header_cell(ui, tr!("Size"), SortColumn::Size));
-                            header.col(|ui| header_cell(ui, tr!("Date"), SortColumn::Date));
-                            header.col(|ui| {
-                                ui.painter().add(skin::header_shape(ui.max_rect()));
-                                ui.add(egui::Label::new(RichText::new(tr!("Attr")).strong()));
-                            });
+                            if prefs.show_col_ext {
+                                header.col(|ui| header_cell(ui, tr!("Ext"), SortColumn::Ext));
+                            }
+                            if prefs.show_col_size {
+                                header.col(|ui| header_cell(ui, tr!("Size"), SortColumn::Size));
+                            }
+                            if prefs.show_col_date {
+                                header.col(|ui| header_cell(ui, tr!("Date"), SortColumn::Date));
+                            }
+                            if prefs.show_col_attr {
+                                header.col(|ui| {
+                                    ui.painter().add(skin::header_shape(ui.max_rect()));
+                                    ui.add(egui::Label::new(RichText::new(tr!("Attr")).strong()));
+                                });
+                            }
                         })
                         .body(|body| {
-                            body.rows(ROW_HEIGHT, entries.len(), |mut row| {
+                            body.rows(row_height, entries.len(), |mut row| {
                                 let idx = row.index();
                                 let entry = &entries[idx];
                                 let is_cursor = idx == cursor;
@@ -3646,7 +3805,7 @@ impl App {
                                 let color = match (is_cursor, is_selected) {
                                     (true, true) => Color32::from_rgb(255, 196, 196),
                                     (true, false) => Color32::WHITE,
-                                    (false, true) => selected_red(),
+                                    (false, true) => marked_color,
                                     (false, false) => normal_color,
                                 };
 
@@ -3656,81 +3815,94 @@ impl App {
                                             ui.max_rect().expand2(Vec2::new(3.0, 0.0)),
                                         ));
                                     }
-                                    let (icon_rect, _) = ui.allocate_exact_size(
-                                        Vec2::splat(ROW_ICON_SIZE),
-                                        egui::Sense::hover(),
-                                    );
-                                    let icon = if entry.is_parent() {
-                                        Icon::Parent
-                                    } else if entry.is_dir_like() {
-                                        Icon::Folder
-                                    } else {
-                                        icon_for_extension(&entry.extension)
-                                    };
-                                    icons.paint(
-                                        ui.painter(),
-                                        icon_rect,
-                                        icon,
-                                        entry.is_hidden(),
-                                        entry.kind == EntryKind::Symlink,
-                                    );
+                                    if prefs.show_file_icons {
+                                        let (icon_rect, _) = ui.allocate_exact_size(
+                                            Vec2::splat(ROW_ICON_SIZE),
+                                            egui::Sense::hover(),
+                                        );
+                                        let icon = if entry.is_parent() {
+                                            Icon::Parent
+                                        } else if entry.is_dir_like() {
+                                            Icon::Folder
+                                        } else {
+                                            icon_for_extension(&entry.extension)
+                                        };
+                                        icons.paint(
+                                            ui.painter(),
+                                            icon_rect,
+                                            icon,
+                                            entry.is_hidden(),
+                                            entry.kind == EntryKind::Symlink,
+                                        );
+                                    }
                                     ui.add(
                                         egui::Label::new(RichText::new(&entry.name).color(color))
                                             .truncate(),
                                     );
                                 });
-                                row.col(|ui| {
-                                    if is_cursor {
-                                        ui.painter().add(skin::selection_shape(
-                                            ui.max_rect().expand2(Vec2::new(3.0, 0.0)),
-                                        ));
-                                    }
-                                    let ext = if entry.is_dir() {
-                                        ""
-                                    } else {
-                                        entry.extension.as_str()
-                                    };
-                                    ui.add(egui::Label::new(RichText::new(ext).color(color)));
-                                });
-                                row.col(|ui| {
-                                    if is_cursor {
-                                        ui.painter().add(skin::selection_shape(
-                                            ui.max_rect().expand2(Vec2::new(3.0, 0.0)),
-                                        ));
-                                    }
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let text = if entry.is_dir() {
-                                            "<DIR>".to_string()
+                                if prefs.show_col_ext {
+                                    row.col(|ui| {
+                                        if is_cursor {
+                                            ui.painter().add(skin::selection_shape(
+                                                ui.max_rect().expand2(Vec2::new(3.0, 0.0)),
+                                            ));
+                                        }
+                                        let ext = if entry.is_dir() {
+                                            ""
                                         } else {
-                                            format_size(entry.size)
+                                            entry.extension.as_str()
                                         };
-                                        ui.add(egui::Label::new(
-                                            RichText::new(text).color(color).monospace(),
-                                        ));
+                                        ui.add(egui::Label::new(RichText::new(ext).color(color)));
                                     });
-                                });
-                                row.col(|ui| {
-                                    if is_cursor {
-                                        ui.painter().add(skin::selection_shape(
-                                            ui.max_rect().expand2(Vec2::new(3.0, 0.0)),
-                                        ));
-                                    }
-                                    ui.add(egui::Label::new(
-                                        RichText::new(format_datetime(entry.modified))
+                                }
+                                if prefs.show_col_size {
+                                    row.col(|ui| {
+                                        if is_cursor {
+                                            ui.painter().add(skin::selection_shape(
+                                                ui.max_rect().expand2(Vec2::new(3.0, 0.0)),
+                                            ));
+                                        }
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            let text = if entry.is_dir() {
+                                                "<DIR>".to_string()
+                                            } else {
+                                                format_size_with(entry.size, prefs.size_format)
+                                            };
+                                            ui.add(egui::Label::new(
+                                                RichText::new(text).color(color).monospace(),
+                                            ));
+                                        });
+                                    });
+                                }
+                                if prefs.show_col_date {
+                                    row.col(|ui| {
+                                        if is_cursor {
+                                            ui.painter().add(skin::selection_shape(
+                                                ui.max_rect().expand2(Vec2::new(3.0, 0.0)),
+                                            ));
+                                        }
+                                        ui.add(egui::Label::new(
+                                            RichText::new(format_datetime_with(
+                                                entry.modified,
+                                                prefs.date_format,
+                                            ))
                                             .color(color)
                                             .monospace(),
-                                    ));
-                                });
-                                row.col(|ui| {
-                                    if is_cursor {
-                                        ui.painter().add(skin::selection_shape(
-                                            ui.max_rect().expand2(Vec2::new(3.0, 0.0)),
                                         ));
-                                    }
-                                    ui.add(egui::Label::new(
-                                        RichText::new(format_attributes(entry)).color(color),
-                                    ));
-                                });
+                                    });
+                                }
+                                if prefs.show_col_attr {
+                                    row.col(|ui| {
+                                        if is_cursor {
+                                            ui.painter().add(skin::selection_shape(
+                                                ui.max_rect().expand2(Vec2::new(3.0, 0.0)),
+                                            ));
+                                        }
+                                        ui.add(egui::Label::new(
+                                            RichText::new(format_attributes(entry)).color(color),
+                                        ));
+                                    });
+                                }
 
                                 let response = row.response();
                                 if response.clicked() {
@@ -3749,51 +3921,54 @@ impl App {
                                         });
                                     }
                                 }
-                                if response.double_clicked() {
+                                if response.double_clicked() && !prefs.single_click_open {
                                     actions.push(Action::RowActivated {
                                         panel: panel_idx,
                                         idx,
                                     });
                                 }
-                                response.context_menu(|ui| {
-                                    if entry.is_parent() {
-                                        if let Some(act) =
-                                            render_background_menu(ui, icons, keymap, bg_ctx)
-                                        {
-                                            menu_actions.push(act);
-                                        }
-                                    } else {
-                                        let target_count = if selected.contains(&entry.path) {
-                                            selected.len().max(1)
+                                // Total Commander 滑鼠模式：檔案列右鍵改為標記選取，不彈出右鍵選單。
+                                if !prefs.right_click_select || entry.is_parent() {
+                                    response.context_menu(|ui| {
+                                        if entry.is_parent() {
+                                            if let Some(act) =
+                                                render_background_menu(ui, icons, keymap, bg_ctx)
+                                            {
+                                                menu_actions.push(act);
+                                            }
                                         } else {
-                                            1
-                                        };
-                                        let entry_ctx = EntryMenuContext {
-                                            panel: panel_idx,
-                                            is_dir: entry.is_dir_like(),
-                                            is_zip: !in_archive
-                                                && !entry.is_dir_like()
-                                                && is_zip_file(&entry.path),
-                                            in_archive,
-                                            in_search_feed,
-                                            target_count,
-                                            has_extension: !entry.is_dir_like()
-                                                && !entry.extension.is_empty(),
-                                        };
-                                        if let Some(act) =
-                                            render_entry_menu(ui, icons, keymap, entry_ctx)
-                                        {
-                                            menu_actions.push(act);
+                                            let target_count = if selected.contains(&entry.path) {
+                                                selected.len().max(1)
+                                            } else {
+                                                1
+                                            };
+                                            let entry_ctx = EntryMenuContext {
+                                                panel: panel_idx,
+                                                is_dir: entry.is_dir_like(),
+                                                is_zip: !in_archive
+                                                    && !entry.is_dir_like()
+                                                    && is_zip_file(&entry.path),
+                                                in_archive,
+                                                in_search_feed,
+                                                target_count,
+                                                has_extension: !entry.is_dir_like()
+                                                    && !entry.extension.is_empty(),
+                                            };
+                                            if let Some(act) =
+                                                render_entry_menu(ui, icons, keymap, entry_ctx)
+                                            {
+                                                menu_actions.push(act);
+                                            }
                                         }
-                                    }
-                                });
+                                    });
+                                }
                             });
                         });
                     latest_scroll_y = scroll_out.state.clamped_offset().y;
                     // 列表資料列下方的空白區域支援右鍵背景選單，不遮擋任何檔案列。
                     let table_rect = ui.max_rect();
                     let content_bottom =
-                        table_rect.min.y + 20.0 + (entries.len() as f32 * ROW_HEIGHT)
+                        table_rect.min.y + 20.0 + (entries.len() as f32 * row_height)
                             - latest_scroll_y;
                     if content_bottom < table_rect.max.y - 2.0 {
                         let bg_rect = egui::Rect::from_min_max(
@@ -3880,128 +4055,135 @@ impl App {
     }
 
     fn bottom_bar_contents(&mut self, ui: &mut egui::Ui) {
+        let show_function_bar = self.effective_prefs().show_function_bar;
+        let show_command_line = self.effective_prefs().show_command_line;
+
         // Function key bar
-        let mut clicked: Option<Icon> = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            let icons = &self.icons;
-            // (圖示, 文字, 色調)；文字同時作為無障礙標籤。
-            let keymap = &self.keymap;
-            // 功能鍵列：按鍵 + 名稱（例如「F5 Copy」），按鍵取自對照表。
-            let keys = [
-                (Icon::Refresh, Command::Refresh, Tone::Silver),
-                (Icon::View, Command::View, Tone::Silver),
-                (Icon::Edit, Command::Edit, Tone::Silver),
-                (Icon::Copy, Command::Copy, Tone::Silver),
-                (Icon::Move, Command::Move, Tone::Silver),
-                (Icon::NewFolder, Command::NewFolder, Tone::Silver),
-                (Icon::Delete, Command::Delete, Tone::Red),
-            ];
-            for (icon, command, tone) in keys {
-                let label = format!("{} {}", keymap.label(command), command.name());
-                if skin::bar_button(ui, icons, Some(icon), &label, tone, &label).clicked() {
-                    clicked = Some(icon);
+        if show_function_bar {
+            let mut clicked: Option<Icon> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                let icons = &self.icons;
+                // (圖示, 文字, 色調)；文字同時作為無障礙標籤。
+                let keymap = &self.keymap;
+                // 功能鍵列：按鍵 + 名稱（例如「F5 Copy」），按鍵取自對照表。
+                let keys = [
+                    (Icon::Refresh, Command::Refresh, Tone::Silver),
+                    (Icon::View, Command::View, Tone::Silver),
+                    (Icon::Edit, Command::Edit, Tone::Silver),
+                    (Icon::Copy, Command::Copy, Tone::Silver),
+                    (Icon::Move, Command::Move, Tone::Silver),
+                    (Icon::NewFolder, Command::NewFolder, Tone::Silver),
+                    (Icon::Delete, Command::Delete, Tone::Red),
+                ];
+                for (icon, command, tone) in keys {
+                    let label = format!("{} {}", keymap.label(command), command.name());
+                    if skin::bar_button(ui, icons, Some(icon), &label, tone, &label).clicked() {
+                        clicked = Some(icon);
+                    }
                 }
-            }
-            skin::separator(ui, 22.0);
-            // (圖示, 顯示文字, 無障礙標籤 / 提示)；選取與剪貼簿類只顯示圖示，讓整列放得下。
-            let extras = [
-                (Icon::SelectAll, "", keymap.hint(Command::SelectAll)),
-                (Icon::SelectNone, "", tr!("Select None").to_string()),
-                (Icon::Invert, "", tr!("Invert selection").to_string()),
-                (Icon::Cut, "", keymap.hint(Command::CutFiles)),
-                (Icon::CopyClip, "", keymap.hint(Command::CopyFiles)),
-                (Icon::Paste, "", keymap.hint(Command::PasteFiles)),
-                (
-                    Icon::Rename,
-                    tr!("Rename"),
-                    keymap.hint(Command::MultiRename),
-                ),
-                (Icon::Archive, tr!("Pack"), keymap.hint(Command::Pack)),
-            ];
-            for (idx, (icon, label, tip)) in extras.into_iter().enumerate() {
-                if idx == 3 || idx == 6 {
-                    skin::separator(ui, 22.0);
+                skin::separator(ui, 22.0);
+                // (圖示, 顯示文字, 無障礙標籤 / 提示)；選取與剪貼簿類只顯示圖示，讓整列放得下。
+                let extras = [
+                    (Icon::SelectAll, "", keymap.hint(Command::SelectAll)),
+                    (Icon::SelectNone, "", tr!("Select None").to_string()),
+                    (Icon::Invert, "", tr!("Invert selection").to_string()),
+                    (Icon::Cut, "", keymap.hint(Command::CutFiles)),
+                    (Icon::CopyClip, "", keymap.hint(Command::CopyFiles)),
+                    (Icon::Paste, "", keymap.hint(Command::PasteFiles)),
+                    (
+                        Icon::Rename,
+                        tr!("Rename"),
+                        keymap.hint(Command::MultiRename),
+                    ),
+                    (Icon::Archive, tr!("Pack"), keymap.hint(Command::Pack)),
+                ];
+                for (idx, (icon, label, tip)) in extras.into_iter().enumerate() {
+                    if idx == 3 || idx == 6 {
+                        skin::separator(ui, 22.0);
+                    }
+                    if skin::bar_button(ui, icons, Some(icon), label, Tone::Silver, &tip)
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        clicked = Some(icon);
+                    }
                 }
-                if skin::bar_button(ui, icons, Some(icon), label, Tone::Silver, &tip)
-                    .on_hover_text(tip)
-                    .clicked()
-                {
-                    clicked = Some(icon);
-                }
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if skin::checkbox(ui, &mut self.dirs_first, tr!("Folders first")).changed() {
-                    self.refresh_both_active_panels();
-                }
-                if skin::checkbox(ui, &mut self.show_hidden, tr!("Hidden")).changed() {
-                    self.refresh_both_active_panels();
-                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if skin::checkbox(ui, &mut self.dirs_first, tr!("Folders first")).changed() {
+                        self.refresh_both_active_panels();
+                    }
+                    if skin::checkbox(ui, &mut self.show_hidden, tr!("Hidden")).changed() {
+                        self.refresh_both_active_panels();
+                    }
+                });
             });
-        });
-        match clicked {
-            Some(Icon::Refresh) => self.refresh_active_panel(),
-            Some(Icon::View) => self.view_cursor(),
-            Some(Icon::Edit) => self.edit_cursor(),
-            Some(Icon::Copy) => self.start_copy(),
-            Some(Icon::Move) => self.start_move(false),
-            Some(Icon::NewFolder) => self.start_mkdir(false),
-            Some(Icon::Delete) => self.start_delete(false),
-            Some(Icon::SelectAll) => self.panels[self.active].active_tab_mut().select_all(),
-            Some(Icon::SelectNone) => self.panels[self.active].active_tab_mut().deselect_all(),
-            Some(Icon::Invert) => self.panels[self.active].active_tab_mut().invert_selection(),
-            Some(Icon::Rename) => self.start_multi_rename(),
-            Some(Icon::Cut) => self.copy_selection_to_clipboard(true),
-            Some(Icon::CopyClip) => self.copy_selection_to_clipboard(false),
-            Some(Icon::Paste) => self.paste_clipboard(),
-            Some(Icon::Archive) => self.start_pack(),
-            _ => {}
+            match clicked {
+                Some(Icon::Refresh) => self.refresh_active_panel(),
+                Some(Icon::View) => self.view_cursor(),
+                Some(Icon::Edit) => self.edit_cursor(),
+                Some(Icon::Copy) => self.start_copy(),
+                Some(Icon::Move) => self.start_move(false),
+                Some(Icon::NewFolder) => self.start_mkdir(false),
+                Some(Icon::Delete) => self.start_delete(false),
+                Some(Icon::SelectAll) => self.panels[self.active].active_tab_mut().select_all(),
+                Some(Icon::SelectNone) => self.panels[self.active].active_tab_mut().deselect_all(),
+                Some(Icon::Invert) => self.panels[self.active].active_tab_mut().invert_selection(),
+                Some(Icon::Rename) => self.start_multi_rename(),
+                Some(Icon::Cut) => self.copy_selection_to_clipboard(true),
+                Some(Icon::CopyClip) => self.copy_selection_to_clipboard(false),
+                Some(Icon::Paste) => self.paste_clipboard(),
+                Some(Icon::Archive) => self.start_pack(),
+                _ => {}
+            }
         }
 
         // Command line
-        ui.horizontal(|ui| {
-            ui.add(egui::Label::new(RichText::new(">").monospace().strong()));
-            let width = (ui.available_width() - 180.0).max(100.0);
-            let resp = skin::field_sized(
-                ui,
-                [width, 22.0],
-                egui::TextEdit::singleline(&mut self.cmdline)
-                    .font(TextStyle::Monospace)
-                    .hint_text(tr!(
-                        "Command line: cd <dir>, md <name>, rd <empty dir>, or a program to run"
-                    )),
-            );
-            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
-                self.cmdline.clear();
-                resp.surrender_focus();
-            }
-            if skin::bar_button(
-                ui,
-                &self.icons,
-                Some(Icon::Run),
-                tr!("Run"),
-                Tone::Green,
-                tr!("Run"),
-            )
-            .clicked()
-                || enter
-            {
-                self.execute_command_line();
-            }
-            if skin::bar_button(
-                ui,
-                &self.icons,
-                Some(Icon::History),
-                tr!("History"),
-                Tone::Silver,
-                tr!("History"),
-            )
-            .clicked()
-            {
-                self.show_command_history();
-            }
-        });
+        if show_command_line {
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new(RichText::new(">").monospace().strong()));
+                let width = (ui.available_width() - 180.0).max(100.0);
+                let resp = skin::field_sized(
+                    ui,
+                    [width, 22.0],
+                    egui::TextEdit::singleline(&mut self.cmdline)
+                        .font(TextStyle::Monospace)
+                        .hint_text(tr!(
+                            "Command line: cd <dir>, md <name>, rd <empty dir>, or a program to run"
+                        )),
+                );
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                    self.cmdline.clear();
+                    resp.surrender_focus();
+                }
+                if skin::bar_button(
+                    ui,
+                    &self.icons,
+                    Some(Icon::Run),
+                    tr!("Run"),
+                    Tone::Green,
+                    tr!("Run"),
+                )
+                .clicked()
+                    || enter
+                {
+                    self.execute_command_line();
+                }
+                if skin::bar_button(
+                    ui,
+                    &self.icons,
+                    Some(Icon::History),
+                    tr!("History"),
+                    Tone::Silver,
+                    tr!("History"),
+                )
+                .clicked()
+                {
+                    self.show_command_history();
+                }
+            });
+        }
 
         // Status line
         ui.horizontal(|ui| {
@@ -4015,14 +4197,29 @@ impl App {
     }
 
     fn modal_ui(&mut self, ctx: &egui::Context) {
-        let Some(mut modal) = self.modal.take() else {
-            return;
-        };
-        let outcome = render_modal(ctx, &mut modal, &mut self.icons);
-        match outcome {
-            Outcome::Keep => {
+        let outcome = if let Some(pending) = self.pending_outcome.take() {
+            pending
+        } else {
+            let Some(mut modal) = self.modal.take() else {
+                return;
+            };
+            let viewer_opts = ViewerRenderOpts::from_prefs(&self.prefs);
+            let default_conflict = self.prefs.default_conflict_policy;
+            let outcome = render_modal(
+                ctx,
+                &mut modal,
+                &mut self.icons,
+                viewer_opts,
+                default_conflict,
+            );
+            if matches!(outcome, Outcome::Keep) {
                 self.modal = Some(modal);
+                return;
             }
+            outcome
+        };
+        match outcome {
+            Outcome::Keep => {}
             Outcome::Close => {}
             Outcome::Transfer {
                 kind,
@@ -4212,7 +4409,8 @@ impl App {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| display_path(&path));
-                let content = load_viewer(&path);
+                let limit_bytes = self.prefs.viewer_max_mb.saturating_mul(1024 * 1024);
+                let content = load_viewer_with_limit(&path, limit_bytes);
                 self.modal = Some(Modal::Viewer(ViewerDialog {
                     title: tr!("View - {}", name),
                     content,
@@ -4241,7 +4439,16 @@ impl App {
                     self.spawn_sync_job(ctx, left_root, right_root, tasks);
                 }
             }
-            Outcome::Settings { settings, keymap } => {
+            Outcome::Settings(save) => {
+                let SettingsSave {
+                    settings,
+                    keymap,
+                    clear_history,
+                } = *save;
+                let listing_changed = self.show_hidden != settings.show_hidden
+                    || self.dirs_first != settings.dirs_first
+                    || self.prefs.dirs_sort_by_name != settings.prefs.dirs_sort_by_name
+                    || self.prefs.natural_sort != settings.prefs.natural_sort;
                 self.keymap = keymap;
                 self.font_family = settings.family.trim().to_string();
                 self.font_size = settings.size;
@@ -4252,6 +4459,22 @@ impl App {
                 self.icon_theme = settings.icon_theme;
                 self.app_icon = settings.app_icon;
                 self.language = settings.language;
+                self.show_hidden = settings.show_hidden;
+                self.dirs_first = settings.dirs_first;
+                self.prefs = settings.prefs;
+                if clear_history {
+                    self.cmd_history.clear();
+                } else {
+                    let limit = self.prefs.command_history_limit.max(1);
+                    if self.cmd_history.len() > limit {
+                        let drain = self.cmd_history.len() - limit;
+                        self.cmd_history.drain(0..drain);
+                    }
+                }
+                self.sync_tab_sort_prefs();
+                if listing_changed {
+                    self.refresh_both_active_panels();
+                }
                 match self.save_config() {
                     Ok(path) => {
                         let label = if settings.family.trim().is_empty() {
@@ -4296,10 +4519,12 @@ impl eframe::App for App {
             .frame(egui::Frame::new().inner_margin(egui::Margin::same(4)))
             .show(ui, |ui| self.bottom_ui(ui));
 
-        egui::Panel::top("rscommander_top")
-            .resizable(false)
-            .frame(egui::Frame::new().inner_margin(egui::Margin::same(4)))
-            .show(ui, |ui| self.top_summary_ui(ui));
+        if self.effective_prefs().show_toolbar {
+            egui::Panel::top("rscommander_top")
+                .resizable(false)
+                .frame(egui::Frame::new().inner_margin(egui::Margin::same(4)))
+                .show(ui, |ui| self.top_summary_ui(ui));
+        }
 
         let left_active = self.active == LEFT;
         let left_quick_view = matches!(
@@ -4378,7 +4603,7 @@ impl Drop for App {
                 }
             }
         }
-        if !self.config_load_failed {
+        if !self.config_load_failed && self.prefs.save_on_exit {
             let _ = self.save_config();
         }
     }
@@ -4537,8 +4762,7 @@ fn set_text_styles(ctx: &egui::Context, size: f32) {
     });
 }
 
-/// 檔案列表的列高與圖示大小（圖示需要比純文字列稍高一點才看得出立體感）。
-const ROW_HEIGHT: f32 = 24.0;
+/// 檔案列表的圖示大小（列高改由 `RowDensity::row_height` 控制）。
 const ROW_ICON_SIZE: f32 = 20.0;
 
 fn sort_header_label(
@@ -4884,39 +5108,6 @@ struct MessageDialog {
     text: String,
 }
 
-/// 設定畫面的分頁。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SettingsTab {
-    /// 字型：家族名稱、大小、粗體。
-    Display,
-    /// 外觀：深淺色模式與配色（面板背景、文字、選取高亮）。
-    Appearance,
-    /// 快速鍵：新增、移除與還原各指令的按鍵。
-    Shortcuts,
-}
-
-/// 設定畫面：字型與配色。
-struct SettingsDialog {
-    /// 目前顯示的分頁。
-    tab: SettingsTab,
-    /// 目前選擇的顯示設定。
-    settings: DisplaySettings,
-    /// 可供選取的已安裝字型（含同一家族的不同字重）。
-    fonts: Vec<FontEntry>,
-    /// 已套用到 egui 的設定；用來判斷是否需要重新套用。
-    applied: Option<DisplaySettings>,
-    /// 開啟對話框前的設定；Cancel / Esc 時要還原。
-    original: DisplaySettings,
-    /// 套用失敗的訊息。
-    error: Option<String>,
-    /// 提示訊息（例如所選家族沒有粗體字重）。
-    notice: Option<String>,
-    /// 編輯中的快速鍵；按 OK 才套用。
-    keymap: Keymap,
-    /// 正在等待使用者按鍵、要加快速鍵的指令。
-    capturing: Option<Command>,
-}
-
 enum Modal {
     Transfer(TransferDialog),
     Move(MoveDialog),
@@ -4935,7 +5126,7 @@ enum Modal {
     Finder(FinderDialog),
     Compare(CompareDialog),
     Sync(SyncDialog),
-    Settings(SettingsDialog),
+    Settings(Box<SettingsDialog>),
 }
 
 enum Outcome {
@@ -5031,10 +5222,7 @@ enum Outcome {
         tasks: Vec<SyncTask>,
     },
     /// 設定畫面確定：字型（家族 / 大小 / 粗體）與配色。
-    Settings {
-        settings: DisplaySettings,
-        keymap: Keymap,
-    },
+    Settings(Box<SettingsSave>),
 }
 
 const MAX_IMAGE_BYTES: u64 = 24 * 1024 * 1024;
@@ -5105,10 +5293,46 @@ fn quick_view_identity(tab: &Tab, entry: Option<&FileEntry>) -> String {
     )
 }
 
+/// F3 檢視器與 Quick View 的文字排版偏好。
+#[derive(Clone, Copy, Debug)]
+struct ViewerRenderOpts {
+    word_wrap: bool,
+    font_size: f32,
+    tab_width: usize,
+}
+
+impl ViewerRenderOpts {
+    fn from_prefs(prefs: &AppPrefs) -> Self {
+        Self {
+            word_wrap: prefs.viewer_word_wrap,
+            font_size: prefs.viewer_font_size,
+            tab_width: prefs.viewer_tab_width,
+        }
+    }
+
+    fn effective_font_size(self) -> f32 {
+        if self.font_size > 0.0 {
+            self.font_size
+        } else {
+            12.0
+        }
+    }
+
+    fn expand_tabs(self, line: &str) -> std::borrow::Cow<'_, str> {
+        if !line.contains('\t') {
+            return std::borrow::Cow::Borrowed(line);
+        }
+        let spaces = " ".repeat(self.tab_width.clamp(1, 16));
+        std::borrow::Cow::Owned(line.replace('\t', &spaces))
+    }
+}
+
 fn build_quick_preview(
     ctx: &egui::Context,
     tab: &Tab,
     entry: Option<&FileEntry>,
+    render_markdown: bool,
+    max_text_bytes: usize,
 ) -> (String, QuickPreview) {
     let key = quick_view_identity(tab, entry);
     let Some(entry) = entry else {
@@ -5253,7 +5477,7 @@ fn build_quick_preview(
             Some(inner) => match read_archive_entry(
                 &arch.zip_path,
                 &inner,
-                Some(crate::viewer::MAX_TEXT_BYTES as u64),
+                Some(max_text_bytes.max(64 * 1024) as u64),
             ) {
                 Ok(data) => content_from_bytes(data.bytes, data.size),
                 Err(err) => ViewerContent::Message(tr!("Cannot read archive entry: {}", err)),
@@ -5261,9 +5485,10 @@ fn build_quick_preview(
             None => ViewerContent::Message(tr!("Cannot resolve archive entry.").to_string()),
         }
     } else {
-        load_viewer(&entry.path)
+        load_viewer_with_limit(&entry.path, max_text_bytes)
     };
-    if let ViewerContent::Text { text, .. } = &content
+    if render_markdown
+        && let ViewerContent::Text { text, .. } = &content
         && crate::mdview::is_markdown_extension(&entry.name)
     {
         return (
@@ -5274,7 +5499,12 @@ fn build_quick_preview(
     (key, QuickPreview::Content(content))
 }
 
-fn render_quick_preview_ui(ui: &mut egui::Ui, preview: &mut QuickPreview, max_height: f32) {
+fn render_quick_preview_ui(
+    ui: &mut egui::Ui,
+    preview: &mut QuickPreview,
+    max_height: f32,
+    viewer_opts: ViewerRenderOpts,
+) {
     let height = (max_height - 6.0).max(60.0);
     match preview {
         QuickPreview::Empty(text) | QuickPreview::Folder(text) => {
@@ -5283,12 +5513,14 @@ fn render_quick_preview_ui(ui: &mut egui::Ui, preview: &mut QuickPreview, max_he
                 .max_height(height)
                 .show(ui, |ui| {
                     ui.add(egui::Label::new(
-                        RichText::new(text.as_str()).monospace().size(12.0),
+                        RichText::new(text.as_str())
+                            .monospace()
+                            .size(viewer_opts.effective_font_size()),
                     ));
                 });
         }
         QuickPreview::Content(content) => {
-            render_viewer_content_ui(ui, content, height);
+            render_viewer_content_ui(ui, content, height, viewer_opts);
         }
         QuickPreview::Markdown(view) => view.ui(ui, height),
         QuickPreview::Image {
@@ -5387,7 +5619,13 @@ fn format_job_success(kind: JobKind, report: &OpReport) -> String {
     }
 }
 
-fn render_modal(ctx: &egui::Context, modal: &mut Modal, icons: &mut IconSet) -> Outcome {
+fn render_modal(
+    ctx: &egui::Context,
+    modal: &mut Modal,
+    icons: &mut IconSet,
+    viewer_opts: ViewerRenderOpts,
+    default_conflict: DefaultConflictPolicy,
+) -> Outcome {
     if ctx.input(|i| i.key_pressed(Key::Escape)) {
         match modal {
             Modal::Finder(dialog) => {
@@ -5411,12 +5649,12 @@ fn render_modal(ctx: &egui::Context, modal: &mut Modal, icons: &mut IconSet) -> 
         return Outcome::Close;
     }
     match modal {
-        Modal::Transfer(dialog) => render_transfer_dialog(ctx, dialog),
+        Modal::Transfer(dialog) => render_transfer_dialog(ctx, dialog, default_conflict),
         Modal::Move(dialog) => render_move_dialog(ctx, dialog),
         Modal::Mkdir(dialog) => render_mkdir_dialog(ctx, dialog),
         Modal::NewFile(dialog) => render_new_file_dialog(ctx, dialog),
         Modal::Delete(dialog) => render_delete_dialog(ctx, dialog),
-        Modal::Viewer(dialog) => render_viewer_dialog(ctx, dialog),
+        Modal::Viewer(dialog) => render_viewer_dialog(ctx, dialog, viewer_opts),
         Modal::SelectMask(dialog) => render_select_mask_dialog(ctx, dialog),
         Modal::QuickFilter(dialog) => render_quick_filter_dialog(ctx, dialog),
         Modal::Drives(dialog) => render_drives_dialog(ctx, dialog),
@@ -5432,7 +5670,11 @@ fn render_modal(ctx: &egui::Context, modal: &mut Modal, icons: &mut IconSet) -> 
     }
 }
 
-fn render_transfer_dialog(ctx: &egui::Context, dialog: &mut TransferDialog) -> Outcome {
+fn render_transfer_dialog(
+    ctx: &egui::Context,
+    dialog: &mut TransferDialog,
+    default_conflict: DefaultConflictPolicy,
+) -> Outcome {
     let mut outcome = Outcome::Keep;
     let title = dialog.kind.title();
     let same_dir_rename = dialog.rename_to.is_some();
@@ -5599,13 +5841,22 @@ fn render_transfer_dialog(ctx: &egui::Context, dialog: &mut TransferDialog) -> O
                                         }
                                         _ => ops::collect_conflicts(&dialog.sources, &dest_path),
                                     };
-                                if conflicts.is_empty() {
+                                if conflicts.is_empty()
+                                    || default_conflict != DefaultConflictPolicy::Ask
+                                {
+                                    let policy = match default_conflict {
+                                        DefaultConflictPolicy::Skip => ConflictPolicy::Skip,
+                                        DefaultConflictPolicy::Ask
+                                        | DefaultConflictPolicy::Overwrite => {
+                                            ConflictPolicy::Overwrite
+                                        }
+                                    };
                                     outcome = Outcome::Transfer {
                                         kind: dialog.kind,
                                         panel: dialog.panel,
                                         sources: dialog.sources.clone(),
                                         dest_dir: dest_path,
-                                        policy: ConflictPolicy::Overwrite,
+                                        policy,
                                         cut_after_success: dialog.cut_after_success,
                                         rename_to,
                                     };
@@ -5939,7 +6190,13 @@ fn viewer_row_height(ui: &egui::Ui) -> f32 {
     ui.fonts_mut(|f| f.row_height(&egui::FontId::monospace(12.0))) + ui.spacing().item_spacing.y
 }
 
-fn render_viewer_content_ui(ui: &mut egui::Ui, content: &ViewerContent, max_height: f32) {
+fn render_viewer_content_ui(
+    ui: &mut egui::Ui,
+    content: &ViewerContent,
+    max_height: f32,
+    opts: ViewerRenderOpts,
+) {
+    let font_size = opts.effective_font_size();
     match content {
         ViewerContent::Message(message) => {
             ui.label(message);
@@ -5966,19 +6223,44 @@ fn render_viewer_content_ui(ui: &mut egui::Ui, content: &ViewerContent, max_heig
                 }
             });
             ui.separator();
-            // 只繪製可見的行（最多 2 MiB 文字），避免每幀排版整份內容。
-            let row_height = viewer_row_height(ui);
-            let total_rows = text.lines().count().max(1);
-            egui::ScrollArea::both()
-                .auto_shrink([false, false])
-                .max_height(max_height)
-                .show_rows(ui, row_height, total_rows, |ui, rows| {
-                    for line in text.lines().skip(rows.start).take(rows.len()) {
-                        ui.add(
-                            egui::Label::new(RichText::new(line).monospace().size(12.0)).extend(),
-                        );
-                    }
-                });
+            if opts.word_wrap {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .max_height(max_height)
+                    .show(ui, |ui| {
+                        for line in text.lines() {
+                            let expanded = opts.expand_tabs(line);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(expanded.as_ref())
+                                        .monospace()
+                                        .size(font_size),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    });
+            } else {
+                // 只繪製可見的行，避免每幀排版整份大檔內容。
+                let row_height = viewer_row_height(ui).max(font_size + 4.0);
+                let total_rows = text.lines().count().max(1);
+                egui::ScrollArea::both()
+                    .auto_shrink([false, false])
+                    .max_height(max_height)
+                    .show_rows(ui, row_height, total_rows, |ui, rows| {
+                        for line in text.lines().skip(rows.start).take(rows.len()) {
+                            let expanded = opts.expand_tabs(line);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(expanded.as_ref())
+                                        .monospace()
+                                        .size(font_size),
+                                )
+                                .extend(),
+                            );
+                        }
+                    });
+            }
         }
         ViewerContent::Hex {
             lines,
@@ -5998,20 +6280,26 @@ fn render_viewer_content_ui(ui: &mut egui::Ui, content: &ViewerContent, max_heig
                 }
             });
             ui.separator();
-            let row_height = viewer_row_height(ui);
+            let row_height = viewer_row_height(ui).max(font_size + 4.0);
             egui::ScrollArea::both()
                 .auto_shrink([false, false])
                 .max_height(max_height)
                 .show_rows(ui, row_height, lines.len(), |ui, rows| {
                     for line in &lines[rows] {
-                        ui.add(egui::Label::new(RichText::new(line).monospace().size(12.0)));
+                        ui.add(egui::Label::new(
+                            RichText::new(line).monospace().size(font_size),
+                        ));
                     }
                 });
         }
     }
 }
 
-fn render_viewer_dialog(ctx: &egui::Context, dialog: &mut ViewerDialog) -> Outcome {
+fn render_viewer_dialog(
+    ctx: &egui::Context,
+    dialog: &mut ViewerDialog,
+    viewer_opts: ViewerRenderOpts,
+) -> Outcome {
     let mut outcome = Outcome::Keep;
     egui::Window::new(&dialog.title)
         .collapsible(false)
@@ -6019,7 +6307,7 @@ fn render_viewer_dialog(ctx: &egui::Context, dialog: &mut ViewerDialog) -> Outco
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .default_size([760.0, 540.0])
         .show(ctx, |ui| {
-            render_viewer_content_ui(ui, &dialog.content, 440.0);
+            render_viewer_content_ui(ui, &dialog.content, 440.0, viewer_opts);
             ui.separator();
             ui.horizontal(|ui| {
                 if skin::button(ui, tr!("Close")).clicked() {
@@ -7930,835 +8218,23 @@ fn render_message_dialog(ctx: &egui::Context, dialog: &mut MessageDialog) -> Out
     outcome
 }
 
-/// 設定畫面：字型（Display）與配色（Colors）。
-///
-/// 版面仿 macOS「系統設定」：左側為帶彩色圖示的分類欄，右側為標題卡與圓角分組卡片。
-/// 變更會即時套用（live preview），按 OK 存檔，按 Cancel / Esc 還原開啟對話框
-/// 之前的設定。
+/// 委派給 `crate::settings_ui` 繪製七大分頁設定畫面，並將結果轉回 `Outcome`。
 fn render_settings_dialog(
     ctx: &egui::Context,
     dialog: &mut SettingsDialog,
     icons: &mut IconSet,
 ) -> Outcome {
-    let mut outcome = Outcome::Keep;
-    let frame = egui::Frame::window(&ctx.global_style())
-        .inner_margin(0.0)
-        .corner_radius(12.0);
-    egui::Window::new(tr!("Settings"))
-        .title_bar(false)
-        .frame(frame)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .show(ctx, |ui| {
-            let palette = SettingsPalette::new(ui.visuals().dark_mode);
-            // 側欄背景要涵蓋整個視窗高度，但高度要等內容排完才知道：先佔位，最後再畫。
-            let sidebar_bg = ui.painter().add(egui::Shape::Noop);
-            let mut sidebar_right = 0.0;
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                // 左側分類欄。
-                let sidebar = egui::Frame::NONE
-                    .inner_margin(egui::Margin::symmetric(10, 14))
-                    .show(ui, |ui| {
-                        ui.vertical(|ui| {
-                            ui.set_width(SETTINGS_SIDEBAR_WIDTH);
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            for (tab, label) in [
-                                (SettingsTab::Display, tr!("Display")),
-                                (SettingsTab::Appearance, tr!("Appearance")),
-                                (SettingsTab::Shortcuts, tr!("Shortcuts")),
-                            ] {
-                                if settings_sidebar_item(
-                                    ui,
-                                    &palette,
-                                    tab,
-                                    dialog.tab == tab,
-                                    label,
-                                )
-                                .clicked()
-                                {
-                                    dialog.tab = tab;
-                                }
-                            }
-                        })
-                    });
-                sidebar_right = sidebar.response.rect.right();
-
-                // 右側內容。
-                egui::Frame::NONE
-                    .inner_margin(egui::Margin::symmetric(18, 16))
-                    .show(ui, |ui| {
-                        ui.vertical(|ui| {
-                            ui.set_width(SETTINGS_CONTENT_WIDTH);
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            // 字型很大時內容可能超出畫面：卡片區可捲動，底部按鈕固定可見。
-                            let max_height = (ctx.content_rect().height() - 220.0).max(160.0);
-                            egui::ScrollArea::vertical()
-                                .max_height(max_height)
-                                .show(ui, |ui| {
-                                    ui.set_width(SETTINGS_CONTENT_WIDTH);
-                                    settings_header(ui, &palette, dialog.tab);
-                                    match dialog.tab {
-                                        SettingsTab::Display => {
-                                            render_settings_display_tab(ui, &palette, dialog)
-                                        }
-                                        SettingsTab::Appearance => {
-                                            render_settings_colors_tab(ui, &palette, dialog, icons)
-                                        }
-                                        SettingsTab::Shortcuts => {
-                                            render_settings_shortcuts_tab(ui, &palette, dialog)
-                                        }
-                                    }
-                                });
-
-                            if let Some(err) = &dialog.error {
-                                ui.colored_label(error_red(), err);
-                            }
-                            if let Some(notice) = &dialog.notice {
-                                ui.colored_label(palette.secondary, notice);
-                            }
-
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                if skin::button(ui, tr!("Restore defaults")).clicked() {
-                                    // 只還原目前分頁的設定。
-                                    if dialog.tab == SettingsTab::Shortcuts {
-                                        dialog.keymap = Keymap::default();
-                                        dialog.capturing = None;
-                                        dialog.notice = None;
-                                    } else {
-                                        dialog.settings.family.clear();
-                                        dialog.settings.size = DEFAULT_FONT_SIZE;
-                                        dialog.settings.bold = false;
-                                        dialog.settings.theme = ThemeSettings::default();
-                                        dialog.settings.dark_theme = ThemeSettings::dark_default();
-                                        dialog.settings.theme_mode = ThemeMode::System;
-                                        dialog.settings.icon_theme = IconTheme::default();
-                                        dialog.settings.app_icon = AppIconStyle::default();
-                                    }
-                                }
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if skin::button_tone(ui, tr!("OK"), Tone::Blue).clicked() {
-                                        let settings = dialog.settings.clone();
-                                        if settings.family.trim().is_empty()
-                                            || fonts::find_font_file(
-                                                &dialog.fonts,
-                                                &settings.family,
-                                            )
-                                            .is_some()
-                                        {
-                                            outcome = Outcome::Settings {
-                                                settings,
-                                                keymap: dialog.keymap.clone(),
-                                            };
-                                        } else {
-                                            dialog.error = Some(tr!(
-                                                "Font not found: {}",
-                                                settings.family.trim()
-                                            ));
-                                        }
-                                    }
-                                    if skin::button(ui, tr!("Cancel")).clicked() {
-                                        // 還原開啟對話框前的設定。
-                                        restore_original_settings(ctx, dialog, icons);
-                                        outcome = Outcome::Close;
-                                    }
-                                });
-                            });
-                        })
-                    });
-            });
-            let window = ui.min_rect();
-            let rect = egui::Rect::from_x_y_ranges(window.left()..=sidebar_right, window.y_range());
-            ui.painter().set(
-                sidebar_bg,
-                egui::Shape::rect_filled(
-                    rect,
-                    egui::CornerRadius {
-                        nw: 12,
-                        sw: 12,
-                        ne: 0,
-                        se: 0,
-                    },
-                    palette.sidebar,
-                ),
-            );
-            ui.painter().vline(
-                sidebar_right,
-                window.y_range(),
-                Stroke::new(1.0, palette.separator),
-            );
-        });
-
-    // 設定有變動時即時套用，讓使用者直接看到效果。
-    apply_pending_settings(ctx, dialog, icons);
-    outcome
-}
-
-const SETTINGS_SIDEBAR_WIDTH: f32 = 170.0;
-const SETTINGS_CONTENT_WIDTH: f32 = 460.0;
-
-/// macOS 系統設定風格的配色（依淺色 / 深色模式）。
-struct SettingsPalette {
-    sidebar: Color32,
-    card: Color32,
-    card_stroke: Color32,
-    separator: Color32,
-    secondary: Color32,
-    accent: Color32,
-}
-
-impl SettingsPalette {
-    fn new(dark: bool) -> Self {
-        if dark {
-            Self {
-                sidebar: Color32::from_gray(38),
-                card: Color32::from_gray(46),
-                card_stroke: Color32::from_gray(58),
-                separator: Color32::from_gray(62),
-                secondary: Color32::from_gray(160),
-                accent: Color32::from_rgb(0x2F, 0x7C, 0xF6),
-            }
-        } else {
-            Self {
-                sidebar: Color32::from_gray(232),
-                card: Color32::WHITE,
-                card_stroke: Color32::from_gray(218),
-                separator: Color32::from_gray(226),
-                secondary: Color32::from_gray(110),
-                accent: Color32::from_rgb(0x2F, 0x7C, 0xF6),
-            }
-        }
+    match render_settings_ui(
+        ctx,
+        dialog,
+        icons,
+        apply_pending_settings,
+        restore_original_settings,
+    ) {
+        SettingsOutcome::Keep => Outcome::Keep,
+        SettingsOutcome::Cancel => Outcome::Close,
+        SettingsOutcome::Save(save) => Outcome::Settings(save),
     }
-}
-
-/// 去掉標籤尾端的冒號（macOS 設定列不使用冒號）。
-fn settings_label(text: &str) -> &str {
-    text.trim_end_matches([':', '：'])
-}
-
-/// 分類圖示：漸層圓角方塊，Display 為藍底「Aa」，Colors 為紫底三色圓點。
-fn paint_settings_icon(painter: &egui::Painter, rect: egui::Rect, tab: SettingsTab) {
-    let radius = rect.width() * 0.24;
-    let (top, bottom) = match tab {
-        SettingsTab::Display => (
-            Color32::from_rgb(0x6C, 0xB4, 0xFF),
-            Color32::from_rgb(0x1F, 0x6F, 0xEB),
-        ),
-        SettingsTab::Appearance => (
-            Color32::from_rgb(0xC9, 0x8B, 0xFF),
-            Color32::from_rgb(0x84, 0x3F, 0xE0),
-        ),
-        SettingsTab::Shortcuts => (
-            Color32::from_rgb(0x9A, 0xA3, 0xAE),
-            Color32::from_rgb(0x5A, 0x62, 0x6C),
-        ),
-    };
-    painter.add(skin::gradient_shape(
-        rect,
-        radius,
-        &[(0.0, top), (1.0, bottom)],
-    ));
-    match tab {
-        SettingsTab::Display => {
-            painter.text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                "Aa",
-                FontId::proportional(rect.height() * 0.5),
-                Color32::WHITE,
-            );
-        }
-        SettingsTab::Appearance => {
-            let r = rect.width() * 0.17;
-            let c = rect.center();
-            let d = rect.width() * 0.16;
-            for (offset, color) in [
-                (Vec2::new(0.0, -d), Color32::from_rgb(0xFF, 0x5F, 0x57)),
-                (Vec2::new(-d, d * 0.75), Color32::from_rgb(0x28, 0xC8, 0x40)),
-                (Vec2::new(d, d * 0.75), Color32::from_rgb(0x3B, 0x8E, 0xFF)),
-            ] {
-                painter.circle(c + offset, r, color, Stroke::new(1.0, Color32::WHITE));
-            }
-        }
-        SettingsTab::Shortcuts => {
-            // 白色鍵帽上寫「Fn」。
-            let cap = rect.shrink(rect.width() * 0.2);
-            painter.rect_filled(cap, rect.width() * 0.1, Color32::WHITE);
-            painter.text(
-                cap.center(),
-                Align2::CENTER_CENTER,
-                "Fn",
-                FontId::proportional(rect.height() * 0.32),
-                Color32::from_rgb(0x5A, 0x62, 0x6C),
-            );
-        }
-    }
-}
-
-/// 側欄的一列：圖示 + 名稱；選取時為藍色圓角底、白字。
-fn settings_sidebar_item(
-    ui: &mut egui::Ui,
-    palette: &SettingsPalette,
-    tab: SettingsTab,
-    selected: bool,
-    label: &str,
-) -> egui::Response {
-    let height = ui.text_style_height(&TextStyle::Body).max(20.0) + 12.0;
-    let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), height),
-        egui::Sense::click(),
-    );
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, label));
-    let painter = ui.painter();
-    if selected {
-        painter.rect_filled(rect, 8.0, palette.accent);
-    } else if response.hovered() {
-        painter.rect_filled(rect, 8.0, Color32::from_black_alpha(18));
-    }
-    let icon = egui::Rect::from_min_size(
-        egui::Pos2::new(rect.left() + 8.0, rect.center().y - 11.0),
-        Vec2::splat(22.0),
-    );
-    paint_settings_icon(painter, icon, tab);
-    let color = if selected {
-        Color32::WHITE
-    } else {
-        ui.visuals().text_color()
-    };
-    painter.text(
-        egui::Pos2::new(icon.right() + 9.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        TextStyle::Body.resolve(ui.style()),
-        color,
-    );
-    response
-}
-
-/// 右側頂端的標題卡：大圖示、粗體標題與說明。
-fn settings_header(ui: &mut egui::Ui, palette: &SettingsPalette, tab: SettingsTab) {
-    let (title, description) = match tab {
-        SettingsTab::Display => (
-            tr!("Display"),
-            tr!("Choose the interface language, font family, size and weight."),
-        ),
-        SettingsTab::Appearance => (
-            tr!("Appearance"),
-            tr!("Choose light, dark or automatic appearance and customize colors."),
-        ),
-        SettingsTab::Shortcuts => (
-            tr!("Shortcuts"),
-            tr!("Click + and press keys to add a shortcut; click a shortcut to remove it."),
-        ),
-    };
-    settings_card(ui, palette, |ui| {
-        ui.vertical_centered(|ui| {
-            ui.add_space(10.0);
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(52.0), egui::Sense::hover());
-            paint_settings_icon(ui.painter(), rect, tab);
-            ui.add_space(4.0);
-            ui.label(RichText::new(title).heading().strong());
-            ui.label(RichText::new(description).color(palette.secondary));
-            ui.add_space(8.0);
-        });
-    });
-}
-
-/// 圓角分組卡片。
-fn settings_card(ui: &mut egui::Ui, palette: &SettingsPalette, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::NONE
-        .fill(palette.card)
-        .stroke(Stroke::new(1.0, palette.card_stroke))
-        .corner_radius(10.0)
-        .inner_margin(egui::Margin::symmetric(14, 2))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 0.0;
-            add(ui);
-        });
-    ui.add_space(10.0);
-}
-
-/// 卡片中的一列：左邊標籤，右邊控制項。
-fn settings_row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
-    ui.horizontal(|ui| {
-        ui.set_min_height(36.0);
-        ui.label(settings_label(label));
-        ui.with_layout(Layout::right_to_left(Align::Center), add);
-    });
-}
-
-/// 卡片中各列之間的細分隔線。
-fn settings_row_separator(ui: &mut egui::Ui, palette: &SettingsPalette) {
-    let (rect, _) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
-    ui.painter().hline(
-        rect.x_range(),
-        rect.center().y,
-        Stroke::new(1.0, palette.separator),
-    );
-}
-
-/// 設定畫面 → Display 分頁：語言、字型家族、大小與粗體。
-fn render_settings_display_tab(
-    ui: &mut egui::Ui,
-    palette: &SettingsPalette,
-    dialog: &mut SettingsDialog,
-) {
-    settings_card(ui, palette, |ui| {
-        settings_row(ui, tr!("Language:"), |ui| {
-            egui::ComboBox::from_id_salt("settings_language")
-                .selected_text(dialog.settings.language.native_name())
-                .show_ui(ui, |ui| {
-                    for lang in Language::ALL {
-                        ui.selectable_value(
-                            &mut dialog.settings.language,
-                            lang,
-                            lang.native_name(),
-                        );
-                    }
-                });
-        });
-    });
-
-    settings_card(ui, palette, |ui| {
-        // 字型家族：下拉清單列出已安裝的字型。
-        settings_row(ui, tr!("Font:"), |ui| {
-            egui::ComboBox::from_id_salt("settings_font_family")
-                .width(240.0)
-                .selected_text(if dialog.settings.family.trim().is_empty() {
-                    tr!("(built-in)").to_string()
-                } else {
-                    dialog.settings.family.trim().to_string()
-                })
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(
-                            dialog.settings.family.trim().is_empty(),
-                            tr!("(built-in)"),
-                        )
-                        .clicked()
-                    {
-                        dialog.settings.family.clear();
-                    }
-                    ui.separator();
-                    egui::ScrollArea::vertical()
-                        .max_height(160.0)
-                        .show(ui, |ui| {
-                            for name in fonts::family_names(&dialog.fonts) {
-                                let selected = dialog.settings.family.trim() == name;
-                                if ui.selectable_label(selected, &name).clicked() {
-                                    dialog.settings.family = name.clone();
-                                }
-                            }
-                        });
-                });
-        });
-        settings_row_separator(ui, palette);
-        // 也允許直接輸入家族名稱。
-        settings_row(ui, tr!("Font name:"), |ui| {
-            skin::field(
-                ui,
-                egui::TextEdit::singleline(&mut dialog.settings.family)
-                    .desired_width(240.0)
-                    .hint_text(tr!("Family name, e.g. Consolas")),
-            );
-        });
-        settings_row_separator(ui, palette);
-        // 字型大小。
-        settings_row(ui, tr!("Size:"), |ui| {
-            ui.label("pt");
-            ui.add(
-                egui::DragValue::new(&mut dialog.settings.size)
-                    .range(MIN_FONT_SIZE..=MAX_FONT_SIZE)
-                    .speed(0.5),
-            );
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-            for preset in [8.0f32, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 24.0] {
-                if skin::button(ui, &format!("{preset:.0}")).clicked() {
-                    dialog.settings.size = preset;
-                }
-            }
-        });
-        ui.add_space(8.0);
-        settings_row_separator(ui, palette);
-        // 粗體：使用同一家族的粗體字重。
-        ui.horizontal(|ui| {
-            ui.set_min_height(36.0);
-            skin::checkbox(
-                ui,
-                &mut dialog.settings.bold,
-                tr!("Bold (use the bold face of this family)"),
-            );
-        });
-    });
-
-    // 預覽。
-    settings_card(ui, palette, |ui| {
-        ui.add_space(8.0);
-        ui.label(RichText::new(settings_label(tr!("Preview:"))).color(palette.secondary));
-        ui.add_space(4.0);
-        ui.add(egui::Label::new(
-            RichText::new(tr!(
-                "The quick brown fox jumps over the lazy dog 0123456789"
-            ))
-            .size(dialog.settings.size),
-        ));
-        ui.add_space(8.0);
-    });
-}
-
-/// 設定畫面 → Shortcuts 分頁：依分類列出指令，可新增、移除與還原快速鍵。
-fn render_settings_shortcuts_tab(
-    ui: &mut egui::Ui,
-    palette: &SettingsPalette,
-    dialog: &mut SettingsDialog,
-) {
-    if let Some(command) = dialog.capturing {
-        let pressed = ui.input(|i| {
-            i.events.iter().find_map(|event| match event {
-                egui::Event::Key {
-                    key,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } => Some((*key, *modifiers)),
-                _ => None,
-            })
-        });
-        if let Some((key, modifiers)) = pressed {
-            let shortcut = Shortcut::from_event(key, modifiers);
-            if key == Key::Escape {
-                dialog.capturing = None;
-                dialog.notice = None;
-            } else if !shortcut.is_bindable() {
-                dialog.notice = Some(tr!(
-                    "{} is reserved for navigation or quick search.",
-                    shortcut.label()
-                ));
-            } else {
-                dialog.notice = dialog.keymap.add(command, shortcut).map(|previous| {
-                    tr!(
-                        "{} was removed from \"{}\".",
-                        shortcut.label(),
-                        previous.name()
-                    )
-                });
-                dialog.capturing = None;
-            }
-        }
-    }
-
-    for category in Category::ALL {
-        ui.label(
-            RichText::new(category.title())
-                .strong()
-                .color(palette.secondary),
-        );
-        ui.add_space(4.0);
-        settings_card(ui, palette, |ui| {
-            let commands = Command::ALL
-                .into_iter()
-                .filter(|c| c.category() == category);
-            for (i, command) in commands.enumerate() {
-                if i > 0 {
-                    settings_row_separator(ui, palette);
-                }
-                settings_row(ui, command.name(), |ui| {
-                    // 由右往左排：還原預設、新增，最後是現有按鍵。
-                    if !dialog.keymap.is_default(command)
-                        && skin::button(ui, tr!("Default"))
-                            .on_hover_text(tr!("Restore the default shortcuts"))
-                            .clicked()
-                    {
-                        dialog.keymap.reset(command);
-                    }
-                    if dialog.capturing == Some(command) {
-                        if skin::button_tone(ui, tr!("Press a key…"), Tone::Blue).clicked() {
-                            dialog.capturing = None;
-                        }
-                    } else if skin::button(ui, "+")
-                        .on_hover_text(tr!("Add shortcut"))
-                        .clicked()
-                    {
-                        dialog.capturing = Some(command);
-                        dialog.notice = None;
-                    }
-                    let shortcuts: Vec<Shortcut> = dialog.keymap.shortcuts(command).collect();
-                    for shortcut in shortcuts.into_iter().rev() {
-                        if skin::button(ui, &shortcut.label())
-                            .on_hover_text(tr!("Click to remove"))
-                            .clicked()
-                        {
-                            dialog.keymap.remove(command, shortcut);
-                        }
-                    }
-                });
-            }
-        });
-    }
-}
-
-/// 工具列圖示風格的顯示名稱。
-fn icon_theme_label(theme: IconTheme) -> &'static str {
-    match theme {
-        IconTheme::CraftedSkeuo => tr!("Crafted (Classic Pro)"),
-        IconTheme::MacOs3D => tr!("macOS 3D Glass"),
-        IconTheme::ModernDuotone => tr!("Modern Duotone"),
-        IconTheme::Classic => tr!("Built-in Classic"),
-    }
-}
-
-/// 應用程式圖示樣式的顯示名稱。
-fn app_icon_label(style: AppIconStyle) -> &'static str {
-    match style {
-        AppIconStyle::RustCopper => tr!("Rust Copper"),
-        AppIconStyle::DualPane => tr!("Dual Pane"),
-        AppIconStyle::ClassicCompass => tr!("Classic"),
-        AppIconStyle::LiquidGlass => tr!("Liquid Glass"),
-    }
-}
-
-/// 設定畫面 → Appearance 分頁：深淺色模式、面板配色、工具列圖示風格與 App Icon 切換。
-fn render_settings_colors_tab(
-    ui: &mut egui::Ui,
-    palette: &SettingsPalette,
-    dialog: &mut SettingsDialog,
-    icons: &IconSet,
-) {
-    settings_card(ui, palette, |ui| {
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.label(tr!("Appearance"));
-            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                ui.spacing_mut().item_spacing.x = 14.0;
-                for mode in ThemeMode::ALL.into_iter().rev() {
-                    let label = match mode {
-                        ThemeMode::System => tr!("Auto"),
-                        ThemeMode::Light => tr!("Light"),
-                        ThemeMode::Dark => tr!("Dark"),
-                    };
-                    let selected = dialog.settings.theme_mode == mode;
-                    if theme_mode_tile(ui, palette, mode, selected, label).clicked() {
-                        dialog.settings.theme_mode = mode;
-                    }
-                }
-            });
-        });
-        ui.add_space(10.0);
-    });
-
-    // 配色只編輯目前實際顯示的外觀（深或淺），兩組分別儲存。
-    let editing_dark = skin::is_dark();
-    ui.label(
-        RichText::new(if editing_dark {
-            tr!("Colors for dark appearance")
-        } else {
-            tr!("Colors for light appearance")
-        })
-        .color(palette.secondary),
-    );
-    ui.add_space(4.0);
-    let theme = if editing_dark {
-        &mut dialog.settings.dark_theme
-    } else {
-        &mut dialog.settings.theme
-    };
-    settings_card(ui, palette, |ui| {
-        let rows: [(&str, &mut Color32); 3] = [
-            (tr!("Panel background:"), &mut theme.panel_bg),
-            (tr!("Text color:"), &mut theme.text),
-            (tr!("Selection color:"), &mut theme.selection),
-        ];
-        for (index, (label, color)) in rows.into_iter().enumerate() {
-            if index > 0 {
-                settings_row_separator(ui, palette);
-            }
-            settings_row(ui, label, |ui| {
-                egui::color_picker::color_edit_button_srgba(
-                    ui,
-                    color,
-                    egui::color_picker::Alpha::Opaque,
-                );
-            });
-        }
-    });
-    ui.label(
-        RichText::new(tr!("Colors apply immediately. Selected files stay red."))
-            .color(palette.secondary),
-    );
-    ui.add_space(10.0);
-
-    // 工具列圖示風格與 App Icon 切換卡片。
-    settings_card(ui, palette, |ui| {
-        settings_row(ui, tr!("Icon theme:"), |ui| {
-            egui::ComboBox::from_id_salt("settings_icon_theme")
-                .width(210.0)
-                .selected_text(icon_theme_label(dialog.settings.icon_theme))
-                .show_ui(ui, |ui| {
-                    for icon_theme in IconTheme::ALL {
-                        ui.selectable_value(
-                            &mut dialog.settings.icon_theme,
-                            icon_theme,
-                            icon_theme_label(icon_theme),
-                        );
-                    }
-                });
-        });
-        settings_row_separator(ui, palette);
-        ui.add_space(10.0);
-        ui.label(tr!("App icon"));
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 14.0;
-            for style in AppIconStyle::ALL {
-                let selected = dialog.settings.app_icon == style;
-                if app_icon_tile(ui, palette, icons, style, selected, app_icon_label(style))
-                    .clicked()
-                {
-                    dialog.settings.app_icon = style;
-                }
-            }
-        });
-        ui.add_space(10.0);
-    });
-}
-
-/// 單個 App Icon 選項縮圖卡片；選取時顯示藍色外框。
-fn app_icon_tile(
-    ui: &mut egui::Ui,
-    palette: &SettingsPalette,
-    icons: &IconSet,
-    style: AppIconStyle,
-    selected: bool,
-    label: &str,
-) -> egui::Response {
-    let icon_size = 48.0;
-    let total = Vec2::new(84.0, icon_size + 26.0);
-    let (rect, response) = ui.allocate_exact_size(total, egui::Sense::click());
-    response
-        .widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, label));
-    let frame_rect = egui::Rect::from_center_size(
-        egui::pos2(rect.center().x, rect.top() + icon_size / 2.0 + 3.0),
-        Vec2::splat(icon_size + 6.0),
-    );
-    let icon_rect = egui::Rect::from_center_size(frame_rect.center(), Vec2::splat(icon_size));
-    let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-    let img = icons.app_icon_image(style, icon_size);
-    if let egui::ImageSource::Texture(sized) = img.source(ui.ctx()) {
-        ui.painter().image(sized.id, icon_rect, uv, Color32::WHITE);
-    }
-    let border = if selected {
-        Stroke::new(2.5, palette.accent)
-    } else if response.hovered() {
-        Stroke::new(1.5, palette.secondary)
-    } else {
-        Stroke::new(1.0, palette.card_stroke)
-    };
-    ui.painter().rect_stroke(
-        frame_rect,
-        egui::CornerRadius::same(12),
-        border,
-        egui::StrokeKind::Outside,
-    );
-    let text_color = if selected {
-        ui.visuals().text_color()
-    } else {
-        palette.secondary
-    };
-    ui.painter().text(
-        egui::pos2(rect.center().x, frame_rect.bottom() + 6.0),
-        Align2::CENTER_TOP,
-        label,
-        FontId::proportional(11.5),
-        text_color,
-    );
-    response
-}
-
-/// macOS 風格的外觀縮圖（自動 / 淺色 / 深色），下方為名稱；選取時藍框。
-fn theme_mode_tile(
-    ui: &mut egui::Ui,
-    palette: &SettingsPalette,
-    mode: ThemeMode,
-    selected: bool,
-    label: &str,
-) -> egui::Response {
-    let thumb = Vec2::new(64.0, 42.0);
-    let text_h = ui.text_style_height(&TextStyle::Body);
-    let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(thumb.x, thumb.y + 6.0 + text_h),
-        egui::Sense::click(),
-    );
-    response
-        .widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, label));
-    let painter = ui.painter();
-    let thumb_rect = egui::Rect::from_min_size(rect.min, thumb);
-    let paint_window = |painter: &egui::Painter, clip: egui::Rect, dark: bool| {
-        let painter = painter.with_clip_rect(clip);
-        let (bg, bar, card) = if dark {
-            (
-                Color32::from_gray(40),
-                Color32::from_gray(64),
-                Color32::from_gray(80),
-            )
-        } else {
-            (
-                Color32::from_gray(236),
-                Color32::from_gray(205),
-                Color32::WHITE,
-            )
-        };
-        painter.rect_filled(thumb_rect, 6.0, bg);
-        let bar_rect = egui::Rect::from_min_size(
-            thumb_rect.min + Vec2::new(6.0, 6.0),
-            Vec2::new(thumb.x - 12.0, 6.0),
-        );
-        painter.rect_filled(bar_rect, 2.0, bar);
-        let card_rect = egui::Rect::from_min_size(
-            thumb_rect.min + Vec2::new(14.0, 16.0),
-            Vec2::new(thumb.x - 22.0, 18.0),
-        );
-        painter.rect_filled(card_rect, 3.0, card);
-        painter.rect_filled(
-            egui::Rect::from_min_size(card_rect.min + Vec2::new(4.0, 4.0), Vec2::new(18.0, 4.0)),
-            2.0,
-            palette.accent,
-        );
-    };
-    match mode {
-        ThemeMode::Light => paint_window(painter, thumb_rect, false),
-        ThemeMode::Dark => paint_window(painter, thumb_rect, true),
-        ThemeMode::System => {
-            let mid = thumb_rect.center().x;
-            let (left, right) = thumb_rect.split_left_right_at_x(mid);
-            paint_window(painter, left, false);
-            paint_window(painter, right, true);
-        }
-    }
-    let stroke = if selected {
-        Stroke::new(2.5, palette.accent)
-    } else {
-        Stroke::new(1.0, palette.card_stroke)
-    };
-    painter.rect_stroke(thumb_rect, 6.0, stroke, egui::StrokeKind::Outside);
-    let color = if selected {
-        ui.visuals().text_color()
-    } else {
-        palette.secondary
-    };
-    painter.text(
-        egui::Pos2::new(rect.center().x, thumb_rect.bottom() + 6.0),
-        Align2::CENTER_TOP,
-        label,
-        TextStyle::Body.resolve(ui.style()),
-        color,
-    );
-    response
 }
 
 /// 即時更新視窗與 Dock 的應用程式圖示。
@@ -8847,6 +8323,7 @@ fn restore_original_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::config::DEFAULT_FONT_SIZE;
 
     #[test]
     fn parses_startup_arguments() {
@@ -10474,6 +9951,7 @@ mod tests {
             panel_bg: Color32::from_rgb(40, 44, 52),
             text: Color32::from_rgb(220, 223, 228),
             selection: Color32::from_rgb(224, 108, 117),
+            ..ThemeSettings::default()
         };
         if let Some(Modal::Settings(dialog)) = harness.state_mut().modal.as_mut() {
             dialog.tab = SettingsTab::Appearance;
@@ -10867,6 +10345,93 @@ mod tests {
             .click();
         harness.run();
         assert_eq!(harness.state().panels[LEFT].tabs.len(), 1);
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn settings_dialog_all_seven_tabs_save_and_restore_per_tab() {
+        let root = temp_root("settings_7tabs");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        harness.key_press_modifiers(egui::Modifiers::ALT, Key::O);
+        harness.step();
+        harness.step();
+
+        // 逐一渲染所有 7 個分頁，確保不會發生缺字形或版面錯誤。
+        for tab in [
+            SettingsTab::General,
+            SettingsTab::Display,
+            SettingsTab::Appearance,
+            SettingsTab::Operation,
+            SettingsTab::Tools,
+            SettingsTab::Archives,
+            SettingsTab::Shortcuts,
+        ] {
+            if let Some(Modal::Settings(dialog)) = harness.state_mut().modal.as_mut() {
+                dialog.tab = tab;
+            }
+            harness.step();
+            harness.step();
+        }
+
+        // 修改跨分頁設定，再切到 Archives 按「Restore defaults」，驗證只還原 Archives 分頁。
+        if let Some(Modal::Settings(dialog)) = harness.state_mut().modal.as_mut() {
+            dialog.settings.prefs.natural_sort = true;
+            dialog.settings.prefs.show_toolbar = false;
+            dialog.settings.prefs.delete_to_trash = false;
+            dialog.settings.prefs.external_editor = "code -g \"%1\"".to_string();
+            dialog.settings.prefs.extract_to_subfolder = true;
+            dialog.settings.prefs.archive_open_action = ArchiveOpenAction::Extract;
+            dialog.tab = SettingsTab::Archives;
+        }
+        for _ in 0..3 {
+            harness.step();
+        }
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Restore defaults")
+            .click();
+        harness.step();
+        harness.step();
+
+        if let Some(Modal::Settings(dialog)) = &harness.state().modal {
+            // Archives 分頁應已還原，其他分頁保持原修改值。
+            assert!(!dialog.settings.prefs.extract_to_subfolder);
+            assert_eq!(
+                dialog.settings.prefs.archive_open_action,
+                ArchiveOpenAction::Browse
+            );
+            assert!(dialog.settings.prefs.natural_sort);
+            assert!(!dialog.settings.prefs.show_toolbar);
+            assert!(!dialog.settings.prefs.delete_to_trash);
+            assert_eq!(dialog.settings.prefs.external_editor, "code -g \"%1\"");
+        } else {
+            panic!("expected settings dialog to stay open");
+        }
+
+        harness
+            .get_by_role_and_label(egui::Role::Button, "OK")
+            .click();
+        harness.step();
+        harness.step();
+
+        assert!(harness.state().modal.is_none());
+        assert!(harness.state().prefs.natural_sort);
+        assert!(!harness.state().prefs.show_toolbar);
+        assert!(!harness.state().prefs.delete_to_trash);
+        assert_eq!(harness.state().prefs.external_editor, "code -g \"%1\"");
+
+        let ini = std::fs::read_to_string(root.join("test.ini")).unwrap();
+        assert!(ini.contains("natural_sort=1"), "{ini}");
+        assert!(ini.contains("show_toolbar=0"), "{ini}");
+        assert!(ini.contains("delete_to_trash=0"), "{ini}");
+        assert!(ini.contains("external_editor=code -g \"%1\""), "{ini}");
 
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
