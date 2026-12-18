@@ -95,6 +95,8 @@
 - Message / Help / Properties
 - Settings（Display：字型名稱 / 字型大小 / 粗體；Colors：面板配色）
 
+對話框的按鈕、核取方塊、文字框與狀態列自 MVP 0.11 起使用 `src/skin.rs` 的擬物化元件（見 architecture 5N）。
+
 未來若需要完整一致的外觀，可考慮 Native Win32 控制項或讀取自訂主題；但 `core` 與 `panel` 邏輯無需變動。
 
 ## 4. 非視覺功能待辦（依原版分類）

@@ -1,6 +1,6 @@
 # RSCommander Handoff
 
-> 更新時間：2026-12-18，MVP 0.10（macOS 支援、Mark newer hide same、3D 擬物化圖示）完成並驗證後整理；下一個任務建議見第 4 節。
+> 更新時間：2026-12-18，MVP 0.11（擬物化對話框按鈕 / 核取方塊 / 文字框 / 狀態列）已 commit、快轉合併到 main 並推上 GitHub。下一個任務建議見第 4 節。
 > 專案根目錄：目前在 macOS `/Users/tenyi/Projects/RSCommander`（git repo，main 分支）；早期 session 在 Windows `D:\Git\RSCommander` 開發。
 > 使用者語言：繁體中文；文件與回覆用繁中，UI 字串用英文且避免非 ASCII 裝飾字元。
 
@@ -16,11 +16,21 @@
 
 ## 2. 目前狀態
 
-- 版本：`Cargo.toml` = **0.10.0**；UI 狀態列顯示 `RSCommander 0.10`。
-- 測試：**79 passed, 0 failed**（macOS：`cargo test --offline`）。`cargo fmt --check` 通過；`cargo build --release --offline` 成功。
-- macOS 實機驗證：以臨時 `.app` 包裝 debug 執行檔啟動，視窗截圖確認圖示、日期、剩餘空間、磁碟區按鈕（`/`、`Recovery` 等）都正常顯示。
+- 版本：`Cargo.toml` = **0.11.0**；UI 狀態列顯示 `RSCommander 0.11`。
+- 測試：**80 passed, 0 failed**（macOS：`cargo test --offline`）。`cargo fmt --check` 通過；`cargo build --release --offline` 成功。
+- macOS 實機驗證：以臨時 `.app` 包裝 debug 執行檔啟動，截圖確認圖示、擬物化工具列 / 功能鍵列、日期、剩餘空間、磁碟區按鈕（`/`、`Recovery` 等）都正常顯示。
+- Git：`main` = MVP 0.11 commit，與 `origin/main`（https://github.com/tenyi/RSCommander.git）一致。`feat/skeuomorphic-dialogs`（只在本機）與 `feat/macos-skeuomorphic-ui`（本機與遠端）都已快轉合併，可刪。
+- 未 commit（刻意）：`.gitignore` 新增的 projectmem 排除項與 `.projectmem/` 資料夾（projectmem 工具產物）。新工作請先開分支再改。
 
 ## 3. 本次 session 已完成
+
+### MVP 0.11（擬物化對話框）
+
+- `src/skin.rs` 新增：`button` / `button_tone` / `enabled_button`（`bar_button` 改共用內部 `glossy_button`）、`checkbox`、`field` / `field_sized`（`inset_overlay` 內凹陰影）、`status_bar`。見 architecture 5N。
+- `src/app.rs`：全部 `ui.button`、`add_enabled(.., Button::new)`、`ui.checkbox`、TextEdit（含路徑列、命令列）與狀態列改用 skin 元件；主要動作藍色、Delete 紅色。清單內無框按鈕、ComboBox、DragValue、分頁切換標籤維持 egui 預設。
+- 測試：新增 `skin::tests::checkbox_toggles_and_reports_state`；`shift_f5_validates_new_name_and_handles_conflict` 因按鈕變高、視窗多幀才穩定，點 `Overwrite all` 前多跑 4 幀。
+- 驗證：`cargo fmt --check`、`cargo test --offline` 80 passed、`cargo build --release --offline` 成功；以臨時 `.app` 實機截圖確認 Settings 對話框（藍色 OK、銀色按鈕、內凹文字框、核取方塊勾選變藍）、功能鍵列核取方塊與狀態列。
+
 
 ### MVP 0.10（macOS）
 
@@ -127,7 +137,7 @@
 
 ## 4. 後續待辦（建議順序）
 
-1. **擬物化外觀延伸**（使用者喜歡 3D 寫實 / iOS 5 風格；工具列 / 功能鍵 / 面板已完成）：對話框按鈕與核取方塊改用 `skin::bar_button`、捲軸與文字框的內凹樣式、狀態列；新增圖示沿用 `icons.rs` 的 `Canvas`。
+1. **擬物化外觀延伸**（工具列 / 功能鍵 / 面板 / 對話框按鈕 / 核取方塊 / 文字框 / 狀態列已完成）：剩 ComboBox、DragValue、分頁切換標籤、捲軸、對話框視窗標題列；新增圖示沿用 `icons.rs` 的 `Canvas`。
 2. **macOS 打包**：產生 `.app` 與 `.icns`（可用 `icons::app_icon_rgba` 輸出多尺寸 PNG 再 `iconutil`）；設定檔預設位置在 `.app` 內不適合，打包後應改用 `Config::user_path()`。
 3. **macOS 鍵盤**：F 鍵需 fn；考慮加 Cmd 對應（例如 Cmd+C / Cmd+V、Cmd+Backspace 刪除）。
 4. **Phase 3 其他剩餘**：7z / RAR / zstd 解壓、Quick View 獨立視窗、Find Files 進階條件 / Feed to listbox、自訂欄位。
@@ -142,7 +152,7 @@ src/
   panel.rs          Tab / Panel 狀態、ZIP 封存瀏覽、歷史、每目錄游標 / 選取記憶（含 select_files_by_names、compare_side）
   viewer.rs         F3 / Quick View 文字與 hex 載入
   icons.rs          3D 擬物化圖示：CPU SDF 光柵器、IconSet 貼圖、App 圖示、工具列圖示
-  skin.rs           擬物化外觀：漸層 mesh、光澤按鈕、工具列項目與背景
+  skin.rs           擬物化外觀：漸層 mesh、光澤按鈕、工具列項目與背景、對話框按鈕 / 核取方塊 / 內凹文字框 / 狀態列
   core/
     mod.rs          匯出模組
     entry.rs        FileEntry / EntryKind / 屬性常數
@@ -155,12 +165,12 @@ src/
     search.rs       遞迴檔名 / 內容搜尋
     compare.rs      Compare by content（compare_files、pick_compare_pair 選取配對）+ Compare file lists（compare_file_lists）
     sync.rs         Synchronize directories（MTIME_TOLERANCE 2 秒容忍已 pub 供 compare 共用）
-    platform.rs     Win32 FFI（磁碟、ShellExecute、回收筒、剪貼簿、時間）
+    platform.rs     Win32 FFI 與 unix_impl（磁碟 / 磁碟區、開啟 / 編輯、回收筒 / ~/.Trash、剪貼簿 / JXA、時間、path_key）
     config.rs       rscommander.ini（含 font_family / font_size / font_bold / panel_bg / text_color / selection_color）
-    fonts.rs        系統字型列舉 + TrueType/OpenType `name` 表解析（家族 / 子家族與 find_bold_variant）
+    fonts.rs        系統字型列舉（Windows / macOS / Linux 目錄）+ TrueType/OpenType `name` 表解析（家族 / 子家族與 find_bold_variant）
 docs/
   reverse-engineering.md
-  architecture.md   （5G 節：Shift+F5；5H 節：設定畫面（0.7 / 0.8）；5I 節：Compare by content 多選取）
+  architecture.md   （5G Shift+F5；5H 設定畫面；5I Compare 多選取；5J Mark newer hide same；5K 圖示；5L macOS 平台層；5M 擬物化工具列；5N 擬物化對話框）
   features.md
 ```
 
@@ -168,7 +178,10 @@ docs/
 - Compare by content 選取配對：`core/compare.rs::pick_compare_pair(left: &CompareSide, right: &CompareSide, active_is_left: bool) -> Result<ComparePair, ComparePickError>`；`CompareSide { selected, cursor: CursorTarget, files }`、`CompareFile { name, path }`、`CursorTarget::{Empty, NotAFile, File}`；`panel.rs::Tab::compare_side()` 從面板 entries 建構（`selected` / `files` 依顯示順序、只含一般檔案）；`start_compare` 直接呼叫並將 `ComparePickError` 轉為狀態列錯誤。
 - 設定畫面：`Modal::Settings(SettingsDialog)`（`SettingsTab::{Display, Colors}`）；`Outcome::Settings { settings: DisplaySettings }` → `App::save_config` 立即寫檔；`DisplaySettings { family, size, bold, theme: ThemeSettings }`；套用函式 `apply_display_settings` / `apply_font_settings` / `apply_theme` / `install_user_font` / `install_builtin_font` / `set_text_styles`（使用者字型插到 Proportional 家族最前面；粗體以 `fonts::find_bold_variant` 選粗體字型檔，找不到退回一般字型檔並在對話框提示）；`App::theme`、`hex_to_color` / `color_to_hex`。
 - `App::handle_key` 的 `Key::F5` 分支：`m.alt && !m.ctrl` → pack；`m.ctrl` → sort Date；`m.shift` → `start_copy_in_place()`；其餘 → `start_copy()`。
-- `App::handle_key` 的 `Key::F2` 分支：`m.alt && !m.ctrl` → 右側磁碟選擇；`else if m.shift && !m.alt && !m.ctrl` → `start_compare_lists()`；`else if !m.alt` → `refresh_active_panel()`。
+- `App::handle_key` 的 `Key::F2` 分支：`m.alt && !m.ctrl` → 右側磁碟選擇；`else if m.shift && !m.alt` → `start_compare_lists(m.ctrl)`（Ctrl+Shift+F2 = hide same）；`else if !m.alt` → `refresh_active_panel()`（比較檢視中會先 `clear_comparison_view()`）。
+- 對話框元件一律用 `skin::button` / `button_tone` / `enabled_button` / `checkbox` / `field` / `field_sized`，不要再用 `ui.button` / `ui.checkbox` / `ui.add(TextEdit)`。
+- 擬物化外觀（`src/skin.rs`）：`Tone::{Silver, Blue, Red, Green}`；`bar_button(ui, icons, Option<Icon>, text, tone, a11y)`（text 空字串 = 只有圖示）、`tool_item(ui, icons, icon, label, a11y)`、`separator`、`with_toolbar_background`、`header_shape`、`selection_shape`。自訂按鈕都設 `WidgetInfo::labeled(Role::Button, a11y)`，測試以 a11y 字串（例如 `Compare (Alt+C)`）查詢，改按鈕時保持字串不變。
+- 圖示（`src/icons.rs`）：`Icon`（41 種，`Icon::ALL`）、`icon_for_extension`、`IconSet::paint(painter, rect, icon, dimmed, link)` / `image(icon, size)`、`Canvas`（SDF fill / fill_soft / stroke / transformed）、`app_icon_rgba(size)`；新增圖示要在 `draw_tool_icon` 或 `draw_page_decoration` 加分支並加進 `Icon::ALL`（測試會檢查每個圖示有可見像素）。
 - `TransferDialog.rename_to: Option<String>`：Some = 同目錄複製改名模式（視窗標題 `Copy (same folder)`、欄位 `New name:`、`Folder: ...`）；None = 一般複製 / 移動到 `dest_dir`。
 - `Outcome::Transfer { kind, panel, sources, dest_dir, policy, cut_after_success, rename_to }`；`spawn_copy_job(..., rename_to)` 在 `(Some(name), [src])` 時走 `ops::execute_copy_to_controlled`，否則走 `ops::execute_copy_controlled`。
 - `validate_transfer_target(dialog) -> Result<(PathBuf, Option<String>), String>`：改名模式回 `(base_dir, Some(trimmed))`；一般模式回 `(dest, None)`。
@@ -227,28 +240,31 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 - 測試結束記得 `drop(harness)` 再刪 temp dir，避免 Windows 檔案鎖定。
 - `egui_kittest` 的缺字政策是 `Panic`：套用使用者字型後，若 UI 有該字型沒有的字元會 panic。設定畫面的字型測試因此挑 Arial / Consolas / Segoe UI 等 ASCII 完整字型。
 - `ctx.set_fonts` 會在下一幀才生效（`egui::Context::set_fonts` 延後到下一個 pass 套用），因此設定畫面套用字型後當幀仍用舊字型渲染，無妨。
-- 桌面自動化（Computer Use）注意：`computer_app_state` 的視窗截圖與實際畫面有約 17–20 px 的垂直偏移（視窗含標題列），用視窗截圖座標點擊會偏高而點不到按鈕；改用 `computer_desktop_state` 的整個桌面截圖（1920x1080，與實際螢幕 1:1）以 `scope: "desktop"` 點擊才準確。
-- 同一點：`SendInput` 送出的按鍵會遺失 Alt/Ctrl 修飾鍵（Alt+O 變成純字元 o，觸發 quick search）；要驗證快捷鍵得改用程式內狀態或改由按鈕點擊驗證。
+- （Windows）桌面自動化（Computer Use）注意：`computer_app_state` 的視窗截圖與實際畫面有約 17–20 px 的垂直偏移（視窗含標題列），用視窗截圖座標點擊會偏高而點不到按鈕；改用 `computer_desktop_state` 的整個桌面截圖（1920x1080，與實際螢幕 1:1）以 `scope: "desktop"` 點擊才準確。
+- （Windows）同一點：`SendInput` 送出的按鍵會遺失 Alt/Ctrl 修飾鍵（Alt+O 變成純字元 o，觸發 quick search）；要驗證快捷鍵得改用程式內狀態或改由按鈕點擊驗證。
 
-## 8. 目前測試分佈（77）
+## 8. 目前測試分佈（80）
 
-- MVP 0.10 新增：listing 1（Unix 屬性）、platform 3、icons 2、app UI 1（Mark newer hide same）。以下為 0.9 時的 70 個分佈：
+- MVP 0.11 新增 1 個：skin `checkbox_toggles_and_reports_state`。
+- MVP 0.10 新增 9 個：listing 1（Unix 屬性）、platform 3、icons 2、skin 2、app UI 1（Mark newer hide same）。以下為 0.9 時的 70 個分佈：
 
 - core 43：archive 5、compare 8、config 3、fonts 3、format 1、listing 1、ops 8、rename 4、search 3、sync 4、wildcard 3。
 - panel 6、viewer 1、app 非 UI 2、app UI 18（F5 copy、Shift+F5 改名 / 驗證與衝突 / 多選資料夾模式共 3 個、F6 multi move、paste cut、multi rename、conflict skip、ZIP browse/extract/pack、Quick View、Find Files、Compare by content（原有 diff 導覽 + 同側多選取前兩個 + 單選對目標第一個選取檔）、Sync Dirs、Compare file lists、Settings 設定畫面（字型大小粗體 + Colors 配色各 1 個））。
 
 ## 9. 其他已知限制 / 下一階段可選
 
-- 尚未做：7z/RAR/zstd 等其他封存格式、FTP、Quick View 獨立 Lister 視窗、Find Files 進階條件 / Feed to listbox、Shell icon / 縮圖、自訂欄位 / View Modes、WLX/WCX/WFX/WDX 外掛 ABI、`wincmd.ini` 匯入、Mark newer hide same、Compare file lists 的遞迴 / 差異對話框 / 與 panel filter 的完整互動、Sync 空資料夾 / symlink / 非 UTF-8 名稱、Sync 永久刪除無 undo。
+- 尚未做：7z/RAR/zstd 等其他封存格式、FTP、Quick View 獨立 Lister 視窗、Find Files 進階條件 / Feed to listbox、Shell icon / 縮圖、自訂欄位 / View Modes、WLX/WCX/WFX/WDX 外掛 ABI、`wincmd.ini` 匯入、Compare file lists 的遞迴 / 差異對話框 / 與 panel filter 的完整互動、Sync 空資料夾 / symlink / 非 UTF-8 名稱、Sync 永久刪除無 undo。
 - Compare by content 現況：原版四條選取規則均已支援（`pick_compare_pair`，見 `docs/architecture.md` 5I）；一次只顯示一組配對（同側多選取只比較前兩個）；「前兩個 / 第一個被選取」以面板顯示順序決定；同名比對沿用 `eq_ignore_ascii_case`。
 - Compare file lists 限制：只比較目前層級一般檔案（非遞迴、資料夾 / symlink / 非 UTF-8 檔名略過）；被 panel filter 隱藏的檔案不在 `entries` 不會被選取；2 秒容忍；`size_diff_same_time` 以左側檔名儲存（不分大小寫選取）。
 - Shift+F5 限制：單選才可改名（多選沿用目標資料夾模式）；不支援封存內使用；不提供 `Rename each file separately` 或萬用字元目標名稱；改名目的已存在時走一般衝突清單（逐項 / Overwrite all / Skip all）。
-- 設定畫面限制：提供 Display（字型名稱 / 大小 / 粗體）與 Colors（面板背景 / 文字 / 選取色）兩分頁；只影響比例字型（等寬字型維持內建）；不支援斜體 / 字型集 / 每面板分別設定；配色只有三個色票且選取檔固定紅色；字型清單只掃描 `%WINDIR%\Fonts` 與使用者字型目錄（非 UTF-8 或缺 `name` 表的字型檔會被略過）；粗體依賴同家族有安裝粗體字型檔，找不到時退回一般字重。
+- 設定畫面限制：提供 Display（字型名稱 / 大小 / 粗體）與 Colors（面板背景 / 文字 / 選取色）兩分頁；只影響比例字型（等寬字型維持內建）；不支援斜體 / 字型集 / 每面板分別設定；配色只有三個色票且選取檔固定紅色；字型清單只掃描系統與使用者字型目錄（Windows / macOS / Linux 各自路徑）（非 UTF-8 或缺 `name` 表的字型檔會被略過）；粗體依賴同家族有安裝粗體字型檔，找不到時退回一般字重。
 - Phase 2 其他遺留：精確捲動位置記憶、關閉視窗進行中工作確認、回收筒細進度 / 取消。
+- macOS 限制：未打包成 `.app`（無 `.icns`）；F 鍵需按 fn；無 Cmd 鍵對應；移到垃圾桶跨磁碟區（EXDEV）會回報錯誤而非複製；檔案剪貼簿依賴 `osascript`。
+- 擬物化尚未套用到：ComboBox、DragValue、分頁切換標籤（selectable_label）、捲軸、對話框視窗標題列、清單內無框按鈕。
 
 ## 10. 建議給下一個 session 的開場
 
 > 請接手 `/Users/tenyi/Projects/RSCommander`（Rust 乾淨室重製 Total Commander 風格檔案管理器，git repo，macOS；回覆、思考與文件一律用繁體中文，UI 字串只用 ASCII）。
-> 目前版本 0.10.0、`cargo test --offline` 79 passed。先讀 `Handoff.md`（第 4 節待辦、第 7 節 egui_kittest 注意事項）與 `src/icons.rs`。
-> 使用者偏好 3D 寫實 / iOS 5 擬物化風格；工具列 / 功能鍵列 / 面板已完成（`src/skin.rs`），下一步可延伸到對話框。
+> 目前版本 0.11.0、`cargo test --offline` 80 passed；main 已推上 GitHub，新工作請先開分支。先讀 `Handoff.md`（第 4 節待辦、第 7 節 egui_kittest 注意事項）與 `src/icons.rs`。
+> 使用者偏好 3D 寫實 / iOS 5 擬物化風格；工具列 / 功能鍵列 / 面板 / 對話框已完成（`src/skin.rs`），剩 ComboBox / 捲軸 / 分頁標籤等。
 > 完成後更新 README、`docs/architecture.md`、`docs/features.md`、`Handoff.md` 與版本號；驗證 `cargo fmt --check`、`cargo test --offline`、`cargo build --release --offline`。
