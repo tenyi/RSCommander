@@ -1,6 +1,6 @@
 # RSCommander
 
-以 **Rust** 重製 Total Commander 的雙面板檔案管理器（clean-room 實作）。本儲存庫只包含自行編寫的原始碼與文件，**不包含** Total Commander 的二進位、圖示、語言檔或說明檔內容；對原版的分析依據與證據編號見 [`docs/reverse-engineering.md`](docs/reverse-engineering.md)。
+以 **Rust** 重製 Total Commander 的雙面板檔案管理器（clean-room 實作）。本儲存庫只包含自行編寫的原始碼與文件，**不包含** Total Commander 的二進位、圖示、語言檔或說明檔內容。
 
 > 分析對象：`D:\Desktop\TotalCMD\TOTALCMD64.EXE`（Total Commander 11.58.1 x64，SHA-256 `570f455917d991d32329005e259653fb4817716f137297ed82389ec920352f99`）
 
@@ -227,10 +227,6 @@ src/
                     本地時間、剪貼簿 CF_HDROP、路徑比較）
     config.rs       rscommander.ini 解析與儲存
     fonts.rs        系統字型列舉 + TrueType / OpenType `name` 表解析（家族名稱）
-docs/
-  reverse-engineering.md   原版分析證據、觀察 / 推論 / 未知
-  architecture.md          設計決策與路線圖
-  features.md              Total Commander 功能面與目前覆蓋狀態
 ```
 
 ## 已知限制
@@ -250,9 +246,3 @@ docs/
 - 符號連結 / junction 的進階操作與循環防護尚未完整。
 - macOS：尚未提供 `.app` 打包與 `.icns`；檔案剪貼簿每次透過 `osascript` 存取（約 0.1 秒）且沒有「剪下」語意；移到垃圾桶不支援 Finder 的「放回原處」；F 鍵在 Mac 鍵盤上需搭配 fn（或在系統設定改為標準功能鍵）。
 - 擬物化外觀尚未涵蓋：下拉選單（ComboBox）、數值欄（DragValue）、分頁切換標籤、捲軸、對話框視窗標題列，仍為 egui 預設樣式。
-
-## 文件
-
-- [`docs/reverse-engineering.md`](docs/reverse-engineering.md) — REA 證據帳本與原版功能盤點
-- [`docs/architecture.md`](docs/architecture.md) — 架構、設計選擇、路線圖
-- [`docs/features.md`](docs/features.md) — 594 個 `cm_*` 指令分類與目前覆蓋程度
