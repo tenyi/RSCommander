@@ -18,7 +18,7 @@
 ## 2. 目前狀態
 
 - 版本：`Cargo.toml` = **0.12.0**（edition 2024）；UI 狀態列顯示 `RSCommander 0.12`。
-- 測試：**113 passed, 0 failed**（macOS：`cargo test --offline`）。`cargo fmt --check` 與 `cargo build --release --offline` 通過；`./scripts/package_macos.sh` 成功產出 `target/macos/RSCommander.app`。
+- 測試：**114 passed, 0 failed**（macOS：`cargo test --offline`）。`cargo fmt --check` 與 `cargo build --release --offline` 通過；`./scripts/package_macos.sh` 成功產出 `target/macos/RSCommander.app`。
 - macOS 實機驗證：以臨時 `.app` 包裝 debug 執行檔啟動，截圖確認圖示、擬物化工具列 / 功能鍵列、日期、剩餘空間、磁碟區按鈕（`/`、`Recovery` 等）都正常顯示。
 - Git：回收筒進度 / 取消（分支 `feat/trash-progress-cancel`）已 fast-forward 合併至 `main` 並推送至 `origin/main`。
 - 未 commit（刻意）：`.gitignore` 新增的排除項、`.projectmem/` 與 `.codegraph/` 資料夾。新工作請先開分支再改。
@@ -27,11 +27,11 @@
 
 ### 回收筒 / 垃圾桶細部進度與取消（0.12.0，已合併至 `main`）
 
-- **核心（`src/core/ops.rs`）**：以 `recycle_items_controlled(paths, cancel, progress)` 取代原本一次批次的 `recycle_items`。先用 `tree_stats` 算出每個頂層項目的 entries / bytes 當總量，再逐項呼叫平台 `recycle_paths`（Windows `SHFileOperationW`、macOS `~/.Trash`、Linux XDG Trash）；每項前檢查取消並回報目前項目名稱，完成後累加 items / bytes。取消回傳 `OpError::Cancelled`（報告含已移走數量），已移走的項目留在回收筒不還原；I/O 錯誤立即停止。
-- 逐項邏輯在私有 `recycle_each`，接受注入的回收函式；測試 `recycle_reports_progress_and_stops_on_cancel` 用假回收函式（rename 到 temp 資料夾），不會碰真正的垃圾桶。
-- **UI（`src/app.rs` `spawn_delete_job`）**：回收筒與永久刪除共用同一個 50 ms 節流進度 callback 與 `map_op_error`；進度視窗與 Cancel 按鈕沿用既有 `job_ui`，取消後狀態列顯示 `Recycle Bin cancelled` 並重新整理面板。
-- 移除不再使用的譯文 `{} item(s) to the Recycle Bin`。
-- 限制：取消粒度為頂層項目（單一大型資料夾移動中無法中斷）；Windows 每項各呼叫一次 `SHFileOperationW`，大量項目時比批次略慢；單一項目內的進度需改用 `IFileOperation`。
+- **核心（`src/core/ops.rs`、`src/core/platform.rs`）**：以 `recycle_items_controlled(paths, cancel, progress)` 取代原本一次批次的 `recycle_items`。開啟一次 `platform::TrashBin`（Unix 不重複初始化垃圾桶目錄；XDG `.trashinfo` 保留 symlink 原始路徑且 `rename` 失敗時清理孤兒檔），直接以頂層項目計數不遞迴掃描子樹；Windows 以 32 項為一批呼叫 `SHFileOperationW`、Unix 逐項搬移。每批前檢查取消並回報項目名稱；取消回傳 `OpError::Cancelled(report)`，中途 I/O 錯誤亦附帶已移走數量。
+- 批次邏輯在私有 `recycle_each`，接受注入的回收函式；測試 `recycle_reports_progress_and_stops_on_cancel` 與 `unix_trash_bin_handles_broken_symlink_and_cleans_orphan_trashinfo` 皆不碰真正的垃圾桶。
+- **UI（`src/app.rs` `spawn_delete_job`、`poll_job`、`job_ui`）**：移除了 UI 主執行緒的同步 `scan_paths`（避免大資料夾卡住 UI 與重複掃描）；50 ms 節流 callback 在離開 `Preparing...` 切換到首項時立即放行；無 bytes 總量時隱藏空 bytes 進度條；取消狀態列顯示已移走／已刪除數量。
+- 移除不再使用的譯文 `{} item(s) to the Recycle Bin`，補齊取消／錯誤附帶已移走數量的繁中譯文。
+- 限制：取消粒度為頂層項目／批次（單一大型資料夾移動中無法中斷）；單一項目內的進度需改用 `IFileOperation`。
 
 ### Find Files 進階篩選條件（大小 / 日期 / 屬性）
 

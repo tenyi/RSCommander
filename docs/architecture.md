@@ -173,8 +173,8 @@ pub enum ConflictPolicy {
 
 ### 5.5 啟動背景工作的例外處理
 
-- `spawn_delete_job` 的回收筒分支在 worker 執行 `ops::recycle_items_controlled`（MVP 0.12）：先以 `tree_stats` 計算每個頂層項目的 entries / bytes 作為總量，再逐項呼叫平台的 `recycle_paths`（Windows `SHFileOperationW`、macOS `~/.Trash`、Linux XDG Trash）；每項之前檢查取消旗標並送出目前項目名稱，完成後把該項的 entries / bytes 加到進度。取消回傳 `OpError::Cancelled`（報告含已移走數量），已移走的項目不還原；I/O 錯誤即停止並回報。逐項邏輯在 `recycle_each`，接受注入的回收函式以便測試不碰真正的垃圾桶。
-- 永久刪除分支使用 `delete_items_controlled`，可取消、有 items/bytes 進度；兩個分支共用同一個 50 ms 節流的進度 callback。
+- `spawn_delete_job` 不在 UI 主執行緒遞迴掃描子樹：回收筒分支在 worker 執行 `ops::recycle_items_controlled`（MVP 0.12），先開啟一次 `platform::TrashBin`（Unix 只建一次垃圾桶目錄；XDG `.trashinfo` 不跟隨 symlink 並在 `rename` 失敗時清理孤兒檔），直接以頂層項目計數（不掃描子樹、不顯示空 bytes 進度條），Windows 以小批次（32 項）呼叫 `SHFileOperationW`、Unix 逐項搬移。每批前檢查取消旗標並送出目前項目名稱；取消回傳 `OpError::Cancelled(report)` 並在狀態列顯示已移走數量，已移走的項目不還原；中途 I/O 錯誤亦附帶已移走數量。批次邏輯在 `recycle_each`，接受注入的回收函式以便測試不碰真正的垃圾桶。
+- 永久刪除分支使用 `delete_items_controlled`，在背景計算總量並回報 items / bytes 進度；兩個分支共用同一個 50 ms 節流進度 callback（離開 `Preparing...` 切換到第一個實際項目時立即放行，避免被節流吃掉）。
 - `poll_job` 若通道提前斷開，回報 `worker ended unexpectedly`。
 
 ## 5A. ZIP 封存（Phase 3）
@@ -400,7 +400,7 @@ command=notepad.exe
 
 ## 7. 測試策略
 
-目前 80 個測試（`cargo test`）。以下為 MVP 0.9 時的 70 個；MVP 0.10 新增 9 個（listing Unix 屬性 1、platform 3、icons 2、skin 2、UI Mark newer hide same 1），MVP 0.11 新增 `skin::tests::checkbox_toggles_and_reports_state`（擬物化核取方塊點擊切換與 `Role::CheckBox` 無障礙狀態），MVP 0.12 新增 `ops::tests::recycle_reports_progress_and_stops_on_cancel`（回收筒逐項進度、第一項後取消保留其餘項目、事先取消不移動；以假回收函式執行，不碰真正的垃圾桶）：
+目前 114 個測試（`cargo test`）。以下為 MVP 0.9 時的 70 個；後續 MVP 0.10～0.12 陸續新增跨平台屬性、圖示、擬物化介面、設定與快速鍵、Quick View、Find Files 進階篩選，以及回收筒批次進度 / 取消（`ops::tests::recycle_reports_progress_and_stops_on_cancel`）與 Unix 垃圾桶 symlink / `.trashinfo` 清理測試（`platform::tests::unix_trash_bin_handles_broken_symlink_and_cleans_orphan_trashinfo`）：
 
 - **核心 / 面板 / 檢視器 50 個**：
   - `wildcard`：`*` `?`、大小寫、`;` 多遮罩、`*.*`、star backtracking。
