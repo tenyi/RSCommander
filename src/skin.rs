@@ -4,8 +4,8 @@
 //! 再疊上高光線、描邊與文字陰影，做出立體感。
 
 use eframe::egui::{
-    epaint::Mesh, Color32, Pos2, Rect, Response, Role, Sense, Shape, Stroke, StrokeKind, TextStyle,
-    Ui, Vec2, WidgetInfo,
+    epaint::Mesh, Color32, Pos2, Rect, Response, Role, Sense, Shape, Stroke, StrokeKind, TextEdit,
+    TextStyle, Ui, Vec2, WidgetInfo,
 };
 
 use crate::icons::{Icon, IconSet};
@@ -207,6 +207,32 @@ pub fn bar_button(
     tone: Tone,
     a11y: &str,
 ) -> Response {
+    glossy_button(ui, icon.map(|icon| (icons, icon)), text, tone, a11y)
+}
+
+/// 對話框用的銀色光澤按鈕；文字同時是無障礙標籤（取代 `ui.button`）。
+pub fn button(ui: &mut Ui, text: &str) -> Response {
+    glossy_button(ui, None, text, Tone::Silver, text)
+}
+
+/// 指定色調的對話框按鈕（主要動作用藍色、刪除用紅色）。
+pub fn button_tone(ui: &mut Ui, text: &str, tone: Tone) -> Response {
+    glossy_button(ui, None, text, tone, text)
+}
+
+/// 可停用的對話框按鈕（取代 `ui.add_enabled(enabled, Button::new(..))`）。
+pub fn enabled_button(ui: &mut Ui, enabled: bool, text: &str, tone: Tone) -> Response {
+    ui.add_enabled_ui(enabled, |ui| button_tone(ui, text, tone))
+        .inner
+}
+
+fn glossy_button(
+    ui: &mut Ui,
+    icon: Option<(&IconSet, Icon)>,
+    text: &str,
+    tone: Tone,
+    a11y: &str,
+) -> Response {
     let font = TextStyle::Button.resolve(ui.style());
     let galley = ui
         .painter()
@@ -250,7 +276,7 @@ pub fn bar_button(
     painter.rect_stroke(rect, radius, Stroke::new(1.0, p.border), StrokeKind::Inside);
 
     let mut x = rect.left() + pad;
-    if let Some(icon) = icon {
+    if let Some((icons, icon)) = icon {
         let icon_rect = Rect::from_min_size(
             Pos2::new(x, rect.center().y - icon_size * 0.5),
             Vec2::splat(icon_size),
@@ -360,6 +386,168 @@ pub fn separator(ui: &mut Ui, height: f32) {
     );
 }
 
+/// 擬物化核取方塊：未勾選為銀色光澤方塊，勾選後變藍色並帶白色勾號
+/// （取代 `ui.checkbox`）。
+pub fn checkbox(ui: &mut Ui, checked: &mut bool, text: impl AsRef<str>) -> Response {
+    let text = text.as_ref();
+    let font = TextStyle::Body.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font, Color32::PLACEHOLDER);
+    let box_size = 16.0;
+    let gap = if text.is_empty() { 0.0 } else { 5.0 };
+    let size = Vec2::new(
+        box_size + gap + galley.size().x,
+        galley.size().y.max(box_size + 2.0),
+    );
+    let (rect, mut response) = ui.allocate_exact_size(size, Sense::click());
+    if response.clicked() {
+        *checked = !*checked;
+        response.mark_changed();
+    }
+    let enabled = ui.is_enabled();
+    let value = *checked;
+    response.widget_info(|| WidgetInfo::selected(Role::CheckBox, enabled, value, text));
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let tone = if value { Tone::Blue } else { Tone::Silver };
+    let p = palette(tone);
+    let pressed = response.is_pointer_button_down_on();
+    let box_rect = Rect::from_min_size(
+        Pos2::new(rect.left(), rect.center().y - box_size * 0.5),
+        Vec2::splat(box_size),
+    );
+    let radius = 4.0;
+    let painter = ui.painter();
+    painter.rect_filled(
+        box_rect.translate(Vec2::new(0.0, 1.0)),
+        radius,
+        Color32::from_white_alpha(140),
+    );
+    painter.add(gradient_shape(
+        box_rect,
+        radius,
+        &button_stops(&p, response.hovered(), pressed),
+    ));
+    painter.rect_stroke(
+        box_rect,
+        radius,
+        Stroke::new(1.0, p.border),
+        StrokeKind::Inside,
+    );
+    if value {
+        let c = box_rect.center();
+        let points = [
+            c + Vec2::new(-4.0, 0.0),
+            c + Vec2::new(-1.0, 3.5),
+            c + Vec2::new(4.5, -4.0),
+        ];
+        let shadow: Vec<Pos2> = points.iter().map(|q| *q + Vec2::new(0.0, -1.0)).collect();
+        painter.add(Shape::line(
+            shadow,
+            Stroke::new(2.2, Color32::from_black_alpha(90)),
+        ));
+        painter.add(Shape::line(
+            points.to_vec(),
+            Stroke::new(2.2, Color32::WHITE),
+        ));
+    }
+    let text_color = ui.visuals().widgets.inactive.text_color();
+    let text_color = if enabled {
+        text_color
+    } else {
+        text_color.gamma_multiply(0.5)
+    };
+    let pos = Pos2::new(
+        box_rect.right() + gap,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    painter.galley(pos, galley, text_color);
+    response
+}
+
+/// 內凹欄位的陰影疊層：上緣內陰影、灰色描邊與下緣白色反光。
+pub fn inset_overlay(rect: Rect, radius: f32) -> Shape {
+    let shadow = Rect::from_min_max(
+        rect.left_top() + Vec2::new(1.0, 1.0),
+        Pos2::new(rect.right() - 1.0, rect.top() + 5.0),
+    );
+    Shape::Vec(vec![
+        gradient_shape(
+            shadow,
+            0.0,
+            &[
+                (0.0, Color32::from_black_alpha(42)),
+                (1.0, Color32::TRANSPARENT),
+            ],
+        ),
+        Shape::line_segment(
+            [
+                rect.left_bottom() + Vec2::new(radius, 0.5),
+                rect.right_bottom() + Vec2::new(-radius, 0.5),
+            ],
+            Stroke::new(1.0, Color32::from_white_alpha(200)),
+        ),
+        Shape::rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0, rgb(0x8E98A4)),
+            StrokeKind::Inside,
+        ),
+    ])
+}
+
+/// 加上內凹陰影的文字框（取代 `ui.add(TextEdit::..)`）。
+pub fn field(ui: &mut Ui, edit: TextEdit<'_>) -> Response {
+    let response = ui.add(edit);
+    ui.painter().add(inset_overlay(response.rect, 4.0));
+    response
+}
+
+/// 指定大小的內凹文字框（取代 `ui.add_sized(size, TextEdit::..)`）。
+pub fn field_sized(ui: &mut Ui, size: impl Into<Vec2>, edit: TextEdit<'_>) -> Response {
+    let response = ui.add_sized(size, edit);
+    ui.painter().add(inset_overlay(response.rect, 4.0));
+    response
+}
+
+/// 狀態列：內凹的淺灰色長條，文字帶白色浮雕陰影。
+pub fn status_bar(ui: &mut Ui, text: &str, color: Color32) -> Response {
+    let font = TextStyle::Small.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font, Color32::PLACEHOLDER);
+    let height = galley.size().y + 6.0;
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, text));
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let painter = ui.painter();
+    painter.add(gradient_shape(
+        rect,
+        4.0,
+        &[
+            (0.0, rgb(0xC9D0D8)),
+            (0.3, rgb(0xDCE1E7)),
+            (1.0, rgb(0xE8ECF0)),
+        ],
+    ));
+    painter.add(inset_overlay(rect, 4.0));
+    let pos = Pos2::new(rect.left() + 6.0, rect.center().y - galley.size().y * 0.5);
+    painter.with_clip_rect(rect.shrink(1.0)).galley(
+        pos + Vec2::new(0.0, 1.0),
+        galley.clone(),
+        Color32::from_white_alpha(200),
+    );
+    painter
+        .with_clip_rect(rect.shrink(1.0))
+        .galley(pos, galley, color);
+    response
+}
+
 /// 欄位標題列的金屬漸層。
 pub fn header_shape(rect: Rect) -> Shape {
     Shape::Vec(vec![
@@ -421,5 +609,26 @@ mod tests {
         assert!((bounds.top() - rect.top()).abs() < 1e-3);
         assert!((bounds.bottom() - rect.bottom()).abs() < 1e-3);
         assert!((bounds.left() - rect.left()).abs() < 1e-3);
+    }
+
+    #[test]
+    fn checkbox_toggles_and_reports_state() {
+        use egui_kittest::kittest::Queryable;
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui, checked: &mut bool| {
+                checkbox(ui, checked, "Hidden");
+            },
+            false,
+        );
+        harness
+            .get_by_role_and_label(Role::CheckBox, "Hidden")
+            .click();
+        harness.run();
+        assert!(*harness.state());
+        harness
+            .get_by_role_and_label(Role::CheckBox, "Hidden")
+            .click();
+        harness.run();
+        assert!(!*harness.state());
     }
 }

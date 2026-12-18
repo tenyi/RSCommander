@@ -341,6 +341,17 @@ pub enum ConflictPolicy {
 - `src/icons.rs`：`Canvas::transformed` 支援平移 / 縮放以重用既有圖示（小頁面、徽章）；新增 26 個工具列圖示（`draw_tool_icon`）。
 - `app.rs`：`top_summary_ui` / `bottom_ui`（`bottom_bar_contents`）以圖示 enum 回報點擊再分派動作；頂部 / 底部 Panel 的 Frame 不再填色。
 
+## 5N. 擬物化對話框與狀態列（MVP 0.11）
+
+- `src/skin.rs` 新增不需 `IconSet` 的對話框元件（`bar_button` 改為共用內部 `glossy_button`）：
+  - `button(ui, text)` / `button_tone(ui, text, Tone)` / `enabled_button(ui, enabled, text, Tone)`：取代 `ui.button` 與 `ui.add_enabled(.., Button::new(..))`；文字即無障礙標籤，測試仍以 `get_by_role_and_label(Role::Button, "Copy")` 查詢。停用透過 `add_enabled_ui`，不會回報點擊。
+  - `checkbox(ui, &mut bool, text)`：銀色光澤方塊、勾選為藍色 + 白色勾號；點擊切換並 `mark_changed`，`WidgetInfo::selected(Role::CheckBox, ..)`。
+  - `field(ui, TextEdit)` / `field_sized(ui, size, TextEdit)`：加入 TextEdit 後疊上 `inset_overlay`（上緣 4 px 內陰影、灰色描邊、下緣白色反光）。
+  - `status_bar(ui, text, color)`：內凹淺灰漸層長條 + 浮雕文字（`Role::Label`）。
+- `app.rs`：所有對話框按鈕 / 核取方塊 / 文字框、路徑列、命令列、底部 Hidden / Folders first、狀態列改用上述元件；主要動作（OK、Copy / Move 標題按鈕、Create、Create and edit、Apply、Apply choices、Select matching、Extract、Pack、Search、Rename、Synchronize）為 `Tone::Blue`，Delete / Delete permanently 為 `Tone::Red`。
+- 清單內的無框按鈕（磁碟清單、命令歷史、面板分頁）、ComboBox、DragValue、分頁切換標籤維持 egui 預設。
+- 測試注意：光澤按鈕較高，對話框視窗自動調整尺寸需要更多幀；`shift_f5_validates_new_name_and_handles_conflict` 在點 `Overwrite all` 前多跑 4 幀。
+
 ## 6. 設定檔格式
 
 `rscommander.ini` 為 UTF-8 `key=value` 文字：
@@ -376,7 +387,7 @@ command=notepad.exe
 
 ## 7. 測試策略
 
-目前 70 個測試（`cargo test`）：
+目前 80 個測試（`cargo test`）。以下為 MVP 0.9 時的 70 個；MVP 0.10 新增 9 個（listing Unix 屬性 1、platform 3、icons 2、skin 2、UI Mark newer hide same 1），MVP 0.11 新增 `skin::tests::checkbox_toggles_and_reports_state`（擬物化核取方塊點擊切換與 `Role::CheckBox` 無障礙狀態）：
 
 - **核心 / 面板 / 檢視器 50 個**：
   - `wildcard`：`*` `?`、大小寫、`;` 多遮罩、`*.*`、star backtracking。

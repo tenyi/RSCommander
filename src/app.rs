@@ -370,7 +370,7 @@ impl App {
             show_hidden,
             dirs_first,
             modal: None,
-            status: "RSCommander 0.10 - F1 Help | Tab switch panel | Insert/Space select"
+            status: "RSCommander 0.11 - F1 Help | Tab switch panel | Insert/Space select"
                 .to_string(),
             status_is_error: font_error.is_some(),
             config_path,
@@ -2088,7 +2088,7 @@ impl App {
                             .color(text_gray()),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Cancel").clicked() {
+                        if skin::button(ui, "Cancel").clicked() {
                             cancel_clicked = true;
                         }
                     });
@@ -2878,7 +2878,8 @@ Command line
                         .on_hover_text("Identical files are hidden. Press F2 to restore.");
                 }
                 let avail = ui.available_width().max(120.0);
-                let resp = ui.add_sized(
+                let resp = skin::field_sized(
+                    ui,
                     [avail, 21.0],
                     egui::TextEdit::singleline(&mut tab.path_input)
                         .font(TextStyle::Monospace)
@@ -3179,10 +3180,10 @@ Command line
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.checkbox(&mut self.dirs_first, "Folders first").changed() {
+                if skin::checkbox(ui, &mut self.dirs_first, "Folders first").changed() {
                     self.refresh_both_active_panels();
                 }
-                if ui.checkbox(&mut self.show_hidden, "Hidden").changed() {
+                if skin::checkbox(ui, &mut self.show_hidden, "Hidden").changed() {
                     self.refresh_both_active_panels();
                 }
             });
@@ -3210,7 +3211,8 @@ Command line
         ui.horizontal(|ui| {
             ui.add(egui::Label::new(RichText::new(">").monospace().strong()));
             let width = (ui.available_width() - 180.0).max(100.0);
-            let resp = ui.add_sized(
+            let resp = skin::field_sized(
+                ui,
                 [width, 22.0],
                 egui::TextEdit::singleline(&mut self.cmdline)
                     .font(TextStyle::Monospace)
@@ -3250,9 +3252,7 @@ Command line
             } else {
                 text_gray()
             };
-            ui.add(egui::Label::new(
-                RichText::new(&self.status).small().color(color),
-            ));
+            skin::status_bar(ui, &self.status, color);
         });
     }
 
@@ -4457,7 +4457,8 @@ fn render_transfer_dialog(ctx: &egui::Context, dialog: &mut TransferDialog) -> O
                 if let Some(name) = dialog.rename_to.as_mut() {
                     ui.horizontal(|ui| {
                         ui.label("New name:");
-                        ui.add(
+                        skin::field(
+                            ui,
                             egui::TextEdit::singleline(name)
                                 .desired_width(360.0)
                                 .font(TextStyle::Monospace),
@@ -4472,7 +4473,8 @@ fn render_transfer_dialog(ctx: &egui::Context, dialog: &mut TransferDialog) -> O
             } else {
                 ui.horizontal(|ui| {
                     ui.label("Target folder:");
-                    ui.add(
+                    skin::field(
+                        ui,
                         egui::TextEdit::singleline(&mut dialog.dest_dir)
                             .desired_width(360.0)
                             .font(TextStyle::Monospace),
@@ -4505,13 +4507,13 @@ fn render_transfer_dialog(ctx: &egui::Context, dialog: &mut TransferDialog) -> O
                     .show(ui, |ui| {
                         for (idx, conflict) in conflicts.iter().enumerate() {
                             if let Some(flag) = dialog.overwrite_flags.get_mut(idx) {
-                                ui.checkbox(flag, display_path(conflict));
+                                skin::checkbox(ui, flag, display_path(conflict));
                             }
                         }
                     });
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Apply choices").clicked() {
+                    if skin::button_tone(ui, "Apply choices", Tone::Blue).clicked() {
                         match validate_transfer_target(dialog) {
                             Err(err) => dialog.error = Some(err),
                             Ok((dest, rename_to)) => {
@@ -4528,7 +4530,7 @@ fn render_transfer_dialog(ctx: &egui::Context, dialog: &mut TransferDialog) -> O
                             }
                         }
                     }
-                    if ui.button("Overwrite all").clicked() {
+                    if skin::button(ui, "Overwrite all").clicked() {
                         match validate_transfer_target(dialog) {
                             Err(err) => dialog.error = Some(err),
                             Ok((dest, rename_to)) => {
@@ -4544,7 +4546,7 @@ fn render_transfer_dialog(ctx: &egui::Context, dialog: &mut TransferDialog) -> O
                             }
                         }
                     }
-                    if ui.button("Skip all").clicked() {
+                    if skin::button(ui, "Skip all").clicked() {
                         match validate_transfer_target(dialog) {
                             Err(err) => dialog.error = Some(err),
                             Ok((dest, rename_to)) => {
@@ -4560,14 +4562,14 @@ fn render_transfer_dialog(ctx: &egui::Context, dialog: &mut TransferDialog) -> O
                             }
                         }
                     }
-                    if ui.button("Cancel").clicked() {
+                    if skin::button(ui, "Cancel").clicked() {
                         outcome = Outcome::Close;
                     }
                 });
             } else {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.button(title).clicked() {
+                    if skin::button_tone(ui, title, Tone::Blue).clicked() {
                         match validate_transfer_target(dialog) {
                             Err(err) => {
                                 dialog.error = Some(err);
@@ -4600,7 +4602,7 @@ fn render_transfer_dialog(ctx: &egui::Context, dialog: &mut TransferDialog) -> O
                             }
                         }
                     }
-                    if ui.button("Cancel").clicked() {
+                    if skin::button(ui, "Cancel").clicked() {
                         outcome = Outcome::Close;
                     }
                 });
@@ -4678,7 +4680,8 @@ fn render_move_dialog(ctx: &egui::Context, dialog: &mut MoveDialog) -> Outcome {
             ui.label(format!("Source: {}", display_path(&dialog.source)));
             ui.add_space(4.0);
             ui.label("Target path:");
-            ui.add(
+            skin::field(
+                ui,
                 egui::TextEdit::singleline(&mut dialog.target)
                     .desired_width(440.0)
                     .font(TextStyle::Monospace),
@@ -4688,7 +4691,7 @@ fn render_move_dialog(ctx: &egui::Context, dialog: &mut MoveDialog) -> Outcome {
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.button(title).clicked() {
+                if skin::button_tone(ui, title, Tone::Blue).clicked() {
                     let target = resolve_typed_path(&dialog.base_dir, &dialog.target);
                     if dialog.target.trim().is_empty() {
                         dialog.error = Some("Enter a target path.".to_string());
@@ -4709,7 +4712,7 @@ fn render_move_dialog(ctx: &egui::Context, dialog: &mut MoveDialog) -> Outcome {
                         };
                     }
                 }
-                if ui.button("Cancel").clicked() {
+                if skin::button(ui, "Cancel").clicked() {
                     outcome = Outcome::Close;
                 }
             });
@@ -4730,7 +4733,8 @@ fn render_mkdir_dialog(ctx: &egui::Context, dialog: &mut MkdirDialog) -> Outcome
                 display_path(&dialog.parent)
             ));
             ui.add_space(4.0);
-            ui.add(
+            skin::field(
+                ui,
                 egui::TextEdit::singleline(&mut dialog.name)
                     .desired_width(380.0)
                     .font(TextStyle::Monospace),
@@ -4740,7 +4744,7 @@ fn render_mkdir_dialog(ctx: &egui::Context, dialog: &mut MkdirDialog) -> Outcome
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.button("Create").clicked() {
+                if skin::button_tone(ui, "Create", Tone::Blue).clicked() {
                     match ops::validate_item_name(&dialog.name) {
                         Err(err) => dialog.error = Some(err),
                         Ok(()) => {
@@ -4758,7 +4762,7 @@ fn render_mkdir_dialog(ctx: &egui::Context, dialog: &mut MkdirDialog) -> Outcome
                         }
                     }
                 }
-                if ui.button("Cancel").clicked() {
+                if skin::button(ui, "Cancel").clicked() {
                     outcome = Outcome::Close;
                 }
             });
@@ -4776,7 +4780,8 @@ fn render_new_file_dialog(ctx: &egui::Context, dialog: &mut NewFileDialog) -> Ou
         .show(ctx, |ui| {
             ui.label(format!("Create file in: {}", display_path(&dialog.parent)));
             ui.add_space(4.0);
-            ui.add(
+            skin::field(
+                ui,
                 egui::TextEdit::singleline(&mut dialog.name)
                     .desired_width(380.0)
                     .font(TextStyle::Monospace),
@@ -4786,7 +4791,7 @@ fn render_new_file_dialog(ctx: &egui::Context, dialog: &mut NewFileDialog) -> Ou
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.button("Create and edit").clicked() {
+                if skin::button_tone(ui, "Create and edit", Tone::Blue).clicked() {
                     match ops::validate_item_name(&dialog.name) {
                         Err(err) => dialog.error = Some(err),
                         Ok(()) => {
@@ -4804,7 +4809,7 @@ fn render_new_file_dialog(ctx: &egui::Context, dialog: &mut NewFileDialog) -> Ou
                         }
                     }
                 }
-                if ui.button("Cancel").clicked() {
+                if skin::button(ui, "Cancel").clicked() {
                     outcome = Outcome::Close;
                 }
             });
@@ -4852,13 +4857,13 @@ fn render_delete_dialog(ctx: &egui::Context, dialog: &mut DeleteDialog) -> Outco
                 } else {
                     "Delete"
                 };
-                if ui.button(button_text).clicked() {
+                if skin::button_tone(ui, button_text, Tone::Red).clicked() {
                     outcome = Outcome::Delete {
                         targets: dialog.targets.clone(),
                         permanent: dialog.permanent,
                     };
                 }
-                if ui.button("Cancel").clicked() {
+                if skin::button(ui, "Cancel").clicked() {
                     outcome = Outcome::Close;
                 }
             });
@@ -4937,7 +4942,7 @@ fn render_viewer_dialog(ctx: &egui::Context, dialog: &mut ViewerDialog) -> Outco
             render_viewer_content_ui(ui, &dialog.content, 440.0);
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.button("Close").clicked() {
+                if skin::button(ui, "Close").clicked() {
                     outcome = Outcome::Close;
                 }
             });
@@ -4954,28 +4959,29 @@ fn render_select_mask_dialog(ctx: &egui::Context, dialog: &mut SelectMaskDialog)
         .default_width(400.0)
         .show(ctx, |ui| {
             ui.label("File mask (wildcards * and ?, separate with ;):");
-            ui.add(
+            skin::field(
+                ui,
                 egui::TextEdit::singleline(&mut dialog.mask)
                     .desired_width(360.0)
                     .font(TextStyle::Monospace),
             );
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.button("Select matching").clicked() {
+                if skin::button_tone(ui, "Select matching", Tone::Blue).clicked() {
                     outcome = Outcome::SelectMask {
                         panel: dialog.panel,
                         mask: dialog.mask.clone(),
                         select: true,
                     };
                 }
-                if ui.button("Deselect matching").clicked() {
+                if skin::button(ui, "Deselect matching").clicked() {
                     outcome = Outcome::SelectMask {
                         panel: dialog.panel,
                         mask: dialog.mask.clone(),
                         select: false,
                     };
                 }
-                if ui.button("Cancel").clicked() {
+                if skin::button(ui, "Cancel").clicked() {
                     outcome = Outcome::Close;
                 }
             });
@@ -4994,26 +5000,27 @@ fn render_quick_filter_dialog(ctx: &egui::Context, dialog: &mut QuickFilterDialo
             ui.label(
                 "Show only files matching this mask (empty = all files). Folders stay visible.",
             );
-            ui.add(
+            skin::field(
+                ui,
                 egui::TextEdit::singleline(&mut dialog.mask)
                     .desired_width(360.0)
                     .font(TextStyle::Monospace),
             );
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.button("Apply").clicked() {
+                if skin::button_tone(ui, "Apply", Tone::Blue).clicked() {
                     outcome = Outcome::QuickFilter {
                         panel: dialog.panel,
                         mask: Some(dialog.mask.trim().to_string()),
                     };
                 }
-                if ui.button("Clear filter").clicked() {
+                if skin::button(ui, "Clear filter").clicked() {
                     outcome = Outcome::QuickFilter {
                         panel: dialog.panel,
                         mask: None,
                     };
                 }
-                if ui.button("Cancel").clicked() {
+                if skin::button(ui, "Cancel").clicked() {
                     outcome = Outcome::Close;
                 }
             });
@@ -5054,7 +5061,7 @@ fn render_drives_dialog(ctx: &egui::Context, dialog: &mut DrivesDialog) -> Outco
             }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                if ui.button("Cancel").clicked() {
+                if skin::button(ui, "Cancel").clicked() {
                     outcome = Outcome::Close;
                 }
             });
@@ -5081,13 +5088,13 @@ fn render_multi_rename_dialog(ctx: &egui::Context, dialog: &mut MultiRenameDialo
                 .spacing([8.0, 4.0])
                 .show(ui, |ui| {
                     ui.label("Name pattern");
-                    changed |= ui
-                        .add(
-                            egui::TextEdit::singleline(&mut dialog.rules.pattern)
-                                .desired_width(460.0)
-                                .font(TextStyle::Monospace),
-                        )
-                        .changed();
+                    changed |= skin::field(
+                        ui,
+                        egui::TextEdit::singleline(&mut dialog.rules.pattern)
+                            .desired_width(460.0)
+                            .font(TextStyle::Monospace),
+                    )
+                    .changed();
                     ui.end_row();
                     ui.label("Tokens");
                     ui.label(
@@ -5097,38 +5104,36 @@ fn render_multi_rename_dialog(ctx: &egui::Context, dialog: &mut MultiRenameDialo
                     );
                     ui.end_row();
                     ui.label("Search");
-                    changed |= ui
-                        .add(
-                            egui::TextEdit::singleline(&mut dialog.rules.search)
-                                .desired_width(460.0)
-                                .font(TextStyle::Monospace),
-                        )
-                        .changed();
+                    changed |= skin::field(
+                        ui,
+                        egui::TextEdit::singleline(&mut dialog.rules.search)
+                            .desired_width(460.0)
+                            .font(TextStyle::Monospace),
+                    )
+                    .changed();
                     ui.end_row();
                     ui.label("Replace");
-                    changed |= ui
-                        .add(
-                            egui::TextEdit::singleline(&mut dialog.rules.replace)
-                                .desired_width(460.0)
-                                .font(TextStyle::Monospace),
-                        )
-                        .changed();
+                    changed |= skin::field(
+                        ui,
+                        egui::TextEdit::singleline(&mut dialog.rules.replace)
+                            .desired_width(460.0)
+                            .font(TextStyle::Monospace),
+                    )
+                    .changed();
                     ui.end_row();
                     ui.label("Prefix");
-                    changed |= ui
-                        .add(
-                            egui::TextEdit::singleline(&mut dialog.rules.prefix)
-                                .desired_width(200.0),
-                        )
-                        .changed();
+                    changed |= skin::field(
+                        ui,
+                        egui::TextEdit::singleline(&mut dialog.rules.prefix).desired_width(200.0),
+                    )
+                    .changed();
                     ui.end_row();
                     ui.label("Suffix");
-                    changed |= ui
-                        .add(
-                            egui::TextEdit::singleline(&mut dialog.rules.suffix)
-                                .desired_width(200.0),
-                        )
-                        .changed();
+                    changed |= skin::field(
+                        ui,
+                        egui::TextEdit::singleline(&mut dialog.rules.suffix).desired_width(200.0),
+                    )
+                    .changed();
                     ui.end_row();
                     ui.label("Case");
                     egui::ComboBox::from_id_salt("multi_rename_case")
@@ -5225,16 +5230,13 @@ fn render_multi_rename_dialog(ctx: &egui::Context, dialog: &mut MultiRenameDialo
                         });
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(changes > 0, egui::Button::new("Rename"))
-                            .clicked()
-                        {
+                        if skin::enabled_button(ui, changes > 0, "Rename", Tone::Blue).clicked() {
                             outcome = Outcome::MultiRename {
                                 panel: dialog.panel,
                                 plan: plan.clone(),
                             };
                         }
-                        if ui.button("Cancel").clicked() {
+                        if skin::button(ui, "Cancel").clicked() {
                             outcome = Outcome::Close;
                         }
                     });
@@ -5254,7 +5256,7 @@ fn render_multi_rename_dialog(ctx: &egui::Context, dialog: &mut MultiRenameDialo
                             }
                         });
                     ui.add_space(6.0);
-                    if ui.button("Cancel").clicked() {
+                    if skin::button(ui, "Cancel").clicked() {
                         outcome = Outcome::Close;
                     }
                 }
@@ -5287,7 +5289,7 @@ fn render_command_history_dialog(
                     }
                 });
             ui.separator();
-            if ui.button("Close").clicked() {
+            if skin::button(ui, "Close").clicked() {
                 outcome = Outcome::Close;
             }
         });
@@ -5327,8 +5329,7 @@ fn render_extract_dialog(ctx: &egui::Context, dialog: &mut ExtractDialog) -> Out
             let dest_before = dialog.dest_dir.clone();
             ui.horizontal(|ui| {
                 ui.label("Target folder:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut dialog.dest_dir)
+                skin::field(ui, egui::TextEdit::singleline(&mut dialog.dest_dir)
                         .desired_width(360.0)
                         .font(TextStyle::Monospace),
                 );
@@ -5357,13 +5358,13 @@ fn render_extract_dialog(ctx: &egui::Context, dialog: &mut ExtractDialog) -> Out
                     .show(ui, |ui| {
                         for (idx, conflict) in conflicts.iter().enumerate() {
                             if let Some(flag) = dialog.overwrite_flags.get_mut(idx) {
-                                ui.checkbox(flag, display_path(conflict));
+                                skin::checkbox(ui, flag, display_path(conflict));
                             }
                         }
                     });
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Apply choices").clicked() {
+                    if skin::button_tone(ui, "Apply choices", Tone::Blue).clicked() {
                         match validate_extract_target(dialog) {
                             Err(err) => dialog.error = Some(err),
                             Ok(dest) => {
@@ -5379,7 +5380,7 @@ fn render_extract_dialog(ctx: &egui::Context, dialog: &mut ExtractDialog) -> Out
                             }
                         }
                     }
-                    if ui.button("Overwrite all").clicked() {
+                    if skin::button(ui, "Overwrite all").clicked() {
                         if let Ok(dest) = validate_extract_target(dialog) {
                             outcome = Outcome::Extract {
                                 panel: dialog.panel,
@@ -5390,7 +5391,7 @@ fn render_extract_dialog(ctx: &egui::Context, dialog: &mut ExtractDialog) -> Out
                             };
                         }
                     }
-                    if ui.button("Skip all").clicked() {
+                    if skin::button(ui, "Skip all").clicked() {
                         if let Ok(dest) = validate_extract_target(dialog) {
                             outcome = Outcome::Extract {
                                 panel: dialog.panel,
@@ -5401,14 +5402,14 @@ fn render_extract_dialog(ctx: &egui::Context, dialog: &mut ExtractDialog) -> Out
                             };
                         }
                     }
-                    if ui.button("Cancel").clicked() {
+                    if skin::button(ui, "Cancel").clicked() {
                         outcome = Outcome::Close;
                     }
                 });
             } else {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Extract").clicked() {
+                    if skin::button_tone(ui, "Extract", Tone::Blue).clicked() {
                         match validate_extract_target(dialog) {
                             Err(err) => dialog.error = Some(err),
                             Ok(dest_path) => {
@@ -5441,7 +5442,7 @@ fn render_extract_dialog(ctx: &egui::Context, dialog: &mut ExtractDialog) -> Out
                             }
                         }
                     }
-                    if ui.button("Cancel").clicked() {
+                    if skin::button(ui, "Cancel").clicked() {
                         outcome = Outcome::Close;
                     }
                 });
@@ -5483,13 +5484,15 @@ fn render_pack_dialog(ctx: &egui::Context, dialog: &mut PackDialog) -> Outcome {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label("ZIP file:");
-                ui.add(
+                skin::field(
+                    ui,
                     egui::TextEdit::singleline(&mut dialog.zip_path)
                         .desired_width(400.0)
                         .font(TextStyle::Monospace),
                 );
             });
-            ui.checkbox(
+            skin::checkbox(
+                ui,
                 &mut dialog.compress,
                 "Compress contents (Deflate; unchecked = store only)",
             );
@@ -5505,7 +5508,7 @@ fn render_pack_dialog(ctx: &egui::Context, dialog: &mut PackDialog) -> Outcome {
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.button("Pack").clicked() {
+                if skin::button_tone(ui, "Pack", Tone::Blue).clicked() {
                     let text = dialog.zip_path.trim().trim_matches('"');
                     if text.is_empty() {
                         dialog.error = Some("Enter a ZIP file path.".to_string());
@@ -5543,7 +5546,7 @@ fn render_pack_dialog(ctx: &egui::Context, dialog: &mut PackDialog) -> Outcome {
                         }
                     }
                 }
-                if ui.button("Cancel").clicked() {
+                if skin::button(ui, "Cancel").clicked() {
                     outcome = Outcome::Close;
                 }
             });
@@ -5677,21 +5680,24 @@ fn render_finder_dialog(ctx: &egui::Context, dialog: &mut FinderDialog) -> Outco
                     .spacing([8.0, 4.0])
                     .show(ui, |ui| {
                         ui.label("Search in");
-                        ui.add(
+                        skin::field(
+                            ui,
                             egui::TextEdit::singleline(&mut dialog.root)
                                 .desired_width(520.0)
                                 .font(TextStyle::Monospace),
                         );
                         ui.end_row();
                         ui.label("File mask");
-                        ui.add(
+                        skin::field(
+                            ui,
                             egui::TextEdit::singleline(&mut dialog.mask)
                                 .desired_width(300.0)
                                 .font(TextStyle::Monospace),
                         );
                         ui.end_row();
                         ui.label("Containing text");
-                        ui.add(
+                        skin::field(
+                            ui,
                             egui::TextEdit::singleline(&mut dialog.contains)
                                 .desired_width(420.0)
                                 .font(TextStyle::Monospace),
@@ -5699,28 +5705,24 @@ fn render_finder_dialog(ctx: &egui::Context, dialog: &mut FinderDialog) -> Outco
                         ui.end_row();
                         ui.label("Options");
                         ui.horizontal(|ui| {
-                            ui.checkbox(&mut dialog.case_sensitive, "Case sensitive");
-                            ui.checkbox(&mut dialog.include_subdirs, "Include subfolders");
+                            skin::checkbox(ui, &mut dialog.case_sensitive, "Case sensitive");
+                            skin::checkbox(ui, &mut dialog.include_subdirs, "Include subfolders");
                         });
                         ui.end_row();
                     });
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(!running, egui::Button::new("Search"))
+                if skin::enabled_button(ui, !running, "Search", Tone::Blue)
                     .on_hover_text("Finds at most 5000 matches")
                     .clicked()
                 {
                     start_requested = true;
                 }
-                if ui
-                    .add_enabled(running, egui::Button::new("Cancel search"))
-                    .clicked()
-                {
+                if skin::enabled_button(ui, running, "Cancel search", Tone::Silver).clicked() {
                     cancel_requested = true;
                 }
-                if ui.button("Close").clicked() {
+                if skin::button(ui, "Close").clicked() {
                     if let Some(running) = &dialog.running {
                         running.cancel.store(true, Ordering::Relaxed);
                     }
@@ -5836,15 +5838,14 @@ fn render_finder_dialog(ctx: &egui::Context, dialog: &mut FinderDialog) -> Outco
                                 .truncate(),
                             );
                             ui.horizontal(|ui| {
-                                if ui.button("Go to folder").clicked() {
+                                if skin::button(ui, "Go to folder").clicked() {
                                     outcome = Outcome::SearchGoTo {
                                         panel: dialog.panel,
                                         path: item.path.clone(),
                                         is_dir: item.is_dir,
                                     };
                                 }
-                                if ui
-                                    .add_enabled(!item.is_dir, egui::Button::new("View"))
+                                if skin::enabled_button(ui, !item.is_dir, "View", Tone::Silver)
                                     .clicked()
                                 {
                                     outcome = Outcome::SearchView {
@@ -6111,14 +6112,12 @@ fn render_compare_dialog(ctx: &egui::Context, dialog: &mut CompareDialog) -> Out
             ui.separator();
             ui.horizontal(|ui| {
                 let has_diff = !dialog.diff_rows.is_empty();
-                if ui
-                    .add_enabled(has_diff, egui::Button::new("Previous difference"))
+                if skin::enabled_button(ui, has_diff, "Previous difference", Tone::Silver)
                     .clicked()
                 {
                     prev_clicked = true;
                 }
-                if ui
-                    .add_enabled(has_diff, egui::Button::new("Next difference"))
+                if skin::enabled_button(ui, has_diff, "Next difference", Tone::Silver)
                     .clicked()
                 {
                     next_clicked = true;
@@ -6130,7 +6129,7 @@ fn render_compare_dialog(ctx: &egui::Context, dialog: &mut CompareDialog) -> Out
                         dialog.diff_rows.len()
                     ));
                 }
-                if ui.button("Close").clicked() {
+                if skin::button(ui, "Close").clicked() {
                     outcome = Outcome::Close;
                 }
             });
@@ -6302,47 +6301,44 @@ fn render_sync_dialog(ctx: &egui::Context, dialog: &mut SyncDialog) -> Outcome {
             ui.add_space(2.0);
             ui.add_enabled_ui(!running, |ui| {
                 ui.horizontal(|ui| {
-                    if ui
-                        .checkbox(&mut dialog.include_subdirs, "Include subdirectories")
+                    if skin::checkbox(ui, &mut dialog.include_subdirs, "Include subdirectories")
                         .changed()
                     {
                         rescan_requested = true;
                     }
-                    if ui
-                        .checkbox(
-                            &mut dialog.compare_content,
-                            "Compare file contents (slower)",
-                        )
-                        .changed()
+                    if skin::checkbox(
+                        ui,
+                        &mut dialog.compare_content,
+                        "Compare file contents (slower)",
+                    )
+                    .changed()
                     {
                         rescan_requested = true;
                     }
                 });
             });
             ui.horizontal(|ui| {
-                if ui.button("Close").clicked() {
+                if skin::button(ui, "Close").clicked() {
                     if let Some(running) = &dialog.running {
                         running.cancel.store(true, Ordering::Relaxed);
                     }
                     outcome = Outcome::Close;
                 }
-                if ui
-                    .add_enabled(!running, egui::Button::new("Rescan"))
-                    .clicked()
-                {
+                if skin::enabled_button(ui, !running, "Rescan", Tone::Silver).clicked() {
                     rescan_requested = true;
                 }
-                if ui
-                    .add_enabled(
-                        dialog.finished && !running && !dialog.items.is_empty(),
-                        egui::Button::new("Synchronize"),
-                    )
-                    .clicked()
+                if skin::enabled_button(
+                    ui,
+                    dialog.finished && !running && !dialog.items.is_empty(),
+                    "Synchronize",
+                    Tone::Blue,
+                )
+                .clicked()
                 {
                     sync_clicked = true;
                 }
                 if running {
-                    if ui.button("Cancel scan").clicked() {
+                    if skin::button(ui, "Cancel scan").clicked() {
                         if let Some(running) = &dialog.running {
                             running.cancel.store(true, Ordering::Relaxed);
                         }
@@ -6468,7 +6464,7 @@ fn render_sync_dialog(ctx: &egui::Context, dialog: &mut SyncDialog) -> Outcome {
                                     row.col(|ui| {
                                         let action =
                                             actions.get(idx).copied().unwrap_or(SyncAction::Skip);
-                                        if ui.button(action.label()).clicked() {
+                                        if skin::button(ui, action.label()).clicked() {
                                             action_cycles.push(idx);
                                         }
                                     });
@@ -6529,7 +6525,7 @@ fn render_message_dialog(ctx: &egui::Context, dialog: &mut MessageDialog) -> Out
                 });
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.button("OK").clicked() {
+                if skin::button_tone(ui, "OK", Tone::Blue).clicked() {
                     outcome = Outcome::Close;
                 }
             });
@@ -6583,7 +6579,7 @@ fn render_settings_dialog(ctx: &egui::Context, dialog: &mut SettingsDialog) -> O
 
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.button("OK").clicked() {
+                if skin::button_tone(ui, "OK", Tone::Blue).clicked() {
                     let settings = dialog.settings.clone();
                     if settings.family.trim().is_empty()
                         || fonts::find_font_file(&dialog.fonts, &settings.family).is_some()
@@ -6593,12 +6589,12 @@ fn render_settings_dialog(ctx: &egui::Context, dialog: &mut SettingsDialog) -> O
                         dialog.error = Some(format!("Font not found: {}", settings.family.trim()));
                     }
                 }
-                if ui.button("Cancel").clicked() {
+                if skin::button(ui, "Cancel").clicked() {
                     // 還原開啟對話框前的設定。
                     restore_original_settings(ctx, dialog);
                     outcome = Outcome::Close;
                 }
-                if ui.button("Restore defaults").clicked() {
+                if skin::button(ui, "Restore defaults").clicked() {
                     dialog.settings.family.clear();
                     dialog.settings.size = DEFAULT_FONT_SIZE;
                     dialog.settings.bold = false;
@@ -6648,7 +6644,8 @@ fn render_settings_display_tab(ui: &mut egui::Ui, dialog: &mut SettingsDialog) {
     // 也允許直接輸入家族名稱。
     ui.horizontal(|ui| {
         ui.label("Font name:");
-        ui.add(
+        skin::field(
+            ui,
             egui::TextEdit::singleline(&mut dialog.settings.family)
                 .desired_width(280.0)
                 .hint_text("Family name, e.g. Consolas"),
@@ -6667,7 +6664,7 @@ fn render_settings_display_tab(ui: &mut egui::Ui, dialog: &mut SettingsDialog) {
     });
     ui.horizontal_wrapped(|ui| {
         for preset in [8.0f32, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 24.0] {
-            if ui.button(format!("{preset:.0}")).clicked() {
+            if skin::button(ui, &format!("{preset:.0}")).clicked() {
                 dialog.settings.size = preset;
             }
         }
@@ -6675,7 +6672,8 @@ fn render_settings_display_tab(ui: &mut egui::Ui, dialog: &mut SettingsDialog) {
 
     // 粗體：使用同一家族的粗體字重。
     ui.horizontal(|ui| {
-        ui.checkbox(
+        skin::checkbox(
+            ui,
             &mut dialog.settings.bold,
             "Bold (use the bold face of this family)",
         );
@@ -7050,6 +7048,10 @@ mod tests {
                 assert_eq!(dialog.overwrite_flags, vec![true]);
             }
             _ => panic!("expected conflict list"),
+        }
+        // 光澤按鈕較高，視窗自動調整尺寸需要更多幀才穩定。
+        for _ in 0..4 {
+            harness.step();
         }
         harness
             .get_by_role_and_label(egui::Role::Button, "Overwrite all")

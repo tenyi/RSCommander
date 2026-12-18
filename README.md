@@ -4,7 +4,7 @@
 
 > 分析對象：`D:\Desktop\TotalCMD\TOTALCMD64.EXE`（Total Commander 11.58.1 x64，SHA-256 `570f455917d991d32329005e259653fb4817716f137297ed82389ec920352f99`）
 
-## 目前狀態：MVP 0.10（Windows / macOS 可編譯、可啟動、79 個測試通過）
+## 目前狀態：MVP 0.11（Windows / macOS 可編譯、可啟動、80 個測試通過）
 
 ### 核心瀏覽（Phase 1）
 - **雙面板**：左 / 右面板、可拖曳分隔線、作用中面板高亮、`Tab` 切換。
@@ -89,6 +89,7 @@
 - 上方工具列：金屬拉絲漸層背景，大圖示（28 px）+ 浮雕文字的工具項目（Help / Settings / Filter / Select / Drives / Quick View / Find / Compare / Sync / Compare Lists / Hide Same），滑過時出現玻璃光暈、按下內凹；群組之間有立體分隔線。
 - 下方功能鍵列：光澤按鈕（F2-F7 銀色、F8 Delete 紅色、Run 綠色），每個按鈕帶小圖示；選取 / 剪貼簿類按鈕只顯示圖示（滑過顯示說明與快捷鍵）。
 - 面板：分頁為光澤按鈕（作用中為藍色）、Up / 上一頁 / 下一頁 / 磁碟按鈕同款；欄位標題為金屬漸層；游標列為玻璃藍高亮（文字轉白，已選取者為淡紅）。
+- 對話框（MVP 0.11）：所有對話框的按鈕改為光澤按鈕（主要動作如 OK / Copy / Create / Search 為藍色、Delete 為紅色，其餘銀色、停用時半透明）；核取方塊為銀色光澤方塊，勾選後變藍色並帶白色勾號；文字框（含路徑列與命令列）加上內凹陰影與下緣反光；狀態列改為內凹淺灰長條、文字帶浮雕陰影。
 - 實作在 `src/skin.rs`（以 mesh 畫多段垂直漸層的圓角矩形，再疊高光、描邊與文字陰影）；工具列圖示同樣由 `src/icons.rs` 程式繪製。按鈕的無障礙標籤保留完整名稱與快捷鍵（例如 `Compare (Alt+C)`）。
 
 ### macOS 支援
@@ -189,7 +190,7 @@ cargo build --release
 cargo test
 ```
 
-目前 **79 個測試**（macOS 與 Windows 皆可跑；測試暫存目錄會先 canonicalize，避免 macOS `/var` -> `/private/var` 的差異）：
+目前 **80 個測試**（macOS 與 Windows 皆可跑；測試暫存目錄會先 canonicalize，避免 macOS `/var` -> `/private/var` 的差異）：
 
 - 核心：wildcard、目錄列表 / 排序 / 篩選、複製 / 衝突策略 / 遞迴目錄、單檔改名複製（validate / 衝突 / 資料夾改名 / 非法與同名拒絕）、受控進度與取消、移動 / 改名 / 多項移動、刪除 / 唯讀清除、建檔建目錄、設定檔 round-trip（含字型、粗體與配色設定）、多重改名規則 / 兩階段交換、**系統字型列舉與 TrueType `name` 表解析（家族名稱與粗體子家族）**。
 - ZIP：pack（Stored / Deflate）、列表（隱含目錄 / 空目錄 / 時間）、讀取 entry / 截斷、選取目錄展開、衝突、進度、取消移除部分 ZIP / 部分目的檔、zip-slip 不安全名稱、禁止在來源資料夾內建封存。
@@ -248,7 +249,7 @@ docs/
 - 尚未實作：7z / RAR / zstd 等其他封存格式、FTP、目錄熱清單（`Ctrl+D`）、自訂欄位 / 檢視模式、WLX / WCX / WFX / WDX 外掛介面、`wincmd.ini` 相容匯入、Shell 圖示 / 縮圖、NTFS 權限與長路徑（>260 字元）。
 - 符號連結 / junction 的進階操作與循環防護尚未完整。
 - macOS：尚未提供 `.app` 打包與 `.icns`；檔案剪貼簿每次透過 `osascript` 存取（約 0.1 秒）且沒有「剪下」語意；移到垃圾桶不支援 Finder 的「放回原處」；F 鍵在 Mac 鍵盤上需搭配 fn（或在系統設定改為標準功能鍵）。
-- 對話框（Copy / Settings 等）內的按鈕與核取方塊仍是 egui 預設樣式，尚未套用擬物化外觀。
+- 擬物化外觀尚未涵蓋：下拉選單（ComboBox）、數值欄（DragValue）、分頁切換標籤、捲軸、對話框視窗標題列，仍為 egui 預設樣式。
 
 ## 文件
 
