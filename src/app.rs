@@ -1,0 +1,7946 @@
+//! egui front end for RSCommander: a dual-pane orthodox file manager.
+//!
+//! The UI follows Total Commander's basic interaction model: two panels,
+//! Tab switches panels, Insert/Space selects, F3-F8 are view/edit/copy/move/
+//! mkdir/delete, and the command line sits above the function-key bar.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{
+    self, Align, Align2, Color32, FontId, Key, Layout, RichText, Stroke, TextStyle, Vec2,
+};
+use egui_extras::{Column, TableBuilder};
+
+use crate::core::archive::{
+    archive_selection_stats, collect_archive_conflicts, create_zip_controlled,
+    extract_archive_selection_controlled, inner_path_from_entry, is_zip_file, read_archive_entry,
+};
+use crate::core::compare::{
+    compare_file_lists, compare_files, pick_compare_pair, CompareKind, CompareResult, DiffRow,
+    RowKind,
+};
+use crate::core::config::{Config, TabConfig, DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE};
+use crate::core::entry::FileEntry;
+use crate::core::fonts::{self, FontEntry};
+use crate::core::format::{
+    display_path, format_attributes, format_datetime, format_size, format_size_short,
+};
+use crate::core::listing::{SortColumn, SortOrder};
+use crate::core::ops::{self, ConflictPolicy, JobProgress, OpError, OpReport};
+use crate::core::platform::{self, is_same_or_inside, path_key, same_path, DriveInfo};
+use crate::core::rename::{build_rename_plan, execute_rename_plan, CaseMode, RenameRules};
+use crate::core::search::{search_files, SearchMatch, SearchProgress, SearchQuery, SearchResult};
+use crate::core::sync::{
+    execute_sync_controlled, scan_sync, validate_sync_roots, SyncAction, SyncItem, SyncOptions,
+    SyncPlan, SyncProgress, SyncStatus, SyncTask,
+};
+use crate::panel::{fallback_dir, ArchiveLocation, Panel, Tab};
+use crate::viewer::{content_from_bytes, load_viewer, ViewerContent};
+
+const LEFT: usize = 0;
+const RIGHT: usize = 1;
+
+/// 使用者自選字型在 `FontDefinitions::font_data` 裡的 key。
+const USER_FONT_DATA_KEY: &str = "rsc-user-font-data";
+
+fn panel_bg(active: bool, base: Color32) -> Color32 {
+    if active {
+        base
+    } else {
+        // 非作用中面板用同一個底色略暗，維持作用中面板的視覺層級。
+        base.gamma_multiply(0.92)
+    }
+}
+
+/// 使用者可設定的配色（設定畫面 → Colors 分頁）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ThemeSettings {
+    /// 面板背景色。
+    panel_bg: Color32,
+    /// 一般文字色。
+    text: Color32,
+    /// 游標／選取高亮色。
+    selection: Color32,
+}
+
+impl Default for ThemeSettings {
+    fn default() -> Self {
+        Self {
+            panel_bg: Color32::from_rgb(236, 236, 236),
+            text: Color32::from_rgb(20, 20, 20),
+            selection: Color32::from_rgb(0, 120, 215),
+        }
+    }
+}
+
+/// 顏色轉成 `rrggbb` 十六進位字串（寫進設定檔）。
+fn color_to_hex(color: Color32) -> String {
+    format!("{:02x}{:02x}{:02x}", color.r(), color.g(), color.b())
+}
+
+/// 由 `rrggbb` 十六進位字串解析顏色；格式不正確時用預設色。
+fn hex_to_color(text: &str, fallback: Color32) -> Color32 {
+    let trimmed = text.trim();
+    if trimmed.len() == 6 {
+        if let Ok(value) = u32::from_str_radix(trimmed, 16) {
+            return Color32::from_rgb(
+                ((value >> 16) & 0xff) as u8,
+                ((value >> 8) & 0xff) as u8,
+                (value & 0xff) as u8,
+            );
+        }
+    }
+    fallback
+}
+
+/// 一組可套用的顯示設定（字型 + 配色）。
+#[derive(Clone, Debug, PartialEq)]
+struct DisplaySettings {
+    /// 字型家族名稱；空字串代表內建字型。
+    family: String,
+    /// 字型大小（點）。
+    size: f32,
+    /// 是否使用粗體字重。
+    bold: bool,
+    /// 配色。
+    theme: ThemeSettings,
+}
+fn text_black() -> Color32 {
+    Color32::from_rgb(20, 20, 20)
+}
+fn text_gray() -> Color32 {
+    Color32::from_rgb(90, 90, 90)
+}
+fn selected_red() -> Color32 {
+    Color32::from_rgb(176, 0, 0)
+}
+fn error_red() -> Color32 {
+    Color32::from_rgb(190, 30, 30)
+}
+fn accent_blue() -> Color32 {
+    Color32::from_rgb(0, 90, 180)
+}
+
+/// Startup locations parsed from the command line.
+#[derive(Clone, Debug, Default)]
+pub struct StartupPaths {
+    pub left: Option<PathBuf>,
+    pub right: Option<PathBuf>,
+}
+
+impl StartupPaths {
+    pub fn from_args<I: IntoIterator<Item = String>>(args: I) -> StartupPaths {
+        let mut startup = StartupPaths::default();
+        let mut positional: Vec<PathBuf> = Vec::new();
+        for arg in args {
+            let upper = arg.to_uppercase();
+            if let Some(rest) = arg
+                .strip_prefix("/L=")
+                .or_else(|| arg.strip_prefix("-L="))
+                .or_else(|| arg.strip_prefix("/l="))
+            {
+                if !rest.is_empty() {
+                    startup.left = Some(PathBuf::from(rest));
+                }
+            } else if let Some(rest) = arg
+                .strip_prefix("/R=")
+                .or_else(|| arg.strip_prefix("-R="))
+                .or_else(|| arg.strip_prefix("/r="))
+            {
+                if !rest.is_empty() {
+                    startup.right = Some(PathBuf::from(rest));
+                }
+            } else if arg.starts_with('/') && arg.len() <= 3 && upper != "/" {
+                // Ignore unknown switch-like arguments such as /N or /T.
+                continue;
+            } else if !arg.is_empty() {
+                positional.push(PathBuf::from(arg));
+            }
+        }
+        if startup.left.is_none() {
+            startup.left = positional.first().cloned();
+        }
+        if startup.right.is_none() {
+            startup.right = positional.get(1).cloned();
+        }
+        startup
+    }
+}
+
+#[derive(Clone, Debug)]
+struct FileClipboard {
+    paths: Vec<PathBuf>,
+    cut: bool,
+    /// True when the paths were also written to the Windows clipboard.
+    system: bool,
+}
+
+struct QuickViewState {
+    source_panel: usize,
+    target_panel: usize,
+    identity: String,
+    preview: QuickPreview,
+}
+
+enum QuickPreview {
+    Empty(String),
+    Folder(String),
+    Content(ViewerContent),
+    Image {
+        texture: egui::TextureHandle,
+        width: u32,
+        height: u32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JobKind {
+    Copy,
+    Move,
+    Delete,
+    Recycle,
+    Extract,
+    Compress,
+    Sync,
+}
+
+impl JobKind {
+    fn title(self) -> &'static str {
+        match self {
+            JobKind::Copy => "Copy",
+            JobKind::Move => "Move",
+            JobKind::Delete => "Delete",
+            JobKind::Recycle => "Recycle Bin",
+            JobKind::Extract => "Extract",
+            JobKind::Compress => "Create ZIP",
+            JobKind::Sync => "Synchronize",
+        }
+    }
+}
+
+enum JobEvent {
+    Progress(JobProgress),
+    Finished(Result<OpReport, JobFailure>),
+}
+
+enum JobFailure {
+    Cancelled,
+    Message(String),
+}
+
+struct BackgroundJob {
+    kind: JobKind,
+    receiver: Receiver<JobEvent>,
+    cancel: Arc<AtomicBool>,
+    progress: JobProgress,
+    clear_cut_on_success: bool,
+    started: Instant,
+}
+
+pub struct App {
+    panels: [Panel; 2],
+    active: usize,
+    cmdline: String,
+    cmd_history: Vec<String>,
+    show_hidden: bool,
+    dirs_first: bool,
+    modal: Option<Modal>,
+    status: String,
+    status_is_error: bool,
+    config_path: PathBuf,
+    drives: Vec<DriveInfo>,
+    quick_search: String,
+    quick_search_at: Option<Instant>,
+    last_window_size: Vec2,
+    job: Option<BackgroundJob>,
+    clipboard: Option<FileClipboard>,
+    quick_view: Option<QuickViewState>,
+    /// 使用者選擇的字型家族名稱；空字串代表使用內建字型。
+    font_family: String,
+    /// 字型大小（點）。
+    font_size: f32,
+    /// 是否使用所選家族的粗體字重。
+    font_bold: bool,
+    /// 使用者可設定的配色。
+    theme: ThemeSettings,
+    /// 已安裝字型清單快取（開啟設定畫面時掃描一次即可）。
+    font_list: Option<Vec<FontEntry>>,
+}
+
+impl App {
+    pub fn new(ctx: &egui::Context, startup: StartupPaths) -> App {
+        Self::new_with_config(ctx, startup, None)
+    }
+
+    pub(crate) fn new_with_config(
+        ctx: &egui::Context,
+        startup: StartupPaths,
+        config_path_override: Option<PathBuf>,
+    ) -> App {
+        configure_style(ctx);
+        let config_path = config_path_override.unwrap_or_else(Config::default_path);
+        let cfg = Config::load_first(&config_path);
+        let show_hidden = cfg.show_hidden;
+        let dirs_first = cfg.dirs_first;
+        let font_family = cfg.font_family.clone();
+        let font_size = cfg.font_size;
+        let font_bold = cfg.font_bold;
+        let theme = ThemeSettings {
+            panel_bg: hex_to_color(&cfg.panel_bg, ThemeSettings::default().panel_bg),
+            text: hex_to_color(&cfg.text_color, ThemeSettings::default().text),
+            selection: hex_to_color(&cfg.selection_color, ThemeSettings::default().selection),
+        };
+        // 套用設定檔中的字型（字型名稱 + 大小 + 粗體）與配色。
+        let font_error = apply_font_settings(
+            ctx,
+            &fonts::installed_fonts(),
+            &font_family,
+            font_size,
+            font_bold,
+        )
+        .err();
+        apply_theme(ctx, &theme);
+
+        let make_tabs = |tabs_cfg: &[TabConfig], override_path: &Option<PathBuf>| -> Vec<Tab> {
+            if let Some(path) = override_path {
+                vec![Tab::new(
+                    path,
+                    SortColumn::Name,
+                    SortOrder::Ascending,
+                    String::new(),
+                    show_hidden,
+                    dirs_first,
+                )]
+            } else {
+                let mut tabs: Vec<Tab> = tabs_cfg
+                    .iter()
+                    .map(|c| Tab::from_config(c, show_hidden, dirs_first))
+                    .collect();
+                if tabs.is_empty() {
+                    tabs.push(Tab::new(
+                        &fallback_dir(),
+                        SortColumn::Name,
+                        SortOrder::Ascending,
+                        String::new(),
+                        show_hidden,
+                        dirs_first,
+                    ));
+                }
+                tabs
+            }
+        };
+
+        let left_tabs = make_tabs(&cfg.left_tabs, &startup.left);
+        let right_tabs = make_tabs(&cfg.right_tabs, &startup.right);
+        let left_active = if startup.left.is_some() {
+            0
+        } else {
+            cfg.left_active.min(left_tabs.len() - 1)
+        };
+        let right_active = if startup.right.is_some() {
+            0
+        } else {
+            cfg.right_active.min(right_tabs.len() - 1)
+        };
+
+        let mut app = App {
+            panels: [
+                Panel {
+                    tabs: left_tabs,
+                    active: left_active,
+                },
+                Panel {
+                    tabs: right_tabs,
+                    active: right_active,
+                },
+            ],
+            active: LEFT,
+            cmdline: String::new(),
+            cmd_history: cfg.command_history.clone(),
+            show_hidden,
+            dirs_first,
+            modal: None,
+            status: "RSCommander 0.9 - F1 Help | Tab switch panel | Insert/Space select"
+                .to_string(),
+            status_is_error: font_error.is_some(),
+            config_path,
+            drives: platform::drives(),
+            quick_search: String::new(),
+            quick_search_at: None,
+            last_window_size: Vec2::new(cfg.window_width, cfg.window_height),
+            job: None,
+            clipboard: None,
+            quick_view: None,
+            font_family,
+            font_size,
+            font_bold,
+            theme,
+            font_list: None,
+        };
+        // 字型套用失敗（例如字型已被移除）時在狀態列說明，並沿用內建字型。
+        if let Some(err) = font_error {
+            app.status = format!("{} | {}", app.status, err);
+        }
+        app
+    }
+
+    fn build_config(&self) -> Config {
+        let left = &self.panels[LEFT];
+        let right = &self.panels[RIGHT];
+        Config {
+            show_hidden: self.show_hidden,
+            dirs_first: self.dirs_first,
+            left_tabs: left.tabs.iter().map(Tab::to_config).collect(),
+            right_tabs: right.tabs.iter().map(Tab::to_config).collect(),
+            left_active: left.active,
+            right_active: right.active,
+            command_history: self.cmd_history.clone(),
+            window_width: self.last_window_size.x,
+            window_height: self.last_window_size.y,
+            font_family: self.font_family.clone(),
+            font_size: self.font_size,
+            font_bold: self.font_bold,
+            panel_bg: color_to_hex(self.theme.panel_bg),
+            text_color: color_to_hex(self.theme.text),
+            selection_color: color_to_hex(self.theme.selection),
+        }
+    }
+
+    /// 立刻把目前的設定寫回設定檔（設定畫面確定後呼叫）。
+    fn save_config(&mut self) -> std::io::Result<PathBuf> {
+        let cfg = self.build_config();
+        cfg.save(&self.config_path)
+    }
+
+    pub fn active_path(&self) -> PathBuf {
+        self.panels[self.active].active_tab().path.clone()
+    }
+
+    fn set_status(&mut self, text: impl Into<String>) {
+        self.status = text.into();
+        self.status_is_error = false;
+    }
+
+    fn set_error(&mut self, text: impl Into<String>) {
+        self.status = text.into();
+        self.status_is_error = true;
+    }
+
+    fn show_message(&mut self, title: impl Into<String>, text: impl Into<String>) {
+        self.modal = Some(Modal::Message(MessageDialog {
+            title: title.into(),
+            text: text.into(),
+        }));
+    }
+
+    fn fail(&mut self, title: impl Into<String>, err: impl std::fmt::Display) {
+        self.show_message(title, err.to_string());
+    }
+
+    // ------------------------------------------------------------------
+    // Navigation / panel operations
+    // ------------------------------------------------------------------
+
+    fn navigate_panel(&mut self, panel: usize, path: &Path) {
+        let show_hidden = self.show_hidden;
+        let dirs_first = self.dirs_first;
+        let result = self.panels[panel]
+            .active_tab_mut()
+            .navigate(path, show_hidden, dirs_first);
+        match result {
+            Ok(()) => self.set_status(format!(
+                "Folder: {}",
+                display_path(&self.panels[panel].active_tab().path)
+            )),
+            Err(err) => {
+                if panel == self.active {
+                    self.panels[panel].active_tab_mut().path_input =
+                        self.panels[panel].active_tab().display_path();
+                }
+                self.set_error(format!("Cannot open folder: {err}"));
+            }
+        }
+    }
+
+    fn go_up_panel(&mut self, panel: usize) {
+        let show_hidden = self.show_hidden;
+        let dirs_first = self.dirs_first;
+        let result = self.panels[panel]
+            .active_tab_mut()
+            .go_up(show_hidden, dirs_first);
+        if let Err(err) = result {
+            self.set_error(format!("Cannot go up: {err}"));
+        }
+    }
+
+    fn go_back_panel(&mut self, panel: usize) {
+        let show_hidden = self.show_hidden;
+        let dirs_first = self.dirs_first;
+        let result = self.panels[panel]
+            .active_tab_mut()
+            .go_back(show_hidden, dirs_first);
+        if let Err(err) = result {
+            self.set_error(format!("Cannot go back: {err}"));
+        }
+    }
+
+    fn go_forward_panel(&mut self, panel: usize) {
+        let show_hidden = self.show_hidden;
+        let dirs_first = self.dirs_first;
+        let result = self.panels[panel]
+            .active_tab_mut()
+            .go_forward(show_hidden, dirs_first);
+        if let Err(err) = result {
+            self.set_error(format!("Cannot go forward: {err}"));
+        }
+    }
+
+    fn refresh_panel(&mut self, panel: usize) {
+        let show_hidden = self.show_hidden;
+        let dirs_first = self.dirs_first;
+        let tab = self.panels[panel].active_tab_mut();
+        if let Err(err) = tab.reload(show_hidden, dirs_first) {
+            // The current folder may have been deleted/renamed: walk up to the
+            // nearest ancestor that still exists.
+            let mut moved = false;
+            let mut target = tab.path.parent().map(Path::to_path_buf);
+            while let Some(candidate) = target {
+                if tab.navigate(&candidate, show_hidden, dirs_first).is_ok() {
+                    moved = true;
+                    break;
+                }
+                target = candidate.parent().map(Path::to_path_buf);
+            }
+            if !moved {
+                tab.error = Some(err.to_string());
+            }
+        }
+    }
+
+    fn refresh_active_panel(&mut self) {
+        self.refresh_panel(self.active);
+        self.set_status("Refreshed");
+    }
+
+    fn refresh_both_active_panels(&mut self) {
+        self.refresh_panel(LEFT);
+        self.refresh_panel(RIGHT);
+    }
+
+    fn switch_active_panel(&mut self) {
+        self.active = 1 - self.active;
+    }
+
+    fn new_tab_panel(&mut self, panel: usize, activate: bool, path: Option<PathBuf>) {
+        let show_hidden = self.show_hidden;
+        let dirs_first = self.dirs_first;
+        let (col, order, filter, source_archive, source_path) = {
+            let source = self.panels[panel].active_tab();
+            (
+                source.sort_column,
+                source.sort_order,
+                source.filter.clone(),
+                source.archive.clone(),
+                source.path.clone(),
+            )
+        };
+        let tab = if let Some(target_path) = path {
+            Tab::new(&target_path, col, order, filter, show_hidden, dirs_first)
+        } else if let Some(arch) = source_archive {
+            Tab::from_archive(
+                &arch.zip_path,
+                &arch.inner_dir,
+                col,
+                order,
+                filter,
+                show_hidden,
+                dirs_first,
+            )
+        } else {
+            Tab::new(&source_path, col, order, filter, show_hidden, dirs_first)
+        };
+        self.panels[panel].new_tab(tab, activate);
+        if activate {
+            self.active = panel;
+        }
+    }
+
+    fn new_archive_tab_panel(
+        &mut self,
+        panel: usize,
+        zip_path: &Path,
+        inner_dir: &str,
+        activate: bool,
+    ) {
+        let show_hidden = self.show_hidden;
+        let dirs_first = self.dirs_first;
+        let (col, order, filter) = {
+            let source = self.panels[panel].active_tab();
+            (source.sort_column, source.sort_order, source.filter.clone())
+        };
+        let tab = Tab::from_archive(
+            zip_path,
+            inner_dir,
+            col,
+            order,
+            filter,
+            show_hidden,
+            dirs_first,
+        );
+        self.panels[panel].new_tab(tab, activate);
+        if activate {
+            self.active = panel;
+        }
+    }
+
+    fn open_archive_panel(&mut self, panel: usize, zip_path: &Path, inner_dir: &str) {
+        let show_hidden = self.show_hidden;
+        let dirs_first = self.dirs_first;
+        let result = self.panels[panel].active_tab_mut().open_archive(
+            zip_path,
+            inner_dir,
+            show_hidden,
+            dirs_first,
+        );
+        match result {
+            Ok(()) => self.set_status(format!(
+                "Archive: {}",
+                self.panels[panel].active_tab().display_path()
+            )),
+            Err(err) => self.set_error(format!("Cannot open archive: {err}")),
+        }
+    }
+
+    fn view_archive_entry(&mut self, zip_path: &Path, entry: &FileEntry) {
+        let Some(inner) = inner_path_from_entry(zip_path, &entry.path) else {
+            self.set_error("Cannot resolve archive entry.");
+            return;
+        };
+        if inner.is_empty() {
+            return;
+        }
+        match read_archive_entry(zip_path, &inner, Some(crate::viewer::MAX_TEXT_BYTES as u64)) {
+            Ok(data) => {
+                let content = content_from_bytes(data.bytes, data.size);
+                self.modal = Some(Modal::Viewer(ViewerDialog {
+                    title: format!("View - {} [zip]", entry.name),
+                    content,
+                }));
+            }
+            Err(err) => self.set_error(format!("Cannot read archive entry: {err}")),
+        }
+    }
+
+    fn close_tab_panel(&mut self, panel: usize, index: usize) {
+        if self.panels[panel].tabs.len() <= 1 {
+            self.set_error("At least one tab must remain open.");
+            return;
+        }
+        self.panels[panel].close_tab(index);
+    }
+
+    fn swap_dirs(&mut self) {
+        self.quick_view = None;
+        let active = self.active;
+        let other = 1 - active;
+        let idx_a = self.panels[active]
+            .active
+            .min(self.panels[active].tabs.len().saturating_sub(1));
+        let idx_b = self.panels[other]
+            .active
+            .min(self.panels[other].tabs.len().saturating_sub(1));
+        let tab_a = self.panels[active].tabs.remove(idx_a);
+        let tab_b = self.panels[other].tabs.remove(idx_b);
+        self.panels[active].tabs.insert(idx_a, tab_b);
+        self.panels[other].tabs.insert(idx_b, tab_a);
+        self.panels[active].active = idx_a.min(self.panels[active].tabs.len() - 1);
+        self.panels[other].active = idx_b.min(self.panels[other].tabs.len() - 1);
+    }
+
+    fn swap_panels(&mut self) {
+        self.quick_view = None;
+        self.panels.swap(0, 1);
+        self.active = 1 - self.active;
+    }
+
+    fn sort_active(&mut self, column: SortColumn) {
+        let show_hidden = self.show_hidden;
+        let dirs_first = self.dirs_first;
+        self.panels[self.active]
+            .active_tab_mut()
+            .sort_by(column, show_hidden, dirs_first);
+    }
+
+    // ------------------------------------------------------------------
+    // Cursor actions
+    // ------------------------------------------------------------------
+
+    fn open_cursor(&mut self, new_tab: bool, via_shell: bool) {
+        let active = self.active;
+        let (entry, archive) = {
+            let tab = self.panels[active].active_tab();
+            (tab.cursor_entry().cloned(), tab.archive.clone())
+        };
+        let Some(entry) = entry else { return };
+        if entry.is_parent() {
+            self.go_up_panel(active);
+            return;
+        }
+        if entry.is_dir_like() {
+            if let Some(arch) = archive {
+                if let Some(inner) = inner_path_from_entry(&arch.zip_path, &entry.path) {
+                    let inner_dir = format!("{}/", inner.trim_matches('/'));
+                    if new_tab {
+                        self.new_archive_tab_panel(active, &arch.zip_path, &inner_dir, true);
+                    } else {
+                        self.open_archive_panel(active, &arch.zip_path, &inner_dir);
+                    }
+                }
+            } else if new_tab {
+                self.new_tab_panel(active, true, Some(entry.path.clone()));
+            } else {
+                self.navigate_panel(active, &entry.path);
+            }
+        } else if let Some(arch) = archive {
+            self.view_archive_entry(&arch.zip_path, &entry);
+        } else if is_zip_file(&entry.path) && !via_shell {
+            if new_tab {
+                self.new_archive_tab_panel(active, &entry.path, "", true);
+            } else {
+                self.open_archive_panel(active, &entry.path, "");
+            }
+        } else {
+            match platform::open_file(&entry.path) {
+                Ok(()) => self.set_status(format!("Opened: {}", entry.name)),
+                Err(err) => self.set_error(format!("Cannot open {}: {err}", entry.name)),
+            }
+        }
+    }
+
+    fn activate_row(&mut self, panel: usize, idx: usize) {
+        self.active = panel;
+        let (entry, archive) = {
+            let tab = self.panels[panel].active_tab();
+            (tab.entries.get(idx).cloned(), tab.archive.clone())
+        };
+        let Some(entry) = entry else { return };
+        if entry.is_parent() {
+            self.go_up_panel(panel);
+        } else if entry.is_dir_like() {
+            if let Some(arch) = archive {
+                if let Some(inner) = inner_path_from_entry(&arch.zip_path, &entry.path) {
+                    let inner_dir = format!("{}/", inner.trim_matches('/'));
+                    self.open_archive_panel(panel, &arch.zip_path, &inner_dir);
+                }
+            } else {
+                self.navigate_panel(panel, &entry.path);
+            }
+        } else if let Some(arch) = archive {
+            self.view_archive_entry(&arch.zip_path, &entry);
+        } else if is_zip_file(&entry.path) {
+            self.open_archive_panel(panel, &entry.path, "");
+        } else {
+            match platform::open_file(&entry.path) {
+                Ok(()) => self.set_status(format!("Opened: {}", entry.name)),
+                Err(err) => self.set_error(format!("Cannot open {}: {err}", entry.name)),
+            }
+        }
+    }
+
+    fn toggle_select_cursor(&mut self) {
+        let active = self.active;
+        let cursor = self.panels[active].active_tab().cursor;
+        let changed = self.panels[active].active_tab_mut().toggle_select(cursor);
+        if changed.is_some() {
+            self.panels[active].active_tab_mut().move_cursor(1);
+        }
+    }
+
+    fn view_cursor(&mut self) {
+        let active = self.active;
+        let entry = self.panels[active].active_tab().cursor_entry().cloned();
+        let Some(entry) = entry else { return };
+        if entry.is_parent() {
+            self.set_status("The .. entry is a folder; press Enter to open its parent.");
+            return;
+        }
+        if entry.is_dir_like() {
+            self.show_message("View", "This is a folder. Enter opens it, F3 views files.");
+            return;
+        }
+        let archive = self.panels[active].active_tab().archive.clone();
+        if let Some(arch) = archive {
+            self.view_archive_entry(&arch.zip_path, &entry);
+            return;
+        }
+        let content = load_viewer(&entry.path);
+        self.modal = Some(Modal::Viewer(ViewerDialog {
+            title: format!("View - {}", entry.name),
+            content,
+        }));
+    }
+
+    fn edit_cursor(&mut self) {
+        let active = self.active;
+        let entry = self.panels[active].active_tab().cursor_entry().cloned();
+        let Some(entry) = entry else { return };
+        if entry.is_dir_like() {
+            self.set_error("Folders cannot be edited.");
+            return;
+        }
+        if self.panels[active].active_tab().is_archive() {
+            self.set_error(
+                "Editing files inside archives is not supported. Extract them with F5 first.",
+            );
+            return;
+        }
+        match std::process::Command::new("notepad.exe")
+            .arg(&entry.path)
+            .spawn()
+        {
+            Ok(_) => self.set_status(format!("Editing: {}", entry.name)),
+            Err(err) => self.set_error(format!("Cannot start notepad.exe: {err}")),
+        }
+    }
+
+    fn show_properties(&mut self) {
+        let active = self.active;
+        let entry = self.panels[active].active_tab().cursor_entry().cloned();
+        let Some(entry) = entry else { return };
+        let mut text = String::new();
+        text.push_str(&format!("Name: {}\n", entry.name));
+        text.push_str(&format!("Path: {}\n", display_path(&entry.path)));
+        text.push_str(&format!(
+            "Type: {}\n",
+            match entry.kind {
+                crate::core::entry::EntryKind::Parent => "Parent folder",
+                crate::core::entry::EntryKind::Directory => "Folder",
+                crate::core::entry::EntryKind::File => "File",
+                crate::core::entry::EntryKind::Symlink => "Link",
+            }
+        ));
+        if !entry.is_parent() {
+            text.push_str(&format!(
+                "Size: {} bytes ({})\n",
+                format_size(entry.size),
+                format_size_short(entry.size)
+            ));
+            text.push_str(&format!("Modified: {}\n", format_datetime(entry.modified)));
+            text.push_str(&format!("Attributes: {}\n", format_attributes(&entry)));
+        }
+        self.show_message(format!("Properties - {}", entry.name), text);
+    }
+
+    fn calculate_space(&mut self) {
+        let active = self.active;
+        let (targets, archive) = {
+            let tab = self.panels[active].active_tab();
+            (tab.targets(), tab.archive.clone())
+        };
+        if targets.is_empty() {
+            self.set_error("No file or folder selected for size calculation.");
+            return;
+        }
+        let mut files = 0u64;
+        let mut bytes = 0u64;
+        if let Some(arch) = archive {
+            let names = archive_selection_names(&arch, &targets);
+            match archive_selection_stats(&arch.zip_path, &names) {
+                Ok((entries, total)) => {
+                    files = entries;
+                    bytes = total;
+                }
+                Err(err) => {
+                    self.set_error(format!("Cannot read archive: {err}"));
+                    return;
+                }
+            }
+        } else {
+            for entry in &targets {
+                let (f, b) = ops::directory_stats(&entry.path);
+                files += f;
+                bytes += b;
+            }
+        }
+        self.show_message(
+            "Calculate occupied space",
+            format!(
+                "Files: {}\nTotal bytes: {}\nApproximately: {}",
+                files,
+                format_size(bytes),
+                format_size_short(bytes)
+            ),
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Operation dialogs
+    // ------------------------------------------------------------------
+
+    fn ensure_not_busy(&mut self) -> bool {
+        if self.job.is_some() {
+            self.set_error("A file operation is already running. Wait or cancel it first.");
+            false
+        } else {
+            true
+        }
+    }
+
+    fn start_copy(&mut self) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        let active = self.active;
+        let (archive, targets) = {
+            let tab = self.panels[active].active_tab();
+            (tab.archive.clone(), tab.targets())
+        };
+        if let Some(arch) = archive {
+            if targets.is_empty() {
+                self.set_error("No file or folder selected to extract.");
+                return;
+            }
+            let selections = archive_selection_names(&arch, &targets);
+            if selections.is_empty() {
+                self.set_error("No archive entries selected to extract.");
+                return;
+            }
+            let base_dir = self.panels[active].active_tab().path.clone();
+            let dest = self.panels[1 - active].active_tab().path.clone();
+            self.modal = Some(Modal::Extract(ExtractDialog {
+                panel: active,
+                zip_path: arch.zip_path,
+                selections,
+                base_dir,
+                dest_dir: display_path(&dest),
+                conflicts: None,
+                overwrite_flags: Vec::new(),
+                error: None,
+            }));
+            return;
+        }
+        let targets: Vec<PathBuf> = targets.into_iter().map(|e| e.path).collect();
+        if targets.is_empty() {
+            self.set_error("No file or folder selected to copy.");
+            return;
+        }
+        let base_dir = self.panels[active].active_tab().path.clone();
+        let dest = self.panels[1 - active].active_tab().path.clone();
+        self.modal = Some(Modal::Transfer(TransferDialog {
+            kind: TransferKind::Copy,
+            panel: active,
+            sources: targets,
+            base_dir,
+            dest_dir: display_path(&dest),
+            conflicts: None,
+            overwrite_flags: Vec::new(),
+            error: None,
+            cut_after_success: false,
+            rename_to: None,
+        }));
+    }
+
+    /// Shift+F5：同目錄複製改名。
+    /// 單選項目時，對話框的目標欄位改為「新名稱」（預設 `<原名> - Copy`），
+    /// 複製到來源所在資料夾；多選時沿用一般複製對話框，目標欄位是資料夾
+    /// （預設同目錄，需改成其他資料夾才能複製，否則 validate_copy 會拒絕相同路徑）。
+    fn start_copy_in_place(&mut self) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        let active = self.active;
+        let (archive, targets, base_dir) = {
+            let tab = self.panels[active].active_tab();
+            (tab.is_archive(), tab.targets(), tab.path.clone())
+        };
+        if archive {
+            self.set_error(
+                "Copying with rename inside an archive is not supported. Extract first.",
+            );
+            return;
+        }
+        if targets.is_empty() {
+            self.set_error("No file or folder selected to copy.");
+            return;
+        }
+        let sources: Vec<PathBuf> = targets.into_iter().map(|e| e.path).collect();
+        // 只有單選時才提供改名；多選時欄位仍解讀為目標資料夾。
+        let rename_to = if sources.len() == 1 {
+            Some(default_copy_name(&sources[0]))
+        } else {
+            None
+        };
+        self.modal = Some(Modal::Transfer(TransferDialog {
+            kind: TransferKind::Copy,
+            panel: active,
+            sources,
+            dest_dir: display_path(&base_dir),
+            base_dir,
+            conflicts: None,
+            overwrite_flags: Vec::new(),
+            error: None,
+            cut_after_success: false,
+            rename_to,
+        }));
+    }
+
+    fn start_pack(&mut self) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        let active = self.active;
+        if self.panels[active].active_tab().is_archive() {
+            self.set_error("Packing is not supported from inside an archive.");
+            return;
+        }
+        let targets = self.panels[active].active_tab().targets();
+        if targets.is_empty() {
+            self.set_error("No file or folder selected to pack.");
+            return;
+        }
+        let base_dir = self.panels[active].active_tab().path.clone();
+        let sources: Vec<PathBuf> = targets.iter().map(|e| e.path.clone()).collect();
+        let default_name = if targets.len() == 1 {
+            let source = &targets[0].path;
+            let stem = if source.is_dir() {
+                source
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "archive".to_string())
+            } else {
+                source
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "archive".to_string())
+            };
+            let mut candidate = format!("{stem}.zip");
+            if same_path(source, &base_dir.join(&candidate)) {
+                let full = source
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "archive".to_string());
+                candidate = format!("{full}.zip");
+            }
+            candidate
+        } else {
+            "archive.zip".to_string()
+        };
+        let zip_path = base_dir.join(default_name);
+        self.modal = Some(Modal::Pack(PackDialog {
+            panel: active,
+            sources,
+            base_dir,
+            zip_path: display_path(&zip_path),
+            compress: true,
+            error: None,
+        }));
+    }
+
+    fn start_move(&mut self, rename_in_place: bool) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        let active = self.active;
+        if self.panels[active].active_tab().is_archive() {
+            self.set_error("Moving or renaming inside an archive is not supported. Extract first.");
+            return;
+        }
+        let targets = self.panels[active].active_tab().targets();
+        if targets.is_empty() {
+            self.set_error("No file or folder selected to move.");
+            return;
+        }
+        if targets.len() > 1 {
+            if rename_in_place {
+                self.show_message(
+                    "Rename",
+                    "Shift+F6 renames one item at a time. Use Ctrl+M for the multi-rename tool.",
+                );
+                return;
+            }
+            let base_dir = self.panels[active].active_tab().path.clone();
+            let dest = self.panels[1 - active].active_tab().path.clone();
+            let sources: Vec<PathBuf> = targets.into_iter().map(|e| e.path).collect();
+            self.modal = Some(Modal::Transfer(TransferDialog {
+                kind: TransferKind::Move,
+                panel: active,
+                sources,
+                base_dir,
+                dest_dir: display_path(&dest),
+                conflicts: None,
+                overwrite_flags: Vec::new(),
+                error: None,
+                cut_after_success: false,
+                rename_to: None,
+            }));
+            return;
+        }
+        let source = targets[0].path.clone();
+        let base_dir = self.panels[active].active_tab().path.clone();
+        let default_target = if rename_in_place {
+            source.clone()
+        } else {
+            let name = source
+                .file_name()
+                .map(|n| n.to_os_string())
+                .unwrap_or_default();
+            self.panels[1 - active].active_tab().path.join(name)
+        };
+        self.modal = Some(Modal::Move(MoveDialog {
+            panel: active,
+            source,
+            base_dir,
+            target: display_path(&default_target),
+            error: None,
+            rename_in_place,
+        }));
+    }
+
+    fn start_mkdir(&mut self, in_other_panel: bool) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        let active = self.active;
+        if self.panels[active].active_tab().is_archive() && !in_other_panel {
+            self.set_error("Creating folders inside an archive is not supported.");
+            return;
+        }
+        let parent = if in_other_panel {
+            self.panels[1 - active].active_tab().path.clone()
+        } else {
+            self.panels[active].active_tab().path.clone()
+        };
+        self.modal = Some(Modal::Mkdir(MkdirDialog {
+            panel: active,
+            parent,
+            name: "New Folder".to_string(),
+            error: None,
+        }));
+    }
+
+    fn start_new_file(&mut self) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        let active = self.active;
+        if self.panels[active].active_tab().is_archive() {
+            self.set_error("Creating files inside an archive is not supported.");
+            return;
+        }
+        let parent = self.panels[active].active_tab().path.clone();
+        self.modal = Some(Modal::NewFile(NewFileDialog {
+            panel: active,
+            parent,
+            name: "new.txt".to_string(),
+            error: None,
+        }));
+    }
+
+    fn start_delete(&mut self, permanent: bool) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        let active = self.active;
+        if self.panels[active].active_tab().is_archive() {
+            self.set_error(
+                "Deleting entries inside an archive is not supported yet. Extract first.",
+            );
+            return;
+        }
+        let targets = self.panels[active].active_tab().target_paths();
+        if targets.is_empty() {
+            self.set_error("No file or folder selected to delete.");
+            return;
+        }
+        self.modal = Some(Modal::Delete(DeleteDialog { targets, permanent }));
+    }
+
+    fn start_select_mask(&mut self, select: bool) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        let active = self.active;
+        let mask = self.panels[active].active_tab().filter.clone();
+        let _ = select;
+        self.modal = Some(Modal::SelectMask(SelectMaskDialog {
+            panel: active,
+            mask: if mask.is_empty() {
+                "*.*".to_string()
+            } else {
+                mask
+            },
+        }));
+    }
+
+    fn start_quick_filter(&mut self) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        let active = self.active;
+        let mask = self.panels[active].active_tab().filter.clone();
+        self.modal = Some(Modal::QuickFilter(QuickFilterDialog {
+            panel: active,
+            mask,
+        }));
+    }
+
+    fn start_drive_picker(&mut self, panel: usize) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        self.drives = platform::drives();
+        self.modal = Some(Modal::Drives(DrivesDialog {
+            panel,
+            drives: self.drives.clone(),
+        }));
+    }
+
+    fn start_multi_rename(&mut self) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        let active = self.active;
+        if self.panels[active].active_tab().is_archive() {
+            self.set_error("Multi-rename inside an archive is not supported. Extract first.");
+            return;
+        }
+        let targets = self.panels[active].active_tab().targets();
+        if targets.is_empty() {
+            self.set_error("No file or folder selected for multi-rename.");
+            return;
+        }
+        let sources: Vec<PathBuf> = targets.into_iter().map(|e| e.path).collect();
+        let rules = RenameRules::default();
+        let preview = build_rename_plan(&sources, &rules);
+        self.modal = Some(Modal::MultiRename(MultiRenameDialog {
+            panel: active,
+            sources,
+            rules,
+            preview,
+            dirty: false,
+        }));
+    }
+
+    fn show_command_history(&mut self) {
+        if self.cmd_history.is_empty() {
+            self.set_status("Command history is empty.");
+            return;
+        }
+        let history = self.cmd_history.clone();
+        self.modal = Some(Modal::CommandHistory(CommandHistoryDialog { history }));
+    }
+
+    /// 開啟設定畫面（字型與配色）。
+    fn start_settings(&mut self) {
+        // 已安裝字型只掃描一次，之後開啟設定畫面直接沿用快取。
+        let installed = self
+            .font_list
+            .get_or_insert_with(fonts::installed_fonts)
+            .clone();
+        let settings = DisplaySettings {
+            family: self.font_family.trim().to_string(),
+            size: self.font_size,
+            bold: self.font_bold,
+            theme: self.theme,
+        };
+        self.modal = Some(Modal::Settings(SettingsDialog {
+            tab: SettingsTab::Display,
+            settings: settings.clone(),
+            fonts: installed,
+            applied: Some(settings.clone()),
+            original: settings,
+            error: None,
+            notice: None,
+        }));
+    }
+
+    fn copy_selection_to_clipboard(&mut self, cut: bool) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        let active = self.active;
+        if self.panels[active].active_tab().is_archive() {
+            self.set_error(
+                "Copying archive entries to the clipboard is not supported. Extract with F5 first.",
+            );
+            return;
+        }
+        let paths = self.panels[active].active_tab().target_paths();
+        if paths.is_empty() {
+            self.set_error("No file or folder selected.");
+            return;
+        }
+        let write_result = platform::clipboard_write_paths(&paths, cut);
+        let system = write_result.is_ok();
+        self.clipboard = Some(FileClipboard {
+            paths: paths.clone(),
+            cut,
+            system,
+        });
+        let verb = if cut { "Cut" } else { "Copied" };
+        match write_result {
+            Ok(()) => self.set_status(format!("{verb} {} item(s) to clipboard", paths.len())),
+            Err(err) => self.set_status(format!(
+                "{verb} {} item(s) (system clipboard unavailable: {err})",
+                paths.len()
+            )),
+        }
+    }
+
+    fn paste_clipboard(&mut self) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        let active = self.active;
+        if self.panels[active].active_tab().is_archive() {
+            self.set_error("Cannot paste into an archive. Open a filesystem folder first.");
+            return;
+        }
+        let (paths, cut) = if let Some(clip) = &self.clipboard {
+            (clip.paths.clone(), clip.cut)
+        } else {
+            match platform::clipboard_read_paths() {
+                Ok((paths, cut)) => (paths, cut.unwrap_or(false)),
+                Err(err) => {
+                    self.set_error(format!("Cannot read clipboard: {err}"));
+                    return;
+                }
+            }
+        };
+        let paths: Vec<PathBuf> = paths.into_iter().filter(|p| p.exists()).collect();
+        if paths.is_empty() {
+            self.set_error("Clipboard contains no existing files or folders.");
+            return;
+        }
+        let base_dir = self.panels[active].active_tab().path.clone();
+        self.modal = Some(Modal::Transfer(TransferDialog {
+            kind: if cut {
+                TransferKind::Move
+            } else {
+                TransferKind::Copy
+            },
+            panel: active,
+            sources: paths,
+            dest_dir: display_path(&base_dir),
+            base_dir,
+            conflicts: None,
+            overwrite_flags: Vec::new(),
+            error: None,
+            cut_after_success: cut,
+            rename_to: None,
+        }));
+    }
+
+    fn toggle_quick_view(&mut self) {
+        if self.quick_view.is_some() {
+            self.quick_view = None;
+            self.set_status("Quick View closed");
+        } else {
+            let source = self.active;
+            self.quick_view = Some(QuickViewState {
+                source_panel: source,
+                target_panel: 1 - source,
+                identity: String::new(),
+                preview: QuickPreview::Empty("Loading preview...".to_string()),
+            });
+            self.set_status("Quick View: showing the file under the cursor in the other panel");
+        }
+    }
+
+    fn refresh_quick_view(&mut self, ctx: &egui::Context) {
+        let Some(qv) = self.quick_view.as_ref() else {
+            return;
+        };
+        let source = qv.source_panel;
+        let old_identity = qv.identity.clone();
+        let (identity, preview) = {
+            let tab = self.panels[source].active_tab();
+            build_quick_preview(ctx, tab, tab.cursor_entry())
+        };
+        if identity != old_identity {
+            if let Some(qv) = self.quick_view.as_mut() {
+                qv.identity = identity;
+                qv.preview = preview;
+            }
+        }
+    }
+
+    fn quick_view_ui(&mut self, ui: &mut egui::Ui, panel_idx: usize) {
+        let source_panel = self
+            .quick_view
+            .as_ref()
+            .map(|q| q.source_panel)
+            .unwrap_or(1 - panel_idx);
+        let mut close = false;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Quick View").strong());
+            ui.separator();
+            let name = self.panels[source_panel]
+                .active_tab()
+                .cursor_entry()
+                .map(|e| e.name.clone())
+                .unwrap_or_else(|| "(empty)".to_string());
+            ui.add(egui::Label::new(RichText::new(name).color(accent_blue())).truncate());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .small_button("Close")
+                    .on_hover_text("Close Quick View (Ctrl+Q)")
+                    .clicked()
+                {
+                    close = true;
+                }
+            });
+        });
+        ui.separator();
+        if let Some(qv) = self.quick_view.as_ref() {
+            render_quick_preview_ui(ui, &qv.preview, ui.available_height());
+        }
+        if close {
+            self.quick_view = None;
+            self.set_status("Quick View closed");
+        }
+    }
+
+    fn start_finder(&mut self) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        let active = self.active;
+        let (root_display, base_dir, filter) = {
+            let tab = self.panels[active].active_tab();
+            (
+                display_path(&tab.path),
+                tab.path.clone(),
+                tab.filter.clone(),
+            )
+        };
+        let mask = if filter.trim().is_empty() {
+            "*.*".to_string()
+        } else {
+            filter
+        };
+        self.modal = Some(Modal::Finder(FinderDialog {
+            panel: active,
+            base_dir,
+            root: root_display,
+            mask,
+            contains: String::new(),
+            case_sensitive: false,
+            include_subdirs: true,
+            running: None,
+            results: Vec::new(),
+            selected: None,
+            stats: SearchProgress::default(),
+            error: None,
+            finished: false,
+            truncated: false,
+            cancelled: false,
+        }));
+    }
+
+    fn goto_search_result(&mut self, panel: usize, path: &Path, is_dir: bool) {
+        self.active = panel;
+        if is_dir {
+            self.navigate_panel(panel, path);
+            return;
+        }
+        let Some(parent) = path.parent() else { return };
+        let parent = parent.to_path_buf();
+        self.navigate_panel(panel, &parent);
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            return;
+        };
+        if let Some(pos) = self.panels[panel]
+            .active_tab()
+            .entries
+            .iter()
+            .position(|e| e.name == name)
+        {
+            self.panels[panel].active_tab_mut().set_cursor(pos);
+        }
+    }
+
+    fn start_compare(&mut self) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        if self.panels[LEFT].active_tab().is_archive()
+            || self.panels[RIGHT].active_tab().is_archive()
+        {
+            self.set_error(
+                "Compare by content is only available for filesystem files in both panels.",
+            );
+            return;
+        }
+        // 依原版 Compare by content 規則解析要比對的兩個檔案：
+        // 1. 作用中面板多選 → 前兩個被選取的檔案；
+        // 2. 作用中面板單選 → 與另一面板第一個被選取檔比較；
+        // 3. 作用中面板單選且另一面板無選取 → 與另一面板同名檔比較；
+        // 4. 作用中面板無選取 → 游標檔與另一面板同名檔比較。
+        let left_side = self.panels[LEFT].active_tab().compare_side();
+        let right_side = self.panels[RIGHT].active_tab().compare_side();
+        let pair = match pick_compare_pair(&left_side, &right_side, self.active == LEFT) {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.set_error(err.to_string());
+                return;
+            }
+        };
+        let (left_path, right_path) = (pair.left.path, pair.right.path);
+        for path in [&left_path, &right_path] {
+            match std::fs::metadata(path) {
+                Ok(meta) if meta.is_file() => {}
+                Ok(_) => {
+                    self.set_error(format!("Not a regular file: {}", display_path(path)));
+                    return;
+                }
+                Err(err) => {
+                    self.set_error(format!("Cannot open {}: {err}", display_path(path)));
+                    return;
+                }
+            }
+        }
+        match compare_files(&left_path, &right_path) {
+            Ok(result) => {
+                let diff_rows = match &result.kind {
+                    CompareKind::Text { rows, .. } => rows
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, row)| row.kind != RowKind::Equal)
+                        .map(|(idx, _)| idx)
+                        .collect::<Vec<_>>(),
+                    _ => Vec::new(),
+                };
+                let scroll_to = diff_rows.first().copied();
+                self.modal = Some(Modal::Compare(CompareDialog {
+                    left_path,
+                    right_path,
+                    result,
+                    diff_rows,
+                    current_diff: 0,
+                    scroll_to,
+                }));
+            }
+            Err(err) => self.set_error(format!("Compare failed: {err}")),
+        }
+    }
+
+    fn start_sync_dirs(&mut self) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        let left_tab = self.panels[LEFT].active_tab();
+        let right_tab = self.panels[RIGHT].active_tab();
+        if left_tab.is_archive() || right_tab.is_archive() {
+            self.set_error(
+                "Synchronize directories is only available for filesystem folders in both panels.",
+            );
+            return;
+        }
+        let left_root = left_tab.path.clone();
+        let right_root = right_tab.path.clone();
+        if let Err(err) = validate_sync_roots(&left_root, &right_root) {
+            self.set_error(err.to_string());
+            return;
+        }
+        self.modal = Some(Modal::Sync(SyncDialog {
+            left_root,
+            right_root,
+            include_subdirs: true,
+            compare_content: false,
+            running: None,
+            items: Vec::new(),
+            actions: Vec::new(),
+            progress: SyncProgress::default(),
+            scanned_files: 0,
+            scanned_dirs: 0,
+            same_files: 0,
+            error: None,
+            finished: false,
+            cancelled: false,
+        }));
+    }
+
+    /// Compare file lists（Shift+F2）：比較左右面板目前資料夾的檔案清單，
+    /// 直接以選取標記「只在該側存在」「該側較新」「同時間但大小不同」的檔案。
+    /// 不開對話框，結果摘要寫入狀態列。
+    fn start_compare_lists(&mut self) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        if self.panels[LEFT].active_tab().is_archive()
+            || self.panels[RIGHT].active_tab().is_archive()
+        {
+            self.set_error(
+                "Compare file lists is only available for filesystem folders in both panels.",
+            );
+            return;
+        }
+        // 先重新讀取兩邊目前資料夾，確保標記的項目與磁碟現況一致。
+        self.refresh_panel(LEFT);
+        self.refresh_panel(RIGHT);
+        let left_root = self.panels[LEFT].active_tab().path.clone();
+        let right_root = self.panels[RIGHT].active_tab().path.clone();
+        let comparison = match compare_file_lists(&left_root, &right_root, self.show_hidden) {
+            Ok(comparison) => comparison,
+            Err(err) => {
+                self.set_error(format!("Compare file lists failed: {err}"));
+                return;
+            }
+        };
+        let left_names = comparison.left_selection_names();
+        let right_names = comparison.right_selection_names();
+        let left_marked = self.panels[LEFT]
+            .active_tab_mut()
+            .select_files_by_names(&left_names);
+        let right_marked = self.panels[RIGHT]
+            .active_tab_mut()
+            .select_files_by_names(&right_names);
+        if left_marked == 0 && right_marked == 0 {
+            self.set_status(format!(
+                "Compare lists: no differences ({} identical)",
+                comparison.same_files
+            ));
+        } else {
+            self.set_status(format!(
+                "Compare lists: marked {left_marked} left, {right_marked} right ({} identical)",
+                comparison.same_files
+            ));
+        }
+    }
+
+    fn begin_job(
+        &mut self,
+        kind: JobKind,
+        clear_cut_on_success: bool,
+        phase: &str,
+        items_total: u64,
+        bytes_total: u64,
+    ) -> (mpsc::Sender<JobEvent>, Arc<AtomicBool>) {
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.job = Some(BackgroundJob {
+            kind,
+            receiver: rx,
+            cancel: cancel.clone(),
+            progress: JobProgress {
+                phase: phase.to_string(),
+                current: String::new(),
+                items_done: 0,
+                items_total,
+                bytes_done: 0,
+                bytes_total,
+            },
+            clear_cut_on_success,
+            started: Instant::now(),
+        });
+        (tx, cancel)
+    }
+
+    fn spawn_copy_job(
+        &mut self,
+        ctx: &egui::Context,
+        panel: usize,
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        policy: ConflictPolicy,
+        clear_cut: bool,
+        rename_to: Option<String>,
+    ) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        self.active = panel;
+        let totals = ops::scan_paths(&sources);
+        let (tx, cancel) = self.begin_job(
+            JobKind::Copy,
+            clear_cut,
+            "Preparing",
+            totals.entries,
+            totals.bytes,
+        );
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let progress_tx = tx.clone();
+            let repaint_ctx = ctx.clone();
+            let mut last_emit = Instant::now() - Duration::from_secs(1);
+            let mut callback = move |p: &JobProgress| {
+                if last_emit.elapsed() >= Duration::from_millis(50) {
+                    last_emit = Instant::now();
+                    let _ = progress_tx.send(JobEvent::Progress(p.clone()));
+                    repaint_ctx.request_repaint();
+                }
+            };
+            // 同目錄複製改名：只有單一來源且提供新名稱時走指定目的路徑；
+            // 其餘（一般 F5、多選 Shift+F5、剪貼簿貼上）沿用原本的複製到資料夾。
+            let result = if let (Some(name), [src]) = (rename_to.as_deref(), sources.as_slice()) {
+                ops::execute_copy_to_controlled(
+                    src,
+                    &dest_dir.join(name),
+                    policy,
+                    &cancel,
+                    &mut callback,
+                )
+            } else {
+                ops::execute_copy_controlled(&sources, &dest_dir, policy, &cancel, &mut callback)
+            }
+            .map_err(map_op_error);
+            let _ = tx.send(JobEvent::Finished(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn spawn_move_to_dir_job(
+        &mut self,
+        ctx: &egui::Context,
+        panel: usize,
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        policy: ConflictPolicy,
+        clear_cut: bool,
+    ) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        self.active = panel;
+        let totals = ops::scan_paths(&sources);
+        let (tx, cancel) = self.begin_job(
+            JobKind::Move,
+            clear_cut,
+            "Preparing",
+            totals.entries,
+            totals.bytes,
+        );
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let progress_tx = tx.clone();
+            let repaint_ctx = ctx.clone();
+            let mut last_emit = Instant::now() - Duration::from_secs(1);
+            let mut callback = move |p: &JobProgress| {
+                if last_emit.elapsed() >= Duration::from_millis(50) {
+                    last_emit = Instant::now();
+                    let _ = progress_tx.send(JobEvent::Progress(p.clone()));
+                    repaint_ctx.request_repaint();
+                }
+            };
+            let result = ops::execute_move_to_dir_controlled(
+                &sources,
+                &dest_dir,
+                policy,
+                &cancel,
+                &mut callback,
+            )
+            .map_err(map_op_error);
+            let _ = tx.send(JobEvent::Finished(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn spawn_move_single_job(
+        &mut self,
+        ctx: &egui::Context,
+        panel: usize,
+        source: PathBuf,
+        target: PathBuf,
+    ) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        self.active = panel;
+        let stats = ops::tree_stats(&source);
+        let (tx, cancel) = self.begin_job(
+            JobKind::Move,
+            false,
+            "Preparing",
+            stats.entries.max(1),
+            stats.bytes,
+        );
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let progress_tx = tx.clone();
+            let repaint_ctx = ctx.clone();
+            let mut last_emit = Instant::now() - Duration::from_secs(1);
+            let mut callback = move |p: &JobProgress| {
+                if last_emit.elapsed() >= Duration::from_millis(50) {
+                    last_emit = Instant::now();
+                    let _ = progress_tx.send(JobEvent::Progress(p.clone()));
+                    repaint_ctx.request_repaint();
+                }
+            };
+            let result = ops::move_item_controlled(&source, &target, &cancel, &mut callback)
+                .map(|_| OpReport {
+                    moved: 1,
+                    ..Default::default()
+                })
+                .map_err(map_op_error);
+            let _ = tx.send(JobEvent::Finished(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn spawn_delete_job(&mut self, ctx: &egui::Context, targets: Vec<PathBuf>, permanent: bool) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        let totals = ops::scan_paths(&targets);
+        let kind = if permanent {
+            JobKind::Delete
+        } else {
+            JobKind::Recycle
+        };
+        let phase = if permanent { "Deleting" } else { "Recycling" };
+        let (tx, cancel) = self.begin_job(kind, false, phase, totals.entries, totals.bytes);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = if permanent {
+                let progress_tx = tx.clone();
+                let repaint_ctx = ctx.clone();
+                let mut last_emit = Instant::now() - Duration::from_secs(1);
+                let mut callback = move |p: &JobProgress| {
+                    if last_emit.elapsed() >= Duration::from_millis(50) {
+                        last_emit = Instant::now();
+                        let _ = progress_tx.send(JobEvent::Progress(p.clone()));
+                        repaint_ctx.request_repaint();
+                    }
+                };
+                ops::delete_items_controlled(&targets, &cancel, &mut callback).map_err(map_op_error)
+            } else {
+                let count = targets.len() as u64;
+                let _ = tx.send(JobEvent::Progress(JobProgress {
+                    phase: "Recycling".to_string(),
+                    current: format!("{count} item(s) to the Recycle Bin"),
+                    items_done: 0,
+                    items_total: count,
+                    bytes_done: 0,
+                    bytes_total: 0,
+                }));
+                ops::recycle_items(&targets)
+                    .map(|_| OpReport {
+                        removed: count,
+                        ..Default::default()
+                    })
+                    .map_err(|err| JobFailure::Message(err.to_string()))
+            };
+            let _ = tx.send(JobEvent::Finished(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn spawn_extract_job(
+        &mut self,
+        ctx: &egui::Context,
+        panel: usize,
+        zip_path: PathBuf,
+        selections: Vec<String>,
+        dest_dir: PathBuf,
+        policy: ConflictPolicy,
+    ) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        self.active = panel;
+        let (entries, bytes) = archive_selection_stats(&zip_path, &selections).unwrap_or((0, 0));
+        let (tx, cancel) = self.begin_job(JobKind::Extract, false, "Preparing", entries, bytes);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let progress_tx = tx.clone();
+            let repaint_ctx = ctx.clone();
+            let mut last_emit = Instant::now() - Duration::from_secs(1);
+            let mut callback = move |p: &JobProgress| {
+                if last_emit.elapsed() >= Duration::from_millis(50) {
+                    last_emit = Instant::now();
+                    let _ = progress_tx.send(JobEvent::Progress(p.clone()));
+                    repaint_ctx.request_repaint();
+                }
+            };
+            let result = extract_archive_selection_controlled(
+                &zip_path,
+                &selections,
+                &dest_dir,
+                policy,
+                &cancel,
+                &mut callback,
+            )
+            .map_err(map_op_error);
+            let _ = tx.send(JobEvent::Finished(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn spawn_compress_job(
+        &mut self,
+        ctx: &egui::Context,
+        panel: usize,
+        zip_path: PathBuf,
+        sources: Vec<PathBuf>,
+        compress: bool,
+    ) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        self.active = panel;
+        let totals = ops::scan_paths(&sources);
+        let (tx, cancel) = self.begin_job(
+            JobKind::Compress,
+            false,
+            "Preparing",
+            totals.entries,
+            totals.bytes,
+        );
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let progress_tx = tx.clone();
+            let repaint_ctx = ctx.clone();
+            let mut last_emit = Instant::now() - Duration::from_secs(1);
+            let mut callback = move |p: &JobProgress| {
+                if last_emit.elapsed() >= Duration::from_millis(50) {
+                    last_emit = Instant::now();
+                    let _ = progress_tx.send(JobEvent::Progress(p.clone()));
+                    repaint_ctx.request_repaint();
+                }
+            };
+            let result =
+                create_zip_controlled(&zip_path, &sources, compress, &cancel, &mut callback)
+                    .map_err(map_op_error);
+            let _ = tx.send(JobEvent::Finished(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn spawn_sync_job(
+        &mut self,
+        ctx: &egui::Context,
+        left_root: PathBuf,
+        right_root: PathBuf,
+        tasks: Vec<SyncTask>,
+    ) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        let bytes_total: u64 = tasks
+            .iter()
+            .filter(|task| task.action != SyncAction::Skip)
+            .map(|task| task.size)
+            .sum();
+        let (tx, cancel) = self.begin_job(
+            JobKind::Sync,
+            false,
+            "Preparing",
+            tasks.len() as u64,
+            bytes_total,
+        );
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let progress_tx = tx.clone();
+            let repaint_ctx = ctx.clone();
+            let mut last_emit = Instant::now() - Duration::from_secs(1);
+            let mut callback = move |p: &JobProgress| {
+                if last_emit.elapsed() >= Duration::from_millis(50) {
+                    last_emit = Instant::now();
+                    let _ = progress_tx.send(JobEvent::Progress(p.clone()));
+                    repaint_ctx.request_repaint();
+                }
+            };
+            let result =
+                execute_sync_controlled(&left_root, &right_root, &tasks, &cancel, &mut callback)
+                    .map_err(map_op_error);
+            let _ = tx.send(JobEvent::Finished(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_job(&mut self) {
+        let mut finished: Option<(JobKind, Result<OpReport, JobFailure>, bool)> = None;
+        if let Some(job) = self.job.as_mut() {
+            loop {
+                match job.receiver.try_recv() {
+                    Ok(JobEvent::Progress(progress)) => job.progress = progress,
+                    Ok(JobEvent::Finished(result)) => {
+                        finished = Some((job.kind, result, job.clear_cut_on_success));
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        finished = Some((
+                            job.kind,
+                            Err(JobFailure::Message("worker ended unexpectedly".to_string())),
+                            job.clear_cut_on_success,
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+        let Some((kind, result, clear_cut)) = finished else {
+            return;
+        };
+        self.job = None;
+        self.refresh_both_active_panels();
+        match result {
+            Ok(report) => {
+                if clear_cut {
+                    let had_system = self
+                        .clipboard
+                        .as_ref()
+                        .map(|clip| clip.system)
+                        .unwrap_or(false);
+                    self.clipboard = None;
+                    if had_system {
+                        let _ = platform::clipboard_clear();
+                    }
+                }
+                self.set_status(format_job_success(kind, &report));
+            }
+            Err(JobFailure::Cancelled) => {
+                self.set_status(format!("{} cancelled", kind.title()));
+            }
+            Err(JobFailure::Message(message)) => {
+                self.fail(format!("{} failed", kind.title()), message);
+            }
+        }
+    }
+
+    fn job_ui(&mut self, ctx: &egui::Context) {
+        let (title, progress, cancel, elapsed) = match self.job.as_ref() {
+            Some(job) => (
+                format!("{} - in progress", job.kind.title()),
+                job.progress.clone(),
+                job.cancel.clone(),
+                job.started.elapsed().as_secs(),
+            ),
+            None => return,
+        };
+        let mut cancel_clicked = false;
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!("{} {}", progress.phase, progress.current))
+                        .small()
+                        .color(text_gray()),
+                );
+                let items_text = if progress.items_total > 0 {
+                    format!("{}/{} items", progress.items_done, progress.items_total)
+                } else {
+                    format!("{} items", progress.items_done)
+                };
+                ui.add(
+                    egui::ProgressBar::new(progress.items_ratio())
+                        .show_percentage()
+                        .text(items_text),
+                );
+                let bytes_text = format!(
+                    "{} / {}",
+                    format_size_short(progress.bytes_done),
+                    format_size_short(progress.bytes_total)
+                );
+                ui.add(
+                    egui::ProgressBar::new(progress.bytes_ratio())
+                        .show_percentage()
+                        .text(bytes_text),
+                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Elapsed: {elapsed}s"))
+                            .small()
+                            .color(text_gray()),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Cancel").clicked() {
+                            cancel_clicked = true;
+                        }
+                    });
+                });
+            });
+        if cancel_clicked {
+            cancel.store(true, Ordering::Relaxed);
+            self.set_status("Cancelling...");
+        }
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
+
+    fn show_help(&mut self) {
+        let text = "\
+Navigation
+  Tab            Switch active panel
+  Enter          Open folder / run file
+  Backspace      Go to parent folder
+  Alt+Left/Right History back / forward
+  Alt+F1 / F2    Drive picker for left / right panel
+  Ctrl+U         Swap panel folders
+  Ctrl+Shift+U   Swap whole panels
+  Ctrl+T         New tab (Ctrl+Shift+T: in background)
+  Ctrl+W         Close tab
+  Ctrl+Tab       Next tab (Ctrl+Shift+Tab: previous)
+
+Selection & view
+  Insert / Space Select item and move down
+  Ctrl+A         Select all
+  Ctrl+Plus/Minus Select all / deselect all
+  Plus / Minus   Select / deselect by mask
+  Alt+Plus/Minus Select / deselect same extension
+  Ctrl+S         Quick filter by mask
+  Esc            Clear quick search or filter
+  Ctrl+F3..F6    Sort by name / ext / date / size
+  Ctrl+R / F2    Refresh
+  Ctrl+P         Copy current path to command line
+  Ctrl+L         Calculate occupied space
+  Ctrl+Q         Quick View: preview cursor file in the other panel (toggle)
+  Alt+F7         Find Files (name mask / text content)
+  Alt+C          Compare by content (selected files or cursor vs same name)
+  Alt+S          Synchronize directories (left and right folders)
+  Alt+O          Settings (font, bold, colors)
+  Shift+F2       Compare file lists (mark newer / missing files)
+
+File operations (active panel; selection or cursor)
+  F3             View file          F4      Edit with Notepad
+  Shift+F4       New text file      Shift+F6 Rename in place
+  F5             Copy to other panel / extract selected archive entries
+  Shift+F5       Copy with a new name in the same folder
+  Alt+F5         Pack selected files/folders into a ZIP archive
+  Enter on ZIP   Browse archive contents (F5 extracts, F3 views entries)
+  F6             Move / rename (multi-selection moves into a folder)
+  F7             New folder (Shift+F7: in other panel)
+  F8 / Delete    Delete to Recycle Bin (Shift+F8: permanent)
+  Ctrl+M         Multi-rename tool (pattern with [N], [E], [C])
+  Ctrl+C/X/V     Copy / Cut / Paste files (CF_HDROP + internal clipboard)
+  Alt+Enter      Properties
+  Ctrl+F1        Help (this window)
+
+Command line
+  Alt+F8         Open command history
+  cd <dir>       Change folder
+  md <name>      Create folder
+  rd <name>      Remove an empty folder
+  <command>      Run through cmd.exe / Windows shell
+";
+        self.show_message("RSCommander Help - Keyboard & Commands", text);
+    }
+
+    fn execute_command_line(&mut self) {
+        let command = self.cmdline.trim().to_string();
+        if command.is_empty() {
+            self.open_cursor(false, false);
+            return;
+        }
+        if self.cmd_history.last().map(|s| s.as_str()) != Some(command.as_str()) {
+            self.cmd_history.push(command.clone());
+            if self.cmd_history.len() > 50 {
+                let drain = self.cmd_history.len() - 50;
+                self.cmd_history.drain(0..drain);
+            }
+        }
+        let lower = command.to_lowercase();
+        if lower == "cd" || lower.starts_with("cd ") {
+            let arg = command[2..].trim().trim_matches('"');
+            let base = self.active_path();
+            let target = if arg.is_empty() {
+                std::env::var_os("USERPROFILE")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(fallback_dir)
+            } else {
+                resolve_typed_path(&base, arg)
+            };
+            self.navigate_panel(self.active, &target);
+        } else if lower.starts_with("md ") || lower.starts_with("mkdir ") {
+            let name = command
+                .splitn(2, ' ')
+                .nth(1)
+                .unwrap_or("")
+                .trim()
+                .trim_matches('"');
+            if name.is_empty() {
+                self.set_error("Usage: md <name>");
+            } else {
+                let base = self.active_path();
+                match ops::create_directory(&base, name) {
+                    Ok(_) => {
+                        self.refresh_active_panel();
+                        self.set_status(format!("Created folder: {name}"));
+                    }
+                    Err(err) => self.set_error(format!("Cannot create folder: {err}")),
+                }
+            }
+        } else if lower == "rd" || lower.starts_with("rd ") || lower.starts_with("rmdir ") {
+            let arg = command
+                .splitn(2, ' ')
+                .nth(1)
+                .unwrap_or("")
+                .trim()
+                .trim_matches('"');
+            if arg.is_empty() {
+                self.set_error("Usage: rd <empty folder>");
+            } else {
+                let base = self.active_path();
+                let target = resolve_typed_path(&base, arg);
+                let result = (|| -> std::io::Result<()> {
+                    let meta = std::fs::symlink_metadata(&target)?;
+                    if !meta.is_dir() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "Not a folder",
+                        ));
+                    }
+                    if std::fs::read_dir(&target)?.next().is_some() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::DirectoryNotEmpty,
+                            "Folder is not empty",
+                        ));
+                    }
+                    std::fs::remove_dir(&target)
+                })();
+                match result {
+                    Ok(()) => {
+                        self.refresh_active_panel();
+                        self.set_status(format!("Removed folder: {arg}"));
+                    }
+                    Err(err) => self.set_error(format!("Cannot remove folder: {err}")),
+                }
+            }
+        } else {
+            let cwd = self.active_path();
+            match platform::spawn_shell_command(&command, &cwd) {
+                Ok(()) => self.set_status(format!("Started: {command}")),
+                Err(err) => self.set_error(format!("Cannot start command: {err}")),
+            }
+        }
+        self.cmdline.clear();
+    }
+
+    // ------------------------------------------------------------------
+    // Keyboard handling
+    // ------------------------------------------------------------------
+
+    fn handle_keyboard(&mut self, ctx: &egui::Context) {
+        if self.modal.is_some() || self.job.is_some() {
+            return;
+        }
+        let events = ctx.input(|i| i.events.clone());
+        let wants_kb = ctx.egui_wants_keyboard_input();
+        for event in events {
+            match event {
+                egui::Event::Text(text) => {
+                    if wants_kb {
+                        continue;
+                    }
+                    if text.trim().is_empty() || text.chars().any(|c| c.is_control()) {
+                        continue;
+                    }
+                    self.handle_quick_search(&text);
+                }
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => {
+                    self.handle_key(key, modifiers, wants_kb);
+                }
+                _ => {}
+            }
+        }
+        if let Some(at) = self.quick_search_at {
+            if at.elapsed() > Duration::from_millis(1400) {
+                self.quick_search.clear();
+                self.quick_search_at = None;
+            }
+        }
+    }
+
+    fn handle_quick_search(&mut self, text: &str) {
+        let reset = self
+            .quick_search_at
+            .map(|at| at.elapsed() > Duration::from_millis(1400))
+            .unwrap_or(true);
+        if reset {
+            self.quick_search.clear();
+        }
+        self.quick_search.push_str(text);
+        self.quick_search_at = Some(Instant::now());
+        let buffer = self.quick_search.clone();
+        let active = self.active;
+        let found = self.panels[active].active_tab_mut().quick_search(&buffer);
+        if found {
+            self.set_status(format!("Quick search: {buffer}"));
+        } else {
+            self.set_status(format!("Quick search (no match): {buffer}"));
+        }
+    }
+
+    fn handle_key(&mut self, key: Key, m: egui::Modifiers, wants_kb: bool) {
+        // Function keys work even while a text field is focused.
+        match key {
+            Key::F1 => {
+                if m.alt && !m.ctrl {
+                    self.start_drive_picker(LEFT);
+                } else if !m.ctrl {
+                    self.show_help();
+                }
+                return;
+            }
+            Key::F2 => {
+                if m.alt && !m.ctrl {
+                    self.start_drive_picker(RIGHT);
+                } else if m.shift && !m.alt && !m.ctrl {
+                    self.start_compare_lists();
+                } else if !m.alt {
+                    self.refresh_active_panel();
+                }
+                return;
+            }
+            Key::F3 => {
+                if m.ctrl {
+                    self.sort_active(SortColumn::Name);
+                } else {
+                    self.view_cursor();
+                }
+                return;
+            }
+            Key::F4 => {
+                if m.ctrl {
+                    self.sort_active(SortColumn::Ext);
+                } else if m.shift {
+                    self.start_new_file();
+                } else {
+                    self.edit_cursor();
+                }
+                return;
+            }
+            Key::F5 => {
+                if m.alt && !m.ctrl {
+                    self.start_pack();
+                } else if m.ctrl {
+                    self.sort_active(SortColumn::Date);
+                } else if m.shift {
+                    self.start_copy_in_place();
+                } else {
+                    self.start_copy();
+                }
+                return;
+            }
+            Key::F6 => {
+                if m.ctrl {
+                    self.sort_active(SortColumn::Size);
+                } else {
+                    self.start_move(m.shift);
+                }
+                return;
+            }
+            Key::F7 => {
+                if m.alt && !m.ctrl {
+                    self.start_finder();
+                } else {
+                    self.start_mkdir(m.shift);
+                }
+                return;
+            }
+            Key::F8 => {
+                if m.alt && !m.ctrl {
+                    self.show_command_history();
+                } else {
+                    self.start_delete(m.shift);
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        if wants_kb {
+            return;
+        }
+
+        if m.ctrl && !m.alt {
+            match key {
+                Key::A => {
+                    self.panels[self.active].active_tab_mut().select_all();
+                    return;
+                }
+                Key::S => {
+                    self.start_quick_filter();
+                    return;
+                }
+                Key::R => {
+                    self.refresh_active_panel();
+                    return;
+                }
+                Key::C => {
+                    self.copy_selection_to_clipboard(false);
+                    return;
+                }
+                Key::X => {
+                    self.copy_selection_to_clipboard(true);
+                    return;
+                }
+                Key::V => {
+                    self.paste_clipboard();
+                    return;
+                }
+                Key::M => {
+                    self.start_multi_rename();
+                    return;
+                }
+                Key::Q => {
+                    self.toggle_quick_view();
+                    return;
+                }
+                Key::U => {
+                    if m.shift {
+                        self.swap_panels();
+                    } else {
+                        self.swap_dirs();
+                    }
+                    return;
+                }
+                Key::T => {
+                    let active = self.active;
+                    self.new_tab_panel(active, !m.shift, None);
+                    return;
+                }
+                Key::W => {
+                    let active = self.active;
+                    let idx = self.panels[active].active;
+                    self.close_tab_panel(active, idx);
+                    return;
+                }
+                Key::Tab => {
+                    let active = self.active;
+                    if m.shift {
+                        self.panels[active].prev_tab();
+                    } else {
+                        self.panels[active].next_tab();
+                    }
+                    return;
+                }
+                Key::ArrowUp => {
+                    self.open_cursor(true, false);
+                    return;
+                }
+                Key::ArrowDown => {
+                    self.open_cursor(false, false);
+                    return;
+                }
+                Key::PageUp => {
+                    self.go_up_panel(self.active);
+                    return;
+                }
+                Key::PageDown => {
+                    self.open_cursor(false, false);
+                    return;
+                }
+                Key::P => {
+                    self.cmdline = self.active_path().display().to_string();
+                    self.set_status("Current path copied to command line.");
+                    return;
+                }
+                Key::L => {
+                    self.calculate_space();
+                    return;
+                }
+                Key::Plus | Key::Equals => {
+                    self.panels[self.active].active_tab_mut().select_all();
+                    return;
+                }
+                Key::Minus => {
+                    self.panels[self.active].active_tab_mut().deselect_all();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if m.alt && !m.ctrl {
+            match key {
+                Key::C => {
+                    self.start_compare();
+                    return;
+                }
+                Key::S => {
+                    self.start_sync_dirs();
+                    return;
+                }
+                Key::O => {
+                    self.start_settings();
+                    return;
+                }
+                Key::ArrowLeft => {
+                    self.go_back_panel(self.active);
+                    return;
+                }
+                Key::ArrowRight => {
+                    self.go_forward_panel(self.active);
+                    return;
+                }
+                Key::Plus | Key::Equals => {
+                    self.panels[self.active]
+                        .active_tab_mut()
+                        .select_same_extension(true);
+                    return;
+                }
+                Key::Minus => {
+                    self.panels[self.active]
+                        .active_tab_mut()
+                        .select_same_extension(false);
+                    return;
+                }
+                Key::Enter => {
+                    self.show_properties();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if m.alt {
+            return;
+        }
+
+        match key {
+            Key::Tab => {
+                if !m.shift {
+                    if self.quick_view.is_some() {
+                        self.quick_view = None;
+                    }
+                    self.switch_active_panel();
+                }
+                return;
+            }
+            Key::Escape => {
+                if !self.quick_search.is_empty() {
+                    self.quick_search.clear();
+                    self.quick_search_at = None;
+                    self.set_status("Quick search cleared");
+                } else {
+                    let active = self.active;
+                    if !self.panels[active].active_tab().filter.is_empty() {
+                        let show_hidden = self.show_hidden;
+                        let dirs_first = self.dirs_first;
+                        self.panels[active].active_tab_mut().set_filter(
+                            String::new(),
+                            show_hidden,
+                            dirs_first,
+                        );
+                        self.set_status("Filter cleared");
+                    } else if self.quick_view.is_some() {
+                        self.quick_view = None;
+                        self.set_status("Quick View closed");
+                    } else {
+                        self.status.clear();
+                    }
+                }
+                return;
+            }
+            Key::Enter => {
+                self.open_cursor(false, m.shift);
+                return;
+            }
+            Key::Backspace => {
+                self.go_up_panel(self.active);
+                return;
+            }
+            Key::Delete => {
+                self.start_delete(m.shift);
+                return;
+            }
+            Key::Insert | Key::Space => {
+                self.toggle_select_cursor();
+                return;
+            }
+            Key::ArrowDown => {
+                self.panels[self.active].active_tab_mut().move_cursor(1);
+                return;
+            }
+            Key::ArrowUp => {
+                self.panels[self.active].active_tab_mut().move_cursor(-1);
+                return;
+            }
+            Key::PageDown => {
+                self.panels[self.active].active_tab_mut().move_cursor(20);
+                return;
+            }
+            Key::PageUp => {
+                self.panels[self.active].active_tab_mut().move_cursor(-20);
+                return;
+            }
+            Key::Home => {
+                self.panels[self.active].active_tab_mut().set_cursor(0);
+                return;
+            }
+            Key::End => {
+                let len = self.panels[self.active].active_tab().entries.len();
+                self.panels[self.active]
+                    .active_tab_mut()
+                    .set_cursor(len.saturating_sub(1));
+                return;
+            }
+            Key::Plus | Key::Equals if !m.shift => {
+                self.start_select_mask(true);
+                return;
+            }
+            Key::Minus => {
+                self.start_select_mask(false);
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Actions from UI widgets
+    // ------------------------------------------------------------------
+
+    fn apply_action(&mut self, action: Action) {
+        match action {
+            Action::ActivatePanel(panel) => {
+                self.active = panel;
+            }
+            Action::ActivateTab { panel, idx } => {
+                self.active = panel;
+                if idx < self.panels[panel].tabs.len() {
+                    self.panels[panel].active = idx;
+                }
+            }
+            Action::CloseTab { panel, idx } => {
+                self.active = panel;
+                self.close_tab_panel(panel, idx);
+            }
+            Action::NewTab { panel, activate } => {
+                self.new_tab_panel(panel, activate, None);
+            }
+            Action::GoUp { panel } => {
+                self.active = panel;
+                self.go_up_panel(panel);
+            }
+            Action::Back { panel } => {
+                self.active = panel;
+                self.go_back_panel(panel);
+            }
+            Action::Forward { panel } => {
+                self.active = panel;
+                self.go_forward_panel(panel);
+            }
+            Action::NavigatePath { panel, path } => {
+                self.active = panel;
+                self.navigate_panel(panel, &path);
+            }
+            Action::NavigateText { panel, text } => {
+                self.active = panel;
+                let base = self.panels[panel].active_tab().path.clone();
+                let is_archive = self.panels[panel].active_tab().is_archive();
+                let display = self.panels[panel].active_tab().display_path();
+                if text.trim().is_empty() || (is_archive && text.trim() == display) {
+                    self.panels[panel].active_tab_mut().path_input = display;
+                } else {
+                    let target = resolve_typed_path(&base, &text);
+                    self.navigate_panel(panel, &target);
+                    // navigate_panel restores path_input on failure.
+                    if self.panels[panel].active_tab().path != target {
+                        self.panels[panel].active_tab_mut().path_input =
+                            self.panels[panel].active_tab().display_path();
+                    }
+                }
+            }
+            Action::Sort { panel, column } => {
+                self.active = panel;
+                self.sort_active(column);
+            }
+            Action::RowClicked { panel, idx } => {
+                self.active = panel;
+                self.panels[panel].active_tab_mut().set_cursor(idx);
+            }
+            Action::RowActivated { panel, idx } => {
+                self.activate_row(panel, idx);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Rendering
+    // ------------------------------------------------------------------
+
+    fn top_summary_ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("RSCommander").strong().size(15.0));
+            ui.separator();
+            if ui.button("F1 Help").clicked() {
+                self.show_help();
+            }
+            if ui.button("Settings (Alt+O)").clicked() {
+                self.start_settings();
+            }
+            if ui.button("Quick filter (Ctrl+S)").clicked() {
+                self.start_quick_filter();
+            }
+            if ui.button("Select mask (+)").clicked() {
+                self.start_select_mask(true);
+            }
+            if ui.button("Drives (Alt+F1/F2)").clicked() {
+                self.start_drive_picker(self.active);
+            }
+            if ui.button("Quick View (Ctrl+Q)").clicked() {
+                self.toggle_quick_view();
+            }
+            if ui.button("Find Files (Alt+F7)").clicked() {
+                self.start_finder();
+            }
+            if ui.button("Compare (Alt+C)").clicked() {
+                self.start_compare();
+            }
+            if ui.button("Sync Dirs (Alt+S)").clicked() {
+                self.start_sync_dirs();
+            }
+            if ui.button("Compare Lists (Shift+F2)").clicked() {
+                self.start_compare_lists();
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} free on active drive",
+                        self.panels[self.active]
+                            .active_tab()
+                            .free_bytes
+                            .map(format_size_short)
+                            .unwrap_or_else(|| "?".to_string())
+                    ))
+                    .small()
+                    .color(text_gray()),
+                );
+            });
+        });
+    }
+
+    fn panel_ui(&mut self, ui: &mut egui::Ui, panel_idx: usize) {
+        let drives = self.drives.clone();
+        let quick_search = self.quick_search.clone();
+        let quick_search_active = !quick_search.is_empty();
+        let mut actions: Vec<Action> = Vec::new();
+
+        {
+            let panel = &mut self.panels[panel_idx];
+            let active_index = panel.active;
+
+            // Folder tab bar
+            ui.horizontal_wrapped(|ui| {
+                let tab_count = panel.tabs.len();
+                for (idx, tab) in panel.tabs.iter().enumerate() {
+                    let mut title = tab.tab_title();
+                    if !tab.filter.is_empty() {
+                        title.push_str(" [*]");
+                    }
+                    if ui.selectable_label(idx == active_index, title).clicked() {
+                        actions.push(Action::ActivateTab {
+                            panel: panel_idx,
+                            idx,
+                        });
+                    }
+                    if tab_count > 1 {
+                        if ui
+                            .small_button("x")
+                            .on_hover_text("Close tab (Ctrl+W)")
+                            .clicked()
+                        {
+                            actions.push(Action::CloseTab {
+                                panel: panel_idx,
+                                idx,
+                            });
+                        }
+                    }
+                }
+                if ui
+                    .small_button("+")
+                    .on_hover_text("New tab (Ctrl+T)")
+                    .clicked()
+                {
+                    actions.push(Action::NewTab {
+                        panel: panel_idx,
+                        activate: true,
+                    });
+                }
+            });
+
+            // Drive buttons, history and path box
+            let tab = panel.active_tab_mut();
+            ui.horizontal(|ui| {
+                if ui
+                    .small_button("Up")
+                    .on_hover_text("Up (Backspace)")
+                    .clicked()
+                {
+                    actions.push(Action::GoUp { panel: panel_idx });
+                }
+                if ui
+                    .add_enabled(tab.can_go_back(), egui::Button::new("<"))
+                    .on_hover_text("Back (Alt+Left)")
+                    .clicked()
+                {
+                    actions.push(Action::Back { panel: panel_idx });
+                }
+                if ui
+                    .add_enabled(tab.can_go_forward(), egui::Button::new("->"))
+                    .on_hover_text("Forward (Alt+Right)")
+                    .clicked()
+                {
+                    actions.push(Action::Forward { panel: panel_idx });
+                }
+                for drive in &drives {
+                    let label = drive.root.trim_end_matches(['\\', '/']);
+                    if ui
+                        .small_button(label)
+                        .on_hover_text(format!("{} ({})", drive.root, drive.kind))
+                        .clicked()
+                    {
+                        actions.push(Action::NavigatePath {
+                            panel: panel_idx,
+                            path: PathBuf::from(&drive.root),
+                        });
+                    }
+                }
+                let avail = ui.available_width().max(120.0);
+                let resp = ui.add_sized(
+                    [avail, 21.0],
+                    egui::TextEdit::singleline(&mut tab.path_input)
+                        .font(TextStyle::Monospace)
+                        .hint_text("Path - press Enter to go"),
+                );
+                if resp.clicked() || resp.has_focus() {
+                    actions.push(Action::ActivatePanel(panel_idx));
+                }
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    actions.push(Action::NavigateText {
+                        panel: panel_idx,
+                        text: tab.path_input.clone(),
+                    });
+                }
+                if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                    tab.path_input = tab.display_path();
+                    resp.surrender_focus();
+                }
+            });
+
+            ui.add_space(1.0);
+
+            // File table. Reserve space for the status strip first.
+            let status_height = 20.0;
+            let table_height = (ui.available_height() - status_height).max(80.0);
+            let entries = &tab.entries;
+            let cursor = tab.cursor;
+            let selected = &tab.selected;
+            let need_scroll = tab.scroll_to_cursor;
+            let sort_col = tab.sort_column;
+            let sort_order = tab.sort_order;
+            // 一般文字色跟著設定畫面的配色走（未選取列不另外指定顏色）。
+            let normal_color = ui.visuals().text_color();
+            let table_id = if panel_idx == LEFT {
+                "file_table_left"
+            } else {
+                "file_table_right"
+            };
+
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), table_height),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    let mut builder = TableBuilder::new(ui)
+                        .id_salt(table_id)
+                        .striped(true)
+                        .resizable(false)
+                        .sense(egui::Sense::click())
+                        .cell_layout(Layout::left_to_right(Align::Center))
+                        .auto_shrink(egui::Vec2b::new(false, false))
+                        .column(Column::remainder().at_least(120.0).clip(true))
+                        .column(Column::initial(54.0).clip(true))
+                        .column(Column::initial(88.0).clip(true))
+                        .column(Column::initial(126.0).clip(true))
+                        .column(Column::initial(52.0).clip(true));
+                    if need_scroll {
+                        builder = builder.scroll_to_row(cursor, Some(Align::Center));
+                    }
+                    builder
+                        .header(20.0, |mut header| {
+                            let mut header_cell =
+                                |ui: &mut egui::Ui, label: &str, col: SortColumn| {
+                                    let text = sort_header_label(label, col, sort_col, sort_order);
+                                    if ui
+                                        .add(
+                                            egui::Button::new(RichText::new(text).strong())
+                                                .frame(false),
+                                        )
+                                        .on_hover_text("Click to sort")
+                                        .clicked()
+                                    {
+                                        actions.push(Action::Sort {
+                                            panel: panel_idx,
+                                            column: col,
+                                        });
+                                    }
+                                };
+                            header.col(|ui| header_cell(ui, "Name", SortColumn::Name));
+                            header.col(|ui| header_cell(ui, "Ext", SortColumn::Ext));
+                            header.col(|ui| header_cell(ui, "Size", SortColumn::Size));
+                            header.col(|ui| header_cell(ui, "Date", SortColumn::Date));
+                            header.col(|ui| {
+                                ui.add(egui::Label::new(RichText::new("Attr").strong()));
+                            });
+                        })
+                        .body(|body| {
+                            body.rows(19.0, entries.len(), |mut row| {
+                                let idx = row.index();
+                                let entry = &entries[idx];
+                                let is_cursor = idx == cursor;
+                                let is_selected = selected.contains(&entry.path);
+                                row.set_selected(is_cursor);
+                                let color = if is_selected {
+                                    selected_red()
+                                } else {
+                                    normal_color
+                                };
+
+                                row.col(|ui| {
+                                    let (icon_rect, _) = ui.allocate_exact_size(
+                                        Vec2::splat(12.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    let painter = ui.painter();
+                                    if entry.is_dir() {
+                                        painter.rect_filled(
+                                            icon_rect.shrink(1.0),
+                                            2.0,
+                                            Color32::from_rgb(228, 174, 42),
+                                        );
+                                    } else {
+                                        painter.rect_filled(
+                                            icon_rect.shrink(2.0),
+                                            1.0,
+                                            Color32::from_rgb(248, 248, 248),
+                                        );
+                                        painter.rect_stroke(
+                                            icon_rect.shrink(2.0),
+                                            1.0,
+                                            Stroke::new(1.0, Color32::from_gray(120)),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                    }
+                                    ui.add(
+                                        egui::Label::new(RichText::new(&entry.name).color(color))
+                                            .truncate(),
+                                    );
+                                });
+                                row.col(|ui| {
+                                    let ext = if entry.is_dir() {
+                                        ""
+                                    } else {
+                                        entry.extension.as_str()
+                                    };
+                                    ui.add(egui::Label::new(RichText::new(ext).color(color)));
+                                });
+                                row.col(|ui| {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let text = if entry.is_dir() {
+                                            "<DIR>".to_string()
+                                        } else {
+                                            format_size(entry.size)
+                                        };
+                                        ui.add(egui::Label::new(
+                                            RichText::new(text).color(color).monospace(),
+                                        ));
+                                    });
+                                });
+                                row.col(|ui| {
+                                    ui.add(egui::Label::new(
+                                        RichText::new(format_datetime(entry.modified))
+                                            .color(color)
+                                            .monospace(),
+                                    ));
+                                });
+                                row.col(|ui| {
+                                    ui.add(egui::Label::new(
+                                        RichText::new(format_attributes(entry)).color(color),
+                                    ));
+                                });
+
+                                let response = row.response();
+                                if response.clicked() {
+                                    actions.push(Action::RowClicked {
+                                        panel: panel_idx,
+                                        idx,
+                                    });
+                                }
+                                if response.double_clicked() {
+                                    actions.push(Action::RowActivated {
+                                        panel: panel_idx,
+                                        idx,
+                                    });
+                                }
+                            });
+                        });
+                },
+            );
+            if need_scroll {
+                tab.scroll_to_cursor = false;
+            }
+
+            // Status strip
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.set_min_height(16.0);
+                if let Some(err) = &tab.error {
+                    ui.colored_label(error_red(), RichText::new(format!("Error: {err}")).small());
+                } else {
+                    let item_count = tab.entries.iter().filter(|e| e.is_selectable()).count();
+                    let selected_count = tab.selected.len();
+                    let mut text = format!("{item_count} item(s)");
+                    if selected_count > 0 {
+                        text.push_str(&format!(
+                            ", {selected_count} selected ({})",
+                            format_size(tab.selected_bytes())
+                        ));
+                    }
+                    if !tab.filter.is_empty() {
+                        text.push_str(&format!(", filter: {}", tab.filter));
+                    }
+                    ui.add(egui::Label::new(
+                        RichText::new(text).small().color(text_gray()),
+                    ));
+                }
+                if quick_search_active {
+                    ui.add(egui::Label::new(
+                        RichText::new(format!("Quick search: {quick_search}"))
+                            .small()
+                            .color(accent_blue()),
+                    ));
+                }
+                if let Some(free) = tab.free_bytes {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add(egui::Label::new(
+                            RichText::new(format!("{} free", format_size_short(free)))
+                                .small()
+                                .color(text_gray()),
+                        ));
+                    });
+                }
+            });
+        }
+
+        for action in actions {
+            self.apply_action(action);
+        }
+    }
+
+    fn bottom_ui(&mut self, ui: &mut egui::Ui) {
+        // Function key bar
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("F2 Refresh").clicked() {
+                self.refresh_active_panel();
+            }
+            if ui.button("F3 View").clicked() {
+                self.view_cursor();
+            }
+            if ui.button("F4 Edit").clicked() {
+                self.edit_cursor();
+            }
+            if ui.button("F5 Copy").clicked() {
+                self.start_copy();
+            }
+            if ui.button("F6 Move").clicked() {
+                self.start_move(false);
+            }
+            if ui.button("F7 New Folder").clicked() {
+                self.start_mkdir(false);
+            }
+            if ui.button("F8 Delete").clicked() {
+                self.start_delete(false);
+            }
+            if ui.button("Select All").clicked() {
+                self.panels[self.active].active_tab_mut().select_all();
+            }
+            if ui.button("Select None").clicked() {
+                self.panels[self.active].active_tab_mut().deselect_all();
+            }
+            if ui.button("Invert").clicked() {
+                self.panels[self.active].active_tab_mut().invert_selection();
+            }
+            if ui.button("Multi Rename").clicked() {
+                self.start_multi_rename();
+            }
+            if ui.button("Cut").clicked() {
+                self.copy_selection_to_clipboard(true);
+            }
+            if ui.button("Copy Files").clicked() {
+                self.copy_selection_to_clipboard(false);
+            }
+            if ui.button("Paste").clicked() {
+                self.paste_clipboard();
+            }
+            if ui.button("Pack ZIP (Alt+F5)").clicked() {
+                self.start_pack();
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.checkbox(&mut self.dirs_first, "Folders first").changed() {
+                    self.refresh_both_active_panels();
+                }
+                if ui.checkbox(&mut self.show_hidden, "Hidden").changed() {
+                    self.refresh_both_active_panels();
+                }
+            });
+        });
+
+        // Command line
+        ui.horizontal(|ui| {
+            ui.add(egui::Label::new(RichText::new(">").monospace().strong()));
+            let width = (ui.available_width() - 126.0).max(100.0);
+            let resp = ui.add_sized(
+                [width, 22.0],
+                egui::TextEdit::singleline(&mut self.cmdline)
+                    .font(TextStyle::Monospace)
+                    .hint_text(
+                        "Command line: cd <dir>, md <name>, rd <empty dir>, or a program to run",
+                    ),
+            );
+            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                self.cmdline.clear();
+                resp.surrender_focus();
+            }
+            if ui.button("Run").clicked() || enter {
+                self.execute_command_line();
+            }
+            if ui.button("History").clicked() {
+                self.show_command_history();
+            }
+        });
+
+        // Status line
+        ui.horizontal(|ui| {
+            let color = if self.status_is_error {
+                error_red()
+            } else {
+                text_gray()
+            };
+            ui.add(egui::Label::new(
+                RichText::new(&self.status).small().color(color),
+            ));
+        });
+    }
+
+    fn modal_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut modal) = self.modal.take() else {
+            return;
+        };
+        let outcome = render_modal(ctx, &mut modal);
+        match outcome {
+            Outcome::Keep => {
+                self.modal = Some(modal);
+            }
+            Outcome::Close => {}
+            Outcome::Transfer {
+                kind,
+                panel,
+                sources,
+                dest_dir,
+                policy,
+                cut_after_success,
+                rename_to,
+            } => {
+                self.active = panel;
+                match kind {
+                    TransferKind::Copy => self.spawn_copy_job(
+                        ctx,
+                        panel,
+                        sources,
+                        dest_dir,
+                        policy,
+                        cut_after_success,
+                        rename_to,
+                    ),
+                    TransferKind::Move => self.spawn_move_to_dir_job(
+                        ctx,
+                        panel,
+                        sources,
+                        dest_dir,
+                        policy,
+                        cut_after_success,
+                    ),
+                }
+            }
+            Outcome::Move {
+                panel,
+                source,
+                target,
+                base_dir,
+            } => {
+                self.active = panel;
+                let target = resolve_typed_path(&base_dir, &target.to_string_lossy());
+                self.spawn_move_single_job(ctx, panel, source, target);
+            }
+            Outcome::CreateDir {
+                panel,
+                parent,
+                name,
+            } => {
+                self.active = panel;
+                match ops::create_directory(&parent, &name) {
+                    Ok(path) => {
+                        self.refresh_both_active_panels();
+                        self.set_status(format!("Created folder: {}", display_path(&path)));
+                    }
+                    Err(err) => self.fail("Create folder failed", err),
+                }
+            }
+            Outcome::CreateFile {
+                panel,
+                parent,
+                name,
+            } => {
+                self.active = panel;
+                match ops::create_empty_file(&parent, &name) {
+                    Ok(path) => {
+                        self.refresh_both_active_panels();
+                        self.set_status(format!("Created file: {}", display_path(&path)));
+                        let _ = std::process::Command::new("notepad.exe").arg(&path).spawn();
+                    }
+                    Err(err) => self.fail("Create file failed", err),
+                }
+            }
+            Outcome::Delete { targets, permanent } => {
+                self.spawn_delete_job(ctx, targets, permanent);
+            }
+            Outcome::Navigate { panel, path } => {
+                self.active = panel;
+                self.navigate_panel(panel, &path);
+            }
+            Outcome::SelectMask {
+                panel,
+                mask,
+                select,
+            } => {
+                self.active = panel;
+                self.panels[panel]
+                    .active_tab_mut()
+                    .select_by_mask(&mask, select);
+                self.set_status(format!(
+                    "Selected {} item(s)",
+                    self.panels[panel].active_tab().selected_count()
+                ));
+            }
+            Outcome::QuickFilter { panel, mask } => {
+                self.active = panel;
+                let show_hidden = self.show_hidden;
+                let dirs_first = self.dirs_first;
+                match mask {
+                    Some(mask) => {
+                        self.panels[panel].active_tab_mut().set_filter(
+                            mask.clone(),
+                            show_hidden,
+                            dirs_first,
+                        );
+                        self.set_status(if mask.is_empty() {
+                            "Filter cleared".to_string()
+                        } else {
+                            format!("Filter: {mask}")
+                        });
+                    }
+                    None => {
+                        self.panels[panel].active_tab_mut().set_filter(
+                            String::new(),
+                            show_hidden,
+                            dirs_first,
+                        );
+                        self.set_status("Filter cleared");
+                    }
+                }
+            }
+            Outcome::MultiRename { panel, plan } => {
+                self.active = panel;
+                match execute_rename_plan(&plan) {
+                    Ok(report) => {
+                        self.refresh_both_active_panels();
+                        if report.moved == 0 {
+                            self.set_status("No items needed renaming.");
+                        } else {
+                            self.set_status(format!("Renamed {} item(s)", report.moved));
+                        }
+                    }
+                    Err(err) => self.fail("Multi-rename failed", err),
+                }
+            }
+            Outcome::SetCommandLine(command) => {
+                self.cmdline = command;
+                self.set_status("Command loaded from history.");
+            }
+            Outcome::Extract {
+                panel,
+                zip_path,
+                selections,
+                dest_dir,
+                policy,
+            } => {
+                self.spawn_extract_job(ctx, panel, zip_path, selections, dest_dir, policy);
+            }
+            Outcome::Pack {
+                panel,
+                zip_path,
+                sources,
+                compress,
+            } => {
+                self.spawn_compress_job(ctx, panel, zip_path, sources, compress);
+            }
+            Outcome::SearchGoTo {
+                panel,
+                path,
+                is_dir,
+            } => {
+                self.goto_search_result(panel, &path, is_dir);
+            }
+            Outcome::SearchView { path } => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| display_path(&path));
+                let content = load_viewer(&path);
+                self.modal = Some(Modal::Viewer(ViewerDialog {
+                    title: format!("View - {name}"),
+                    content,
+                }));
+            }
+            Outcome::Sync {
+                left_root,
+                right_root,
+                tasks,
+            } => {
+                let tasks: Vec<SyncTask> = tasks
+                    .into_iter()
+                    .filter(|task| task.action != SyncAction::Skip)
+                    .collect();
+                if tasks.is_empty() {
+                    self.set_status("No synchronization actions selected.");
+                } else {
+                    self.spawn_sync_job(ctx, left_root, right_root, tasks);
+                }
+            }
+            Outcome::Settings { settings } => {
+                self.font_family = settings.family.trim().to_string();
+                self.font_size = settings.size;
+                self.font_bold = settings.bold;
+                self.theme = settings.theme;
+                match self.save_config() {
+                    Ok(path) => {
+                        let label = if settings.family.trim().is_empty() {
+                            "built-in font".to_string()
+                        } else {
+                            settings.family.trim().to_string()
+                        };
+                        self.set_status(format!(
+                            "Settings saved (font: {label}, size: {:.0} pt) -> {}",
+                            settings.size,
+                            display_path(&path)
+                        ));
+                    }
+                    Err(err) => self.fail("Save settings failed", err),
+                }
+            }
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.last_window_size = ui.max_rect().size();
+        self.poll_job();
+        self.handle_keyboard(ui.ctx());
+        if self.job.is_none() {
+            self.modal_ui(ui.ctx());
+        }
+        self.job_ui(ui.ctx());
+        self.refresh_quick_view(ui.ctx());
+
+        let total_width = ui.available_width();
+        let half = (total_width * 0.5).max(280.0);
+
+        egui::Panel::bottom("rscommander_bottom")
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(236, 236, 236))
+                    .inner_margin(egui::Margin::same(4)),
+            )
+            .show(ui, |ui| self.bottom_ui(ui));
+
+        egui::Panel::top("rscommander_top")
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(236, 236, 236))
+                    .inner_margin(egui::Margin::same(4)),
+            )
+            .show(ui, |ui| self.top_summary_ui(ui));
+
+        let left_active = self.active == LEFT;
+        let left_quick_view = matches!(
+            self.quick_view.as_ref(),
+            Some(qv) if qv.target_panel == LEFT
+        );
+        egui::Panel::left("rscommander_left")
+            .resizable(true)
+            .default_size(half)
+            .size_range(260.0..=(total_width - 260.0).max(320.0))
+            .frame(
+                egui::Frame::new()
+                    .fill(panel_bg(
+                        left_active || left_quick_view,
+                        ui.visuals().panel_fill,
+                    ))
+                    .inner_margin(egui::Margin::same(4)),
+            )
+            .show(ui, |ui| {
+                if left_quick_view {
+                    self.quick_view_ui(ui, LEFT);
+                } else {
+                    self.panel_ui(ui, LEFT);
+                }
+            });
+
+        let right_active = self.active == RIGHT;
+        let right_quick_view = matches!(
+            self.quick_view.as_ref(),
+            Some(qv) if qv.target_panel == RIGHT
+        );
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(panel_bg(
+                        right_active || right_quick_view,
+                        ui.visuals().panel_fill,
+                    ))
+                    .inner_margin(egui::Margin::same(4)),
+            )
+            .show(ui, |ui| {
+                if right_quick_view {
+                    self.quick_view_ui(ui, RIGHT);
+                } else {
+                    self.panel_ui(ui, RIGHT);
+                }
+            });
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        let cfg = self.build_config();
+        let _ = cfg.save(&self.config_path);
+    }
+}
+
+fn configure_style(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::light();
+    visuals.panel_fill = Color32::from_rgb(236, 236, 236);
+    visuals.window_fill = Color32::from_rgb(246, 246, 246);
+    visuals.extreme_bg_color = Color32::WHITE;
+    visuals.selection.bg_fill = Color32::from_rgb(0, 120, 215);
+    visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_gray(180));
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(232, 232, 232);
+    ctx.set_visuals(visuals);
+
+    ctx.all_styles_mut(|style| {
+        style.spacing.item_spacing = Vec2::new(4.0, 3.0);
+        style.spacing.button_padding = Vec2::new(5.0, 2.0);
+        style
+            .text_styles
+            .insert(TextStyle::Body, FontId::proportional(13.0));
+        style
+            .text_styles
+            .insert(TextStyle::Button, FontId::proportional(12.5));
+        style
+            .text_styles
+            .insert(TextStyle::Small, FontId::proportional(11.0));
+        style
+            .text_styles
+            .insert(TextStyle::Monospace, FontId::monospace(12.5));
+    });
+}
+
+/// 套用字型設定（字型名稱 + 字型大小 + 粗體）。
+///
+/// `family` 為空字串時使用 egui 內建字型；找不到對應的字型檔時回傳錯誤
+/// 訊息，呼叫端自行決定是否退回內建字型。粗體找不到對應字重時退回一般字重。
+fn apply_font_settings(
+    ctx: &egui::Context,
+    installed: &[FontEntry],
+    family: &str,
+    size: f32,
+    bold: bool,
+) -> Result<(), String> {
+    let family = family.trim();
+    let size = size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+    if family.is_empty() {
+        install_builtin_font(ctx, size);
+        return Ok(());
+    }
+    let entry = if bold {
+        fonts::find_bold_variant(installed, family)
+            .or_else(|| fonts::find_font_file(installed, family))
+    } else {
+        fonts::find_font_file(installed, family)
+    };
+    let Some(entry) = entry else {
+        return Err(format!("Font not found: {family}"));
+    };
+    let bytes = fonts::read_font_file(&entry.path).map_err(|err| err.to_string())?;
+    install_user_font(ctx, size, Arc::new(egui::FontData::from_owned(bytes)));
+    Ok(())
+}
+
+/// 套用配色：面板背景、選取高亮與一般文字色。
+fn apply_theme(ctx: &egui::Context, theme: &ThemeSettings) {
+    let mut visuals = (*ctx.style_of(ctx.theme())).visuals.clone();
+    visuals.panel_fill = theme.panel_bg;
+    visuals.selection.bg_fill = theme.selection;
+    visuals.override_text_color = Some(theme.text);
+    ctx.set_visuals(visuals);
+}
+
+/// 使用內建字型（egui 預設字型集），只用來調整字型大小。
+fn install_builtin_font(ctx: &egui::Context, size: f32) {
+    ctx.set_fonts(egui::FontDefinitions::default());
+    set_text_styles(ctx, size);
+}
+
+/// 使用者選定的字型：把它排在比例字型家族的最前面。
+///
+/// 後面仍保留內建字型，萬一使用者選的字型缺字（例如中文）還能顯示。
+fn install_user_font(ctx: &egui::Context, size: f32, data: Arc<egui::FontData>) {
+    let mut defs = egui::FontDefinitions::default();
+    defs.font_data.insert(USER_FONT_DATA_KEY.to_string(), data);
+    let mut proportional = vec![USER_FONT_DATA_KEY.to_string()];
+    if let Some(defaults) = defs.families.get(&egui::FontFamily::Proportional) {
+        proportional.extend(defaults.iter().cloned());
+    }
+    defs.families
+        .insert(egui::FontFamily::Proportional, proportional);
+    ctx.set_fonts(defs);
+    set_text_styles(ctx, size);
+}
+
+/// 依字型大小更新文字樣式；等寬字型維持 egui 內建的等寬家族。
+fn set_text_styles(ctx: &egui::Context, size: f32) {
+    ctx.all_styles_mut(|style| {
+        style
+            .text_styles
+            .insert(TextStyle::Body, FontId::proportional(size));
+        style
+            .text_styles
+            .insert(TextStyle::Button, FontId::proportional(size * 0.96));
+        style
+            .text_styles
+            .insert(TextStyle::Small, FontId::proportional(size * 0.85));
+        style
+            .text_styles
+            .insert(TextStyle::Heading, FontId::proportional(size * 1.3));
+        style
+            .text_styles
+            .insert(TextStyle::Monospace, FontId::monospace(size * 0.96));
+    });
+}
+
+fn sort_header_label(
+    label: &str,
+    column: SortColumn,
+    current: SortColumn,
+    order: SortOrder,
+) -> String {
+    if column == current {
+        match order {
+            SortOrder::Ascending => format!("{label} ^"),
+            SortOrder::Descending => format!("{label} v"),
+        }
+    } else {
+        label.to_string()
+    }
+}
+
+fn archive_selection_names(archive: &ArchiveLocation, targets: &[FileEntry]) -> Vec<String> {
+    targets
+        .iter()
+        .filter_map(|entry| {
+            let inner = inner_path_from_entry(&archive.zip_path, &entry.path)?;
+            if inner.is_empty() {
+                return None;
+            }
+            if entry.is_dir_like() {
+                Some(format!("{}/", inner.trim_matches('/')))
+            } else {
+                Some(inner)
+            }
+        })
+        .collect()
+}
+
+fn resolve_typed_path(base: &Path, text: &str) -> PathBuf {
+    let trimmed = text.trim().trim_matches('"');
+    let path = PathBuf::from(trimmed);
+    if path.is_absolute() {
+        path
+    } else {
+        base.join(path)
+    }
+}
+
+/// Shift+F5 同目錄複製改名的預設新名稱：`<name> - Copy`（檔名保留副檔名，
+/// 例如 `report.txt` -> `report - Copy.txt`；資料夾與沒有副檔名的檔名
+/// 則為 `<name> - Copy`）。
+fn default_copy_name(source: &Path) -> String {
+    let full = source
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Item".to_string());
+    if source.is_dir() {
+        return format!("{full} - Copy");
+    }
+    match (source.file_stem(), source.extension()) {
+        (Some(stem), Some(ext)) => {
+            format!(
+                "{} - Copy.{}",
+                stem.to_string_lossy(),
+                ext.to_string_lossy()
+            )
+        }
+        _ => format!("{full} - Copy"),
+    }
+}
+
+// ----------------------------------------------------------------------
+// Actions, dialogs and modal renderer
+// ----------------------------------------------------------------------
+
+enum Action {
+    ActivatePanel(usize),
+    ActivateTab { panel: usize, idx: usize },
+    CloseTab { panel: usize, idx: usize },
+    NewTab { panel: usize, activate: bool },
+    GoUp { panel: usize },
+    Back { panel: usize },
+    Forward { panel: usize },
+    NavigatePath { panel: usize, path: PathBuf },
+    NavigateText { panel: usize, text: String },
+    Sort { panel: usize, column: SortColumn },
+    RowClicked { panel: usize, idx: usize },
+    RowActivated { panel: usize, idx: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransferKind {
+    Copy,
+    Move,
+}
+
+impl TransferKind {
+    fn title(self) -> &'static str {
+        match self {
+            TransferKind::Copy => "Copy",
+            TransferKind::Move => "Move",
+        }
+    }
+}
+
+struct TransferDialog {
+    kind: TransferKind,
+    panel: usize,
+    sources: Vec<PathBuf>,
+    base_dir: PathBuf,
+    dest_dir: String,
+    conflicts: Option<Vec<PathBuf>>,
+    overwrite_flags: Vec<bool>,
+    error: Option<String>,
+    cut_after_success: bool,
+    /// Some(name)：同目錄複製改名模式（Shift+F5 單選），`base_dir` 下的新檔名；
+    /// `dest_dir` 在此模式下不顯示也不使用。None：一般複製/移動到 `dest_dir`。
+    rename_to: Option<String>,
+}
+
+struct ExtractDialog {
+    panel: usize,
+    zip_path: PathBuf,
+    selections: Vec<String>,
+    base_dir: PathBuf,
+    dest_dir: String,
+    conflicts: Option<Vec<PathBuf>>,
+    overwrite_flags: Vec<bool>,
+    error: Option<String>,
+}
+
+struct PackDialog {
+    panel: usize,
+    sources: Vec<PathBuf>,
+    base_dir: PathBuf,
+    zip_path: String,
+    compress: bool,
+    error: Option<String>,
+}
+
+struct MultiRenameDialog {
+    panel: usize,
+    sources: Vec<PathBuf>,
+    rules: RenameRules,
+    preview: Result<Vec<crate::core::rename::RenamePlanItem>, Vec<String>>,
+    dirty: bool,
+}
+
+struct CommandHistoryDialog {
+    history: Vec<String>,
+}
+
+struct FinderDialog {
+    panel: usize,
+    base_dir: PathBuf,
+    root: String,
+    mask: String,
+    contains: String,
+    case_sensitive: bool,
+    include_subdirs: bool,
+    running: Option<FinderRunning>,
+    results: Vec<SearchMatch>,
+    selected: Option<usize>,
+    stats: SearchProgress,
+    error: Option<String>,
+    finished: bool,
+    truncated: bool,
+    cancelled: bool,
+}
+
+struct FinderRunning {
+    receiver: Receiver<FinderEvent>,
+    cancel: Arc<AtomicBool>,
+}
+
+enum FinderEvent {
+    Progress(SearchProgress),
+    Finished(Result<SearchResult, String>),
+}
+
+struct CompareDialog {
+    left_path: PathBuf,
+    right_path: PathBuf,
+    result: CompareResult,
+    diff_rows: Vec<usize>,
+    current_diff: usize,
+    scroll_to: Option<usize>,
+}
+
+impl CompareDialog {
+    fn current_diff_row(&self) -> Option<usize> {
+        self.diff_rows.get(self.current_diff).copied()
+    }
+
+    fn move_diff(&mut self, delta: isize) {
+        if self.diff_rows.is_empty() {
+            return;
+        }
+        let len = self.diff_rows.len() as isize;
+        let next = (self.current_diff as isize + delta).rem_euclid(len) as usize;
+        self.current_diff = next;
+        self.scroll_to = Some(self.diff_rows[next]);
+    }
+}
+
+struct SyncDialog {
+    left_root: PathBuf,
+    right_root: PathBuf,
+    include_subdirs: bool,
+    compare_content: bool,
+    running: Option<SyncScanRunning>,
+    items: Vec<SyncItem>,
+    actions: Vec<SyncAction>,
+    progress: SyncProgress,
+    scanned_files: u64,
+    scanned_dirs: u64,
+    same_files: u64,
+    error: Option<String>,
+    finished: bool,
+    cancelled: bool,
+}
+
+struct SyncScanRunning {
+    receiver: Receiver<SyncScanEvent>,
+    cancel: Arc<AtomicBool>,
+}
+
+enum SyncScanEvent {
+    Progress(SyncProgress),
+    Finished(Result<SyncPlan, String>),
+}
+
+struct MoveDialog {
+    panel: usize,
+    source: PathBuf,
+    base_dir: PathBuf,
+    target: String,
+    error: Option<String>,
+    rename_in_place: bool,
+}
+
+struct MkdirDialog {
+    panel: usize,
+    parent: PathBuf,
+    name: String,
+    error: Option<String>,
+}
+
+struct NewFileDialog {
+    panel: usize,
+    parent: PathBuf,
+    name: String,
+    error: Option<String>,
+}
+
+struct DeleteDialog {
+    targets: Vec<PathBuf>,
+    permanent: bool,
+}
+
+struct ViewerDialog {
+    title: String,
+    content: ViewerContent,
+}
+
+struct SelectMaskDialog {
+    panel: usize,
+    mask: String,
+}
+
+struct QuickFilterDialog {
+    panel: usize,
+    mask: String,
+}
+
+struct DrivesDialog {
+    panel: usize,
+    drives: Vec<DriveInfo>,
+}
+
+struct MessageDialog {
+    title: String,
+    text: String,
+}
+
+/// 設定畫面的分頁。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsTab {
+    /// 字型：家族名稱、大小、粗體。
+    Display,
+    /// 配色：面板背景、文字、選取高亮。
+    Colors,
+}
+
+/// 設定畫面：字型與配色。
+struct SettingsDialog {
+    /// 目前顯示的分頁。
+    tab: SettingsTab,
+    /// 目前選擇的顯示設定。
+    settings: DisplaySettings,
+    /// 可供選取的已安裝字型（含同一家族的不同字重）。
+    fonts: Vec<FontEntry>,
+    /// 已套用到 egui 的設定；用來判斷是否需要重新套用。
+    applied: Option<DisplaySettings>,
+    /// 開啟對話框前的設定；Cancel / Esc 時要還原。
+    original: DisplaySettings,
+    /// 套用失敗的訊息。
+    error: Option<String>,
+    /// 提示訊息（例如所選家族沒有粗體字重）。
+    notice: Option<String>,
+}
+
+enum Modal {
+    Transfer(TransferDialog),
+    Move(MoveDialog),
+    Mkdir(MkdirDialog),
+    NewFile(NewFileDialog),
+    Delete(DeleteDialog),
+    Viewer(ViewerDialog),
+    SelectMask(SelectMaskDialog),
+    QuickFilter(QuickFilterDialog),
+    Drives(DrivesDialog),
+    Message(MessageDialog),
+    MultiRename(MultiRenameDialog),
+    CommandHistory(CommandHistoryDialog),
+    Extract(ExtractDialog),
+    Pack(PackDialog),
+    Finder(FinderDialog),
+    Compare(CompareDialog),
+    Sync(SyncDialog),
+    Settings(SettingsDialog),
+}
+
+enum Outcome {
+    Keep,
+    Close,
+    Transfer {
+        kind: TransferKind,
+        panel: usize,
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        policy: ConflictPolicy,
+        cut_after_success: bool,
+        /// 僅用於同目錄複製改名（Shift+F5）：單一來源的新檔名；None 表示一般複製/移動。
+        rename_to: Option<String>,
+    },
+    Move {
+        panel: usize,
+        source: PathBuf,
+        target: PathBuf,
+        base_dir: PathBuf,
+    },
+    CreateDir {
+        panel: usize,
+        parent: PathBuf,
+        name: String,
+    },
+    CreateFile {
+        panel: usize,
+        parent: PathBuf,
+        name: String,
+    },
+    Delete {
+        targets: Vec<PathBuf>,
+        permanent: bool,
+    },
+    Navigate {
+        panel: usize,
+        path: PathBuf,
+    },
+    SelectMask {
+        panel: usize,
+        mask: String,
+        select: bool,
+    },
+    QuickFilter {
+        panel: usize,
+        mask: Option<String>,
+    },
+    MultiRename {
+        panel: usize,
+        plan: Vec<crate::core::rename::RenamePlanItem>,
+    },
+    SetCommandLine(String),
+    Extract {
+        panel: usize,
+        zip_path: PathBuf,
+        selections: Vec<String>,
+        dest_dir: PathBuf,
+        policy: ConflictPolicy,
+    },
+    Pack {
+        panel: usize,
+        zip_path: PathBuf,
+        sources: Vec<PathBuf>,
+        compress: bool,
+    },
+    SearchGoTo {
+        panel: usize,
+        path: PathBuf,
+        is_dir: bool,
+    },
+    SearchView {
+        path: PathBuf,
+    },
+    Sync {
+        left_root: PathBuf,
+        right_root: PathBuf,
+        tasks: Vec<SyncTask>,
+    },
+    /// 設定畫面確定：字型（家族 / 大小 / 粗體）與配色。
+    Settings {
+        settings: DisplaySettings,
+    },
+}
+
+const MAX_IMAGE_BYTES: u64 = 24 * 1024 * 1024;
+
+fn is_image_extension(name: &str) -> bool {
+    let ext = Path::new(name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp"
+    )
+}
+
+fn quick_view_identity(tab: &Tab, entry: Option<&FileEntry>) -> String {
+    let Some(entry) = entry else {
+        return "none".to_string();
+    };
+    let mtime = entry
+        .modified
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let archive_key = match &tab.archive {
+        Some(arch) => {
+            let zip_mtime = std::fs::metadata(&arch.zip_path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            format!(
+                "zip:{}|{}|{}",
+                display_path(&arch.zip_path),
+                arch.inner_dir,
+                zip_mtime
+            )
+        }
+        None => String::new(),
+    };
+    format!(
+        "{:?}|{}|{}|{}|{}|{}",
+        entry.kind,
+        entry.name,
+        entry.size,
+        mtime,
+        display_path(&entry.path),
+        archive_key
+    )
+}
+
+fn build_quick_preview(
+    ctx: &egui::Context,
+    tab: &Tab,
+    entry: Option<&FileEntry>,
+) -> (String, QuickPreview) {
+    let key = quick_view_identity(tab, entry);
+    let Some(entry) = entry else {
+        return (
+            key,
+            QuickPreview::Empty("No item under the cursor.".to_string()),
+        );
+    };
+    if entry.is_parent() {
+        return (
+            key,
+            QuickPreview::Folder("Parent folder\nPress Enter or Backspace to go up.".to_string()),
+        );
+    }
+    if entry.is_dir_like() {
+        let text = if let Some(arch) = &tab.archive {
+            let inner = inner_path_from_entry(&arch.zip_path, &entry.path).unwrap_or_default();
+            format!(
+                "Folder inside archive\nArchive: {}\nPath: {}/",
+                display_path(&arch.zip_path),
+                inner.trim_matches('/')
+            )
+        } else {
+            format!("Folder\n{}", display_path(&entry.path))
+        };
+        return (key, QuickPreview::Folder(text));
+    }
+    if !tab.is_archive() && is_zip_file(&entry.path) {
+        let summary = match crate::core::archive::list_archive_directory(&entry.path, "") {
+            Ok(entries) => {
+                let count = entries.iter().filter(|e| e.is_selectable()).count();
+                let mut lines = vec![
+                    "ZIP archive".to_string(),
+                    display_path(&entry.path),
+                    format!("{count} item(s) at archive root"),
+                    String::new(),
+                ];
+                for item in entries.iter().filter(|e| e.is_selectable()).take(50) {
+                    if item.is_dir() {
+                        lines.push(format!("[DIR] {}", item.name));
+                    } else {
+                        lines.push(format!("{:>12}  {}", format_size(item.size), item.name));
+                    }
+                }
+                if count > 50 {
+                    lines.push(format!("... and {} more", count - 50));
+                }
+                lines.join("\n")
+            }
+            Err(err) => format!("Cannot read archive: {err}"),
+        };
+        return (key, QuickPreview::Folder(summary));
+    }
+
+    if is_image_extension(&entry.name) {
+        if entry.size > MAX_IMAGE_BYTES {
+            return (
+                key,
+                QuickPreview::Empty(format!(
+                    "Image too large for preview ({} bytes)",
+                    format_size(entry.size)
+                )),
+            );
+        }
+        let bytes_result: Result<Vec<u8>, String> = if let Some(arch) = &tab.archive {
+            match inner_path_from_entry(&arch.zip_path, &entry.path) {
+                Some(inner) => read_archive_entry(&arch.zip_path, &inner, Some(MAX_IMAGE_BYTES))
+                    .map(|d| d.bytes)
+                    .map_err(|e| e.to_string()),
+                None => Err("Cannot resolve archive entry".to_string()),
+            }
+        } else {
+            std::fs::read(&entry.path).map_err(|e| e.to_string())
+        };
+        return match bytes_result {
+            Ok(bytes) => {
+                static NEXT_TEXTURE: AtomicUsize = AtomicUsize::new(1);
+                match image::load_from_memory(&bytes) {
+                    Ok(img) => {
+                        let decoded = img.to_rgba8();
+                        let (width, height) = (decoded.width(), decoded.height());
+                        if width == 0 || height == 0 || width > 8192 || height > 8192 {
+                            (
+                                key,
+                                QuickPreview::Empty(format!(
+                                    "Image dimensions not supported: {width} x {height}"
+                                )),
+                            )
+                        } else {
+                            let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                                [width as usize, height as usize],
+                                decoded.as_raw(),
+                            );
+                            let texture = ctx.load_texture(
+                                format!(
+                                    "quick_view_{}",
+                                    NEXT_TEXTURE.fetch_add(1, Ordering::Relaxed)
+                                ),
+                                color_image,
+                                egui::TextureOptions::LINEAR,
+                            );
+                            (
+                                key,
+                                QuickPreview::Image {
+                                    texture,
+                                    width,
+                                    height,
+                                },
+                            )
+                        }
+                    }
+                    Err(err) => (
+                        key,
+                        QuickPreview::Empty(format!("Cannot decode image: {err}")),
+                    ),
+                }
+            }
+            Err(err) => (
+                key,
+                QuickPreview::Empty(format!("Cannot read image: {err}")),
+            ),
+        };
+    }
+
+    let content = if let Some(arch) = &tab.archive {
+        match inner_path_from_entry(&arch.zip_path, &entry.path) {
+            Some(inner) => match read_archive_entry(
+                &arch.zip_path,
+                &inner,
+                Some(crate::viewer::MAX_TEXT_BYTES as u64),
+            ) {
+                Ok(data) => content_from_bytes(data.bytes, data.size),
+                Err(err) => ViewerContent::Message(format!("Cannot read archive entry: {err}")),
+            },
+            None => ViewerContent::Message("Cannot resolve archive entry.".to_string()),
+        }
+    } else {
+        load_viewer(&entry.path)
+    };
+    (key, QuickPreview::Content(content))
+}
+
+fn render_quick_preview_ui(ui: &mut egui::Ui, preview: &QuickPreview, max_height: f32) {
+    let height = (max_height - 6.0).max(60.0);
+    match preview {
+        QuickPreview::Empty(text) | QuickPreview::Folder(text) => {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .max_height(height)
+                .show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(text).monospace().size(12.0)));
+                });
+        }
+        QuickPreview::Content(content) => {
+            render_viewer_content_ui(ui, content, height);
+        }
+        QuickPreview::Image {
+            texture,
+            width,
+            height: img_height,
+        } => {
+            let avail_w = ui.available_width().max(80.0);
+            let avail_h = height.max(80.0);
+            let scale = (avail_w / *width as f32)
+                .min(avail_h / *img_height as f32)
+                .min(1.0)
+                .max(0.01);
+            let size = Vec2::new(
+                (*width as f32 * scale).max(1.0),
+                (*img_height as f32 * scale).max(1.0),
+            );
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new(format!("Image: {width} x {img_height}"))
+                        .small()
+                        .color(text_gray()),
+                );
+                ui.add(egui::Image::from_texture(egui::load::SizedTexture::new(
+                    texture.id(),
+                    size,
+                )));
+            });
+        }
+    }
+}
+
+fn map_op_error(err: OpError) -> JobFailure {
+    match err {
+        OpError::Cancelled(_) => JobFailure::Cancelled,
+        OpError::Io(io_err) => JobFailure::Message(io_err.to_string()),
+    }
+}
+
+fn format_job_success(kind: JobKind, report: &OpReport) -> String {
+    let skipped = if report.skipped > 0 {
+        format!(", skipped {}", report.skipped)
+    } else {
+        String::new()
+    };
+    match kind {
+        JobKind::Copy => format!(
+            "Copied {} file(s), {} bytes{}",
+            report.copied_files,
+            format_size(report.copied_bytes),
+            skipped
+        ),
+        JobKind::Move => {
+            let moved = if report.moved == 0 && report.skipped == 0 {
+                1
+            } else {
+                report.moved
+            };
+            format!("Moved {} item(s){}", moved, skipped)
+        }
+        JobKind::Delete => format!("Permanently deleted {} item(s)", report.removed),
+        JobKind::Recycle => format!("Moved {} item(s) to the Recycle Bin", report.removed),
+        JobKind::Extract => format!(
+            "Extracted {} file(s), {} bytes{}",
+            report.copied_files,
+            format_size(report.copied_bytes),
+            skipped
+        ),
+        JobKind::Compress => format!(
+            "Created ZIP with {} file(s), {} bytes{}",
+            report.copied_files,
+            format_size(report.copied_bytes),
+            skipped
+        ),
+        JobKind::Sync => format!(
+            "Synchronized: {} copied, {} deleted{}",
+            report.copied_files, report.removed, skipped
+        ),
+    }
+}
+
+fn render_modal(ctx: &egui::Context, modal: &mut Modal) -> Outcome {
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        match modal {
+            Modal::Finder(dialog) => {
+                if let Some(running) = &dialog.running {
+                    running.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            Modal::Sync(dialog) => {
+                if let Some(running) = &dialog.running {
+                    running.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            // Esc 視同 Cancel：還原開啟對話框前的設定。
+            Modal::Settings(dialog) => restore_original_settings(ctx, dialog),
+            _ => {}
+        }
+        return Outcome::Close;
+    }
+    match modal {
+        Modal::Transfer(dialog) => render_transfer_dialog(ctx, dialog),
+        Modal::Move(dialog) => render_move_dialog(ctx, dialog),
+        Modal::Mkdir(dialog) => render_mkdir_dialog(ctx, dialog),
+        Modal::NewFile(dialog) => render_new_file_dialog(ctx, dialog),
+        Modal::Delete(dialog) => render_delete_dialog(ctx, dialog),
+        Modal::Viewer(dialog) => render_viewer_dialog(ctx, dialog),
+        Modal::SelectMask(dialog) => render_select_mask_dialog(ctx, dialog),
+        Modal::QuickFilter(dialog) => render_quick_filter_dialog(ctx, dialog),
+        Modal::Drives(dialog) => render_drives_dialog(ctx, dialog),
+        Modal::Message(dialog) => render_message_dialog(ctx, dialog),
+        Modal::MultiRename(dialog) => render_multi_rename_dialog(ctx, dialog),
+        Modal::CommandHistory(dialog) => render_command_history_dialog(ctx, dialog),
+        Modal::Extract(dialog) => render_extract_dialog(ctx, dialog),
+        Modal::Pack(dialog) => render_pack_dialog(ctx, dialog),
+        Modal::Finder(dialog) => render_finder_dialog(ctx, dialog),
+        Modal::Compare(dialog) => render_compare_dialog(ctx, dialog),
+        Modal::Sync(dialog) => render_sync_dialog(ctx, dialog),
+        Modal::Settings(dialog) => render_settings_dialog(ctx, dialog),
+    }
+}
+
+fn render_transfer_dialog(ctx: &egui::Context, dialog: &mut TransferDialog) -> Outcome {
+    let mut outcome = Outcome::Keep;
+    let title = dialog.kind.title();
+    let same_dir_rename = dialog.rename_to.is_some();
+    let window_title = if dialog.kind == TransferKind::Move && dialog.cut_after_success {
+        "Move (cut from clipboard)"
+    } else if same_dir_rename {
+        "Copy (same folder)"
+    } else {
+        title
+    };
+    egui::Window::new(window_title)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(500.0)
+        .show(ctx, |ui| {
+            if same_dir_rename {
+                ui.label("Copy 1 item in the same folder with a new name:");
+            } else {
+                ui.label(format!(
+                    "{} {} item(s) to folder:",
+                    title,
+                    dialog.sources.len()
+                ));
+            }
+            for source in dialog.sources.iter().take(4) {
+                let name = source
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| display_path(source));
+                ui.label(format!("  - {name}"));
+            }
+            if dialog.sources.len() > 4 {
+                ui.label(format!("  ... and {} more", dialog.sources.len() - 4));
+            }
+            ui.add_space(6.0);
+            let dest_before = dialog.dest_dir.clone();
+            let rename_before = dialog.rename_to.clone();
+            if dialog.rename_to.is_some() {
+                // 同目錄複製改名模式：顯示可編輯的新檔名與固定所在資料夾。
+                if let Some(name) = dialog.rename_to.as_mut() {
+                    ui.horizontal(|ui| {
+                        ui.label("New name:");
+                        ui.add(
+                            egui::TextEdit::singleline(name)
+                                .desired_width(360.0)
+                                .font(TextStyle::Monospace),
+                        );
+                    });
+                }
+                ui.label(
+                    RichText::new(format!("Folder: {}", display_path(&dialog.base_dir)))
+                        .small()
+                        .color(text_gray()),
+                );
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label("Target folder:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut dialog.dest_dir)
+                            .desired_width(360.0)
+                            .font(TextStyle::Monospace),
+                    );
+                });
+            }
+            if dialog.dest_dir != dest_before || dialog.rename_to != rename_before {
+                dialog.conflicts = None;
+                dialog.error = None;
+            }
+
+            if let Some(err) = &dialog.error {
+                ui.colored_label(error_red(), err);
+            }
+
+            if let Some(conflicts) = dialog.conflicts.clone() {
+                if dialog.overwrite_flags.len() != conflicts.len() {
+                    dialog.overwrite_flags = vec![true; conflicts.len()];
+                }
+                ui.add_space(4.0);
+                ui.colored_label(
+                    error_red(),
+                    format!(
+                        "{} destination item(s) already exist - check items to overwrite:",
+                        conflicts.len()
+                    ),
+                );
+                egui::ScrollArea::vertical()
+                    .max_height(160.0)
+                    .show(ui, |ui| {
+                        for (idx, conflict) in conflicts.iter().enumerate() {
+                            if let Some(flag) = dialog.overwrite_flags.get_mut(idx) {
+                                ui.checkbox(flag, display_path(conflict));
+                            }
+                        }
+                    });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Apply choices").clicked() {
+                        match validate_transfer_target(dialog) {
+                            Err(err) => dialog.error = Some(err),
+                            Ok((dest, rename_to)) => {
+                                let policy = policy_from_flags(&conflicts, &dialog.overwrite_flags);
+                                outcome = Outcome::Transfer {
+                                    kind: dialog.kind,
+                                    panel: dialog.panel,
+                                    sources: dialog.sources.clone(),
+                                    dest_dir: dest,
+                                    policy,
+                                    cut_after_success: dialog.cut_after_success,
+                                    rename_to,
+                                };
+                            }
+                        }
+                    }
+                    if ui.button("Overwrite all").clicked() {
+                        match validate_transfer_target(dialog) {
+                            Err(err) => dialog.error = Some(err),
+                            Ok((dest, rename_to)) => {
+                                outcome = Outcome::Transfer {
+                                    kind: dialog.kind,
+                                    panel: dialog.panel,
+                                    sources: dialog.sources.clone(),
+                                    dest_dir: dest,
+                                    policy: ConflictPolicy::Overwrite,
+                                    cut_after_success: dialog.cut_after_success,
+                                    rename_to,
+                                };
+                            }
+                        }
+                    }
+                    if ui.button("Skip all").clicked() {
+                        match validate_transfer_target(dialog) {
+                            Err(err) => dialog.error = Some(err),
+                            Ok((dest, rename_to)) => {
+                                outcome = Outcome::Transfer {
+                                    kind: dialog.kind,
+                                    panel: dialog.panel,
+                                    sources: dialog.sources.clone(),
+                                    dest_dir: dest,
+                                    policy: ConflictPolicy::Skip,
+                                    cut_after_success: dialog.cut_after_success,
+                                    rename_to,
+                                };
+                            }
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        outcome = Outcome::Close;
+                    }
+                });
+            } else {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button(title).clicked() {
+                        match validate_transfer_target(dialog) {
+                            Err(err) => {
+                                dialog.error = Some(err);
+                                dialog.conflicts = None;
+                            }
+                            Ok((dest_path, rename_to)) => {
+                                // 改名模式只有單一來源；衝突清單以改名後的目的路徑為準。
+                                let conflicts =
+                                    match (rename_to.as_deref(), dialog.sources.as_slice()) {
+                                        (Some(name), [src]) => {
+                                            ops::collect_conflicts_to(src, &dest_path.join(name))
+                                        }
+                                        _ => ops::collect_conflicts(&dialog.sources, &dest_path),
+                                    };
+                                if conflicts.is_empty() {
+                                    outcome = Outcome::Transfer {
+                                        kind: dialog.kind,
+                                        panel: dialog.panel,
+                                        sources: dialog.sources.clone(),
+                                        dest_dir: dest_path,
+                                        policy: ConflictPolicy::Overwrite,
+                                        cut_after_success: dialog.cut_after_success,
+                                        rename_to,
+                                    };
+                                } else {
+                                    dialog.overwrite_flags = vec![true; conflicts.len()];
+                                    dialog.conflicts = Some(conflicts);
+                                    dialog.error = None;
+                                }
+                            }
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        outcome = Outcome::Close;
+                    }
+                });
+            }
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(if same_dir_rename {
+                    "The new name is created in the folder of the source item."
+                } else {
+                    "Destination may be an absolute path or relative to the source folder."
+                })
+                .small()
+                .color(text_gray()),
+            );
+        });
+    outcome
+}
+
+/// 驗證對話框目前的輸入，回傳「實際目標資料夾」與「可選的新檔名」。
+/// 新檔名只在同目錄複製改名模式（`rename_to` 為 Some）時出現；
+/// 一般模式驗證目標資料夾並沿用來源檔名。
+fn validate_transfer_target(dialog: &TransferDialog) -> Result<(PathBuf, Option<String>), String> {
+    if let Some(name) = &dialog.rename_to {
+        let trimmed = name.trim();
+        let Some(source) = dialog.sources.first() else {
+            return Err("No file or folder selected to copy.".to_string());
+        };
+        if dialog.sources.len() != 1 {
+            return Err("Copy with rename only works with one item at a time.".to_string());
+        }
+        ops::validate_item_name(trimmed)?;
+        let dest = dialog.base_dir.join(trimmed);
+        ops::validate_copy_to(source, &dest).map_err(|e| e.to_string())?;
+        return Ok((dialog.base_dir.clone(), Some(trimmed.to_string())));
+    }
+    let dest = resolve_typed_path(&dialog.base_dir, &dialog.dest_dir);
+    let validated = match dialog.kind {
+        TransferKind::Copy => ops::validate_copy(&dialog.sources, &dest),
+        TransferKind::Move => ops::validate_move_to_dir(&dialog.sources, &dest),
+    };
+    validated.map_err(|e| e.to_string())?;
+    Ok((dest, None))
+}
+
+fn policy_from_flags(conflicts: &[PathBuf], flags: &[bool]) -> ConflictPolicy {
+    let overwrite_count = flags.iter().filter(|flag| **flag).count();
+    if overwrite_count == 0 {
+        ConflictPolicy::Skip
+    } else if overwrite_count >= conflicts.len() {
+        ConflictPolicy::Overwrite
+    } else {
+        let skip: HashSet<String> = conflicts
+            .iter()
+            .zip(flags.iter())
+            .filter(|(_, flag)| !**flag)
+            .map(|(path, _)| path_key(path))
+            .collect();
+        ConflictPolicy::OverwriteExcept(skip)
+    }
+}
+
+fn render_move_dialog(ctx: &egui::Context, dialog: &mut MoveDialog) -> Outcome {
+    let mut outcome = Outcome::Keep;
+    let title = if dialog.rename_in_place {
+        "Rename"
+    } else {
+        "Move / Rename"
+    };
+    egui::Window::new(title)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(480.0)
+        .show(ctx, |ui| {
+            ui.label(format!("Source: {}", display_path(&dialog.source)));
+            ui.add_space(4.0);
+            ui.label("Target path:");
+            ui.add(
+                egui::TextEdit::singleline(&mut dialog.target)
+                    .desired_width(440.0)
+                    .font(TextStyle::Monospace),
+            );
+            if let Some(err) = &dialog.error {
+                ui.colored_label(error_red(), err);
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button(title).clicked() {
+                    let target = resolve_typed_path(&dialog.base_dir, &dialog.target);
+                    if dialog.target.trim().is_empty() {
+                        dialog.error = Some("Enter a target path.".to_string());
+                    } else if same_path(&dialog.source, &target) {
+                        dialog.error =
+                            Some("The new name is identical to the current name.".to_string());
+                    } else if target.exists() {
+                        dialog.error =
+                            Some("The target already exists. Choose another name.".to_string());
+                    } else if !target.parent().map(|p| p.is_dir()).unwrap_or(false) {
+                        dialog.error = Some("The target folder does not exist.".to_string());
+                    } else {
+                        outcome = Outcome::Move {
+                            panel: dialog.panel,
+                            source: dialog.source.clone(),
+                            target: PathBuf::from(dialog.target.clone()),
+                            base_dir: dialog.base_dir.clone(),
+                        };
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    outcome = Outcome::Close;
+                }
+            });
+        });
+    outcome
+}
+
+fn render_mkdir_dialog(ctx: &egui::Context, dialog: &mut MkdirDialog) -> Outcome {
+    let mut outcome = Outcome::Keep;
+    egui::Window::new("New Folder")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(420.0)
+        .show(ctx, |ui| {
+            ui.label(format!(
+                "Create folder in: {}",
+                display_path(&dialog.parent)
+            ));
+            ui.add_space(4.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut dialog.name)
+                    .desired_width(380.0)
+                    .font(TextStyle::Monospace),
+            );
+            if let Some(err) = &dialog.error {
+                ui.colored_label(error_red(), err);
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("Create").clicked() {
+                    match ops::validate_item_name(&dialog.name) {
+                        Err(err) => dialog.error = Some(err),
+                        Ok(()) => {
+                            let path = dialog.parent.join(dialog.name.trim());
+                            if path.exists() {
+                                dialog.error =
+                                    Some("An item with this name already exists.".to_string());
+                            } else {
+                                outcome = Outcome::CreateDir {
+                                    panel: dialog.panel,
+                                    parent: dialog.parent.clone(),
+                                    name: dialog.name.trim().to_string(),
+                                };
+                            }
+                        }
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    outcome = Outcome::Close;
+                }
+            });
+        });
+    outcome
+}
+
+fn render_new_file_dialog(ctx: &egui::Context, dialog: &mut NewFileDialog) -> Outcome {
+    let mut outcome = Outcome::Keep;
+    egui::Window::new("New Text File")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(420.0)
+        .show(ctx, |ui| {
+            ui.label(format!("Create file in: {}", display_path(&dialog.parent)));
+            ui.add_space(4.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut dialog.name)
+                    .desired_width(380.0)
+                    .font(TextStyle::Monospace),
+            );
+            if let Some(err) = &dialog.error {
+                ui.colored_label(error_red(), err);
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("Create and edit").clicked() {
+                    match ops::validate_item_name(&dialog.name) {
+                        Err(err) => dialog.error = Some(err),
+                        Ok(()) => {
+                            let path = dialog.parent.join(dialog.name.trim());
+                            if path.exists() {
+                                dialog.error =
+                                    Some("An item with this name already exists.".to_string());
+                            } else {
+                                outcome = Outcome::CreateFile {
+                                    panel: dialog.panel,
+                                    parent: dialog.parent.clone(),
+                                    name: dialog.name.trim().to_string(),
+                                };
+                            }
+                        }
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    outcome = Outcome::Close;
+                }
+            });
+        });
+    outcome
+}
+
+fn render_delete_dialog(ctx: &egui::Context, dialog: &mut DeleteDialog) -> Outcome {
+    let mut outcome = Outcome::Keep;
+    let title = if dialog.permanent {
+        "Delete permanently"
+    } else {
+        "Delete"
+    };
+    egui::Window::new(title)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(420.0)
+        .show(ctx, |ui| {
+            ui.label(format!(
+                "{} item(s) selected for deletion:",
+                dialog.targets.len()
+            ));
+            for target in dialog.targets.iter().take(5) {
+                let name = target
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| display_path(target));
+                ui.label(format!("  - {name}"));
+            }
+            if dialog.targets.len() > 5 {
+                ui.label(format!("  ... and {} more", dialog.targets.len() - 5));
+            }
+            ui.add_space(4.0);
+            if dialog.permanent {
+                ui.colored_label(error_red(), "These items will be permanently deleted.");
+            } else {
+                ui.label("These items will be moved to the Recycle Bin.");
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let button_text = if dialog.permanent {
+                    "Delete permanently"
+                } else {
+                    "Delete"
+                };
+                if ui.button(button_text).clicked() {
+                    outcome = Outcome::Delete {
+                        targets: dialog.targets.clone(),
+                        permanent: dialog.permanent,
+                    };
+                }
+                if ui.button("Cancel").clicked() {
+                    outcome = Outcome::Close;
+                }
+            });
+        });
+    outcome
+}
+
+fn render_viewer_content_ui(ui: &mut egui::Ui, content: &ViewerContent, max_height: f32) {
+    match content {
+        ViewerContent::Message(message) => {
+            ui.label(message);
+        }
+        ViewerContent::Empty => {
+            ui.label("The file is empty.");
+        }
+        ViewerContent::Text {
+            text,
+            encoding,
+            truncated,
+            bytes_read,
+        } => {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("Encoding: {encoding} | read {bytes_read} bytes"))
+                        .small(),
+                );
+                if *truncated {
+                    ui.colored_label(error_red(), RichText::new("(truncated preview)").small());
+                }
+            });
+            ui.separator();
+            egui::ScrollArea::both()
+                .auto_shrink([false, false])
+                .max_height(max_height)
+                .show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(text).monospace().size(12.0)));
+                });
+        }
+        ViewerContent::Hex {
+            lines,
+            truncated,
+            file_size,
+        } => {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Binary / hex preview | file size: {file_size} bytes"
+                    ))
+                    .small(),
+                );
+                if *truncated {
+                    ui.colored_label(error_red(), RichText::new("(truncated preview)").small());
+                }
+            });
+            ui.separator();
+            egui::ScrollArea::both()
+                .auto_shrink([false, false])
+                .max_height(max_height)
+                .show(ui, |ui| {
+                    for line in lines {
+                        ui.add(egui::Label::new(RichText::new(line).monospace().size(12.0)));
+                    }
+                });
+        }
+    }
+}
+
+fn render_viewer_dialog(ctx: &egui::Context, dialog: &mut ViewerDialog) -> Outcome {
+    let mut outcome = Outcome::Keep;
+    egui::Window::new(&dialog.title)
+        .collapsible(false)
+        .resizable(true)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_size([760.0, 540.0])
+        .show(ctx, |ui| {
+            render_viewer_content_ui(ui, &dialog.content, 440.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Close").clicked() {
+                    outcome = Outcome::Close;
+                }
+            });
+        });
+    outcome
+}
+
+fn render_select_mask_dialog(ctx: &egui::Context, dialog: &mut SelectMaskDialog) -> Outcome {
+    let mut outcome = Outcome::Keep;
+    egui::Window::new("Select by mask")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(400.0)
+        .show(ctx, |ui| {
+            ui.label("File mask (wildcards * and ?, separate with ;):");
+            ui.add(
+                egui::TextEdit::singleline(&mut dialog.mask)
+                    .desired_width(360.0)
+                    .font(TextStyle::Monospace),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("Select matching").clicked() {
+                    outcome = Outcome::SelectMask {
+                        panel: dialog.panel,
+                        mask: dialog.mask.clone(),
+                        select: true,
+                    };
+                }
+                if ui.button("Deselect matching").clicked() {
+                    outcome = Outcome::SelectMask {
+                        panel: dialog.panel,
+                        mask: dialog.mask.clone(),
+                        select: false,
+                    };
+                }
+                if ui.button("Cancel").clicked() {
+                    outcome = Outcome::Close;
+                }
+            });
+        });
+    outcome
+}
+
+fn render_quick_filter_dialog(ctx: &egui::Context, dialog: &mut QuickFilterDialog) -> Outcome {
+    let mut outcome = Outcome::Keep;
+    egui::Window::new("Quick Filter")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(400.0)
+        .show(ctx, |ui| {
+            ui.label(
+                "Show only files matching this mask (empty = all files). Folders stay visible.",
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut dialog.mask)
+                    .desired_width(360.0)
+                    .font(TextStyle::Monospace),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("Apply").clicked() {
+                    outcome = Outcome::QuickFilter {
+                        panel: dialog.panel,
+                        mask: Some(dialog.mask.trim().to_string()),
+                    };
+                }
+                if ui.button("Clear filter").clicked() {
+                    outcome = Outcome::QuickFilter {
+                        panel: dialog.panel,
+                        mask: None,
+                    };
+                }
+                if ui.button("Cancel").clicked() {
+                    outcome = Outcome::Close;
+                }
+            });
+        });
+    outcome
+}
+
+fn render_drives_dialog(ctx: &egui::Context, dialog: &mut DrivesDialog) -> Outcome {
+    let mut outcome = Outcome::Keep;
+    let title = if dialog.panel == LEFT {
+        "Drive - left panel"
+    } else {
+        "Drive - right panel"
+    };
+    egui::Window::new(title)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(380.0)
+        .show(ctx, |ui| {
+            if dialog.drives.is_empty() {
+                ui.label("No drives were found.");
+            }
+            for drive in &dialog.drives {
+                let mut text = format!("{}  ({})", drive.root, drive.kind);
+                if let Some(free) = drive.free_bytes {
+                    text.push_str(&format!("  - {} free", format_size_short(free)));
+                }
+                if ui
+                    .add(egui::Button::new(RichText::new(text).monospace()).frame(false))
+                    .clicked()
+                {
+                    outcome = Outcome::Navigate {
+                        panel: dialog.panel,
+                        path: PathBuf::from(&drive.root),
+                    };
+                }
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    outcome = Outcome::Close;
+                }
+            });
+        });
+    outcome
+}
+
+fn render_multi_rename_dialog(ctx: &egui::Context, dialog: &mut MultiRenameDialog) -> Outcome {
+    let mut outcome = Outcome::Keep;
+    if dialog.dirty {
+        dialog.preview = build_rename_plan(&dialog.sources, &dialog.rules);
+        dialog.dirty = false;
+    }
+    egui::Window::new("Multi-rename tool")
+        .collapsible(false)
+        .resizable(true)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(650.0)
+        .show(ctx, |ui| {
+            ui.label(format!("{} item(s) selected", dialog.sources.len()));
+            let mut changed = false;
+            egui::Grid::new("multi_rename_rules")
+                .num_columns(2)
+                .spacing([8.0, 4.0])
+                .show(ui, |ui| {
+                    ui.label("Name pattern");
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut dialog.rules.pattern)
+                                .desired_width(460.0)
+                                .font(TextStyle::Monospace),
+                        )
+                        .changed();
+                    ui.end_row();
+                    ui.label("Tokens");
+                    ui.label(
+                        RichText::new("[N] original name, [E] extension, [C] counter")
+                            .small()
+                            .color(text_gray()),
+                    );
+                    ui.end_row();
+                    ui.label("Search");
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut dialog.rules.search)
+                                .desired_width(460.0)
+                                .font(TextStyle::Monospace),
+                        )
+                        .changed();
+                    ui.end_row();
+                    ui.label("Replace");
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut dialog.rules.replace)
+                                .desired_width(460.0)
+                                .font(TextStyle::Monospace),
+                        )
+                        .changed();
+                    ui.end_row();
+                    ui.label("Prefix");
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut dialog.rules.prefix)
+                                .desired_width(200.0),
+                        )
+                        .changed();
+                    ui.end_row();
+                    ui.label("Suffix");
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut dialog.rules.suffix)
+                                .desired_width(200.0),
+                        )
+                        .changed();
+                    ui.end_row();
+                    ui.label("Case");
+                    egui::ComboBox::from_id_salt("multi_rename_case")
+                        .selected_text(match dialog.rules.case_mode {
+                            CaseMode::Keep => "Keep",
+                            CaseMode::Lower => "lowercase",
+                            CaseMode::Upper => "UPPERCASE",
+                        })
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_value(
+                                    &mut dialog.rules.case_mode,
+                                    CaseMode::Keep,
+                                    "Keep",
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            if ui
+                                .selectable_value(
+                                    &mut dialog.rules.case_mode,
+                                    CaseMode::Lower,
+                                    "lowercase",
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            if ui
+                                .selectable_value(
+                                    &mut dialog.rules.case_mode,
+                                    CaseMode::Upper,
+                                    "UPPERCASE",
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        });
+                    ui.end_row();
+                    ui.label("Counter start / digits");
+                    ui.horizontal(|ui| {
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut dialog.rules.counter_start)
+                                    .range(0..=9_999_999),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut dialog.rules.counter_digits)
+                                    .range(1..=12),
+                            )
+                            .changed();
+                    });
+                    ui.end_row();
+                });
+            if changed {
+                dialog.preview = build_rename_plan(&dialog.sources, &dialog.rules);
+            }
+            ui.separator();
+            match &dialog.preview {
+                Ok(plan) => {
+                    let changes = plan.iter().filter(|item| !item.unchanged).count();
+                    ui.label(format!(
+                        "Preview: {} item(s), {} will be renamed",
+                        plan.len(),
+                        changes
+                    ));
+                    egui::ScrollArea::vertical()
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            for item in plan.iter().take(300) {
+                                if item.unchanged {
+                                    ui.add(egui::Label::new(
+                                        RichText::new(format!("{}  (unchanged)", item.old_name))
+                                            .small()
+                                            .color(text_gray()),
+                                    ));
+                                } else {
+                                    ui.add(egui::Label::new(
+                                        RichText::new(format!(
+                                            "{}  ->  {}",
+                                            item.old_name, item.new_name
+                                        ))
+                                        .monospace(),
+                                    ));
+                                }
+                            }
+                            if plan.len() > 300 {
+                                ui.label(format!("... and {} more", plan.len() - 300));
+                            }
+                        });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(changes > 0, egui::Button::new("Rename"))
+                            .clicked()
+                        {
+                            outcome = Outcome::MultiRename {
+                                panel: dialog.panel,
+                                plan: plan.clone(),
+                            };
+                        }
+                        if ui.button("Cancel").clicked() {
+                            outcome = Outcome::Close;
+                        }
+                    });
+                }
+                Err(errors) => {
+                    ui.colored_label(error_red(), "Fix these issues before renaming:");
+                    egui::ScrollArea::vertical()
+                        .max_height(160.0)
+                        .show(ui, |ui| {
+                            for err in errors.iter().take(50) {
+                                ui.add(egui::Label::new(
+                                    RichText::new(format!("- {err}")).color(error_red()),
+                                ));
+                            }
+                            if errors.len() > 50 {
+                                ui.label(format!("... and {} more", errors.len() - 50));
+                            }
+                        });
+                    ui.add_space(6.0);
+                    if ui.button("Cancel").clicked() {
+                        outcome = Outcome::Close;
+                    }
+                }
+            }
+        });
+    outcome
+}
+
+fn render_command_history_dialog(
+    ctx: &egui::Context,
+    dialog: &mut CommandHistoryDialog,
+) -> Outcome {
+    let mut outcome = Outcome::Keep;
+    egui::Window::new("Command history")
+        .collapsible(false)
+        .resizable(true)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(540.0)
+        .show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(300.0)
+                .show(ui, |ui| {
+                    for command in dialog.history.iter().rev() {
+                        if ui
+                            .add(egui::Button::new(RichText::new(command).monospace()).frame(false))
+                            .clicked()
+                        {
+                            outcome = Outcome::SetCommandLine(command.clone());
+                        }
+                    }
+                });
+            ui.separator();
+            if ui.button("Close").clicked() {
+                outcome = Outcome::Close;
+            }
+        });
+    outcome
+}
+
+fn validate_extract_target(dialog: &ExtractDialog) -> Result<PathBuf, String> {
+    let dest = resolve_typed_path(&dialog.base_dir, &dialog.dest_dir);
+    let meta = std::fs::metadata(&dest)
+        .map_err(|_| format!("Target folder not found: {}", display_path(&dest)))?;
+    if !meta.is_dir() {
+        return Err("The target is not a folder.".to_string());
+    }
+    Ok(dest)
+}
+
+fn render_extract_dialog(ctx: &egui::Context, dialog: &mut ExtractDialog) -> Outcome {
+    let mut outcome = Outcome::Keep;
+    egui::Window::new("Extract from ZIP")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(520.0)
+        .show(ctx, |ui| {
+            ui.label(format!("Archive: {}", display_path(&dialog.zip_path)));
+            ui.label(format!(
+                "{} selected item(s) to extract:",
+                dialog.selections.len()
+            ));
+            for selection in dialog.selections.iter().take(4) {
+                ui.label(format!("  - {selection}"));
+            }
+            if dialog.selections.len() > 4 {
+                ui.label(format!("  ... and {} more", dialog.selections.len() - 4));
+            }
+            ui.add_space(6.0);
+            let dest_before = dialog.dest_dir.clone();
+            ui.horizontal(|ui| {
+                ui.label("Target folder:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut dialog.dest_dir)
+                        .desired_width(360.0)
+                        .font(TextStyle::Monospace),
+                );
+            });
+            if dialog.dest_dir != dest_before {
+                dialog.conflicts = None;
+                dialog.error = None;
+            }
+            if let Some(err) = &dialog.error {
+                ui.colored_label(error_red(), err);
+            }
+            if let Some(conflicts) = dialog.conflicts.clone() {
+                if dialog.overwrite_flags.len() != conflicts.len() {
+                    dialog.overwrite_flags = vec![true; conflicts.len()];
+                }
+                ui.add_space(4.0);
+                ui.colored_label(
+                    error_red(),
+                    format!(
+                        "{} destination item(s) already exist - check items to overwrite:",
+                        conflicts.len()
+                    ),
+                );
+                egui::ScrollArea::vertical()
+                    .max_height(160.0)
+                    .show(ui, |ui| {
+                        for (idx, conflict) in conflicts.iter().enumerate() {
+                            if let Some(flag) = dialog.overwrite_flags.get_mut(idx) {
+                                ui.checkbox(flag, display_path(conflict));
+                            }
+                        }
+                    });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Apply choices").clicked() {
+                        match validate_extract_target(dialog) {
+                            Err(err) => dialog.error = Some(err),
+                            Ok(dest) => {
+                                let policy =
+                                    policy_from_flags(&conflicts, &dialog.overwrite_flags);
+                                outcome = Outcome::Extract {
+                                    panel: dialog.panel,
+                                    zip_path: dialog.zip_path.clone(),
+                                    selections: dialog.selections.clone(),
+                                    dest_dir: dest,
+                                    policy,
+                                };
+                            }
+                        }
+                    }
+                    if ui.button("Overwrite all").clicked() {
+                        if let Ok(dest) = validate_extract_target(dialog) {
+                            outcome = Outcome::Extract {
+                                panel: dialog.panel,
+                                zip_path: dialog.zip_path.clone(),
+                                selections: dialog.selections.clone(),
+                                dest_dir: dest,
+                                policy: ConflictPolicy::Overwrite,
+                            };
+                        }
+                    }
+                    if ui.button("Skip all").clicked() {
+                        if let Ok(dest) = validate_extract_target(dialog) {
+                            outcome = Outcome::Extract {
+                                panel: dialog.panel,
+                                zip_path: dialog.zip_path.clone(),
+                                selections: dialog.selections.clone(),
+                                dest_dir: dest,
+                                policy: ConflictPolicy::Skip,
+                            };
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        outcome = Outcome::Close;
+                    }
+                });
+            } else {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Extract").clicked() {
+                        match validate_extract_target(dialog) {
+                            Err(err) => dialog.error = Some(err),
+                            Ok(dest_path) => {
+                                match collect_archive_conflicts(
+                                    &dialog.zip_path,
+                                    &dialog.selections,
+                                    &dest_path,
+                                ) {
+                                    Err(err) => {
+                                        dialog.error =
+                                            Some(format!("Cannot read archive: {err}"));
+                                    }
+                                    Ok(conflicts) => {
+                                        if conflicts.is_empty() {
+                                            outcome = Outcome::Extract {
+                                                panel: dialog.panel,
+                                                zip_path: dialog.zip_path.clone(),
+                                                selections: dialog.selections.clone(),
+                                                dest_dir: dest_path,
+                                                policy: ConflictPolicy::Overwrite,
+                                            };
+                                        } else {
+                                            dialog.overwrite_flags =
+                                                vec![true; conflicts.len()];
+                                            dialog.conflicts = Some(conflicts);
+                                            dialog.error = None;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        outcome = Outcome::Close;
+                    }
+                });
+            }
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(
+                    "Extraction runs in the background with progress and Cancel. Unsafe paths are skipped.",
+                )
+                .small()
+                .color(text_gray()),
+            );
+        });
+    outcome
+}
+
+fn render_pack_dialog(ctx: &egui::Context, dialog: &mut PackDialog) -> Outcome {
+    let mut outcome = Outcome::Keep;
+    egui::Window::new("Pack to ZIP")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(520.0)
+        .show(ctx, |ui| {
+            ui.label(format!(
+                "Pack {} item(s) into a ZIP archive:",
+                dialog.sources.len()
+            ));
+            for source in dialog.sources.iter().take(4) {
+                let name = source
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| display_path(source));
+                ui.label(format!("  - {name}"));
+            }
+            if dialog.sources.len() > 4 {
+                ui.label(format!("  ... and {} more", dialog.sources.len() - 4));
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("ZIP file:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut dialog.zip_path)
+                        .desired_width(400.0)
+                        .font(TextStyle::Monospace),
+                );
+            });
+            ui.checkbox(
+                &mut dialog.compress,
+                "Compress contents (Deflate; unchecked = store only)",
+            );
+            let target_preview = resolve_typed_path(&dialog.base_dir, &dialog.zip_path);
+            if target_preview.exists() {
+                ui.colored_label(
+                    Color32::from_rgb(180, 100, 0),
+                    "Target exists and will be overwritten when packing succeeds.",
+                );
+            }
+            if let Some(err) = &dialog.error {
+                ui.colored_label(error_red(), err);
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("Pack").clicked() {
+                    let text = dialog.zip_path.trim().trim_matches('"');
+                    if text.is_empty() {
+                        dialog.error = Some("Enter a ZIP file path.".to_string());
+                    } else {
+                        let target = resolve_typed_path(&dialog.base_dir, text);
+                        if target.is_dir() {
+                            dialog.error = Some("The target is a folder.".to_string());
+                        } else if !target.parent().map(|p| p.is_dir()).unwrap_or(false) {
+                            dialog.error = Some("The target folder does not exist.".to_string());
+                        } else if let Some(source) = dialog
+                            .sources
+                            .iter()
+                            .find(|source| same_path(source, &target))
+                        {
+                            dialog.error = Some(format!(
+                                "The archive cannot be one of the packed files: {}",
+                                display_path(source)
+                            ));
+                        } else if let Some(source) = dialog
+                            .sources
+                            .iter()
+                            .find(|source| source.is_dir() && is_same_or_inside(source, &target))
+                        {
+                            dialog.error = Some(format!(
+                                "Cannot create an archive inside a folder being packed: {}",
+                                display_path(source)
+                            ));
+                        } else {
+                            outcome = Outcome::Pack {
+                                panel: dialog.panel,
+                                zip_path: target,
+                                sources: dialog.sources.clone(),
+                                compress: dialog.compress,
+                            };
+                        }
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    outcome = Outcome::Close;
+                }
+            });
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("ZIP creation runs in the background with progress and Cancel.")
+                    .small()
+                    .color(text_gray()),
+            );
+        });
+    outcome
+}
+
+fn start_finder_search(ctx: &egui::Context, dialog: &mut FinderDialog) {
+    let root_text = dialog.root.trim().trim_matches('"');
+    if root_text.is_empty() {
+        dialog.error = Some("Enter a search root folder.".to_string());
+        return;
+    }
+    let root = resolve_typed_path(&dialog.base_dir, root_text);
+    if !root.is_dir() {
+        dialog.error = Some(format!("Search root not found: {}", display_path(&root)));
+        return;
+    }
+    let query = SearchQuery {
+        root,
+        mask: if dialog.mask.trim().is_empty() {
+            "*.*".to_string()
+        } else {
+            dialog.mask.trim().to_string()
+        },
+        contains: dialog.contains.trim().to_string(),
+        case_sensitive: dialog.case_sensitive,
+        include_subdirs: dialog.include_subdirs,
+        max_results: 5000,
+    };
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_worker = cancel.clone();
+    let ctx_worker = ctx.clone();
+    dialog.running = Some(FinderRunning {
+        receiver: rx,
+        cancel,
+    });
+    dialog.results.clear();
+    dialog.selected = None;
+    dialog.error = None;
+    dialog.finished = false;
+    dialog.truncated = false;
+    dialog.cancelled = false;
+    dialog.stats = SearchProgress::default();
+    thread::spawn(move || {
+        let progress_tx = tx.clone();
+        let repaint = ctx_worker.clone();
+        let mut last = Instant::now() - Duration::from_secs(1);
+        let mut callback = move |p: &SearchProgress| {
+            if last.elapsed() >= Duration::from_millis(80) {
+                last = Instant::now();
+                let _ = progress_tx.send(FinderEvent::Progress(p.clone()));
+                repaint.request_repaint();
+            }
+        };
+        let result =
+            search_files(&query, &cancel_worker, &mut callback).map_err(|err| err.to_string());
+        let _ = tx.send(FinderEvent::Finished(result));
+        ctx_worker.request_repaint();
+    });
+}
+
+fn render_finder_dialog(ctx: &egui::Context, dialog: &mut FinderDialog) -> Outcome {
+    let mut finished: Option<Result<SearchResult, String>> = None;
+    if let Some(running) = &dialog.running {
+        loop {
+            match running.receiver.try_recv() {
+                Ok(FinderEvent::Progress(p)) => dialog.stats = p,
+                Ok(FinderEvent::Finished(result)) => {
+                    finished = Some(result);
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    finished = Some(Err("Search worker ended unexpectedly".to_string()));
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(result) = finished {
+        dialog.running = None;
+        match result {
+            Ok(result) => {
+                dialog.results = result.matches;
+                dialog.truncated = result.truncated;
+                dialog.cancelled = result.cancelled;
+                dialog.stats = SearchProgress {
+                    dirs_scanned: result.dirs_scanned,
+                    files_scanned: result.files_scanned,
+                    matches: dialog.results.len() as u64,
+                    current_dir: String::new(),
+                };
+                dialog.selected = if dialog.results.is_empty() {
+                    None
+                } else {
+                    Some(0)
+                };
+                dialog.finished = true;
+            }
+            Err(err) => {
+                dialog.error = Some(err);
+                dialog.finished = true;
+            }
+        }
+    }
+    if dialog.running.is_some() {
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
+
+    let mut outcome = Outcome::Keep;
+    egui::Window::new("Find Files")
+        .collapsible(false)
+        .resizable(true)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_size([820.0, 600.0])
+        .show(ctx, |ui| {
+            let running = dialog.running.is_some();
+            let mut start_requested = false;
+            let mut cancel_requested = false;
+            ui.add_enabled_ui(!running, |ui| {
+                egui::Grid::new("finder_fields")
+                    .num_columns(2)
+                    .spacing([8.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label("Search in");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut dialog.root)
+                                .desired_width(520.0)
+                                .font(TextStyle::Monospace),
+                        );
+                        ui.end_row();
+                        ui.label("File mask");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut dialog.mask)
+                                .desired_width(300.0)
+                                .font(TextStyle::Monospace),
+                        );
+                        ui.end_row();
+                        ui.label("Containing text");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut dialog.contains)
+                                .desired_width(420.0)
+                                .font(TextStyle::Monospace),
+                        );
+                        ui.end_row();
+                        ui.label("Options");
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut dialog.case_sensitive, "Case sensitive");
+                            ui.checkbox(&mut dialog.include_subdirs, "Include subfolders");
+                        });
+                        ui.end_row();
+                    });
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!running, egui::Button::new("Search"))
+                    .on_hover_text("Finds at most 5000 matches")
+                    .clicked()
+                {
+                    start_requested = true;
+                }
+                if ui
+                    .add_enabled(running, egui::Button::new("Cancel search"))
+                    .clicked()
+                {
+                    cancel_requested = true;
+                }
+                if ui.button("Close").clicked() {
+                    if let Some(running) = &dialog.running {
+                        running.cancel.store(true, Ordering::Relaxed);
+                    }
+                    outcome = Outcome::Close;
+                }
+            });
+            if cancel_requested {
+                if let Some(running) = &dialog.running {
+                    running.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            if start_requested {
+                start_finder_search(ctx, dialog);
+            }
+            if let Some(err) = &dialog.error {
+                ui.colored_label(error_red(), err);
+            }
+            if dialog.running.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(format!(
+                        "Searching: {} folder(s), {} file(s), {} match(es)",
+                        dialog.stats.dirs_scanned, dialog.stats.files_scanned, dialog.stats.matches
+                    ));
+                });
+                if !dialog.stats.current_dir.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&dialog.stats.current_dir)
+                                .small()
+                                .color(text_gray()),
+                        )
+                        .truncate(),
+                    );
+                }
+            } else if dialog.finished && dialog.error.is_none() {
+                ui.label(format!(
+                    "Found {} match(es){}",
+                    dialog.results.len(),
+                    if dialog.truncated {
+                        " (result limit reached)"
+                    } else {
+                        ""
+                    }
+                ));
+                if dialog.cancelled {
+                    ui.colored_label(error_red(), "Search cancelled - partial results.");
+                }
+            }
+            ui.separator();
+            let mut clicked_idx: Option<usize> = None;
+            let mut activated: Option<(usize, PathBuf, bool)> = None;
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .max_height(220.0)
+                .show(ui, |ui| {
+                    for (idx, item) in dialog.results.iter().enumerate() {
+                        let label = if item.is_dir {
+                            format!("[DIR] {}", display_path(&item.path))
+                        } else if let Some(line) = item.line_number {
+                            format!(
+                                "{}  ({} bytes) line {}: {}",
+                                display_path(&item.path),
+                                format_size(item.size),
+                                line,
+                                item.line_preview.as_deref().unwrap_or("")
+                            )
+                        } else {
+                            format!("{}  ({})", display_path(&item.path), format_size(item.size))
+                        };
+                        let response = ui.selectable_label(
+                            dialog.selected == Some(idx),
+                            RichText::new(label).monospace().size(12.0),
+                        );
+                        if response.clicked() {
+                            clicked_idx = Some(idx);
+                        }
+                        if response.double_clicked() {
+                            activated = Some((idx, item.path.clone(), item.is_dir));
+                        }
+                    }
+                    if dialog.results.is_empty() && dialog.finished && !running {
+                        ui.label("No matches.");
+                    }
+                });
+            if let Some(idx) = clicked_idx {
+                dialog.selected = Some(idx);
+            }
+            if let Some((idx, path, is_dir)) = activated {
+                dialog.selected = Some(idx);
+                outcome = Outcome::SearchGoTo {
+                    panel: dialog.panel,
+                    path,
+                    is_dir,
+                };
+            }
+            ui.separator();
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), 56.0),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    if let Some(idx) = dialog.selected {
+                        if let Some(item) = dialog.results.get(idx) {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "Selected: {}",
+                                        display_path(&item.path)
+                                    ))
+                                    .small()
+                                    .color(text_gray()),
+                                )
+                                .truncate(),
+                            );
+                            ui.horizontal(|ui| {
+                                if ui.button("Go to folder").clicked() {
+                                    outcome = Outcome::SearchGoTo {
+                                        panel: dialog.panel,
+                                        path: item.path.clone(),
+                                        is_dir: item.is_dir,
+                                    };
+                                }
+                                if ui
+                                    .add_enabled(!item.is_dir, egui::Button::new("View"))
+                                    .clicked()
+                                {
+                                    outcome = Outcome::SearchView {
+                                        path: item.path.clone(),
+                                    };
+                                }
+                            });
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new("Run a search and select a result.")
+                                .small()
+                                .color(text_gray()),
+                        );
+                    }
+                },
+            );
+        });
+    outcome
+}
+
+fn file_display_label(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| display_path(path))
+}
+
+fn render_compare_dialog(ctx: &egui::Context, dialog: &mut CompareDialog) -> Outcome {
+    let mut outcome = Outcome::Keep;
+    let mut prev_clicked = false;
+    let mut next_clicked = false;
+    let scroll_to = dialog.scroll_to.take();
+    let current_row = dialog.current_diff_row();
+    let left_name = file_display_label(&dialog.left_path);
+    let right_name = file_display_label(&dialog.right_path);
+    let left_size = dialog.result.left_size;
+    let right_size = dialog.result.right_size;
+
+    egui::Window::new("Compare by content")
+        .collapsible(false)
+        .resizable(true)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_size([920.0, 600.0])
+        .show(ctx, |ui| {
+            ui.set_min_height(540.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Left:").strong());
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "{} ({})",
+                            left_name,
+                            format_size(left_size)
+                        ))
+                        .monospace()
+                        .size(12.0),
+                    )
+                    .truncate(),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Right:").strong());
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "{} ({})",
+                            right_name,
+                            format_size(right_size)
+                        ))
+                        .monospace()
+                        .size(12.0),
+                    )
+                    .truncate(),
+                );
+            });
+            ui.separator();
+            let table_height = 400.0;
+            match &dialog.result.kind {
+                CompareKind::Identical => {
+                    ui.colored_label(
+                        Color32::from_rgb(0, 130, 0),
+                        RichText::new("Files are identical.").strong(),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(
+                            "Both files have exactly the same bytes.",
+                        )
+                        .small()
+                        .color(text_gray()),
+                    );
+                }
+                CompareKind::Text {
+                    rows,
+                    diff_count,
+                    format_only,
+                    left_encoding,
+                    right_encoding,
+                    left_line_count,
+                    right_line_count,
+                } => {
+                    if *format_only {
+                        ui.label(
+                            "Text content is the same; files differ only in encoding or line endings.",
+                        );
+                    } else {
+                        ui.label(format!(
+                            "{} differing row(s) | left {} line(s), right {} line(s) | {} / {}",
+                            diff_count, left_line_count, right_line_count, left_encoding, right_encoding
+                        ));
+                    }
+                    ui.add_space(3.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(ui.available_width(), table_height),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            let mut builder = TableBuilder::new(ui)
+                                .id_salt("compare_table")
+                                .striped(true)
+                                .resizable(false)
+                                .sense(egui::Sense::hover())
+                                .cell_layout(Layout::left_to_right(Align::Center))
+                                .column(Column::initial(42.0).clip(true))
+                                .column(Column::remainder().at_least(160.0).clip(true))
+                                .column(Column::initial(42.0).clip(true))
+                                .column(Column::remainder().at_least(160.0).clip(true));
+                            if let Some(target) = scroll_to {
+                                builder = builder.scroll_to_row(target, Some(Align::Center));
+                            }
+                            builder
+                                .header(20.0, |mut header| {
+                                    header.col(|ui| {
+                                        ui.add(egui::Label::new(
+                                            RichText::new("Ln").strong(),
+                                        ));
+                                    });
+                                    header.col(|ui| {
+                                        ui.add(egui::Label::new(
+                                            RichText::new("Left").strong(),
+                                        ));
+                                    });
+                                    header.col(|ui| {
+                                        ui.add(egui::Label::new(
+                                            RichText::new("Ln").strong(),
+                                        ));
+                                    });
+                                    header.col(|ui| {
+                                        ui.add(egui::Label::new(
+                                            RichText::new("Right").strong(),
+                                        ));
+                                    });
+                                })
+                                .body(|body| {
+                                    body.rows(18.0, rows.len(), |mut row| {
+                                        let idx = row.index();
+                                        let diff_row: &DiffRow = &rows[idx];
+                                        let is_current = Some(idx) == current_row;
+                                        row.set_selected(is_current);
+                                        let left_color = match diff_row.kind {
+                                            RowKind::LeftOnly | RowKind::Changed => selected_red(),
+                                            _ => text_black(),
+                                        };
+                                        let right_color = match diff_row.kind {
+                                            RowKind::RightOnly | RowKind::Changed => {
+                                                selected_red()
+                                            }
+                                            _ => text_black(),
+                                        };
+                                        row.col(|ui| {
+                                            ui.add(egui::Label::new(
+                                                RichText::new(
+                                                    diff_row
+                                                        .left_no
+                                                        .map(|n| n.to_string())
+                                                        .unwrap_or_default(),
+                                                )
+                                                .small()
+                                                .monospace()
+                                                .color(text_gray()),
+                                            ));
+                                        });
+                                        row.col(|ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&diff_row.left)
+                                                        .monospace()
+                                                        .size(12.0)
+                                                        .color(left_color),
+                                                )
+                                                .truncate(),
+                                            );
+                                        });
+                                        row.col(|ui| {
+                                            ui.add(egui::Label::new(
+                                                RichText::new(
+                                                    diff_row
+                                                        .right_no
+                                                        .map(|n| n.to_string())
+                                                        .unwrap_or_default(),
+                                                )
+                                                .small()
+                                                .monospace()
+                                                .color(text_gray()),
+                                            ));
+                                        });
+                                        row.col(|ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&diff_row.right)
+                                                        .monospace()
+                                                        .size(12.0)
+                                                        .color(right_color),
+                                                )
+                                                .truncate(),
+                                            );
+                                        });
+                                    });
+                                });
+                        },
+                    );
+                }
+                CompareKind::Binary {
+                    first_diff_offset,
+                    left_size,
+                    right_size,
+                } => {
+                    let first_text = match first_diff_offset {
+                        Some(offset) => format!("offset {offset} (0x{offset:X})"),
+                        None => "unknown".to_string(),
+                    };
+                    let text = format!(
+                        "Binary files differ.\n\nLeft size:  {} bytes\nRight size: {} bytes\nFirst difference: {}",
+                        left_size, right_size, first_text
+                    );
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .max_height(table_height)
+                        .show(ui, |ui| {
+                            ui.add(egui::Label::new(
+                                RichText::new(text).monospace().size(12.0),
+                            ));
+                        });
+                }
+                CompareKind::TooLarge {
+                    left_size,
+                    right_size,
+                } => {
+                    let text = format!(
+                        "Files differ, but they are too large for a line diff.\n\nLeft size:  {} bytes\nRight size: {} bytes\nLine diff limit: {} per file.\nOnly byte equality was checked.",
+                        left_size,
+                        right_size,
+                        format_size(crate::core::compare::MAX_DIFF_BYTES)
+                    );
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .max_height(table_height)
+                        .show(ui, |ui| {
+                            ui.add(egui::Label::new(
+                                RichText::new(text).monospace().size(12.0),
+                            ));
+                        });
+                }
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                let has_diff = !dialog.diff_rows.is_empty();
+                if ui
+                    .add_enabled(has_diff, egui::Button::new("Previous difference"))
+                    .clicked()
+                {
+                    prev_clicked = true;
+                }
+                if ui
+                    .add_enabled(has_diff, egui::Button::new("Next difference"))
+                    .clicked()
+                {
+                    next_clicked = true;
+                }
+                if has_diff {
+                    ui.label(format!(
+                        "Difference {} / {}",
+                        dialog.current_diff + 1,
+                        dialog.diff_rows.len()
+                    ));
+                }
+                if ui.button("Close").clicked() {
+                    outcome = Outcome::Close;
+                }
+            });
+        });
+
+    if prev_clicked {
+        dialog.move_diff(-1);
+    } else if next_clicked {
+        dialog.move_diff(1);
+    }
+    outcome
+}
+
+fn sync_side_text(size: Option<u64>, modified: Option<std::time::SystemTime>) -> String {
+    match size {
+        Some(bytes) => match modified {
+            Some(time) => {
+                let dt = format_datetime(Some(time));
+                let date = dt.get(..10).unwrap_or(&dt);
+                format!("{}  {}", format_size(bytes), date)
+            }
+            None => format_size(bytes),
+        },
+        None => "--".to_string(),
+    }
+}
+
+fn start_sync_scan(ctx: &egui::Context, dialog: &mut SyncDialog) {
+    if let Some(old) = &dialog.running {
+        old.cancel.store(true, Ordering::Relaxed);
+    }
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    dialog.running = Some(SyncScanRunning {
+        receiver: rx,
+        cancel: cancel.clone(),
+    });
+    dialog.items.clear();
+    dialog.actions.clear();
+    dialog.finished = false;
+    dialog.cancelled = false;
+    dialog.error = None;
+    dialog.scanned_files = 0;
+    dialog.scanned_dirs = 0;
+    dialog.same_files = 0;
+    dialog.progress = SyncProgress {
+        phase: "Scanning".to_string(),
+        ..Default::default()
+    };
+    let left_root = dialog.left_root.clone();
+    let right_root = dialog.right_root.clone();
+    let options = SyncOptions {
+        include_subdirs: dialog.include_subdirs,
+        compare_content: dialog.compare_content,
+    };
+    let ctx = ctx.clone();
+    thread::spawn(move || {
+        let progress_tx = tx.clone();
+        let repaint_ctx = ctx.clone();
+        let mut last_emit = Instant::now() - Duration::from_secs(1);
+        let mut callback = move |p: &SyncProgress| {
+            if last_emit.elapsed() >= Duration::from_millis(80) {
+                last_emit = Instant::now();
+                let _ = progress_tx.send(SyncScanEvent::Progress(p.clone()));
+                repaint_ctx.request_repaint();
+            }
+        };
+        let result = scan_sync(&left_root, &right_root, options, &cancel, &mut callback)
+            .map_err(|err| err.to_string());
+        let _ = tx.send(SyncScanEvent::Finished(result));
+        ctx.request_repaint();
+    });
+}
+
+fn render_sync_dialog(ctx: &egui::Context, dialog: &mut SyncDialog) -> Outcome {
+    let mut finished: Option<Result<SyncPlan, String>> = None;
+    if let Some(running) = &dialog.running {
+        loop {
+            match running.receiver.try_recv() {
+                Ok(SyncScanEvent::Progress(p)) => dialog.progress = p,
+                Ok(SyncScanEvent::Finished(result)) => {
+                    finished = Some(result);
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    finished = Some(Err("Sync scan worker ended unexpectedly".to_string()));
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(result) = finished {
+        dialog.running = None;
+        dialog.finished = true;
+        match result {
+            Ok(plan) => {
+                dialog.cancelled = plan.cancelled;
+                dialog.scanned_files = plan.scanned_files;
+                dialog.scanned_dirs = plan.scanned_dirs;
+                dialog.same_files = plan.same_files;
+                dialog.items = plan.items;
+                dialog.actions = dialog
+                    .items
+                    .iter()
+                    .map(|item| item.suggested_action())
+                    .collect();
+                dialog.progress = SyncProgress {
+                    phase: if dialog.cancelled {
+                        "Cancelled".to_string()
+                    } else {
+                        "Done".to_string()
+                    },
+                    current: String::new(),
+                    dirs_scanned: dialog.scanned_dirs,
+                    files_scanned: dialog.scanned_files,
+                    differences: dialog.items.len() as u64,
+                };
+            }
+            Err(err) => {
+                dialog.error = Some(err);
+                dialog.items.clear();
+                dialog.actions.clear();
+            }
+        }
+    }
+    if dialog.running.is_none() && !dialog.finished && dialog.error.is_none() && !dialog.cancelled {
+        start_sync_scan(ctx, dialog);
+    }
+    if dialog.running.is_some() {
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
+
+    let mut outcome = Outcome::Keep;
+    let mut rescan_requested = false;
+    let mut sync_clicked = false;
+    let mut action_cycles: Vec<usize> = Vec::new();
+
+    egui::Window::new("Synchronize directories")
+        .collapsible(false)
+        .resizable(true)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_size([980.0, 620.0])
+        .show(ctx, |ui| {
+            ui.set_min_height(560.0);
+            let running = dialog.running.is_some();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Left:").strong());
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(display_path(&dialog.left_root))
+                            .monospace()
+                            .size(12.0),
+                    )
+                    .truncate(),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Right:").strong());
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(display_path(&dialog.right_root))
+                            .monospace()
+                            .size(12.0),
+                    )
+                    .truncate(),
+                );
+            });
+            ui.add_space(2.0);
+            ui.add_enabled_ui(!running, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(&mut dialog.include_subdirs, "Include subdirectories")
+                        .changed()
+                    {
+                        rescan_requested = true;
+                    }
+                    if ui
+                        .checkbox(
+                            &mut dialog.compare_content,
+                            "Compare file contents (slower)",
+                        )
+                        .changed()
+                    {
+                        rescan_requested = true;
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Close").clicked() {
+                    if let Some(running) = &dialog.running {
+                        running.cancel.store(true, Ordering::Relaxed);
+                    }
+                    outcome = Outcome::Close;
+                }
+                if ui
+                    .add_enabled(!running, egui::Button::new("Rescan"))
+                    .clicked()
+                {
+                    rescan_requested = true;
+                }
+                if ui
+                    .add_enabled(
+                        dialog.finished && !running && !dialog.items.is_empty(),
+                        egui::Button::new("Synchronize"),
+                    )
+                    .clicked()
+                {
+                    sync_clicked = true;
+                }
+                if running {
+                    if ui.button("Cancel scan").clicked() {
+                        if let Some(running) = &dialog.running {
+                            running.cancel.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    ui.spinner();
+                    ui.label(format!(
+                        "Scanning: {} folder(s), {} file(s), {} difference(s)",
+                        dialog.progress.dirs_scanned,
+                        dialog.progress.files_scanned,
+                        dialog.progress.differences
+                    ));
+                } else if dialog.finished {
+                    ui.label(format!(
+                        "Scanned {} file(s) in {} folder(s): {} difference(s), {} identical",
+                        dialog.scanned_files,
+                        dialog.scanned_dirs,
+                        dialog.items.len(),
+                        dialog.same_files
+                    ));
+                }
+            });
+            if let Some(err) = &dialog.error {
+                ui.colored_label(error_red(), err);
+            }
+            if dialog.finished && dialog.cancelled {
+                ui.colored_label(error_red(), "Scan cancelled.");
+            }
+            if running && !dialog.progress.current.is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&dialog.progress.current)
+                            .small()
+                            .color(text_gray()),
+                    )
+                    .truncate(),
+                );
+            }
+            ui.separator();
+            let table_height = 360.0;
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), table_height),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    if dialog.items.is_empty() {
+                        if dialog.finished && dialog.cancelled {
+                            ui.label("Scan cancelled - no comparison result.");
+                        } else if dialog.finished && dialog.error.is_none() {
+                            ui.label("No differences found.");
+                        } else if dialog.error.is_some() {
+                            ui.label("Scan failed.");
+                        } else {
+                            ui.label("Scanning folders...");
+                        }
+                    } else {
+                        let items = &dialog.items;
+                        let actions = &dialog.actions;
+                        let builder = TableBuilder::new(ui)
+                            .id_salt("sync_table")
+                            .striped(true)
+                            .resizable(false)
+                            .cell_layout(Layout::left_to_right(Align::Center))
+                            .column(Column::remainder().at_least(160.0).clip(true))
+                            .column(Column::initial(142.0).clip(true))
+                            .column(Column::initial(142.0).clip(true))
+                            .column(Column::initial(86.0).clip(true))
+                            .column(Column::initial(96.0).clip(true));
+                        builder
+                            .header(20.0, |mut header| {
+                                for label in ["Relative path", "Left", "Right", "Status", "Action"]
+                                {
+                                    header.col(|ui| {
+                                        ui.add(egui::Label::new(RichText::new(label).strong()));
+                                    });
+                                }
+                            })
+                            .body(|body| {
+                                body.rows(20.0, items.len(), |mut row| {
+                                    let idx = row.index();
+                                    let item = &items[idx];
+                                    row.col(|ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&item.relative_path)
+                                                    .monospace()
+                                                    .size(12.0),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                    row.col(|ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(sync_side_text(
+                                                    item.left_size,
+                                                    item.left_modified,
+                                                ))
+                                                .small(),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                    row.col(|ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(sync_side_text(
+                                                    item.right_size,
+                                                    item.right_modified,
+                                                ))
+                                                .small(),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                    row.col(|ui| {
+                                        let color = match item.status {
+                                            SyncStatus::Different => selected_red(),
+                                            _ => accent_blue(),
+                                        };
+                                        ui.label(
+                                            RichText::new(item.status.label()).small().color(color),
+                                        );
+                                    });
+                                    row.col(|ui| {
+                                        let action =
+                                            actions.get(idx).copied().unwrap_or(SyncAction::Skip);
+                                        if ui.button(action.label()).clicked() {
+                                            action_cycles.push(idx);
+                                        }
+                                    });
+                                });
+                            });
+                    }
+                },
+            );
+        });
+
+    if rescan_requested && !matches!(outcome, Outcome::Close) {
+        start_sync_scan(ctx, dialog);
+        return outcome;
+    }
+    for idx in action_cycles {
+        if let (Some(item), Some(action)) = (dialog.items.get(idx), dialog.actions.get(idx)) {
+            let next = item.next_action(*action);
+            if let Some(slot) = dialog.actions.get_mut(idx) {
+                *slot = next;
+            }
+        }
+    }
+    if sync_clicked && !matches!(outcome, Outcome::Close) {
+        let tasks: Vec<SyncTask> = dialog
+            .items
+            .iter()
+            .zip(dialog.actions.iter())
+            .filter(|(_, action)| **action != SyncAction::Skip)
+            .map(|(item, action)| item.to_task(*action))
+            .collect();
+        if !tasks.is_empty() {
+            outcome = Outcome::Sync {
+                left_root: dialog.left_root.clone(),
+                right_root: dialog.right_root.clone(),
+                tasks,
+            };
+        }
+    }
+    outcome
+}
+
+fn render_message_dialog(ctx: &egui::Context, dialog: &mut MessageDialog) -> Outcome {
+    let mut outcome = Outcome::Keep;
+    egui::Window::new(&dialog.title)
+        .collapsible(false)
+        .resizable(true)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(520.0)
+        .default_height(260.0)
+        .show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .max_height(420.0)
+                .show(ui, |ui| {
+                    ui.add(egui::Label::new(
+                        RichText::new(&dialog.text).monospace().size(12.0),
+                    ));
+                });
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("OK").clicked() {
+                    outcome = Outcome::Close;
+                }
+            });
+        });
+    if ctx.input(|i| i.key_pressed(Key::Enter)) {
+        return Outcome::Close;
+    }
+    outcome
+}
+
+/// 設定畫面：字型（Display）與配色（Colors）。
+///
+/// 變更會即時套用（live preview），按 OK 存檔，按 Cancel / Esc 還原開啟對話框
+/// 之前的設定。
+fn render_settings_dialog(ctx: &egui::Context, dialog: &mut SettingsDialog) -> Outcome {
+    let mut outcome = Outcome::Keep;
+    egui::Window::new("Settings")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(480.0)
+        .show(ctx, |ui| {
+            // 分頁列。
+            ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(dialog.tab == SettingsTab::Display, "Display")
+                    .clicked()
+                {
+                    dialog.tab = SettingsTab::Display;
+                }
+                if ui
+                    .selectable_label(dialog.tab == SettingsTab::Colors, "Colors")
+                    .clicked()
+                {
+                    dialog.tab = SettingsTab::Colors;
+                }
+            });
+            ui.separator();
+
+            match dialog.tab {
+                SettingsTab::Display => render_settings_display_tab(ui, dialog),
+                SettingsTab::Colors => render_settings_colors_tab(ui, dialog),
+            }
+
+            if let Some(err) = &dialog.error {
+                ui.colored_label(error_red(), err);
+            }
+            if let Some(notice) = &dialog.notice {
+                ui.colored_label(text_gray(), notice);
+            }
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("OK").clicked() {
+                    let settings = dialog.settings.clone();
+                    if settings.family.trim().is_empty()
+                        || fonts::find_font_file(&dialog.fonts, &settings.family).is_some()
+                    {
+                        outcome = Outcome::Settings { settings };
+                    } else {
+                        dialog.error = Some(format!("Font not found: {}", settings.family.trim()));
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    // 還原開啟對話框前的設定。
+                    restore_original_settings(ctx, dialog);
+                    outcome = Outcome::Close;
+                }
+                if ui.button("Restore defaults").clicked() {
+                    dialog.settings.family.clear();
+                    dialog.settings.size = DEFAULT_FONT_SIZE;
+                    dialog.settings.bold = false;
+                    dialog.settings.theme = ThemeSettings::default();
+                }
+            });
+        });
+
+    // 設定有變動時即時套用，讓使用者直接看到效果。
+    apply_pending_settings(ctx, dialog);
+    outcome
+}
+
+/// 設定畫面 → Display 分頁：字型家族、大小與粗體。
+fn render_settings_display_tab(ui: &mut egui::Ui, dialog: &mut SettingsDialog) {
+    // 字型家族：下拉清單列出已安裝的字型。
+    ui.horizontal(|ui| {
+        ui.label("Font:");
+        egui::ComboBox::from_id_salt("settings_font_family")
+            .width(280.0)
+            .selected_text(if dialog.settings.family.trim().is_empty() {
+                "(built-in)".to_string()
+            } else {
+                dialog.settings.family.trim().to_string()
+            })
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(dialog.settings.family.trim().is_empty(), "(built-in)")
+                    .clicked()
+                {
+                    dialog.settings.family.clear();
+                }
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(160.0)
+                    .show(ui, |ui| {
+                        for name in fonts::family_names(&dialog.fonts) {
+                            let selected = dialog.settings.family.trim() == name;
+                            if ui.selectable_label(selected, &name).clicked() {
+                                dialog.settings.family = name.clone();
+                            }
+                        }
+                    });
+            });
+    });
+
+    // 也允許直接輸入家族名稱。
+    ui.horizontal(|ui| {
+        ui.label("Font name:");
+        ui.add(
+            egui::TextEdit::singleline(&mut dialog.settings.family)
+                .desired_width(280.0)
+                .hint_text("Family name, e.g. Consolas"),
+        );
+    });
+
+    // 字型大小。
+    ui.horizontal(|ui| {
+        ui.label("Size:");
+        ui.add(
+            egui::DragValue::new(&mut dialog.settings.size)
+                .range(MIN_FONT_SIZE..=MAX_FONT_SIZE)
+                .speed(0.5),
+        );
+        ui.label("pt");
+    });
+    ui.horizontal_wrapped(|ui| {
+        for preset in [8.0f32, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 24.0] {
+            if ui.button(format!("{preset:.0}")).clicked() {
+                dialog.settings.size = preset;
+            }
+        }
+    });
+
+    // 粗體：使用同一家族的粗體字重。
+    ui.horizontal(|ui| {
+        ui.checkbox(
+            &mut dialog.settings.bold,
+            "Bold (use the bold face of this family)",
+        );
+    });
+
+    // 預覽。
+    ui.horizontal(|ui| {
+        ui.label("Preview:");
+        ui.add(egui::Label::new(
+            RichText::new("The quick brown fox jumps over the lazy dog 0123456789")
+                .size(dialog.settings.size),
+        ));
+    });
+}
+
+/// 設定畫面 → Colors 分頁：面板背景、文字與選取高亮色。
+fn render_settings_colors_tab(ui: &mut egui::Ui, dialog: &mut SettingsDialog) {
+    ui.horizontal(|ui| {
+        ui.label("Panel background:");
+        egui::color_picker::color_edit_button_srgba(
+            ui,
+            &mut dialog.settings.theme.panel_bg,
+            egui::color_picker::Alpha::Opaque,
+        );
+    });
+    ui.horizontal(|ui| {
+        ui.label("Text color:");
+        egui::color_picker::color_edit_button_srgba(
+            ui,
+            &mut dialog.settings.theme.text,
+            egui::color_picker::Alpha::Opaque,
+        );
+    });
+    ui.horizontal(|ui| {
+        ui.label("Selection color:");
+        egui::color_picker::color_edit_button_srgba(
+            ui,
+            &mut dialog.settings.theme.selection,
+            egui::color_picker::Alpha::Opaque,
+        );
+    });
+    ui.label("Colors apply immediately. Selected files stay red.");
+}
+
+/// 把一組顯示設定套用到 egui（字型 + 配色）。
+fn apply_display_settings(
+    ctx: &egui::Context,
+    installed: &[FontEntry],
+    settings: &DisplaySettings,
+) -> Result<(), String> {
+    apply_font_settings(
+        ctx,
+        installed,
+        &settings.family,
+        settings.size,
+        settings.bold,
+    )?;
+    apply_theme(ctx, &settings.theme);
+    Ok(())
+}
+
+/// 把設定畫面目前的選擇即時套用到 egui。
+fn apply_pending_settings(ctx: &egui::Context, dialog: &mut SettingsDialog) {
+    let desired = dialog.settings.clone();
+    if dialog.applied.as_ref() == Some(&desired) {
+        return;
+    }
+    // 粗體：所選家族沒有粗體字重時退回一般字重，並提示使用者。
+    let bold_available = fonts::find_bold_variant(&dialog.fonts, &desired.family).is_some();
+    dialog.notice = if desired.bold && !bold_available && !desired.family.trim().is_empty() {
+        Some(format!(
+            "No bold face installed for {}; using the regular face.",
+            desired.family.trim()
+        ))
+    } else {
+        None
+    };
+
+    if let Err(err) = apply_display_settings(ctx, &dialog.fonts, &desired) {
+        dialog.error = Some(err);
+        return;
+    }
+    dialog.error = None;
+    dialog.applied = Some(desired);
+}
+
+/// 還原開啟設定對話框前的設定（Cancel / Esc 使用）。
+fn restore_original_settings(ctx: &egui::Context, dialog: &mut SettingsDialog) {
+    let original = dialog.original.clone();
+    let _ = apply_display_settings(ctx, &dialog.fonts, &original);
+    dialog.settings = original.clone();
+    dialog.applied = Some(original);
+    dialog.error = None;
+    dialog.notice = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_startup_arguments() {
+        let s = StartupPaths::from_args([
+            "C:/Windows".to_string(),
+            "/L=D:/Work".to_string(),
+            "/R=D:/Data".to_string(),
+        ]);
+        assert_eq!(s.left, Some(PathBuf::from("D:/Work")));
+        assert_eq!(s.right, Some(PathBuf::from("D:/Data")));
+
+        let s = StartupPaths::from_args(["left".to_string(), "right".to_string()]);
+        assert_eq!(s.left, Some(PathBuf::from("left")));
+        assert_eq!(s.right, Some(PathBuf::from("right")));
+
+        let s = StartupPaths::from_args(["/N".to_string(), "only".to_string()]);
+        assert_eq!(s.left, Some(PathBuf::from("only")));
+        assert_eq!(s.right, None);
+    }
+
+    #[test]
+    fn resolves_relative_and_quoted_paths() {
+        let base = Path::new(r"C:\Work");
+        assert_eq!(
+            resolve_typed_path(base, "sub"),
+            PathBuf::from(r"C:\Work\sub")
+        );
+        assert_eq!(
+            resolve_typed_path(base, r#""C:\Other""#),
+            PathBuf::from(r"C:\Other")
+        );
+    }
+
+    use egui_kittest::kittest::Queryable;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "rscommander_ui_{}_{}_{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn build_harness(
+        root: &Path,
+        left: &Path,
+        right: &Path,
+    ) -> egui_kittest::Harness<'static, App> {
+        let startup = StartupPaths {
+            left: Some(left.to_path_buf()),
+            right: Some(right.to_path_buf()),
+        };
+        let config = root.join("test.ini");
+        egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(1200.0, 760.0))
+            .build_eframe(move |cc| App::new_with_config(&cc.egui_ctx, startup, Some(config)))
+    }
+
+    fn wait_for_job(harness: &mut egui_kittest::Harness<'static, App>) {
+        for _ in 0..200 {
+            if harness.state().job.is_none() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            harness.step();
+        }
+        panic!("background job did not finish in time");
+    }
+
+    #[test]
+    fn f5_copy_runs_as_background_job() {
+        let root = temp_root("copy");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("a.txt"), b"hello").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        let idx = harness.state().panels[LEFT]
+            .active_tab()
+            .entries
+            .iter()
+            .position(|e| e.name == "a.txt")
+            .unwrap();
+        harness.state_mut().panels[LEFT]
+            .active_tab_mut()
+            .set_cursor(idx);
+        harness.key_press(Key::F5);
+        harness.step();
+        harness.step();
+        assert!(matches!(
+            harness.state().modal,
+            Some(Modal::Transfer(TransferDialog {
+                kind: TransferKind::Copy,
+                ..
+            }))
+        ));
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Copy")
+            .click();
+        harness.step();
+        harness.step();
+        wait_for_job(&mut harness);
+        harness.step();
+        assert_eq!(
+            std::fs::read_to_string(right.join("a.txt")).unwrap(),
+            "hello"
+        );
+        assert!(harness.state().status.contains("Copied"));
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shift_f5_copies_to_new_name_in_same_folder() {
+        let root = temp_root("shiftf5");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("a.txt"), b"hello").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        let idx = harness.state().panels[LEFT]
+            .active_tab()
+            .entries
+            .iter()
+            .position(|e| e.name == "a.txt")
+            .unwrap();
+        harness.state_mut().panels[LEFT]
+            .active_tab_mut()
+            .set_cursor(idx);
+        // Shift+F5 應開啟同目錄複製改名對話框，預設新名稱為 "a - Copy.txt"。
+        harness.key_press_modifiers(egui::Modifiers::SHIFT, Key::F5);
+        harness.step();
+        harness.step();
+        match &harness.state().modal {
+            Some(Modal::Transfer(dialog)) => {
+                assert_eq!(dialog.kind, TransferKind::Copy);
+                assert!(same_path(&dialog.base_dir, &left));
+                assert_eq!(dialog.rename_to.as_deref(), Some("a - Copy.txt"));
+            }
+            _ => panic!("expected same-folder copy dialog"),
+        }
+        // 改成自訂新名稱後複製；原檔保留，另一面板不應出現檔案。
+        if let Some(Modal::Transfer(dialog)) = harness.state_mut().modal.as_mut() {
+            dialog.rename_to = Some("renamed.txt".to_string());
+        }
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Copy")
+            .click();
+        harness.step();
+        harness.step();
+        wait_for_job(&mut harness);
+        harness.step();
+        assert_eq!(
+            std::fs::read_to_string(left.join("renamed.txt")).unwrap(),
+            "hello"
+        );
+        assert_eq!(
+            std::fs::read_to_string(left.join("a.txt")).unwrap(),
+            "hello"
+        );
+        assert!(!right.join("renamed.txt").exists());
+        assert!(!right.join("a.txt").exists());
+        assert!(harness.state().status.contains("Copied"));
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shift_f5_validates_new_name_and_handles_conflict() {
+        let root = temp_root("shiftf5conflict");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("a.txt"), b"hello").unwrap();
+        std::fs::write(left.join("existing.txt"), b"old").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        let idx = harness.state().panels[LEFT]
+            .active_tab()
+            .entries
+            .iter()
+            .position(|e| e.name == "a.txt")
+            .unwrap();
+        harness.state_mut().panels[LEFT]
+            .active_tab_mut()
+            .set_cursor(idx);
+        harness.key_press_modifiers(egui::Modifiers::SHIFT, Key::F5);
+        harness.step();
+        harness.step();
+
+        // 與來源同名（不分大小寫）要拒絕，且不能進入衝突清單。
+        if let Some(Modal::Transfer(dialog)) = harness.state_mut().modal.as_mut() {
+            dialog.rename_to = Some("A.txt".to_string());
+        }
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Copy")
+            .click();
+        harness.step();
+        harness.step();
+        match &harness.state().modal {
+            Some(Modal::Transfer(dialog)) => {
+                assert!(dialog.conflicts.is_none());
+                let err = dialog.error.as_deref().unwrap_or("");
+                assert!(err.contains("identical"), "unexpected error: {err}");
+            }
+            _ => panic!("expected same-folder copy dialog"),
+        }
+
+        // 非法檔名字元要拒絕。
+        if let Some(Modal::Transfer(dialog)) = harness.state_mut().modal.as_mut() {
+            dialog.rename_to = Some("bad:name.txt".to_string());
+        }
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Copy")
+            .click();
+        harness.step();
+        harness.step();
+        match &harness.state().modal {
+            Some(Modal::Transfer(dialog)) => {
+                assert!(dialog.conflicts.is_none());
+                let err = dialog.error.as_deref().unwrap_or("");
+                assert!(err.contains("not allowed"), "unexpected error: {err}");
+            }
+            _ => panic!("expected same-folder copy dialog"),
+        }
+
+        // 目標已存在：顯示衝突清單，按 Overwrite all 後覆寫既有檔案。
+        if let Some(Modal::Transfer(dialog)) = harness.state_mut().modal.as_mut() {
+            dialog.rename_to = Some("existing.txt".to_string());
+        }
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Copy")
+            .click();
+        harness.step();
+        harness.step();
+        // 衝突清單出現後視窗高度改變，多跑一幀讓按鈕版面穩定再點擊。
+        harness.step();
+        match &harness.state().modal {
+            Some(Modal::Transfer(dialog)) => {
+                let conflicts = dialog.conflicts.as_ref().expect("conflict list");
+                assert_eq!(conflicts, &vec![left.join("existing.txt")]);
+                assert_eq!(dialog.overwrite_flags, vec![true]);
+            }
+            _ => panic!("expected conflict list"),
+        }
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Overwrite all")
+            .click();
+        harness.step();
+        harness.step();
+        wait_for_job(&mut harness);
+        harness.step();
+        assert_eq!(
+            std::fs::read_to_string(left.join("existing.txt")).unwrap(),
+            "hello"
+        );
+        assert_eq!(
+            std::fs::read_to_string(left.join("a.txt")).unwrap(),
+            "hello"
+        );
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shift_f5_multiple_selection_uses_folder_mode() {
+        let root = temp_root("shiftf5multi");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("a.txt"), b"a").unwrap();
+        std::fs::write(left.join("b.txt"), b"b").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        harness.state_mut().panels[LEFT]
+            .active_tab_mut()
+            .select_by_mask("*.txt", true);
+        harness.key_press_modifiers(egui::Modifiers::SHIFT, Key::F5);
+        harness.step();
+        harness.step();
+        match &harness.state().modal {
+            Some(Modal::Transfer(dialog)) => {
+                assert_eq!(dialog.kind, TransferKind::Copy);
+                // 多選時不是改名模式，目標欄位是資料夾（預設來源資料夾）。
+                assert!(dialog.rename_to.is_none());
+                assert!(same_path(&dialog.base_dir, &left));
+                assert!(same_path(Path::new(&dialog.dest_dir), &left));
+                assert_eq!(dialog.sources.len(), 2);
+            }
+            _ => panic!("expected folder-mode copy dialog"),
+        }
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Cancel")
+            .click();
+        harness.step();
+        assert!(harness.state().modal.is_none());
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multi_rename_dialog_renames_selection() {
+        let root = temp_root("mrename");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("Report_A.txt"), b"a").unwrap();
+        std::fs::write(left.join("Report_B.txt"), b"b").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        harness.state_mut().panels[LEFT]
+            .active_tab_mut()
+            .select_by_mask("*.txt", true);
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::M);
+        harness.step();
+        harness.step();
+        {
+            let app = harness.state_mut();
+            match app.modal.as_mut() {
+                Some(Modal::MultiRename(dialog)) => {
+                    dialog.rules.pattern = "[N]_[C]".to_string();
+                    dialog.rules.case_mode = CaseMode::Lower;
+                    dialog.rules.counter_digits = 2;
+                    dialog.dirty = true;
+                }
+                _ => panic!("expected multi-rename dialog"),
+            }
+        }
+        harness.step();
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Rename")
+            .click();
+        harness.step();
+        harness.step();
+        assert!(
+            left.join("report_a_01.txt").is_file(),
+            "left contains: {:?}",
+            std::fs::read_dir(&left)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect::<Vec<_>>()
+        );
+        assert!(left.join("report_b_02.txt").is_file());
+        assert!(!left.join("Report_A.txt").exists());
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cut_and_paste_moves_files_and_clears_clipboard() {
+        let root = temp_root("paste");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let src = left.join("move_me.txt");
+        std::fs::write(&src, b"payload").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        harness.state_mut().clipboard = Some(FileClipboard {
+            paths: vec![src.clone()],
+            cut: true,
+            system: false,
+        });
+        harness.state_mut().active = RIGHT;
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::V);
+        harness.step();
+        harness.step();
+        match &harness.state().modal {
+            Some(Modal::Transfer(dialog)) => {
+                assert_eq!(dialog.kind, TransferKind::Move);
+                assert!(dialog.cut_after_success);
+            }
+            _ => panic!("expected move transfer dialog"),
+        }
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Move")
+            .click();
+        harness.step();
+        harness.step();
+        wait_for_job(&mut harness);
+        harness.step();
+        assert_eq!(
+            std::fs::read_to_string(right.join("move_me.txt")).unwrap(),
+            "payload"
+        );
+        assert!(!src.exists());
+        assert!(harness.state().clipboard.is_none());
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn copy_conflict_dialog_skips_unchecked_items() {
+        let root = temp_root("conflict");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("a.txt"), b"newA").unwrap();
+        std::fs::write(left.join("b.txt"), b"newB").unwrap();
+        std::fs::write(right.join("a.txt"), b"oldA").unwrap();
+        std::fs::write(right.join("b.txt"), b"oldB").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        harness.state_mut().panels[LEFT]
+            .active_tab_mut()
+            .select_by_mask("*.txt", true);
+        harness.key_press(Key::F5);
+        harness.step();
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Copy")
+            .click();
+        harness.step();
+        harness.step();
+        {
+            let app = harness.state();
+            match &app.modal {
+                Some(Modal::Transfer(dialog)) => {
+                    let conflicts = dialog.conflicts.as_ref().expect("conflict list");
+                    assert_eq!(conflicts.len(), 2);
+                    assert_eq!(dialog.overwrite_flags, vec![true, true]);
+                }
+                _ => panic!("expected conflict stage"),
+            }
+        }
+        // Uncheck the first conflict: skip a.txt but overwrite b.txt.
+        if let Some(Modal::Transfer(dialog)) = harness.state_mut().modal.as_mut() {
+            dialog.overwrite_flags[0] = false;
+        }
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Apply choices")
+            .click();
+        harness.step();
+        harness.step();
+        wait_for_job(&mut harness);
+        harness.step();
+        assert_eq!(
+            std::fs::read_to_string(right.join("a.txt")).unwrap(),
+            "oldA"
+        );
+        assert_eq!(
+            std::fs::read_to_string(right.join("b.txt")).unwrap(),
+            "newB"
+        );
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn f6_moves_multiple_selected_items() {
+        let root = temp_root("multimove");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("m1.txt"), b"1").unwrap();
+        std::fs::write(left.join("m2.txt"), b"2").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        harness.state_mut().panels[LEFT]
+            .active_tab_mut()
+            .select_by_mask("*.txt", true);
+        harness.key_press(Key::F6);
+        harness.step();
+        harness.step();
+        assert!(matches!(
+            harness.state().modal,
+            Some(Modal::Transfer(TransferDialog {
+                kind: TransferKind::Move,
+                ..
+            }))
+        ));
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Move")
+            .click();
+        harness.step();
+        harness.step();
+        wait_for_job(&mut harness);
+        harness.step();
+        assert!(right.join("m1.txt").is_file());
+        assert!(right.join("m2.txt").is_file());
+        assert!(!left.join("m1.txt").exists());
+        assert!(!left.join("m2.txt").exists());
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn zip_archive_browse_extract_and_pack_via_ui() {
+        use crate::core::archive::create_zip;
+        let root = temp_root("zipui");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(left.join("folder")).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("folder").join("f.txt"), b"zipped").unwrap();
+        let zip_path = left.join("test.zip");
+        create_zip(&zip_path, &[left.join("folder")], true).unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        {
+            let tab = harness.state_mut().panels[LEFT].active_tab_mut();
+            let idx = tab
+                .entries
+                .iter()
+                .position(|e| e.name == "test.zip")
+                .unwrap();
+            tab.set_cursor(idx);
+        }
+        harness.key_press(Key::Enter);
+        harness.step();
+        harness.step();
+        {
+            let tab = harness.state().panels[LEFT].active_tab();
+            assert!(tab.is_archive());
+            assert_eq!(tab.archive.as_ref().unwrap().inner_dir, "");
+            let names: Vec<&str> = tab.entries.iter().map(|e| e.name.as_str()).collect();
+            assert_eq!(names, vec!["..", "folder"]);
+        }
+        {
+            let tab = harness.state_mut().panels[LEFT].active_tab_mut();
+            let idx = tab.entries.iter().position(|e| e.name == "folder").unwrap();
+            tab.set_cursor(idx);
+        }
+        harness.key_press(Key::Enter);
+        harness.step();
+        harness.step();
+        {
+            let tab = harness.state().panels[LEFT].active_tab();
+            assert_eq!(tab.archive.as_ref().unwrap().inner_dir, "folder/");
+        }
+        harness.state_mut().panels[LEFT]
+            .active_tab_mut()
+            .select_by_mask("*.txt", true);
+        harness.key_press(Key::F5);
+        harness.step();
+        harness.step();
+        assert!(matches!(harness.state().modal, Some(Modal::Extract(_))));
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Extract")
+            .click();
+        harness.step();
+        harness.step();
+        wait_for_job(&mut harness);
+        harness.step();
+        assert_eq!(
+            std::fs::read_to_string(right.join("folder").join("f.txt")).unwrap(),
+            "zipped"
+        );
+        assert!(harness.state().status.contains("Extracted"));
+
+        // Pack a file with Alt+F5.
+        harness.state_mut().active = LEFT;
+        harness.state_mut().panels[LEFT]
+            .active_tab_mut()
+            .go_up(true, true)
+            .unwrap();
+        harness.step();
+        harness.state_mut().panels[LEFT]
+            .active_tab_mut()
+            .go_up(true, true)
+            .unwrap();
+        harness.step();
+        // Pack the zip file itself with Alt+F5.
+        {
+            let tab = harness.state_mut().panels[LEFT].active_tab_mut();
+            let idx = tab
+                .entries
+                .iter()
+                .position(|e| e.name == "test.zip")
+                .unwrap();
+            tab.set_cursor(idx);
+        }
+        harness.step();
+        harness.key_press_modifiers(egui::Modifiers::ALT, Key::F5);
+        harness.step();
+        harness.step();
+        assert!(matches!(
+            harness.state().modal,
+            Some(Modal::Pack(PackDialog { .. }))
+        ));
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Pack")
+            .click();
+        harness.step();
+        harness.step();
+        wait_for_job(&mut harness);
+        harness.step();
+        assert!(left.join("test.zip.zip").exists());
+        assert!(harness.state().status.contains("Created ZIP"));
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn quick_view_previews_text_and_image_and_toggles() {
+        let root = temp_root("quickview");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("note.txt"), b"quick preview hello").unwrap();
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]));
+        img.save(left.join("pixel.png")).unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        {
+            let tab = harness.state_mut().panels[LEFT].active_tab_mut();
+            let idx = tab
+                .entries
+                .iter()
+                .position(|e| e.name == "note.txt")
+                .unwrap();
+            tab.set_cursor(idx);
+        }
+        harness.step();
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::Q);
+        harness.step();
+        harness.step();
+        {
+            let app = harness.state();
+            let qv = app.quick_view.as_ref().expect("quick view state");
+            assert_eq!(qv.source_panel, LEFT);
+            assert_eq!(qv.target_panel, RIGHT);
+            match &qv.preview {
+                QuickPreview::Content(ViewerContent::Text { text, .. }) => {
+                    assert!(text.contains("quick preview hello"));
+                }
+                _ => panic!("expected text preview"),
+            }
+        }
+        // Move cursor to the PNG; preview should become an image.
+        {
+            let tab = harness.state_mut().panels[LEFT].active_tab_mut();
+            let idx = tab
+                .entries
+                .iter()
+                .position(|e| e.name == "pixel.png")
+                .unwrap();
+            tab.set_cursor(idx);
+        }
+        harness.step();
+        harness.step();
+        match &harness.state().quick_view.as_ref().unwrap().preview {
+            QuickPreview::Image { width, height, .. } => {
+                assert_eq!((*width, *height), (2, 2));
+            }
+            _ => panic!("expected image preview"),
+        }
+        // Ctrl+Q toggles Quick View off.
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::Q);
+        harness.step();
+        harness.step();
+        assert!(harness.state().quick_view.is_none());
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn find_files_ui_searches_content_and_goes_to_result() {
+        let root = temp_root("finderui");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(left.join("docs").join("sub")).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(
+            left.join("docs").join("note.txt"),
+            b"first\nHello Needle world\n",
+        )
+        .unwrap();
+        std::fs::write(left.join("docs").join("other.txt"), b"nothing\n").unwrap();
+        std::fs::write(
+            left.join("docs").join("sub").join("deep.txt"),
+            b"needle again\n",
+        )
+        .unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Find Files (Alt+F7)")
+            .click();
+        harness.step();
+        harness.step();
+        {
+            let app = harness.state_mut();
+            match app.modal.as_mut() {
+                Some(Modal::Finder(dialog)) => {
+                    dialog.mask = "*.txt".to_string();
+                    dialog.contains = "needle".to_string();
+                    dialog.include_subdirs = true;
+                    dialog.case_sensitive = false;
+                }
+                _ => panic!("expected finder dialog"),
+            }
+        }
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Search")
+            .click();
+        harness.step();
+        harness.step();
+        for _ in 0..200 {
+            let done = matches!(
+                harness.state().modal,
+                Some(Modal::Finder(FinderDialog { finished: true, .. }))
+            );
+            if done {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            harness.step();
+        }
+        let count = match &harness.state().modal {
+            Some(Modal::Finder(dialog)) => {
+                assert!(dialog.finished);
+                assert_eq!(dialog.results.len(), 2);
+                assert_eq!(dialog.results[0].line_number, Some(2));
+                assert!(dialog.results[0]
+                    .line_preview
+                    .as_deref()
+                    .unwrap()
+                    .contains("Hello Needle"));
+                dialog.results.len()
+            }
+            _ => panic!("finder dialog closed unexpectedly"),
+        };
+        assert_eq!(count, 2);
+        let btn = harness.get_by_role_and_label(egui::Role::Button, "Go to folder");
+        btn.click();
+        harness.step();
+        harness.step();
+        assert!(harness.state().modal.is_none());
+        {
+            let tab = harness.state().panels[LEFT].active_tab();
+            assert_eq!(tab.cursor_entry().unwrap().name, "note.txt");
+            assert_eq!(tab.path, left.join("docs"));
+        }
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compare_by_content_dialog_shows_diff_and_navigates() {
+        let root = temp_root("compareui");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("a.txt"), b"alpha\nbeta\ngamma\ndelta\n").unwrap();
+        std::fs::write(right.join("a.txt"), b"alpha\nBETA\ngamma\nDELTA\n").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        for panel in [LEFT, RIGHT] {
+            let tab = harness.state_mut().panels[panel].active_tab_mut();
+            let idx = tab.entries.iter().position(|e| e.name == "a.txt").unwrap();
+            tab.set_cursor(idx);
+        }
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Compare (Alt+C)")
+            .click();
+        harness.step();
+        harness.step();
+        {
+            let app = harness.state();
+            match &app.modal {
+                Some(Modal::Compare(dialog)) => {
+                    assert!(!dialog.result.is_identical());
+                    match &dialog.result.kind {
+                        CompareKind::Text {
+                            diff_count, rows, ..
+                        } => {
+                            assert_eq!(*diff_count, 2);
+                            assert_eq!(dialog.diff_rows.len(), 2);
+                            assert!(rows
+                                .iter()
+                                .any(|row| row.kind == RowKind::Changed && row.right == "BETA"));
+                        }
+                        other => panic!("expected text comparison, got {other:?}"),
+                    }
+                    assert_eq!(dialog.current_diff, 0);
+                }
+                _ => panic!("expected compare dialog"),
+            }
+        }
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Next difference")
+            .click();
+        harness.step();
+        harness.step();
+        match &harness.state().modal {
+            Some(Modal::Compare(dialog)) => assert_eq!(dialog.current_diff, 1),
+            _ => panic!("compare dialog closed unexpectedly"),
+        }
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Close")
+            .click();
+        harness.step();
+        harness.step();
+        assert!(harness.state().modal.is_none());
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compare_by_content_multiple_selection_uses_first_two() {
+        let root = temp_root("compare_multi");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("a.txt"), b"alpha\nbeta\n").unwrap();
+        std::fs::write(left.join("b.txt"), b"alpha\nBETA\n").unwrap();
+        std::fs::write(left.join("c.txt"), b"gamma\n").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        // 面板顯示順序為 a.txt、b.txt、c.txt；刻意以不同順序選取，
+        // 驗證「前兩個被選取的檔案」是以面板顯示順序決定。
+        {
+            let tab = harness.state_mut().panels[LEFT].active_tab_mut();
+            for name in ["c.txt", "a.txt", "b.txt"] {
+                let idx = tab.entries.iter().position(|e| e.name == name).unwrap();
+                tab.toggle_select(idx);
+            }
+            assert_eq!(tab.selected_count(), 3);
+        }
+        assert_eq!(harness.state().active, LEFT);
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Compare (Alt+C)")
+            .click();
+        harness.step();
+        harness.step();
+        match &harness.state().modal {
+            Some(Modal::Compare(dialog)) => {
+                // 同側多選：前兩個選取檔互相比較（都在左面板）。
+                assert_eq!(dialog.left_path, left.join("a.txt"));
+                assert_eq!(dialog.right_path, left.join("b.txt"));
+                match &dialog.result.kind {
+                    CompareKind::Text { diff_count, .. } => assert_eq!(*diff_count, 1),
+                    other => panic!("expected text comparison, got {other:?}"),
+                }
+            }
+            _ => panic!("expected compare dialog"),
+        }
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compare_by_content_single_selection_uses_first_target_selection() {
+        let root = temp_root("compare_target_multi");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("only.txt"), b"left\n").unwrap();
+        // 右側同時有同名檔與兩個選取檔：應與第一個選取檔 first.txt 比較。
+        std::fs::write(right.join("only.txt"), b"same name right\n").unwrap();
+        std::fs::write(right.join("first.txt"), b"left\nchanged\n").unwrap();
+        std::fs::write(right.join("second.txt"), b"second\n").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        {
+            let tab = harness.state_mut().panels[LEFT].active_tab_mut();
+            let idx = tab
+                .entries
+                .iter()
+                .position(|e| e.name == "only.txt")
+                .unwrap();
+            tab.toggle_select(idx);
+        }
+        {
+            let tab = harness.state_mut().panels[RIGHT].active_tab_mut();
+            for name in ["first.txt", "second.txt"] {
+                let idx = tab.entries.iter().position(|e| e.name == name).unwrap();
+                tab.toggle_select(idx);
+            }
+            assert_eq!(tab.selected_count(), 2);
+        }
+        assert_eq!(harness.state().active, LEFT);
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Compare (Alt+C)")
+            .click();
+        harness.step();
+        harness.step();
+        match &harness.state().modal {
+            Some(Modal::Compare(dialog)) => {
+                assert_eq!(dialog.left_path, left.join("only.txt"));
+                // 目標視窗多選時取第一個選取檔（first.txt），不是同名檔 only.txt。
+                assert_eq!(dialog.right_path, right.join("first.txt"));
+                assert_eq!(dialog.result.left_size, 5); // "left\n"
+                assert_eq!(dialog.result.right_size, 13); // "left\nchanged\n"
+            }
+            _ => panic!("expected compare dialog"),
+        }
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_dirs_dialog_scans_and_synchronizes_via_ui() {
+        let root = temp_root("syncui");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(left.join("sub")).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("only_left.txt"), b"L").unwrap();
+        std::fs::write(right.join("only_right.txt"), b"R").unwrap();
+        std::fs::write(left.join("both.txt"), b"left content").unwrap();
+        std::fs::write(right.join("both.txt"), b"right").unwrap();
+        std::fs::write(left.join("delete_me.txt"), b"bye").unwrap();
+        std::fs::write(left.join("sub").join("deep.txt"), b"deep").unwrap();
+        std::fs::write(left.join("same.txt"), b"same").unwrap();
+        std::fs::write(right.join("same.txt"), b"same").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Sync Dirs (Alt+S)")
+            .click();
+        harness.step();
+        harness.step();
+        for _ in 0..200 {
+            let done = matches!(
+                harness.state().modal,
+                Some(Modal::Sync(SyncDialog { finished: true, .. }))
+            );
+            if done {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            harness.step();
+        }
+        {
+            let app = harness.state_mut();
+            match app.modal.as_mut() {
+                Some(Modal::Sync(dialog)) => {
+                    assert!(dialog.finished);
+                    assert!(dialog.error.is_none());
+                    assert!(!dialog.cancelled);
+                    assert_eq!(dialog.items.len(), 5);
+                    assert_eq!(dialog.same_files, 1);
+                    for (idx, item) in dialog.items.iter().enumerate() {
+                        match item.relative_path.as_str() {
+                            "only_left.txt" => dialog.actions[idx] = SyncAction::CopyLeftToRight,
+                            "only_right.txt" => dialog.actions[idx] = SyncAction::CopyRightToLeft,
+                            "both.txt" => dialog.actions[idx] = SyncAction::CopyLeftToRight,
+                            "delete_me.txt" => dialog.actions[idx] = SyncAction::DeleteLeft,
+                            "sub/deep.txt" => dialog.actions[idx] = SyncAction::CopyLeftToRight,
+                            other => panic!("unexpected sync item {other}"),
+                        }
+                    }
+                }
+                _ => panic!("expected sync dialog"),
+            }
+        }
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Synchronize")
+            .click();
+        harness.step();
+        harness.step();
+        wait_for_job(&mut harness);
+        harness.step();
+        harness.step();
+        assert!(harness.state().modal.is_none());
+        assert_eq!(
+            std::fs::read_to_string(right.join("only_left.txt")).unwrap(),
+            "L"
+        );
+        assert_eq!(
+            std::fs::read_to_string(left.join("only_right.txt")).unwrap(),
+            "R"
+        );
+        assert_eq!(
+            std::fs::read_to_string(right.join("both.txt")).unwrap(),
+            "left content"
+        );
+        assert_eq!(
+            std::fs::read_to_string(right.join("sub").join("deep.txt")).unwrap(),
+            "deep"
+        );
+        assert!(!left.join("delete_me.txt").exists());
+        assert!(harness.state().status.contains("Synchronized"));
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compare_file_lists_marks_newer_and_missing_and_copies_marked() {
+        let root = temp_root("comparelistsui");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let base = 1_700_000_000u64;
+        let write = |dir: &Path, name: &str, bytes: &[u8], secs: u64| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)),
+            )
+            .unwrap();
+        };
+        write(&left, "left_only.txt", b"from left", base);
+        write(&left, "newer.txt", b"new left", base + 10);
+        write(&right, "newer.txt", b"old right", base);
+        write(&right, "right_only.txt", b"from right", base);
+        write(&right, "older.txt", b"new right", base + 10);
+        write(&left, "older.txt", b"old left", base);
+        write(&left, "same.txt", b"same", base);
+        write(&right, "same.txt", b"same", base);
+        write(&left, "size_diff.txt", b"left", base);
+        write(&right, "size_diff.txt", b"right side", base);
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        // 先任選一個檔案，確認 Compare file lists 會取代既有選取。
+        harness.state_mut().panels[LEFT]
+            .active_tab_mut()
+            .select_by_mask("same.txt", true);
+        harness.key_press_modifiers(egui::Modifiers::SHIFT, Key::F2);
+        harness.step();
+        harness.step();
+        assert!(harness.state().modal.is_none());
+        {
+            let app = harness.state();
+            let names = |tab: &Tab| -> Vec<String> {
+                let mut list: Vec<String> = tab
+                    .selected
+                    .iter()
+                    .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .collect();
+                list.sort();
+                list
+            };
+            assert_eq!(
+                names(app.panels[LEFT].active_tab()),
+                vec!["left_only.txt", "newer.txt", "size_diff.txt"]
+            );
+            assert_eq!(
+                names(app.panels[RIGHT].active_tab()),
+                vec!["older.txt", "right_only.txt", "size_diff.txt"]
+            );
+            assert!(app.status.contains("Compare lists: marked 3 left, 3 right"));
+            assert!(app.status.contains("1 identical"));
+        }
+        // F5 應只複製左邊被標記的檔案；右邊已存在的同名檔顯示衝突清單。
+        harness.key_press(Key::F5);
+        harness.step();
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Copy")
+            .click();
+        harness.step();
+        harness.step();
+        // 衝突清單出現後視窗高度改變，多跑一幀讓按鈕版面穩定再點擊。
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Overwrite all")
+            .click();
+        harness.step();
+        harness.step();
+        wait_for_job(&mut harness);
+        harness.step();
+        harness.step();
+        assert_eq!(
+            std::fs::read_to_string(right.join("left_only.txt")).unwrap(),
+            "from left"
+        );
+        assert_eq!(
+            std::fs::read_to_string(right.join("newer.txt")).unwrap(),
+            "new left"
+        );
+        assert_eq!(
+            std::fs::read_to_string(right.join("size_diff.txt")).unwrap(),
+            "left"
+        );
+        // 未被標記的檔案不應被複製或覆寫。
+        assert_eq!(
+            std::fs::read_to_string(right.join("older.txt")).unwrap(),
+            "new right"
+        );
+        assert_eq!(
+            std::fs::read_to_string(left.join("older.txt")).unwrap(),
+            "old left"
+        );
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn settings_dialog_sets_font_family_size_and_bold() {
+        let root = temp_root("settings");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+
+        // Alt+O 應開啟設定畫面，預設為內建字型與預設大小。
+        harness.key_press_modifiers(egui::Modifiers::ALT, Key::O);
+        harness.step();
+        harness.step();
+        match &harness.state().modal {
+            Some(Modal::Settings(dialog)) => {
+                assert_eq!(dialog.settings.family, "");
+                assert_eq!(dialog.settings.size, DEFAULT_FONT_SIZE);
+                assert!(!dialog.settings.bold);
+                assert!(!dialog.fonts.is_empty(), "should list installed fonts");
+            }
+            _ => panic!("expected settings dialog"),
+        }
+
+        // 找不到的字型：顯示錯誤，且對話框不會關閉。
+        if let Some(Modal::Settings(dialog)) = harness.state_mut().modal.as_mut() {
+            dialog.settings.family = "NoSuchFontXYZ".to_string();
+        }
+        harness.step();
+        harness.step();
+        harness.get_by_label("Font not found: NoSuchFontXYZ");
+        assert!(matches!(harness.state().modal, Some(Modal::Settings(_))));
+
+        // 選一個確實存在的字型並調整大小與粗體後按 OK。
+        let installed = fonts::installed_fonts();
+        let family = [
+            "Arial",
+            "Consolas",
+            "Segoe UI",
+            "Tahoma",
+            "Verdana",
+            "Calibri",
+            "Courier New",
+        ]
+        .iter()
+        .find_map(|name| fonts::find_font_file(&installed, name).map(|entry| entry.family.clone()));
+        let Some(family) = family else {
+            // 這台機器上找不到任何常見字型時，只驗證大小設定。
+            if let Some(Modal::Settings(dialog)) = harness.state_mut().modal.as_mut() {
+                dialog.settings.family.clear();
+                dialog.settings.size = 18.0;
+            }
+            harness.step();
+            harness.step();
+            harness
+                .get_by_role_and_label(egui::Role::Button, "OK")
+                .click();
+            harness.step();
+            harness.step();
+            assert_eq!(harness.state().font_size, 18.0);
+            assert_eq!(harness.state().font_family, "");
+            drop(harness);
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        };
+
+        if let Some(Modal::Settings(dialog)) = harness.state_mut().modal.as_mut() {
+            dialog.settings.family = family.clone();
+            dialog.settings.size = 18.0;
+            dialog.settings.bold = true;
+        }
+        harness.step();
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "OK")
+            .click();
+        harness.step();
+        harness.step();
+
+        assert_eq!(harness.state().font_family, family);
+        assert_eq!(harness.state().font_size, 18.0);
+        assert!(harness.state().font_bold);
+        assert!(harness.state().modal.is_none());
+
+        // 設定要寫進設定檔，重開後仍會沿用。
+        let ini = std::fs::read_to_string(root.join("test.ini")).unwrap();
+        assert!(ini.contains(&format!("font_family={family}")), "{ini}");
+        assert!(ini.contains("font_size=18.0"), "{ini}");
+        assert!(ini.contains("font_bold=1"), "{ini}");
+
+        // 再開一次設定畫面後按 Cancel：不會改動已儲存的設定。
+        harness.step();
+        harness.key_press_modifiers(egui::Modifiers::ALT, Key::O);
+        harness.step();
+        harness.step();
+        if let Some(Modal::Settings(dialog)) = harness.state_mut().modal.as_mut() {
+            // 只改大小（字型家族維持有效值），避免錯誤標籤改變版面。
+            dialog.settings.size = 24.0;
+        }
+        harness.step();
+        harness.step();
+        // 字型大小改變會讓整個介面重新排版，多跑幾幀讓按鈕位置穩定再點擊。
+        harness.step();
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Cancel")
+            .click();
+        harness.step();
+        harness.step();
+        assert!(harness.state().modal.is_none());
+        assert_eq!(harness.state().font_family, family);
+        assert_eq!(harness.state().font_size, 18.0);
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn settings_dialog_applies_colors_and_saves_them() {
+        let root = temp_root("settings_colors");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        harness.key_press_modifiers(egui::Modifiers::ALT, Key::O);
+        harness.step();
+        harness.step();
+
+        // 切到 Colors 分頁並改變配色。
+        let theme = ThemeSettings {
+            panel_bg: Color32::from_rgb(40, 44, 52),
+            text: Color32::from_rgb(220, 223, 228),
+            selection: Color32::from_rgb(224, 108, 117),
+        };
+        if let Some(Modal::Settings(dialog)) = harness.state_mut().modal.as_mut() {
+            dialog.tab = SettingsTab::Colors;
+            dialog.settings.theme = theme;
+        }
+        harness.step();
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "OK")
+            .click();
+        harness.step();
+        harness.step();
+
+        assert_eq!(harness.state().theme, theme);
+        assert!(harness.state().modal.is_none());
+
+        // 配色要寫進設定檔。
+        let ini = std::fs::read_to_string(root.join("test.ini")).unwrap();
+        assert!(ini.contains("panel_bg=282c34"), "{ini}");
+        assert!(ini.contains("text_color=dcdfe4"), "{ini}");
+        assert!(ini.contains("selection_color=e06c75"), "{ini}");
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

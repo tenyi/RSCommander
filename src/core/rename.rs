@@ -1,0 +1,437 @@
+//! Multi-rename tool: pattern-based batch renaming with search/replace, case
+//! conversion, prefix/suffix and a `[C]` counter token.
+//!
+//! Pattern tokens (case-insensitive):
+//! - `[N]` original name without extension (directories: full name)
+//! - `[E]` original extension without dot (directories: empty)
+//! - `[C]` counter, zero padded to `counter_digits`
+//! - any other text is copied literally; unknown `[X]` tokens are kept.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use super::ops::{validate_item_name, OpReport};
+use super::platform::path_key;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaseMode {
+    Keep,
+    Lower,
+    Upper,
+}
+
+impl Default for CaseMode {
+    fn default() -> Self {
+        CaseMode::Keep
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RenameRules {
+    pub pattern: String,
+    pub search: String,
+    pub replace: String,
+    pub case_mode: CaseMode,
+    pub prefix: String,
+    pub suffix: String,
+    pub counter_start: u64,
+    pub counter_digits: usize,
+}
+
+impl Default for RenameRules {
+    fn default() -> Self {
+        Self {
+            pattern: "[N]".to_string(),
+            search: String::new(),
+            replace: String::new(),
+            case_mode: CaseMode::Keep,
+            prefix: String::new(),
+            suffix: String::new(),
+            counter_start: 1,
+            counter_digits: 2,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RenamePlanItem {
+    pub from: PathBuf,
+    pub to: PathBuf,
+    pub new_name: String,
+    pub old_name: String,
+    pub unchanged: bool,
+}
+
+fn split_name(path: &Path) -> (String, String, bool) {
+    let is_dir = path.is_dir();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if is_dir {
+        (name, String::new(), true)
+    } else {
+        let stem = path
+            .file_stem()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| name.clone());
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        (stem, ext, false)
+    }
+}
+
+fn expand_pattern(
+    pattern: &str,
+    original_base: &str,
+    extension: &str,
+    counter: u64,
+    digits: usize,
+) -> String {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '[' {
+            if let Some(close_rel) = chars[i + 1..].iter().position(|&c| c == ']') {
+                let close = i + 1 + close_rel;
+                let token: String = chars[i + 1..close].iter().collect();
+                match token.to_uppercase().as_str() {
+                    "N" => out.push_str(original_base),
+                    "E" => out.push_str(extension),
+                    "C" => {
+                        let width = digits.max(1);
+                        out.push_str(&format!("{:0width$}", counter, width = width));
+                    }
+                    _ => {
+                        out.push('[');
+                        out.push_str(&token);
+                        out.push(']');
+                    }
+                }
+                i = close + 1;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn transform_case(text: &str, mode: CaseMode) -> String {
+    match mode {
+        CaseMode::Keep => text.to_string(),
+        CaseMode::Lower => text.to_lowercase(),
+        CaseMode::Upper => text.to_uppercase(),
+    }
+}
+
+/// Build a rename plan for `sources` using `rules`.
+///
+/// Returns a list of planned renames with unchanged items included (flagged
+/// `unchanged`). Errors (invalid names, duplicate destinations) are returned
+/// as human-readable strings.
+pub fn build_rename_plan(
+    sources: &[PathBuf],
+    rules: &RenameRules,
+) -> Result<Vec<RenamePlanItem>, Vec<String>> {
+    let mut errors: Vec<String> = Vec::new();
+    let mut plan: Vec<RenamePlanItem> = Vec::new();
+    let mut seen: HashMap<String, String> = HashMap::new();
+
+    for (index, source) in sources.iter().enumerate() {
+        let (base, ext, is_dir) = split_name(source);
+        let old_name = source
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let counter = rules.counter_start.saturating_add(index as u64);
+        let expanded = expand_pattern(&rules.pattern, &base, &ext, counter, rules.counter_digits);
+        let replaced = if rules.search.is_empty() {
+            expanded
+        } else {
+            expanded.replace(&rules.search, &rules.replace)
+        };
+        let cased = transform_case(&replaced, rules.case_mode);
+        let base_name = format!("{}{}{}", rules.prefix, cased, rules.suffix);
+        let new_name = if ext.is_empty() && is_dir {
+            base_name
+        } else if ext.is_empty() {
+            base_name
+        } else {
+            format!("{base_name}.{ext}")
+        };
+
+        if let Err(err) = validate_item_name(&new_name) {
+            errors.push(format!("{old_name}: {err}"));
+            continue;
+        }
+        let Some(parent) = source.parent() else {
+            errors.push(format!("{old_name}: item has no parent folder"));
+            continue;
+        };
+        let target = parent.join(&new_name);
+        let key = path_key(&target);
+        if let Some(previous) = seen.get(&key) {
+            errors.push(format!(
+                "{old_name}: new name '{new_name}' collides with '{previous}'"
+            ));
+            continue;
+        }
+        seen.insert(key, old_name.clone());
+        let unchanged = new_name == old_name;
+        plan.push(RenamePlanItem {
+            from: source.clone(),
+            to: target,
+            new_name,
+            old_name,
+            unchanged,
+        });
+    }
+
+    if errors.is_empty() {
+        Ok(plan)
+    } else {
+        Err(errors)
+    }
+}
+
+/// Execute a rename plan safely using a temporary-name phase, which also
+/// supports case-only renames and swapping two names (A<->B).
+pub fn execute_rename_plan(plan: &[RenamePlanItem]) -> io::Result<OpReport> {
+    let active: Vec<&RenamePlanItem> = plan.iter().filter(|item| !item.unchanged).collect();
+    let mut report = OpReport::default();
+    if active.is_empty() {
+        return Ok(report);
+    }
+
+    // Validate names and duplicate destinations.
+    let mut targets: HashMap<String, ()> = HashMap::new();
+    let source_keys: HashMap<String, ()> = plan
+        .iter()
+        .filter(|item| item.from.exists())
+        .map(|item| (path_key(&item.from), ()))
+        .collect();
+    for item in &active {
+        if !item.from.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Source not found: {}", item.from.display()),
+            ));
+        }
+        let Some(name) = item.to.file_name() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Target has no file name.",
+            ));
+        };
+        validate_item_name(&name.to_string_lossy())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let Some(parent) = item.to.parent() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Target has no parent folder.",
+            ));
+        };
+        if !parent.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Target folder not found: {}", parent.display()),
+            ));
+        }
+        let key = path_key(&item.to);
+        if targets.insert(key.clone(), ()).is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("Two or more items would be renamed to '{}'.", item.new_name),
+            ));
+        }
+        if item.to.exists() && !source_keys.contains_key(&key) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("Target already exists: {}", item.to.display()),
+            ));
+        }
+    }
+
+    // Phase 1: move every source to a unique temporary name in the same folder.
+    let pid = std::process::id();
+    let mut temps: Vec<Option<PathBuf>> = Vec::with_capacity(active.len());
+    for (idx, item) in active.iter().enumerate() {
+        let parent = item.from.parent().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "Source has no parent folder.")
+        })?;
+        let mut temp = parent.join(format!(".rscommander_tmp_{}_{}", pid, idx));
+        let mut counter = 0u32;
+        while temp.exists() {
+            counter += 1;
+            temp = parent.join(format!(".rscommander_tmp_{}_{}_{}", pid, idx, counter));
+        }
+        if let Err(err) = fs::rename(&item.from, &temp) {
+            // Roll back already-temporary items.
+            for (done_idx, previous) in temps.iter().enumerate() {
+                if let Some(temp_path) = previous {
+                    let _ = fs::rename(temp_path, &active[done_idx].from);
+                }
+            }
+            return Err(err);
+        }
+        temps.push(Some(temp));
+    }
+
+    // Phase 2: temporary name -> final target.
+    let mut completed: Vec<usize> = Vec::new();
+    for (idx, item) in active.iter().enumerate() {
+        let temp = temps[idx].as_ref().expect("temp name").clone();
+        match fs::rename(&temp, &item.to) {
+            Ok(()) => {
+                completed.push(idx);
+                report.moved += 1;
+            }
+            Err(err) => {
+                // Best-effort rollback: move completed targets back to their
+                // temporary names, then restore every temporary to its source.
+                for &done_idx in completed.iter().rev() {
+                    let _ = fs::rename(&active[done_idx].to, &temps[done_idx].as_ref().unwrap());
+                }
+                for (rollback_idx, temp_path) in temps.iter().enumerate() {
+                    if let Some(t) = temp_path {
+                        if t.exists() {
+                            let _ = fs::rename(t, &active[rollback_idx].from);
+                        }
+                    }
+                }
+                return Err(err);
+            }
+        }
+    }
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rscommander_rename_{}_{}_{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn pattern_tokens_and_counter() {
+        let root = temp_dir("pattern");
+        let files: Vec<PathBuf> = ["one.txt", "two.txt"]
+            .iter()
+            .map(|n| {
+                let p = root.join(n);
+                fs::write(&p, "x").unwrap();
+                p
+            })
+            .collect();
+        let mut rules = RenameRules::default();
+        rules.pattern = "[N]_[C]".to_string();
+        rules.counter_digits = 3;
+        let plan = build_rename_plan(&files, &rules).unwrap();
+        assert_eq!(plan[0].new_name, "one_001.txt");
+        assert_eq!(plan[1].new_name, "two_002.txt");
+        assert!(!plan[0].unchanged);
+        let report = execute_rename_plan(&plan).unwrap();
+        assert_eq!(report.moved, 2);
+        assert!(root.join("one_001.txt").is_file());
+        assert!(root.join("two_002.txt").is_file());
+        assert!(!root.join("one.txt").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn search_replace_case_prefix_suffix() {
+        let root = temp_dir("replace");
+        let file = root.join("Report_2026.TXT");
+        fs::write(&file, "x").unwrap();
+        let mut rules = RenameRules::default();
+        rules.search = "_2026".to_string();
+        rules.replace = "_final".to_string();
+        rules.case_mode = CaseMode::Lower;
+        rules.prefix = "pre-".to_string();
+        rules.suffix = "-v1".to_string();
+        let plan = build_rename_plan(&[file], &rules).unwrap();
+        assert_eq!(plan[0].new_name, "pre-report_final-v1.TXT");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_invalid_and_duplicate_names() {
+        let root = temp_dir("invalid");
+        let a = root.join("a.txt");
+        let b = root.join("b.txt");
+        fs::write(&a, "x").unwrap();
+        fs::write(&b, "y").unwrap();
+
+        let mut rules = RenameRules::default();
+        rules.pattern = "same".to_string();
+        let errs = build_rename_plan(&[a.clone(), b.clone()], &rules).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("collides")));
+
+        let mut bad = RenameRules::default();
+        bad.pattern = "bad/name".to_string();
+        let errs = build_rename_plan(&[a.clone()], &bad).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("not allowed")));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn swaps_names_in_two_phases() {
+        let root = temp_dir("swap");
+        let a = root.join("alpha.txt");
+        let b = root.join("beta.txt");
+        fs::write(&a, "A").unwrap();
+        fs::write(&b, "B").unwrap();
+        let plan = vec![
+            RenamePlanItem {
+                from: a.clone(),
+                to: b.clone(),
+                new_name: "beta.txt".into(),
+                old_name: "alpha.txt".into(),
+                unchanged: false,
+            },
+            RenamePlanItem {
+                from: b.clone(),
+                to: a.clone(),
+                new_name: "alpha.txt".into(),
+                old_name: "beta.txt".into(),
+                unchanged: false,
+            },
+        ];
+        execute_rename_plan(&plan).unwrap();
+        assert_eq!(fs::read_to_string(&a).unwrap(), "B");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "A");
+
+        // Swapping with an unrelated existing target name is rejected.
+        let c = root.join("gamma.txt");
+        fs::write(&c, "C").unwrap();
+        let conflict = vec![RenamePlanItem {
+            from: a.clone(),
+            to: c.clone(),
+            new_name: "gamma.txt".into(),
+            old_name: "alpha.txt".into(),
+            unchanged: false,
+        }];
+        assert!(execute_rename_plan(&conflict).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+}

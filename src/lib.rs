@@ -1,0 +1,11 @@
+//! RSCommander core library.
+//!
+//! The crate is split into a UI-independent `core` module (directory listing,
+//! selection, file operations, configuration and platform helpers) and the
+//! egui-based desktop front end (`app`, `viewer`).  Keeping the file-system
+//! logic free of UI types makes it directly unit-testable.
+
+pub mod app;
+pub mod core;
+pub mod panel;
+pub mod viewer;

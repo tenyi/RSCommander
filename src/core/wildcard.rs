@@ -1,0 +1,83 @@
+/// Case-insensitive wildcard matching compatible with the masks used in
+/// Total Commander (`*`, `?`, and `;`-separated lists such as `*.rs;*.toml`).
+///
+/// An empty pattern, `*` and `*.*` all match every name (Windows semantics
+/// where `*.*` is equivalent to `*`).
+pub fn matches_mask(pattern: &str, name: &str) -> bool {
+    let pattern = pattern.trim();
+    if pattern.is_empty() {
+        return true;
+    }
+    pattern.split(';').any(|part| {
+        let part = part.trim();
+        if part.is_empty() {
+            return false;
+        }
+        if part == "*" || part == "*.*" {
+            return true;
+        }
+        wildcard_match(&part.to_lowercase(), &name.to_lowercase())
+    })
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let s: Vec<char> = text.chars().collect();
+
+    let (mut i, mut j) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut mark = 0usize;
+
+    while i < s.len() {
+        if j < p.len() && (p[j] == '?' || p[j] == s[i]) {
+            i += 1;
+            j += 1;
+        } else if j < p.len() && p[j] == '*' {
+            star = Some(j);
+            mark = i;
+            j += 1;
+        } else if let Some(star_pos) = star {
+            j = star_pos + 1;
+            mark += 1;
+            i = mark;
+        } else {
+            return false;
+        }
+    }
+
+    while j < p.len() && p[j] == '*' {
+        j += 1;
+    }
+    j == p.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_names() {
+        assert!(matches_mask("*.txt", "readme.txt"));
+        assert!(matches_mask("*.TXT", "ReadMe.txt"));
+        assert!(!matches_mask("*.txt", "readme.md"));
+        assert!(matches_mask("a?c", "abc"));
+        assert!(!matches_mask("a?c", "ac"));
+    }
+
+    #[test]
+    fn separators_and_wildcards() {
+        assert!(matches_mask("*.rs;*.toml", "Cargo.toml"));
+        assert!(matches_mask("*.rs;*.toml", "src/main.rs"));
+        assert!(!matches_mask("*.rs;*.toml", "main.py"));
+        assert!(matches_mask("*", "anything"));
+        assert!(matches_mask("", "anything"));
+        assert!(matches_mask("*.*", "no-extension"));
+    }
+
+    #[test]
+    fn star_backtracking() {
+        assert!(matches_mask("a*b*c", "axxbyyc"));
+        assert!(!matches_mask("a*b*c", "axxbyy"));
+        assert!(matches_mask("*report*.pdf", "2026-report-final.pdf"));
+    }
+}

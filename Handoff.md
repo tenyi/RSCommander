@@ -1,0 +1,240 @@
+# RSCommander Handoff
+
+> 更新時間：MVP 0.9（Compare by content 多選取完整語意；另補記 0.8 設定畫面粗體與配色）完成並驗證後整理；下一個任務建議見第 4 節。
+> 專案根目錄：`D:\Git\RSCommander`（不是 git repo）。
+> 使用者語言：繁體中文；文件與回覆用繁中，UI 字串用英文且避免非 ASCII 裝飾字元。
+
+## 1. 專案目標與限制
+
+- 以 **Rust** 乾淨室重製本機安裝的 Total Commander（`D:\Desktop\TotalCMD`）。
+- 不複製原版二進位、圖示、語言檔、CHM 內容；只依功能規格、公開慣例與隨附文件重建。
+- 安裝目錄的 `FreeTrial/` 與 `FreeTrial.exe` 為第三方前導程式，**不納入**重製範圍。
+- 未經使用者要求不要執行原版 `TOTALCMD64.EXE`。
+- Clean-room 分析證據已存於 `.analysis/rea-evidence-bundle.json`（已列入 `.gitignore`）；`.analysis/CHM/` 有已解出的 CHM HTML，可查閱原版說明（例如 `proc_copy.htm`、`options_compare.htm`、`compare_by_content.htm`、`keyboard.htm`）。
+- UI 字串只用 ASCII；避免 `↑ ← → ▲ ▼ • … —` 等字元，否則 `egui_kittest` 預設字型缺 glyph 會 panic。
+- 圖形後端是 `wgpu`（不是 glow；本機 glow 啟動失敗）。
+
+## 2. 目前狀態
+
+- 版本：`Cargo.toml` = **0.9.0**；UI 狀態列顯示 `RSCommander 0.9`。
+- 測試：**70 passed, 0 failed**（最近一次驗證：`cargo test --offline`，70 passed / 0 failed）。
+- 最近一次 release 建置與煙霧測試已通過：`cargo build --release --offline` 成功；`target/release/rscommander.exe` 啟動 alive=True, title=RSCommander, responding=True；測試後已刪除 `target/release/rscommander.ini`。
+- `cargo fmt --check` 已通過。
+- `.analysis/CHM/` 與 `.analysis/rea-evidence-bundle.json` 屬分析產物，不要提交到版控（`.gitignore` 已排除）。
+
+## 3. 本次 session 已完成
+
+### Compare by content 多選取完整語意（MVP 0.9）
+
+- `src/core/compare.rs` 新增選取配對純函式與型別（不依賴 UI / 面板型別）：
+  - `CompareFile { name, path }`、`CursorTarget::{Empty, NotAFile, File(CompareFile)}`、`CompareSide { selected, cursor, files }`（`selected` / `files` 依面板顯示順序且只含一般檔案）。
+  - `ComparePickError::{NoFileUnderCursor, CursorNotFile, NoMatchingFile(String)}` + `Display`（字串沿用既有狀態列訊息，例如 `No matching file '...' in the other panel. Select one file in each panel to compare different names.`）。
+  - `ComparePair { left, right }`；`pick_compare_pair(left, right, active_is_left) -> Result<ComparePair, ComparePickError>`：
+    1. 來源側選取 >= 2 → 前兩個選取檔（第一個在左欄、第二個在右欄，不參考另一側）。
+    2. 來源側單選 → 另一側第一個選取檔；另一側無選取 → 另一側同名檔（`eq_ignore_ascii_case`）。
+    3. 來源側無選取 → 游標檔與另一側同名檔（即使另一側有選取，仍只用同名檔）。
+    4. 跨面板配對固定左面板在 `left`、右面板在 `right`（作用中為右側時互換）；同側多選不互換。
+- `src/panel.rs` 新增 `Tab::compare_side() -> CompareSide`：由 `entries` 過濾 `is_selectable() && !is_dir_like()`，`selected` / `files` 保持面板顯示順序（「前兩個 / 第一個被選取」是清單順序，不是按鍵先後）；游標依序對應 `CursorTarget::{Empty, NotAFile, File}`。
+- `src/app.rs::start_compare`：移除內嵌的 `single_selected` 與同名搜尋流程，改呼叫 `pick_compare_pair`；錯誤透過 `ComparePickError::to_string()` 寫入狀態列；其餘 metadata 檢查、`compare_files`、`CompareDialog` 流程不變。
+- `src/app.rs`：狀態列版本字串 `RSCommander 0.9`；F1 說明更新 `Alt+C`（`Compare by content (selected files or cursor vs same name)`）與 `Alt+O`（`Settings (font, bold, colors)`）。
+- 測試（新增 6 個，總數 70）：
+  - core `compare::tests`：`pick_compare_pair_prefers_first_two_selected_on_active_side`、`pick_compare_pair_single_selection_uses_first_target_selection`、`pick_compare_pair_falls_back_to_same_name_file`、`pick_compare_pair_cursor_fallback_and_errors`。
+  - UI：`compare_by_content_multiple_selection_uses_first_two`（左側依顯示順序選三檔、刻意亂序按鍵 → 比較 a.txt / b.txt，diff_count = 1）、`compare_by_content_single_selection_uses_first_target_selection`（左側單選 only.txt、右側多選 first.txt / second.txt 且右側另有同名 only.txt → 比較 only.txt / first.txt 而非同名檔）。
+- 版本：`Cargo.toml` / `Cargo.lock` bump `0.9.0`（`Cargo.lock` 另修復先前遺失的 `dependencies = [` 行）。
+- 文件：README、`docs/architecture.md`（5D 更新、5H 加 0.8 補充、新增 5I、設定檔格式、測試清單、路線圖）、`docs/features.md`（Configuration / Alt+C / Alt+O / 對話框 / 待辦）、`Handoff.md`。
+- 驗證：`cargo fmt --check` 通過；`cargo test --offline` 70 passed / 0 failed；`cargo build --release --offline` 成功；release 煙霧測試 alive=True, title=RSCommander, responding=True，測試後刪除 `target/release/rscommander.ini`。
+
+### 先前並行變更補記：設定畫面粗體與 Colors 分頁（MVP 0.8）
+
+本次開始前工作樹已包含這批改動（64 個測試、Cargo.toml 已寫 0.8.0），但 Handoff / README / docs 與狀態列仍停在 0.7，且 `Cargo.lock` 的 `rscommander` 套件缺少 `dependencies = [` 行（無法編譯）。本次修復 Cargo.lock、一併補記文件，並把版本推進至 0.9.0。
+
+- `src/core/config.rs`：`Config` 新增 `font_bold: bool`、`panel_bg` / `text_color` / `selection_color: String`（`rrggbb` 十六進位，空字串 = 預設色）；parse / serialize 支援（`font_bold` 接受 `1` / `true`）。
+- `src/core/fonts.rs`：`FontNames` 同時提供家族與子家族（nameID 2 / 17）；新增 `find_bold_variant(fonts, family)`；測試改名 `reads_family_and_subfamily_from_font_bytes`。
+- `src/app.rs`：
+  - `SettingsDialog` 改分頁式（`SettingsTab::{Display, Colors}`）；Display 分頁新增 Bold 核取方塊與缺少粗體時的提示 `No bold face installed for <name>; using the regular face.`；Colors 分頁提供 `Panel background` / `Text color` / `Selection color` 三個不透明調色盤。
+  - `DisplaySettings { family, size, bold, theme: ThemeSettings }`；`apply_display_settings`、`apply_pending_settings`、`restore_original_settings`、`apply_theme`；`App::theme`、`hex_to_color` / `color_to_hex`；`Outcome::Settings { settings }`。
+  - 測試：`settings_dialog_sets_font_family_size_and_bold`（原 `..._and_size` 擴充，驗證 `font_bold=1`）與 `settings_dialog_applies_colors_and_saves_them`（驗證 `panel_bg` / `text_color` / `selection_color` 寫入 ini）；`config::tests::round_trips_settings` 驗證新欄位。
+
+### 較早 session：設定畫面（Alt+O）：字型名稱與字型大小（MVP 0.7）
+
+- 新增 `src/core/fonts.rs`（無外部相依）：
+  - `installed_fonts()`：掃描 `%WINDIR%\Fonts` 與 `%LOCALAPPDATA%\Microsoft\Windows\Fonts` 的 `.ttf` / `.otf` / `.ttc`，以家族名稱去重排序。
+  - `family_from_font_file(path)` / `family_from_font_bytes(data)`：解析 sfnt（TrueType / OpenType / TrueType Collection）的 `name` 表，取 nameID 1（Font Family）或 nameID 16（Typographic Family），優先 Windows 平台 + 英文（0x0409）；只讀檔頭 / 表格目錄 / `name` 表，不會載入整個字型檔。
+  - `find_font_file(fonts, family)`（不分大小寫）、`read_font_file(path)`、`scan_font_directory(dir)`、`font_directories()`。
+- `src/core/config.rs`：`Config` 新增 `font_family: String`（空字串 = 內建字型）與 `font_size: f32`（預設 13.0；`MIN_FONT_SIZE` 6.0 / `MAX_FONT_SIZE` 48.0）；解析 `font_family` / `font_size`，序列化寫出。
+- `src/app.rs`：
+  - `Modal::Settings(SettingsDialog)` 與 `Outcome::Settings { family, size }`；入口為工具列 `Settings (Alt+O)` 按鈕與 `Alt+O` 快捷鍵（`handle_key` 的 alt 分支新增 `Key::O`）。
+  - 對話框內容：`Font` 下拉（已安裝字型 + `(built-in)`）、`Font name` 文字欄（手動輸入）、`Size` 數值欄（6–48）與 8/10/12/14/16/18/20/24 快取按鈕、預覽列、`OK` / `Cancel` / `Restore defaults`。
+  - 即時預覽：`apply_pending_font` 於家族或大小改變時立刻套用；`SettingsDialog::font_data` 快取字型資料避免重複讀檔；找不到字型檔時顯示 `Font not found: <name>` 且不套用。
+  - `Cancel` 還原開啟對話框前的設定；`OK` 經 `App::save_config` 立即寫入 `rscommander.ini`，狀態列顯示已儲存。
+  - 字型套用：`apply_font_settings` / `install_user_font` / `install_builtin_font` / `set_text_styles`；使用者字型插到 **Proportional** 家族最前面（後面保留內建字型當後備），等寬字型維持內建家族；大小以 Body / Button / Small / Heading / Monospace = 1 / 0.96 / 0.85 / 1.3 / 0.96 比例套用。
+  - 啟動時（`new_with_config`）即依設定檔套用字型；字型已被移除時退回內建字型並在狀態列說明。
+  - `App::font_list` 快取已安裝字型清單，避免每次開啟設定畫面都重新掃描字型目錄。
+  - F1 說明新增 `Alt+O          Settings (font name and size)`；狀態列版本字串改為 `RSCommander 0.7`。
+- 測試（新增 5 個，總數 63）：
+  - core `fonts::tests`：`reads_family_name_from_font_bytes`（合成 sfnt）、`ignores_garbage_and_truncated_data`、`scans_directory_and_finds_font_file`。
+  - core `config::tests::clamps_font_size_and_defaults_font_family`；既有 round-trip 測試加上字型欄位。
+  - UI `settings_dialog_sets_font_family_and_size`：Alt+O 開啟對話框（預設內建字型 / 13 pt、列出已安裝字型）→ 輸入不存在的字型名稱顯示錯誤且對話框不關閉 → 改選有效字型並調整大小 → OK → 設定寫入 `rscommander.ini`。
+- 版本：`Cargo.toml` / `Cargo.lock` bump `0.7.0`。
+- 文件：README（「設定畫面（Alt+O）」章節、快捷鍵、測試數、已知限制）、`docs/architecture.md`（新增 5H 節、模組圖、設定檔格式、測試清單）、`docs/features.md`（Configuration 類別、鍵盤對照、對話框清單）。
+- 實機驗收（已用桌面自動化完成）：開啟設定畫面 → 下拉清單可列出已安裝字型（3 of 9 Barcode / Agency FB / Alef / Algerian / Amiri / Amiri Quran / Arial…）→ 輸入 `Consolas` → 選 18 → 整個 UI 即時換成 Consolas 18 pt → 按 OK → 狀態列顯示 `Settings saved (font: Consolas, size: 18 pt) -> …\rscommander.ini` → 關閉重開後仍是 Consolas 18 pt，設定畫面也顯示 `Font: Consolas` / `Size: 18.0 pt`。
+
+### 較早 session：MVP 0.6（Shift+F5 同目錄複製改名）
+
+- `src/core/ops.rs` 新增三個與既有複製流程平行的 API（`validate_copy` / `collect_conflicts` / `execute_copy_controlled` 簽名與行為不變）：
+  - `validate_copy_to(src, dest) -> io::Result<()>`：驗證把單一 `src` 複製成完整目的路徑 `dest`（可改名）。檢查來源存在、目的名稱合法（`validate_item_name`）、目的父資料夾存在、不得與來源相同（`same_path`，不分大小寫）、資料夾不得複製到自己的子樹（`is_same_or_inside`）；相同路徑訊息為 `The new name is identical to the current name.`。
+  - `collect_conflicts_to(src, dest) -> Vec<PathBuf>`：重用 `collect_conflict`，列出改名後目的路徑會覆寫的項目（目的為既有資料夾時遞迴列出子項目）。
+  - `execute_copy_to_controlled(src, dest, policy, cancel, progress)`：重用 `copy_item`、`ConflictPolicy`、進度回報與取消機制。
+- `src/app.rs`：
+  - `handle_key` 的 `Key::F5` 分支：`m.alt && !m.ctrl` → pack；`m.ctrl` → sort Date；`m.shift` → `start_copy_in_place()`；其餘 → `start_copy()`。
+  - 新增 `start_copy_in_place`：封存面板拒絕（`Copying with rename inside an archive is not supported. Extract first.`）；沒有選取時沿用 `No file or folder selected to copy.`；單選時 `rename_to = Some(default_copy_name(source))`、`dest_dir` 設為來源資料夾（改名模式下不顯示）；多選時 `rename_to = None` 並沿用一般 Copy 對話框（目標欄位是資料夾，預設來源資料夾）。
+  - 新增 `default_copy_name(source)`：檔案為 `<stem> - Copy.<ext>`（無副檔名為 `<name> - Copy`），資料夾為 `<name> - Copy`。
+  - `TransferDialog` 新增 `rename_to: Option<String>`（Some = 改名模式）；`Outcome::Transfer` 新增 `rename_to: Option<String>`。
+  - `render_transfer_dialog`：改名模式視窗標題 `Copy (same folder)`，標籤 `New name:`，下方顯示 `Folder: <來源資料夾>`；任一欄位變更時清除衝突與錯誤；標題列 / 按鈕仍為 `Copy` / `Cancel`；衝突區按鈕 `Apply choices` / `Overwrite all` / `Skip all` 共用同一份流程。
+  - `validate_transfer_target` 改回傳 `(PathBuf, Option<String>)`：改名模式以 `validate_item_name` + `validate_copy_to` 驗證並回傳 `(base_dir, Some(trimmed))`；一般模式沿用 `validate_copy` / `validate_move_to_dir`。
+  - 衝突清單：改名模式以 `collect_conflicts_to(src, dest_dir.join(name))` 產生；成功後 `Outcome::Transfer { dest_dir: base_dir, rename_to: Some(name), ... }`。
+  - `spawn_copy_job` 新增 `rename_to: Option<String>` 參數；當 `(Some(name), [src])` 時呼叫 `execute_copy_to_controlled(src, dest_dir.join(name), ...)`，否則維持 `execute_copy_controlled`。`JobKind::Copy`、進度視窗與 `poll_job` 完成處理、狀態列訊息皆不變。
+  - `show_help` 說明新增 `Shift+F5       Copy with a new name in the same folder`；UI 初始狀態列改 `RSCommander 0.6 - ...`。
+- 測試（58 個）：
+  - core `ops::tests::copies_to_new_name_in_same_folder`：新名稱複製、原檔保留、衝突 Skip / Overwrite、同名與非法字元拒絕、不存在的目標資料夾、資料夾改名、禁止複製進子樹。
+  - UI `shift_f5_copies_to_new_name_in_same_folder`：單選 → Shift+F5 → 確認 `rename_to = Some("a - Copy.txt")` → 改成 `renamed.txt` → Copy → 左面板出現新檔、原檔保留、右面板無檔案。
+  - UI `shift_f5_validates_new_name_and_handles_conflict`：`A.txt` 同名錯誤、`bad:name.txt` 非法字元錯誤、`existing.txt` 已存在顯示衝突清單 → Overwrite all 覆寫。
+  - UI `shift_f5_multiple_selection_uses_folder_mode`：多選 → Shift+F5 → `rename_to = None`、目標為來源資料夾、Cancel 關閉。
+- 版本：`Cargo.toml` / `Cargo.lock` bump `0.6.0`。
+- 文件：README（MVP 0.6、Shift+F5 功能、快捷鍵、58 測試、限制）、`docs/architecture.md`（Modal 表格 Transfer row、新增 5G、測試列表、Phase 2 / Phase 3 路線圖）、`docs/features.md`（File Operations row、Shift+F5 row、5G 參照）。
+
+### 前一 session：MVP 0.5（Compare file lists，Shift+F2）
+
+- `src/core/compare.rs` 新增 `compare_file_lists(left_dir, right_dir, show_hidden) -> io::Result<FileListComparison>`：非遞迴比較兩邊目前層級的一般檔案（資料夾 / symlink / 非 UTF-8 名稱略過；`show_hidden=false` 略過隱藏檔）、以小寫檔名聯集排序；分類 `left_only` / `right_only` / `left_newer` / `right_newer` / `size_diff_same_time`（兩邊都選取） / `same_files`；mtime 沿用 `sync::MTIME_TOLERANCE` 2 秒容忍。
+- `src/core/sync.rs`：`MTIME_TOLERANCE` 改為 `pub const`。
+- `src/panel.rs`：新增 `Tab::select_files_by_names(&[String]) -> usize`（取代既有選取、不分大小寫、只選非資料夾）。
+- App：`start_compare_lists`（封存拒絕；先 refresh 兩面板；狀態列 `Compare lists: marked N left, M right (X identical)`）；`Key::F2` 的 Shift+F2 分支；工具列 `Compare Lists (Shift+F2)` 按鈕；說明文字。
+- 測試：core `compare_file_lists_classifies_missing_newer_and_size_mismatch`、UI `compare_file_lists_marks_newer_and_missing_and_copies_marked`。
+- 文件：README、`docs/architecture.md` 5F、`docs/features.md`。
+
+### 更前一 session：MVP 0.4（Compare by content 與 Synchronize directories）
+
+- Compare by content（Alt+C）：`src/core/compare.rs::compare_files`（位元組相同 / 文字 LCS 逐行 diff / 格式差異 / 二進位 offset / >4 MiB 摘要）、`start_compare`、`CompareDialog`、`render_compare_dialog`；測試 compare 核心 3 個、UI 1 個。
+- Synchronize directories（Alt+S）：`src/core/sync.rs`（`validate_sync_roots`、`scan_sync`、`SyncItem` 動作循環、`execute_sync_controlled` 保留 mtime）、`start_sync_dirs`、`SyncDialog`、`JobKind::Sync` 背景工作；測試 sync 核心 4 個、UI 1 個。
+
+## 4. 後續待辦（建議順序）
+
+1. **Mark newer, hide same（`.analysis/CHM/options_marknewer.htm`）**
+   - 與 Compare file lists 共用 `compare_file_lists` 結果；差異在只顯示差異檔（相同檔隱藏）、面板路徑前綴 `Comparison: `，F2 / 切換目錄後恢復正常顯示；需要 `Tab` 的暫時過濾狀態。
+2. **Phase 3 其他剩餘**
+   - 7z / RAR / zstd 解壓（離線 `Cargo.lock` 目前沒有相關 crate，需先確認能否加入相依或改用系統工具）、Quick View 獨立視窗、Find Files 進階條件 / Feed to listbox、Shell icon / 縮圖、自訂欄位。
+3. **設定畫面擴充（MVP 0.8 已完成粗體與 Colors 配色）**
+   - 原版 `Configuration` 尚缺分頁：滑鼠、螢幕模式、按鈕列、自訂字型集（font set）等；另有斜體、每面板分別設定未做。
+   - 建議做法：沿著既有 `SettingsTab` 分頁與同一組 `Modal` / `Outcome` 機制新增分頁；`core/config.rs` 已是 key-value 格式，新增欄位即可。
+4. **Phase 2 其他遺留**
+   - 精確捲動位置記憶、關閉視窗進行中工作確認、回收筒細進度 / 取消（改用 `IFileOperation`）。
+5. **Compare by content 延伸（可選）**
+   - 目前一次只顯示一組配對（同側多選取只比較前兩個）；若要比較多組可擴充 `CompareDialog` 或改為逐組列出，並沿用 `pick_compare_pair` 的配對結果。
+
+## 5. 重要程式位置 / 架構速查
+
+```
+src/
+  app.rs            ~7900 行：egui UI、快捷鍵、對話框、背景工作、Quick View、Finder、Compare、Sync、Compare file lists、Shift+F5、設定畫面（Display / Colors）
+  panel.rs          Tab / Panel 狀態、ZIP 封存瀏覽、歷史、每目錄游標 / 選取記憶（含 select_files_by_names、compare_side）
+  viewer.rs         F3 / Quick View 文字與 hex 載入
+  core/
+    mod.rs          匯出模組
+    entry.rs        FileEntry / EntryKind / 屬性常數
+    listing.rs      list_directory / ListOptions / SortColumn / SortOrder / sort_entries
+    wildcard.rs     Windows 遮罩
+    format.rs       大小 / 日期 / 屬性格式化
+    ops.rs          copy / move / delete / recycle / mkdir / new file（含 controlled、validate_copy_to / collect_conflicts_to / execute_copy_to_controlled）
+    rename.rs       多重改名規則、兩階段執行
+    archive.rs      ZIP 瀏覽 / entry 讀取 / 解壓 / 壓縮（含 zip-slip 防護）
+    search.rs       遞迴檔名 / 內容搜尋
+    compare.rs      Compare by content（compare_files、pick_compare_pair 選取配對）+ Compare file lists（compare_file_lists）
+    sync.rs         Synchronize directories（MTIME_TOLERANCE 2 秒容忍已 pub 供 compare 共用）
+    platform.rs     Win32 FFI（磁碟、ShellExecute、回收筒、剪貼簿、時間）
+    config.rs       rscommander.ini（含 font_family / font_size / font_bold / panel_bg / text_color / selection_color）
+    fonts.rs        系統字型列舉 + TrueType/OpenType `name` 表解析（家族 / 子家族與 find_bold_variant）
+docs/
+  reverse-engineering.md
+  architecture.md   （5G 節：Shift+F5；5H 節：設定畫面（0.7 / 0.8）；5I 節：Compare by content 多選取）
+  features.md
+```
+
+- 快捷鍵：`Alt+C` start_compare；`Alt+S` start_sync_dirs；`Alt+O` start_settings；`Shift+F2` start_compare_lists；`Shift+F5` start_copy_in_place；`Alt+F7` Finder；`Alt+F5` Pack ZIP；`Ctrl+Q` Quick View。
+- Compare by content 選取配對：`core/compare.rs::pick_compare_pair(left: &CompareSide, right: &CompareSide, active_is_left: bool) -> Result<ComparePair, ComparePickError>`；`CompareSide { selected, cursor: CursorTarget, files }`、`CompareFile { name, path }`、`CursorTarget::{Empty, NotAFile, File}`；`panel.rs::Tab::compare_side()` 從面板 entries 建構（`selected` / `files` 依顯示順序、只含一般檔案）；`start_compare` 直接呼叫並將 `ComparePickError` 轉為狀態列錯誤。
+- 設定畫面：`Modal::Settings(SettingsDialog)`（`SettingsTab::{Display, Colors}`）；`Outcome::Settings { settings: DisplaySettings }` → `App::save_config` 立即寫檔；`DisplaySettings { family, size, bold, theme: ThemeSettings }`；套用函式 `apply_display_settings` / `apply_font_settings` / `apply_theme` / `install_user_font` / `install_builtin_font` / `set_text_styles`（使用者字型插到 Proportional 家族最前面；粗體以 `fonts::find_bold_variant` 選粗體字型檔，找不到退回一般字型檔並在對話框提示）；`App::theme`、`hex_to_color` / `color_to_hex`。
+- `App::handle_key` 的 `Key::F5` 分支：`m.alt && !m.ctrl` → pack；`m.ctrl` → sort Date；`m.shift` → `start_copy_in_place()`；其餘 → `start_copy()`。
+- `App::handle_key` 的 `Key::F2` 分支：`m.alt && !m.ctrl` → 右側磁碟選擇；`else if m.shift && !m.alt && !m.ctrl` → `start_compare_lists()`；`else if !m.alt` → `refresh_active_panel()`。
+- `TransferDialog.rename_to: Option<String>`：Some = 同目錄複製改名模式（視窗標題 `Copy (same folder)`、欄位 `New name:`、`Folder: ...`）；None = 一般複製 / 移動到 `dest_dir`。
+- `Outcome::Transfer { kind, panel, sources, dest_dir, policy, cut_after_success, rename_to }`；`spawn_copy_job(..., rename_to)` 在 `(Some(name), [src])` 時走 `ops::execute_copy_to_controlled`，否則走 `ops::execute_copy_controlled`。
+- `validate_transfer_target(dialog) -> Result<(PathBuf, Option<String>), String>`：改名模式回 `(base_dir, Some(trimmed))`；一般模式回 `(dest, None)`。
+- `Tab::targets()`、`Tab::select_by_mask()`、`Tab::select_files_by_names()`、`Tab::deselect_all()`、`Tab::selected_count()` 在 `src/panel.rs`。
+- `compare_file_lists` 回傳 `FileListComparison { left_only, right_only, left_newer, right_newer, size_diff_same_time, same_files }`；`left_selection_names()` / `right_selection_names()` 產生各側選取清單。
+- `src/core/ops.rs::remove_path` 與 `src/core/sync.rs` 的 `MTIME_TOLERANCE` / 檔案掃描可參考重用。
+- 新增 Modal 要同時更新：`enum Modal`、`render_modal` dispatch、Escape 取消邏輯（若有背景執行緒）、`modal_ui` outcome 處理、測試。
+
+## 6. 建置 / 測試環境
+
+Git Bash 必須先把 MSVC `link.exe` 放到 PATH 最前面，否則會找到 Git 的 `/usr/bin/link.exe`：
+
+```bash
+export PATH="/c/Program Files/Microsoft Visual Studio/18/Professional/VC/Tools/MSVC/14.52.37025/bin/HostX64/x64:$PATH"
+cargo fmt --check
+cargo test --offline
+cargo build --release --offline
+```
+
+- Rust 版本：1.100.1 / cargo 1.100.1；eframe 0.37 / egui_extras 0.37 / edition 2021（但 eframe 需 rustc >= 1.95）。
+- 離線 `Cargo.lock` 已存在；相依：`eframe`（wgpu, default_fonts, system_fonts, clipboard）、`egui_extras`、`zip =8.6.0`（deflate-flate2）、`flate2 =1.1`、`image =0.25.10`（png/jpeg/gif/bmp/webp）；dev: `egui_kittest 0.37`。
+- Release 煙霧測試（PowerShell）：
+
+```powershell
+$p = Start-Process -FilePath 'D:\Git\RSCommander\target\release\rscommander.exe' `
+  -ArgumentList 'D:\Desktop\TotalCMD','D:\Git\RSCommander' `
+  -WorkingDirectory 'D:\Git\RSCommander' -PassThru
+Start-Sleep -Seconds 4
+$p.Refresh()
+Write-Output ("alive=" + (-not $p.HasExited) + " title=" + $p.MainWindowTitle + " responding=" + $p.Responding)
+if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2; if (-not $p.HasExited) { $p.Kill() } }
+```
+
+測試後刪除 `target/release/rscommander.ini`（若產生）。
+
+## 7. 已知測試注意事項（egui_kittest）
+
+- `harness.get_by_role_and_label(egui::Role::Button, "...").click()` 一般可用。
+- 新建立的 `egui::Window` 常需要多 `harness.step()` 一次，AccessKit tree 才會有該視窗節點；若 query 找不到剛出現的 modal，先加一步 `step()`。
+- Window 內不要用首幀未定的 `ui.available_height()` 直接算大表格高度（曾把視窗撐到畫面外、AccessKit 節點消失）；用固定高度 + `ui.set_min_height(...)`。
+- `TableBuilder::scroll_to_row` 比在 row 內 `response.scroll_to_me()` 安全（避免 NaN max_rect panic）。
+- 對話框底部操作區若動態出現，記得保留固定高度，否則結果出現後視窗高度不變會裁切按鈕（Finder 曾遇過）。
+- 對話框內容在第一幀改變高度時（例如 Transfer 對話框從輸入目標變成衝突清單），點擊新出現的按鈕前多跑一次 `harness.step()`（`shift_f5_validates_new_name_and_handles_conflict` 與 `compare_file_lists_marks_newer_and_missing_and_copies_marked` 都在衝突清單出現後多跑一幀才點 `Overwrite all`）。
+- 測試結束記得 `drop(harness)` 再刪 temp dir，避免 Windows 檔案鎖定。
+- `egui_kittest` 的缺字政策是 `Panic`：套用使用者字型後，若 UI 有該字型沒有的字元會 panic。設定畫面的字型測試因此挑 Arial / Consolas / Segoe UI 等 ASCII 完整字型。
+- `ctx.set_fonts` 會在下一幀才生效（`egui::Context::set_fonts` 延後到下一個 pass 套用），因此設定畫面套用字型後當幀仍用舊字型渲染，無妨。
+- 桌面自動化（Computer Use）注意：`computer_app_state` 的視窗截圖與實際畫面有約 17–20 px 的垂直偏移（視窗含標題列），用視窗截圖座標點擊會偏高而點不到按鈕；改用 `computer_desktop_state` 的整個桌面截圖（1920x1080，與實際螢幕 1:1）以 `scope: "desktop"` 點擊才準確。
+- 同一點：`SendInput` 送出的按鍵會遺失 Alt/Ctrl 修飾鍵（Alt+O 變成純字元 o，觸發 quick search）；要驗證快捷鍵得改用程式內狀態或改由按鈕點擊驗證。
+
+## 8. 目前測試分佈（70）
+
+- core 43：archive 5、compare 8、config 3、fonts 3、format 1、listing 1、ops 8、rename 4、search 3、sync 4、wildcard 3。
+- panel 6、viewer 1、app 非 UI 2、app UI 18（F5 copy、Shift+F5 改名 / 驗證與衝突 / 多選資料夾模式共 3 個、F6 multi move、paste cut、multi rename、conflict skip、ZIP browse/extract/pack、Quick View、Find Files、Compare by content（原有 diff 導覽 + 同側多選取前兩個 + 單選對目標第一個選取檔）、Sync Dirs、Compare file lists、Settings 設定畫面（字型大小粗體 + Colors 配色各 1 個））。
+
+## 9. 其他已知限制 / 下一階段可選
+
+- 尚未做：7z/RAR/zstd 等其他封存格式、FTP、Quick View 獨立 Lister 視窗、Find Files 進階條件 / Feed to listbox、Shell icon / 縮圖、自訂欄位 / View Modes、WLX/WCX/WFX/WDX 外掛 ABI、`wincmd.ini` 匯入、Mark newer hide same、Compare file lists 的遞迴 / 差異對話框 / 與 panel filter 的完整互動、Sync 空資料夾 / symlink / 非 UTF-8 名稱、Sync 永久刪除無 undo。
+- Compare by content 現況：原版四條選取規則均已支援（`pick_compare_pair`，見 `docs/architecture.md` 5I）；一次只顯示一組配對（同側多選取只比較前兩個）；「前兩個 / 第一個被選取」以面板顯示順序決定；同名比對沿用 `eq_ignore_ascii_case`。
+- Compare file lists 限制：只比較目前層級一般檔案（非遞迴、資料夾 / symlink / 非 UTF-8 檔名略過）；被 panel filter 隱藏的檔案不在 `entries` 不會被選取；2 秒容忍；`size_diff_same_time` 以左側檔名儲存（不分大小寫選取）。
+- Shift+F5 限制：單選才可改名（多選沿用目標資料夾模式）；不支援封存內使用；不提供 `Rename each file separately` 或萬用字元目標名稱；改名目的已存在時走一般衝突清單（逐項 / Overwrite all / Skip all）。
+- 設定畫面限制：提供 Display（字型名稱 / 大小 / 粗體）與 Colors（面板背景 / 文字 / 選取色）兩分頁；只影響比例字型（等寬字型維持內建）；不支援斜體 / 字型集 / 每面板分別設定；配色只有三個色票且選取檔固定紅色；字型清單只掃描 `%WINDIR%\Fonts` 與使用者字型目錄（非 UTF-8 或缺 `name` 表的字型檔會被略過）；粗體依賴同家族有安裝粗體字型檔，找不到時退回一般字重。
+- Phase 2 其他遺留：精確捲動位置記憶、關閉視窗進行中工作確認、回收筒細進度 / 取消。
+
+## 10. 建議給下一個 session 的開場
+
+以下整段可直接貼到新 session 的第一則訊息：
+
+> 請接手 `D:\Git\RSCommander`（Rust 乾淨室重製 Total Commander，非 git repo，Shell 用 PowerShell 7，回覆、思考與文件一律用繁體中文，UI 字串只用 ASCII）。
+> 目前版本 0.9.0、`cargo test --offline` 70 passed / 0 failed，已完成 Compare by content（Alt+C，含多選取完整語意）、Synchronize directories（Alt+S）、Compare file lists（Shift+F2）、Shift+F5 同目錄複製改名與設定畫面（Alt+O：字型名稱 / 大小 / 粗體、Colors 配色）。
+> 先讀 `Handoff.md`（尤其第 4 節待辦、第 7 節 egui_kittest 注意事項），再讀 `src/core/compare.rs` 的 `pick_compare_pair`、`src/app.rs` 的 `start_compare` 與 `.analysis/CHM/options_marknewer.htm`。
+> 下一個任務建議實作 **Mark newer, hide same**：與 Compare file lists 共用 `compare_file_lists` 結果，只顯示差異檔（相同檔隱藏）、面板路徑前綴 `Comparison: `，F2 / 切換目錄後恢復正常顯示；需要 `Tab` 的暫時過濾狀態。
+> 保留現有 70 個測試並新增 core / UI 測試；完成後更新 README、`docs/architecture.md`、`docs/features.md`、`Handoff.md` 與 `Cargo.toml` / `Cargo.lock` 版本號。
+> 驗證指令：`cargo fmt --check`、`cargo test --offline`、`cargo build --release --offline`，再加一次 release 煙霧測試（啟動後 alive / title / responding），測完刪除 `target/release/rscommander.ini`。
+

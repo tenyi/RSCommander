@@ -1,0 +1,1224 @@
+//! File operations used by the commander panels: copy, move/rename, delete,
+//! create directory/file and recycle-bin deletion.
+//!
+//! The `*_controlled` entry points accept a cancellation flag and a progress
+//! callback so they can run on a background thread while the UI stays
+//! responsive. The plain functions are thin convenience wrappers.
+
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::platform::{
+    is_same_or_inside, path_key, recycle_paths, same_path, strip_extended_prefix,
+};
+
+const COPY_BUFFER_BYTES: usize = 64 * 1024;
+
+/// How to resolve existing destination paths during copy / move.
+#[derive(Clone, Debug)]
+pub enum ConflictPolicy {
+    Overwrite,
+    Skip,
+    /// Overwrite everything except destinations whose `path_key` is listed.
+    OverwriteExcept(HashSet<String>),
+}
+
+impl ConflictPolicy {
+    pub fn overwrite_all() -> Self {
+        ConflictPolicy::Overwrite
+    }
+
+    pub fn skip_all() -> Self {
+        ConflictPolicy::Skip
+    }
+
+    pub fn new_overwrite_except(skip_keys: HashSet<String>) -> Self {
+        ConflictPolicy::OverwriteExcept(skip_keys)
+    }
+
+    pub fn should_overwrite(&self, dest: &Path) -> bool {
+        match self {
+            ConflictPolicy::Overwrite => true,
+            ConflictPolicy::Skip => false,
+            ConflictPolicy::OverwriteExcept(skip) => !skip.contains(&path_key(dest)),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct OpReport {
+    pub copied_files: u64,
+    pub copied_bytes: u64,
+    pub skipped: u64,
+    pub removed: u64,
+    pub moved: u64,
+}
+
+/// Snapshot of a background operation's progress.
+#[derive(Clone, Debug, Default)]
+pub struct JobProgress {
+    /// "Preparing", "Copying", "Moving", "Deleting", "Recycling"
+    pub phase: String,
+    /// Item currently being processed (usually a path or file name).
+    pub current: String,
+    pub items_done: u64,
+    pub items_total: u64,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+}
+
+impl JobProgress {
+    pub fn items_ratio(&self) -> f32 {
+        if self.items_total == 0 {
+            0.0
+        } else {
+            (self.items_done as f32 / self.items_total as f32).clamp(0.0, 1.0)
+        }
+    }
+
+    pub fn bytes_ratio(&self) -> f32 {
+        if self.bytes_total == 0 {
+            0.0
+        } else {
+            (self.bytes_done as f32 / self.bytes_total as f32).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Result error that distinguishes a user cancellation from an I/O failure.
+#[derive(Debug)]
+pub enum OpError {
+    Cancelled(OpReport),
+    Io(io::Error),
+}
+
+impl OpError {
+    pub fn into_io(self) -> io::Error {
+        match self {
+            OpError::Cancelled(_) => {
+                io::Error::new(io::ErrorKind::Interrupted, "Operation cancelled")
+            }
+            OpError::Io(err) => err,
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, OpError::Cancelled(_))
+    }
+}
+
+impl std::fmt::Display for OpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OpError::Cancelled(_) => write!(f, "Operation cancelled"),
+            OpError::Io(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for OpError {}
+
+impl From<io::Error> for OpError {
+    fn from(err: io::Error) -> Self {
+        OpError::Io(err)
+    }
+}
+
+pub type ProgressFn<'a> = &'a mut dyn FnMut(&JobProgress);
+
+fn emit(progress: &mut dyn FnMut(&JobProgress), state: &JobProgress, current: &str) {
+    let mut snap = state.clone();
+    snap.current = current.to_string();
+    progress(&snap);
+}
+
+fn check_cancel(cancel: &AtomicBool, report: &OpReport) -> Result<(), OpError> {
+    if cancel.load(Ordering::Relaxed) {
+        Err(OpError::Cancelled(report.clone()))
+    } else {
+        Ok(())
+    }
+}
+
+fn invalid_input(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+/// Remove the read-only attribute so that a file can be deleted or replaced.
+fn clear_readonly(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.permissions().readonly() {
+        let mut perms = meta.permissions();
+        perms.set_readonly(false);
+        fs::set_permissions(path, perms)?;
+    }
+    Ok(())
+}
+
+/// Validate a new item name typed by the user (no path separators or illegal
+/// Windows filename characters).
+pub fn validate_item_name(name: &str) -> Result<(), String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("The name must not be empty.".to_string());
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err("The name is reserved.".to_string());
+    }
+    if trimmed.ends_with(' ') || trimmed.ends_with('.') {
+        return Err("The name must not end with a space or a dot.".to_string());
+    }
+    const ILLEGAL: &[char] = &['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
+    if trimmed
+        .chars()
+        .any(|c| ILLEGAL.contains(&c) || (c as u32) < 32)
+    {
+        return Err("The name contains characters that are not allowed.".to_string());
+    }
+    Ok(())
+}
+
+fn path_exists(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+/// Sizes counted for progress reporting.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TreeStats {
+    /// Regular files (non-directory entries).
+    pub files: u64,
+    /// Total file bytes.
+    pub bytes: u64,
+    /// Files + directories (used as the progress item count).
+    pub entries: u64,
+}
+
+pub fn tree_stats(path: &Path) -> TreeStats {
+    let mut stats = TreeStats::default();
+    accumulate_stats(path, &mut stats);
+    stats
+}
+
+fn accumulate_stats(path: &Path, stats: &mut TreeStats) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    stats.entries += 1;
+    if meta.file_type().is_symlink() {
+        stats.files += 1;
+        stats.bytes += meta.len();
+        return;
+    }
+    if meta.is_dir() {
+        if let Ok(reader) = fs::read_dir(path) {
+            for item in reader.flatten() {
+                accumulate_stats(&item.path(), stats);
+            }
+        }
+    } else {
+        stats.files += 1;
+        stats.bytes += meta.len();
+    }
+}
+
+pub fn scan_paths(sources: &[PathBuf]) -> TreeStats {
+    let mut total = TreeStats::default();
+    for src in sources {
+        let s = tree_stats(src);
+        total.files += s.files;
+        total.bytes += s.bytes;
+        total.entries += s.entries;
+    }
+    total
+}
+
+/// Compute total size of a directory tree.
+pub fn directory_stats(path: &Path) -> (u64, u64) {
+    let stats = tree_stats(path);
+    (stats.files, stats.bytes)
+}
+
+/// List destination paths that already exist and would be overwritten by a
+/// copy/move of `sources` into `dest_dir`.
+pub fn collect_conflicts(sources: &[PathBuf], dest_dir: &Path) -> Vec<PathBuf> {
+    let mut conflicts = Vec::new();
+    for src in sources {
+        let Some(name) = src.file_name() else {
+            continue;
+        };
+        collect_conflict(src, &dest_dir.join(name), &mut conflicts);
+    }
+    conflicts
+}
+
+/// 列出把單一 `src` 複製到完整目的路徑 `dest`（可改名）時會覆寫的既有路徑。
+/// 規則與 `collect_conflicts` 相同：`dest` 已存在時列出 `dest`；若來源與目的
+/// 都是資料夾，則遞迴列出子項目中已存在的路徑。
+pub fn collect_conflicts_to(src: &Path, dest: &Path) -> Vec<PathBuf> {
+    let mut conflicts = Vec::new();
+    collect_conflict(src, dest, &mut conflicts);
+    conflicts
+}
+
+fn collect_conflict(src: &Path, dest: &Path, conflicts: &mut Vec<PathBuf>) {
+    if !path_exists(dest) {
+        return;
+    }
+    if src.is_dir() && dest.is_dir() {
+        if let Ok(reader) = fs::read_dir(src) {
+            for item in reader.flatten() {
+                collect_conflict(&item.path(), &dest.join(item.file_name()), conflicts);
+            }
+        }
+    } else {
+        conflicts.push(dest.to_path_buf());
+    }
+}
+
+/// Check that a copy is structurally possible before touching anything.
+pub fn validate_copy(sources: &[PathBuf], dest_dir: &Path) -> io::Result<()> {
+    let dest_meta = fs::metadata(dest_dir).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("Target folder not found: {}", dest_dir.display()),
+        )
+    })?;
+    if !dest_meta.is_dir() {
+        return Err(invalid_input("The target is not a folder."));
+    }
+    for src in sources {
+        if !path_exists(src) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Source not found: {}", src.display()),
+            ));
+        }
+        let Some(name) = src.file_name() else {
+            return Err(invalid_input("The source has no file name."));
+        };
+        let dest = dest_dir.join(name);
+        if same_path(src, &dest) {
+            return Err(invalid_input(
+                "Source and destination are identical. Choose another target folder.",
+            ));
+        }
+        if src.is_dir() && is_same_or_inside(src, dest_dir) {
+            return Err(invalid_input("Cannot copy a folder into itself."));
+        }
+    }
+    Ok(())
+}
+
+/// 驗證「把單一 `src` 複製成完整目的路徑 `dest`」是否可行（供同目錄複製改名使用）。
+/// 與 `validate_copy` 的規則相同，差別在於目的檔名由呼叫端指定，而不是固定沿用
+/// 來源檔名：
+/// - 來源必須存在；
+/// - 目的名稱（`dest` 的最後一段）必須是合法的 Windows 檔名；
+/// - 目的所在的資料夾必須存在；
+/// - 不得與來源是同一個路徑（不分大小寫）；
+/// - 來源是資料夾時，不得複製到自己的子樹內。
+pub fn validate_copy_to(src: &Path, dest: &Path) -> io::Result<()> {
+    if !path_exists(src) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("Source not found: {}", src.display()),
+        ));
+    }
+    let Some(dest_name) = dest.file_name() else {
+        return Err(invalid_input("The destination has no file name."));
+    };
+    validate_item_name(&dest_name.to_string_lossy()).map_err(|e| invalid_input(&e))?;
+    let Some(parent) = dest.parent() else {
+        return Err(invalid_input("The destination folder is missing."));
+    };
+    let parent_meta = fs::metadata(parent).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("Target folder not found: {}", parent.display()),
+        )
+    })?;
+    if !parent_meta.is_dir() {
+        return Err(invalid_input("The target is not a folder."));
+    }
+    if same_path(src, dest) {
+        return Err(invalid_input(
+            "The new name is identical to the current name.",
+        ));
+    }
+    if src.is_dir() && is_same_or_inside(src, dest) {
+        return Err(invalid_input("Cannot copy a folder into itself."));
+    }
+    Ok(())
+}
+
+/// Check that moving `sources` into `dest_dir` is possible.
+pub fn validate_move_to_dir(sources: &[PathBuf], dest_dir: &Path) -> io::Result<()> {
+    let dest_meta = fs::metadata(dest_dir).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("Target folder not found: {}", dest_dir.display()),
+        )
+    })?;
+    if !dest_meta.is_dir() {
+        return Err(invalid_input("The target is not a folder."));
+    }
+    for src in sources {
+        if !path_exists(src) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Source not found: {}", src.display()),
+            ));
+        }
+        let Some(name) = src.file_name() else {
+            return Err(invalid_input("The source has no file name."));
+        };
+        let dest = dest_dir.join(name);
+        if same_path(src, &dest) {
+            return Err(invalid_input(
+                "Source and destination are the same folder. Choose another target.",
+            ));
+        }
+        if src.is_dir() && is_same_or_inside(src, dest_dir) {
+            return Err(invalid_input("Cannot move a folder into itself."));
+        }
+    }
+    Ok(())
+}
+
+/// Recursively copy `sources` into `dest_dir` (synchronous convenience API).
+pub fn execute_copy(
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    policy: ConflictPolicy,
+) -> io::Result<OpReport> {
+    let cancel = AtomicBool::new(false);
+    let mut noop: Box<dyn FnMut(&JobProgress)> = Box::new(|_| {});
+    execute_copy_controlled(sources, dest_dir, policy, &cancel, &mut *noop)
+        .map_err(OpError::into_io)
+}
+
+/// Recursively copy `sources` into `dest_dir` with progress and cancellation.
+pub fn execute_copy_controlled(
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    policy: ConflictPolicy,
+    cancel: &AtomicBool,
+    progress: ProgressFn,
+) -> Result<OpReport, OpError> {
+    validate_copy(sources, dest_dir)?;
+    let totals = scan_paths(sources);
+    let mut state = JobProgress {
+        phase: "Copying".to_string(),
+        current: String::new(),
+        items_done: 0,
+        items_total: totals.entries,
+        bytes_done: 0,
+        bytes_total: totals.bytes,
+    };
+    emit(progress, &state, "Preparing...");
+    let mut report = OpReport::default();
+    for src in sources {
+        check_cancel(cancel, &report)?;
+        let Some(name) = src.file_name() else {
+            continue;
+        };
+        let dest = dest_dir.join(name);
+        copy_item(
+            src,
+            &dest,
+            &policy,
+            &mut report,
+            cancel,
+            progress,
+            &mut state,
+        )?;
+    }
+    emit(progress, &state, "");
+    Ok(report)
+}
+
+/// 把單一 `src` 複製成指定路徑 `dest`（可改名；供 Shift+F5 同目錄複製改名使用）。
+/// 重用與 `execute_copy_controlled` 相同的 `copy_item`、衝突政策、進度回報與取消機制。
+pub fn execute_copy_to_controlled(
+    src: &Path,
+    dest: &Path,
+    policy: ConflictPolicy,
+    cancel: &AtomicBool,
+    progress: ProgressFn,
+) -> Result<OpReport, OpError> {
+    validate_copy_to(src, dest)?;
+    let totals = tree_stats(src);
+    let mut state = JobProgress {
+        phase: "Copying".to_string(),
+        current: String::new(),
+        items_done: 0,
+        items_total: totals.entries,
+        bytes_done: 0,
+        bytes_total: totals.bytes,
+    };
+    emit(progress, &state, "Preparing...");
+    let mut report = OpReport::default();
+    check_cancel(cancel, &report)?;
+    copy_item(
+        src,
+        dest,
+        &policy,
+        &mut report,
+        cancel,
+        progress,
+        &mut state,
+    )?;
+    emit(progress, &state, "");
+    Ok(report)
+}
+
+fn copy_item(
+    src: &Path,
+    dest: &Path,
+    policy: &ConflictPolicy,
+    report: &mut OpReport,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&JobProgress),
+    state: &mut JobProgress,
+) -> Result<(), OpError> {
+    check_cancel(cancel, report)?;
+    if same_path(src, dest) {
+        return Err(OpError::Io(invalid_input(
+            "Source and destination are identical.",
+        )));
+    }
+    let meta = fs::symlink_metadata(src)?;
+    let name = src
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    if meta.is_dir() {
+        if path_exists(dest) {
+            let dest_meta = fs::symlink_metadata(dest)?;
+            if !dest_meta.is_dir() {
+                if !policy.should_overwrite(dest) {
+                    let sub = tree_stats(src);
+                    report.skipped += 1;
+                    state.items_done += sub.entries;
+                    state.bytes_done += sub.bytes;
+                    emit(progress, state, &name);
+                    return Ok(());
+                }
+                remove_path(dest)?;
+            }
+        }
+        if !path_exists(dest) {
+            fs::create_dir_all(dest)?;
+        }
+        state.items_done += 1;
+        emit(progress, state, &name);
+        for item in fs::read_dir(src)? {
+            let item = item?;
+            copy_item(
+                &item.path(),
+                &dest.join(item.file_name()),
+                policy,
+                report,
+                cancel,
+                progress,
+                state,
+            )?;
+        }
+        Ok(())
+    } else {
+        if path_exists(dest) {
+            if policy.should_overwrite(dest) {
+                remove_path(dest)?;
+            } else {
+                report.skipped += 1;
+                state.items_done += 1;
+                state.bytes_done += meta.len();
+                emit(progress, state, &name);
+                return Ok(());
+            }
+        }
+        copy_file_contents(src, dest, &meta, report, cancel, progress, state, &name)?;
+        report.copied_files += 1;
+        report.copied_bytes += meta.len();
+        state.items_done += 1;
+        emit(progress, state, &name);
+        Ok(())
+    }
+}
+
+fn copy_file_contents(
+    src: &Path,
+    dest: &Path,
+    meta: &fs::Metadata,
+    report: &OpReport,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&JobProgress),
+    state: &mut JobProgress,
+    name: &str,
+) -> Result<(), OpError> {
+    let mut reader = File::open(src)?;
+    let mut writer = File::create(dest)?;
+    let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            drop(writer);
+            let _ = fs::remove_file(dest);
+            return Err(OpError::Cancelled(report.clone()));
+        }
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        writer.write_all(&buffer[..read])?;
+        state.bytes_done += read as u64;
+        emit(progress, state, name);
+    }
+    drop(writer);
+    let _ = fs::set_permissions(dest, meta.permissions());
+    Ok(())
+}
+
+/// Delete a file or directory tree (clears read-only attributes first).
+pub fn remove_path(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        if path.is_dir() {
+            return fs::remove_dir(path);
+        }
+        let _ = clear_readonly(path);
+        return fs::remove_file(path);
+    }
+    if meta.is_dir() {
+        for item in fs::read_dir(path)? {
+            let item = item?;
+            remove_path(&item.path())?;
+        }
+        return fs::remove_dir(path);
+    }
+    clear_readonly(path)?;
+    fs::remove_file(path)
+}
+
+/// Permanently delete the given paths. Returns the number of top-level items.
+pub fn delete_items(paths: &[PathBuf]) -> io::Result<OpReport> {
+    let cancel = AtomicBool::new(false);
+    let mut noop: Box<dyn FnMut(&JobProgress)> = Box::new(|_| {});
+    delete_items_controlled(paths, &cancel, &mut *noop).map_err(OpError::into_io)
+}
+
+/// Permanently delete paths with progress and cancellation.
+pub fn delete_items_controlled(
+    paths: &[PathBuf],
+    cancel: &AtomicBool,
+    progress: ProgressFn,
+) -> Result<OpReport, OpError> {
+    let totals = scan_paths(paths);
+    let mut state = JobProgress {
+        phase: "Deleting".to_string(),
+        current: String::new(),
+        items_done: 0,
+        items_total: totals.entries,
+        bytes_done: 0,
+        bytes_total: totals.bytes,
+    };
+    emit(progress, &state, "Preparing...");
+    let mut report = OpReport::default();
+    for path in paths {
+        check_cancel(cancel, &report)?;
+        delete_item(path, cancel, progress, &mut state)?;
+        report.removed += 1;
+    }
+    emit(progress, &state, "");
+    Ok(report)
+}
+
+fn delete_item(
+    path: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&JobProgress),
+    state: &mut JobProgress,
+) -> Result<(), OpError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(OpError::Cancelled(OpReport::default()));
+    }
+    let meta = fs::symlink_metadata(path)?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    if meta.file_type().is_symlink() {
+        if path.is_dir() {
+            fs::remove_dir(path)?;
+        } else {
+            let _ = clear_readonly(path);
+            fs::remove_file(path)?;
+        }
+        state.items_done += 1;
+        emit(progress, state, &name);
+        return Ok(());
+    }
+    if meta.is_dir() {
+        for item in fs::read_dir(path)? {
+            let item = item?;
+            delete_item(&item.path(), cancel, progress, state)?;
+        }
+        fs::remove_dir(path)?;
+        state.items_done += 1;
+        emit(progress, state, &name);
+        Ok(())
+    } else {
+        clear_readonly(path)?;
+        fs::remove_file(path)?;
+        state.items_done += 1;
+        state.bytes_done += meta.len();
+        emit(progress, state, &name);
+        Ok(())
+    }
+}
+
+/// Move paths to the Windows recycle bin.
+pub fn recycle_items(paths: &[PathBuf]) -> io::Result<()> {
+    recycle_paths(paths)
+}
+
+/// Move or rename `src` to the exact destination path `dest` (synchronous).
+pub fn move_item(src: &Path, dest: &Path) -> io::Result<()> {
+    let cancel = AtomicBool::new(false);
+    let mut noop: Box<dyn FnMut(&JobProgress)> = Box::new(|_| {});
+    move_item_controlled(src, dest, &cancel, &mut *noop).map_err(OpError::into_io)
+}
+
+/// Move or rename `src` to the exact destination path `dest`.
+pub fn move_item_controlled(
+    src: &Path,
+    dest: &Path,
+    cancel: &AtomicBool,
+    progress: ProgressFn,
+) -> Result<(), OpError> {
+    if !path_exists(src) {
+        return Err(OpError::Io(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("Source not found: {}", src.display()),
+        )));
+    }
+    if same_path(src, dest) {
+        // Same path (including a case-only difference on Windows): use a
+        // temporary name so case-only renames work reliably.
+        if src == dest {
+            return Ok(());
+        }
+        let Some(parent) = src.parent() else {
+            return Err(OpError::Io(invalid_input("The item has no parent folder.")));
+        };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid = std::process::id();
+        let mut temp = parent.join(format!(".rscommander_case_{}_{}", pid, nanos));
+        let mut counter = 0u32;
+        while temp.exists() {
+            counter += 1;
+            temp = parent.join(format!(".rscommander_case_{}_{}_{}", pid, nanos, counter));
+        }
+        fs::rename(src, &temp)?;
+        return match fs::rename(&temp, dest) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let _ = fs::rename(&temp, src);
+                Err(OpError::Io(err))
+            }
+        };
+    }
+    if src.is_dir() && is_same_or_inside(src, dest) {
+        return Err(OpError::Io(invalid_input(
+            "Cannot move a folder into itself.",
+        )));
+    }
+    if path_exists(dest) && !same_path(src, dest) {
+        return Err(OpError::Io(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "Target already exists: {}",
+                strip_extended_prefix(&dest.to_string_lossy())
+            ),
+        )));
+    }
+    let Some(parent) = dest.parent() else {
+        return Err(OpError::Io(invalid_input(
+            "The target path has no parent folder.",
+        )));
+    };
+    let parent_meta = fs::metadata(parent).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("Target folder not found: {}", parent.display()),
+        )
+    })?;
+    if !parent_meta.is_dir() {
+        return Err(OpError::Io(invalid_input(
+            "The target folder is not a directory.",
+        )));
+    }
+
+    let stats = tree_stats(src);
+    let mut state = JobProgress {
+        phase: "Moving".to_string(),
+        current: String::new(),
+        items_done: 0,
+        items_total: stats.entries.max(1),
+        bytes_done: 0,
+        bytes_total: stats.bytes,
+    };
+    let name = src
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    emit(progress, &state, &name);
+    check_cancel(cancel, &OpReport::default())?;
+
+    match fs::rename(src, dest) {
+        Ok(()) => {
+            state.items_done = state.items_total;
+            state.bytes_done = state.bytes_total;
+            emit(progress, &state, &name);
+            Ok(())
+        }
+        Err(_) => {
+            // Cross-volume move (or case-only rename failure): copy then delete.
+            let mut report = OpReport::default();
+            copy_item(
+                src,
+                dest,
+                &ConflictPolicy::Overwrite,
+                &mut report,
+                cancel,
+                progress,
+                &mut state,
+            )?;
+            remove_path(src)?;
+            state.items_done = state.items_total;
+            state.bytes_done = state.bytes_total;
+            emit(progress, &state, &name);
+            Ok(())
+        }
+    }
+}
+
+/// Move several sources into `dest_dir` with conflicts and cancellation.
+pub fn execute_move_to_dir_controlled(
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    policy: ConflictPolicy,
+    cancel: &AtomicBool,
+    progress: ProgressFn,
+) -> Result<OpReport, OpError> {
+    validate_move_to_dir(sources, dest_dir)?;
+    let per_source: Vec<TreeStats> = sources.iter().map(|p| tree_stats(p)).collect();
+    let mut total = TreeStats::default();
+    for s in &per_source {
+        total.files += s.files;
+        total.bytes += s.bytes;
+        total.entries += s.entries;
+    }
+    let mut state = JobProgress {
+        phase: "Moving".to_string(),
+        current: String::new(),
+        items_done: 0,
+        items_total: total.entries,
+        bytes_done: 0,
+        bytes_total: total.bytes,
+    };
+    emit(progress, &state, "Preparing...");
+    let mut report = OpReport::default();
+    for (src, stats) in sources.iter().zip(per_source.iter()) {
+        check_cancel(cancel, &report)?;
+        let Some(name) = src.file_name() else {
+            continue;
+        };
+        let dest = dest_dir.join(name);
+        let name_text = name.to_string_lossy().into_owned();
+        if path_exists(&dest) {
+            if policy.should_overwrite(&dest) {
+                remove_path(&dest)?;
+            } else {
+                report.skipped += 1;
+                state.items_done += stats.entries;
+                state.bytes_done += stats.bytes;
+                emit(progress, &state, &name_text);
+                continue;
+            }
+        }
+        match fs::rename(src, &dest) {
+            Ok(()) => {
+                report.moved += 1;
+                state.items_done += stats.entries;
+                state.bytes_done += stats.bytes;
+                emit(progress, &state, &name_text);
+            }
+            Err(_) => {
+                copy_item(
+                    src,
+                    &dest,
+                    &ConflictPolicy::Overwrite,
+                    &mut report,
+                    cancel,
+                    progress,
+                    &mut state,
+                )?;
+                remove_path(src)?;
+                report.moved += 1;
+                state.items_done = state.items_done.min(state.items_total);
+                emit(progress, &state, &name_text);
+            }
+        }
+    }
+    emit(progress, &state, "");
+    Ok(report)
+}
+
+/// Move several sources into `dest_dir` (synchronous convenience API).
+pub fn move_to_dir(
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    policy: ConflictPolicy,
+) -> io::Result<OpReport> {
+    let cancel = AtomicBool::new(false);
+    let mut noop: Box<dyn FnMut(&JobProgress)> = Box::new(|_| {});
+    execute_move_to_dir_controlled(sources, dest_dir, policy, &cancel, &mut *noop)
+        .map_err(OpError::into_io)
+}
+
+/// Replace the last path component (rename inside the same directory).
+pub fn rename_in_place(src: &Path, new_name: &str) -> io::Result<PathBuf> {
+    validate_item_name(new_name).map_err(|e| invalid_input(&e))?;
+    let parent = src
+        .parent()
+        .ok_or_else(|| invalid_input("The item has no parent folder."))?;
+    let dest = parent.join(new_name.trim());
+    move_item(src, &dest)?;
+    Ok(dest)
+}
+
+pub fn create_directory(parent: &Path, name: &str) -> io::Result<PathBuf> {
+    validate_item_name(name).map_err(|e| invalid_input(&e))?;
+    let path = parent.join(name.trim());
+    if path_exists(&path) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "An item with this name already exists.",
+        ));
+    }
+    fs::create_dir(&path)?;
+    Ok(path)
+}
+
+pub fn create_empty_file(parent: &Path, name: &str) -> io::Result<PathBuf> {
+    validate_item_name(name).map_err(|e| invalid_input(&e))?;
+    let path = parent.join(name.trim());
+    if path_exists(&path) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "An item with this name already exists.",
+        ));
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::File;
+    use std::io::Write;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rscommander_ops_{}_{}_{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn copies_files_and_conflicts() {
+        let root = temp_dir("copy");
+        let src_dir = root.join("src");
+        let dst_dir = root.join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        let src = src_dir.join("a.txt");
+        let mut f = File::create(&src).unwrap();
+        writeln!(f, "hello").unwrap();
+
+        let dest = dst_dir.join("a.txt");
+        File::create(&dest).unwrap();
+        let conflicts = collect_conflicts(&[src.clone()], &dst_dir);
+        assert_eq!(conflicts, vec![dest.clone()]);
+
+        let report = execute_copy(&[src.clone()], &dst_dir, ConflictPolicy::Skip).unwrap();
+        assert_eq!(report.skipped, 1);
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "");
+
+        let report = execute_copy(&[src.clone()], &dst_dir, ConflictPolicy::Overwrite).unwrap();
+        assert_eq!(report.copied_files, 1);
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "hello\n");
+
+        // Copying a file onto itself is refused.
+        assert!(execute_copy(&[dest.clone()], &dst_dir, ConflictPolicy::Overwrite).is_err());
+
+        // OverwriteExcept: skip one destination and overwrite another.
+        let src2 = src_dir.join("b.txt");
+        fs::write(&src2, "bbb").unwrap();
+        let dest2 = dst_dir.join("b.txt");
+        fs::write(&dest2, "old").unwrap();
+        fs::write(&dest, "old-a").unwrap();
+        let skip = HashSet::from([path_key(&dest)]);
+        let policy = ConflictPolicy::new_overwrite_except(skip);
+        let report = execute_copy(&[src.clone(), src2.clone()], &dst_dir, policy).unwrap();
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.copied_files, 1);
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "old-a");
+        assert_eq!(fs::read_to_string(&dest2).unwrap(), "bbb");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copies_to_new_name_in_same_folder() {
+        let root = temp_dir("copyrename");
+        let src = root.join("a.txt");
+        fs::write(&src, "hello").unwrap();
+
+        // 新名稱：沒有衝突時可驗證並複製，原檔保留。
+        let dest = root.join("b.txt");
+        assert!(validate_copy_to(&src, &dest).is_ok());
+        assert!(collect_conflicts_to(&src, &dest).is_empty());
+        let cancel = AtomicBool::new(false);
+        let mut sink = |_p: &JobProgress| {};
+        let report =
+            execute_copy_to_controlled(&src, &dest, ConflictPolicy::Overwrite, &cancel, &mut sink)
+                .unwrap();
+        assert_eq!(report.copied_files, 1);
+        assert_eq!(fs::read_to_string(&src).unwrap(), "hello");
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "hello");
+
+        // 目的檔已存在時列為衝突：Skip 不覆寫，Overwrite 才覆寫。
+        fs::write(&dest, "old").unwrap();
+        fs::write(&src, "new").unwrap();
+        assert_eq!(collect_conflicts_to(&src, &dest), vec![dest.clone()]);
+        let report =
+            execute_copy_to_controlled(&src, &dest, ConflictPolicy::Skip, &cancel, &mut sink)
+                .unwrap();
+        assert_eq!(report.skipped, 1);
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "old");
+        let report =
+            execute_copy_to_controlled(&src, &dest, ConflictPolicy::Overwrite, &cancel, &mut sink)
+                .unwrap();
+        assert_eq!(report.copied_files, 1);
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "new");
+
+        // 同名（不分大小寫）與非法字元都要拒絕。
+        assert!(validate_copy_to(&src, &root.join("A.TXT")).is_err());
+        assert!(validate_copy_to(&src, &root.join("bad:name.txt")).is_err());
+        // 目標資料夾不存在也要拒絕。
+        let missing = root.join("missing").join("c.txt");
+        assert!(validate_copy_to(&src, &missing).is_err());
+
+        // 資料夾改名複製，且不得複製到自己的子樹。
+        let dir_src = root.join("folder");
+        fs::create_dir_all(dir_src.join("inner")).unwrap();
+        fs::write(dir_src.join("inner").join("x.txt"), "x").unwrap();
+        let dir_dest = root.join("folder - Copy");
+        assert!(validate_copy_to(&dir_src, &dir_dest).is_ok());
+        let report = execute_copy_to_controlled(
+            &dir_src,
+            &dir_dest,
+            ConflictPolicy::Overwrite,
+            &cancel,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(report.copied_files, 1);
+        assert_eq!(
+            fs::read_to_string(dir_dest.join("inner").join("x.txt")).unwrap(),
+            "x"
+        );
+        assert!(validate_copy_to(&dir_src, &dir_src.join("nested")).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copies_directories_recursively() {
+        let root = temp_dir("dirs");
+        let src = root.join("source");
+        let dst = root.join("target");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        File::create(src.join("sub").join("x.bin")).unwrap();
+
+        let report = execute_copy(&[src.clone()], &dst, ConflictPolicy::Overwrite).unwrap();
+        assert_eq!(report.copied_files, 1);
+        assert!(dst.join("source").join("sub").join("x.bin").is_file());
+
+        // Copying a folder into itself is refused.
+        assert!(execute_copy(&[src.clone()], &src, ConflictPolicy::Overwrite).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn controlled_copy_reports_progress_and_cancels() {
+        let root = temp_dir("progress");
+        let src_dir = root.join("src");
+        let dst_dir = root.join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        fs::write(src_dir.join("a.bin"), vec![7u8; 200_000]).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let mut updates: Vec<JobProgress> = Vec::new();
+        let mut sink = |p: &JobProgress| updates.push(p.clone());
+        let report = execute_copy_controlled(
+            &[src_dir.join("a.bin")],
+            &dst_dir,
+            ConflictPolicy::Overwrite,
+            &cancel,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(report.copied_files, 1);
+        assert_eq!(report.copied_bytes, 200_000);
+        assert!(updates.iter().any(|p| p.bytes_total == 200_000));
+        assert!(updates.last().unwrap().bytes_done == 200_000);
+        assert!(dst_dir.join("a.bin").is_file());
+
+        // Pre-cancelled run copies nothing.
+        let cancel = AtomicBool::new(true);
+        let dst2 = root.join("dst2");
+        fs::create_dir_all(&dst2).unwrap();
+        let mut sink = |_p: &JobProgress| {};
+        let err = execute_copy_controlled(
+            &[src_dir.join("a.bin")],
+            &dst2,
+            ConflictPolicy::Overwrite,
+            &cancel,
+            &mut sink,
+        )
+        .unwrap_err();
+        assert!(err.is_cancelled());
+        assert!(!dst2.join("a.bin").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn moves_renames_and_deletes() {
+        let root = temp_dir("move");
+        let src = root.join("a.txt");
+        File::create(&src).unwrap();
+        let dest = root.join("b.txt");
+        move_item(&src, &dest).unwrap();
+        assert!(!src.exists());
+        assert!(dest.exists());
+
+        // Moving onto an existing file is refused.
+        File::create(&src).unwrap();
+        assert!(move_item(&src, &dest).is_err());
+
+        let renamed = rename_in_place(&dest, "c.txt").unwrap();
+        assert!(renamed.exists());
+        assert!(!dest.exists());
+
+        let dir = root.join("nested");
+        fs::create_dir(&dir).unwrap();
+        File::create(dir.join("inner.txt")).unwrap();
+        delete_items(&[dir.clone()]).unwrap();
+        assert!(!dir.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn moves_multiple_items_into_target_folder() {
+        let root = temp_dir("multimove");
+        let src_dir = root.join("src");
+        let dst_dir = root.join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        let a = src_dir.join("a.txt");
+        let b = src_dir.join("b.txt");
+        fs::write(&a, "a").unwrap();
+        fs::write(&b, "b").unwrap();
+        fs::write(dst_dir.join("b.txt"), "existing").unwrap();
+
+        let report = move_to_dir(&[a.clone(), b.clone()], &dst_dir, ConflictPolicy::Skip).unwrap();
+        assert_eq!(report.moved, 1);
+        assert_eq!(report.skipped, 1);
+        assert!(dst_dir.join("a.txt").is_file());
+        assert!(!a.exists());
+        assert!(b.exists());
+        assert_eq!(
+            fs::read_to_string(dst_dir.join("b.txt")).unwrap(),
+            "existing"
+        );
+
+        // Moving all items to the same directory is rejected.
+        assert!(move_to_dir(&[b.clone()], &src_dir, ConflictPolicy::Skip).is_err());
+
+        // Move the remaining item with overwrite.
+        let report = move_to_dir(&[b.clone()], &dst_dir, ConflictPolicy::Overwrite).unwrap();
+        assert_eq!(report.moved, 1);
+        assert_eq!(fs::read_to_string(dst_dir.join("b.txt")).unwrap(), "b");
+        assert!(!b.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn controlled_delete_reports_and_clears_readonly() {
+        let root = temp_dir("delctl");
+        let file = root.join("ro.txt");
+        fs::write(&file, "x").unwrap();
+        let mut perms = fs::metadata(&file).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&file, perms).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let mut updates = Vec::new();
+        let mut sink = |p: &JobProgress| updates.push(p.clone());
+        let report = delete_items_controlled(&[root.clone()], &cancel, &mut sink).unwrap();
+        assert_eq!(report.removed, 1);
+        assert!(!root.exists());
+        assert!(updates.iter().any(|p| p.items_total >= 2));
+    }
+
+    #[test]
+    fn creates_named_items() {
+        let root = temp_dir("create");
+        let new_dir = create_directory(&root, "folder").unwrap();
+        assert!(new_dir.is_dir());
+        assert!(create_directory(&root, "folder").is_err());
+        assert!(create_directory(&root, "bad/name").is_err());
+
+        let new_file = create_empty_file(&root, "note.txt").unwrap();
+        assert!(new_file.is_file());
+        assert!(create_empty_file(&root, "note.txt").is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

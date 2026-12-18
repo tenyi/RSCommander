@@ -1,0 +1,407 @@
+//! Small, dependency-free persisted settings file (`rscommander.ini`).
+//!
+//! The format is intentionally simple `key=value` lines (UTF-8), stored next
+//! to the executable when possible (portable, like Total Commander's INI).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use super::listing::{SortColumn, SortOrder};
+
+#[derive(Clone, Debug)]
+pub struct TabConfig {
+    pub path: String,
+    pub sort_column: SortColumn,
+    pub sort_order: SortOrder,
+    pub filter: String,
+}
+
+impl Default for TabConfig {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            sort_column: SortColumn::Name,
+            sort_order: SortOrder::Ascending,
+            filter: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub show_hidden: bool,
+    pub dirs_first: bool,
+    pub left_tabs: Vec<TabConfig>,
+    pub right_tabs: Vec<TabConfig>,
+    pub left_active: usize,
+    pub right_active: usize,
+    pub command_history: Vec<String>,
+    pub window_width: f32,
+    pub window_height: f32,
+    /// 使用者選擇的字型家族名稱；空字串代表使用內建字型。
+    pub font_family: String,
+    /// 字型大小（點）。
+    pub font_size: f32,
+    /// 是否使用所選家族的粗體字重。
+    pub font_bold: bool,
+    /// 面板背景色（hex，例如 `ececec`）；空字串代表使用預設色。
+    pub panel_bg: String,
+    /// 一般文字色（hex）；空字串代表使用預設色。
+    pub text_color: String,
+    /// 游標／選取高亮色（hex）；空字串代表使用預設色。
+    pub selection_color: String,
+}
+
+/// 字型大小下限：太小會難以閱讀。
+pub const MIN_FONT_SIZE: f32 = 6.0;
+/// 字型大小上限。
+pub const MAX_FONT_SIZE: f32 = 48.0;
+/// 未設定時使用的預設字型大小。
+pub const DEFAULT_FONT_SIZE: f32 = 13.0;
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            show_hidden: true,
+            dirs_first: true,
+            left_tabs: Vec::new(),
+            right_tabs: Vec::new(),
+            left_active: 0,
+            right_active: 0,
+            command_history: Vec::new(),
+            window_width: 1200.0,
+            window_height: 760.0,
+            font_family: String::new(),
+            font_size: DEFAULT_FONT_SIZE,
+            font_bold: false,
+            panel_bg: String::new(),
+            text_color: String::new(),
+            selection_color: String::new(),
+        }
+    }
+}
+
+pub fn sort_column_key(col: SortColumn) -> &'static str {
+    match col {
+        SortColumn::Name => "name",
+        SortColumn::Ext => "ext",
+        SortColumn::Size => "size",
+        SortColumn::Date => "date",
+    }
+}
+
+pub fn sort_column_from_key(key: &str) -> SortColumn {
+    match key.trim().to_lowercase().as_str() {
+        "ext" => SortColumn::Ext,
+        "size" => SortColumn::Size,
+        "date" => SortColumn::Date,
+        _ => SortColumn::Name,
+    }
+}
+
+pub fn sort_order_key(order: SortOrder) -> &'static str {
+    match order {
+        SortOrder::Ascending => "asc",
+        SortOrder::Descending => "desc",
+    }
+}
+
+pub fn sort_order_from_key(key: &str) -> SortOrder {
+    match key.trim().to_lowercase().as_str() {
+        "desc" => SortOrder::Descending,
+        _ => SortOrder::Ascending,
+    }
+}
+
+fn encode_value(value: &str) -> String {
+    // Line based format: escape newlines and backslashes rarely present in
+    // Windows paths. '=' inside values is fine because we split on the first.
+    value.replace('\r', "").replace('\n', " ")
+}
+
+impl Config {
+    /// Default portable location: a file next to the running executable.
+    pub fn default_path() -> PathBuf {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                return dir.join("rscommander.ini");
+            }
+        }
+        PathBuf::from("rscommander.ini")
+    }
+
+    /// Fallback per-user location under `%APPDATA%\\RSCommander`.
+    pub fn user_path() -> Option<PathBuf> {
+        let appdata = std::env::var_os("APPDATA")?;
+        Some(
+            PathBuf::from(appdata)
+                .join("RSCommander")
+                .join("rscommander.ini"),
+        )
+    }
+
+    pub fn load(path: &Path) -> Config {
+        let text = fs::read_to_string(path).unwrap_or_default();
+        Config::parse(&text)
+    }
+
+    pub fn load_first(path: &Path) -> Config {
+        if path.exists() {
+            Config::load(path)
+        } else if let Some(user) = Config::user_path() {
+            if user.exists() {
+                return Config::load(&user);
+            }
+            Config::default()
+        } else {
+            Config::default()
+        }
+    }
+
+    pub fn parse(text: &str) -> Config {
+        let mut cfg = Config::default();
+        let mut left_tabs: Vec<TabConfig> = Vec::new();
+        let mut right_tabs: Vec<TabConfig> = Vec::new();
+        let mut left_active = 0usize;
+        let mut right_active = 0usize;
+
+        for raw_line in text.lines() {
+            let line = raw_line.trim_end_matches('\r');
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let key = key.trim();
+            let value = value.to_string();
+            match key {
+                "show_hidden" => cfg.show_hidden = value == "1" || value == "true",
+                "dirs_first" => cfg.dirs_first = value == "1" || value == "true",
+                "window_width" => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        cfg.window_width = v.clamp(480.0, 10000.0);
+                    }
+                }
+                "window_height" => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        cfg.window_height = v.clamp(320.0, 10000.0);
+                    }
+                }
+                "left_active" => {
+                    if let Ok(v) = value.parse::<usize>() {
+                        left_active = v;
+                    }
+                }
+                "font_family" => cfg.font_family = value.trim().to_string(),
+                "font_size" => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        cfg.font_size = v.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+                    }
+                }
+                "font_bold" => cfg.font_bold = value == "1" || value == "true",
+                "panel_bg" => cfg.panel_bg = value.trim().to_string(),
+                "text_color" => cfg.text_color = value.trim().to_string(),
+                "selection_color" => cfg.selection_color = value.trim().to_string(),
+                "right_active" => {
+                    if let Ok(v) = value.parse::<usize>() {
+                        right_active = v;
+                    }
+                }
+                "starts_with" => {} // reserved / ignored
+                "command" => {
+                    if !value.is_empty() {
+                        cfg.command_history.push(value);
+                    }
+                }
+                _ => {
+                    // Generalized tab keys:
+                    //   left_tab=<path>
+                    //   left_tab_sort=<col>:<asc|desc>
+                    //   left_tab_filter=<mask>
+                    //   right_tab=...
+                    let (side, rest) = if let Some(rest) = key.strip_prefix("left_tab") {
+                        (&mut left_tabs, rest)
+                    } else if let Some(rest) = key.strip_prefix("right_tab") {
+                        (&mut right_tabs, rest)
+                    } else {
+                        continue;
+                    };
+                    match rest {
+                        "" => side.push(TabConfig {
+                            path: value,
+                            ..TabConfig::default()
+                        }),
+                        "_sort" => {
+                            if let Some(tab) = side.last_mut() {
+                                if let Some((col, order)) = value.split_once(':') {
+                                    tab.sort_column = sort_column_from_key(col);
+                                    tab.sort_order = sort_order_from_key(order);
+                                }
+                            }
+                        }
+                        "_filter" => {
+                            if let Some(tab) = side.last_mut() {
+                                tab.filter = value;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if left_tabs.is_empty() {
+            left_tabs.push(TabConfig::default());
+        }
+        if right_tabs.is_empty() {
+            right_tabs.push(TabConfig::default());
+        }
+        cfg.left_active = left_active.min(left_tabs.len() - 1);
+        cfg.right_active = right_active.min(right_tabs.len() - 1);
+        cfg.left_tabs = left_tabs;
+        cfg.right_tabs = right_tabs;
+        if cfg.command_history.len() > 50 {
+            let drain = cfg.command_history.len() - 50;
+            cfg.command_history.drain(0..drain);
+        }
+        cfg
+    }
+
+    pub fn serialize(&self) -> String {
+        let mut out = String::new();
+        out.push_str("# RSCommander settings (generated)\n");
+        out.push_str(&format!(
+            "show_hidden={}\n",
+            if self.show_hidden { 1 } else { 0 }
+        ));
+        out.push_str(&format!(
+            "dirs_first={}\n",
+            if self.dirs_first { 1 } else { 0 }
+        ));
+        out.push_str(&format!("window_width={:.1}\n", self.window_width));
+        out.push_str(&format!("window_height={:.1}\n", self.window_height));
+        out.push_str(&format!("left_active={}\n", self.left_active));
+        out.push_str(&format!("right_active={}\n", self.right_active));
+        out.push_str(&format!(
+            "font_family={}\n",
+            encode_value(self.font_family.trim())
+        ));
+        out.push_str(&format!("font_size={:.1}\n", self.font_size));
+        out.push_str(&format!(
+            "font_bold={}\n",
+            if self.font_bold { 1 } else { 0 }
+        ));
+        out.push_str(&format!(
+            "panel_bg={}\n",
+            encode_value(self.panel_bg.trim())
+        ));
+        out.push_str(&format!(
+            "text_color={}\n",
+            encode_value(self.text_color.trim())
+        ));
+        out.push_str(&format!(
+            "selection_color={}\n",
+            encode_value(self.selection_color.trim())
+        ));
+        for tab in &self.left_tabs {
+            out.push_str(&format!("left_tab={}\n", encode_value(&tab.path)));
+            out.push_str(&format!(
+                "left_tab_sort={}:{}\n",
+                sort_column_key(tab.sort_column),
+                sort_order_key(tab.sort_order)
+            ));
+            out.push_str(&format!("left_tab_filter={}\n", encode_value(&tab.filter)));
+        }
+        for tab in &self.right_tabs {
+            out.push_str(&format!("right_tab={}\n", encode_value(&tab.path)));
+            out.push_str(&format!(
+                "right_tab_sort={}:{}\n",
+                sort_column_key(tab.sort_column),
+                sort_order_key(tab.sort_order)
+            ));
+            out.push_str(&format!("right_tab_filter={}\n", encode_value(&tab.filter)));
+        }
+        for command in &self.command_history {
+            out.push_str(&format!("command={}\n", encode_value(command)));
+        }
+        out
+    }
+
+    /// Save to `path`, falling back to the per-user path when the portable
+    /// location is not writable.
+    pub fn save(&self, path: &Path) -> std::io::Result<PathBuf> {
+        match fs::write(path, self.serialize()) {
+            Ok(()) => Ok(path.to_path_buf()),
+            Err(first_err) => {
+                if let Some(user) = Config::user_path() {
+                    if let Some(parent) = user.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::write(&user, self.serialize())?;
+                    Ok(user)
+                } else {
+                    Err(first_err)
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_settings() {
+        let mut cfg = Config::default();
+        cfg.show_hidden = false;
+        cfg.left_tabs = vec![TabConfig {
+            path: r"C:\Windows".to_string(),
+            sort_column: SortColumn::Size,
+            sort_order: SortOrder::Descending,
+            filter: "*.exe".to_string(),
+        }];
+        cfg.right_tabs = vec![TabConfig {
+            path: r"D:\Work = stuff".to_string(),
+            ..TabConfig::default()
+        }];
+        cfg.command_history = vec!["notepad.exe".to_string(), "cmd /c dir".to_string()];
+        cfg.font_family = "Consolas".to_string();
+        cfg.font_size = 16.0;
+        cfg.font_bold = true;
+        cfg.panel_bg = "ececec".to_string();
+        cfg.text_color = "141414".to_string();
+        cfg.selection_color = "0078d7".to_string();
+
+        let text = cfg.serialize();
+        let parsed = Config::parse(&text);
+        assert!(!parsed.show_hidden);
+        assert_eq!(parsed.left_tabs.len(), 1);
+        assert_eq!(parsed.left_tabs[0].path, r"C:\Windows");
+        assert_eq!(parsed.left_tabs[0].sort_column, SortColumn::Size);
+        assert_eq!(parsed.left_tabs[0].sort_order, SortOrder::Descending);
+        assert_eq!(parsed.left_tabs[0].filter, "*.exe");
+        assert_eq!(parsed.right_tabs[0].path, r"D:\Work = stuff");
+        assert_eq!(parsed.command_history, cfg.command_history);
+        assert_eq!(parsed.font_family, "Consolas");
+        assert_eq!(parsed.font_size, 16.0);
+        assert!(parsed.font_bold);
+        assert_eq!(parsed.panel_bg, "ececec");
+        assert_eq!(parsed.text_color, "141414");
+        assert_eq!(parsed.selection_color, "0078d7");
+    }
+
+    #[test]
+    fn clamps_font_size_and_defaults_font_family() {
+        let parsed = Config::parse("font_size=900\nfont_size=abc\n");
+        assert_eq!(parsed.font_size, MAX_FONT_SIZE);
+        assert_eq!(parsed.font_family, "");
+        assert_eq!(Config::default().font_size, DEFAULT_FONT_SIZE);
+    }
+
+    #[test]
+    fn defaults_on_garbage() {
+        let parsed = Config::parse("this is not a config\nfoo=bar\n");
+        assert!(parsed.show_hidden);
+        assert_eq!(parsed.left_tabs.len(), 1);
+        assert_eq!(parsed.left_tabs[0].sort_column, SortColumn::Name);
+    }
+}
