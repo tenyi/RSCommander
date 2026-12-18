@@ -38,7 +38,10 @@ use crate::core::listing::{SortColumn, SortOrder};
 use crate::core::ops::{self, ConflictPolicy, JobProgress, OpError, OpReport};
 use crate::core::platform::{self, DriveInfo, is_same_or_inside, path_key, same_path};
 use crate::core::rename::{CaseMode, RenameRules, build_rename_plan, execute_rename_plan};
-use crate::core::search::{SearchMatch, SearchProgress, SearchQuery, SearchResult, search_files};
+use crate::core::search::{
+    AgeUnit, AttrFilter, AttrState, SearchMatch, SearchProgress, SearchQuery, SearchResult,
+    SizeUnit, parse_date_range, search_files,
+};
 use crate::core::sync::{
     SyncAction, SyncItem, SyncOptions, SyncPlan, SyncProgress, SyncStatus, SyncTask,
     execute_sync_controlled, scan_sync, validate_sync_roots,
@@ -359,8 +362,18 @@ impl App {
         config_path_override: Option<PathBuf>,
     ) -> App {
         configure_style(ctx);
-        let config_path = config_path_override.unwrap_or_else(Config::default_path);
-        let cfg = Config::load_first(&config_path);
+        // 有顯式指定 config_path_override（例如測試隔離設定檔）時，不可 fallback 讀使用者真實的 user_path()。
+        let (config_path, cfg) = match config_path_override {
+            Some(path) => {
+                let loaded = Config::load(&path);
+                (path, loaded)
+            }
+            None => {
+                let path = Config::default_path();
+                let loaded = Config::load_first(&path);
+                (path, loaded)
+            }
+        };
         // 語言要最先套用：後面建立的狀態列訊息等字串都會翻譯。
         i18n::set_language(cfg.language);
         let show_hidden = cfg.show_hidden;
@@ -1626,11 +1639,13 @@ impl App {
         self.modal = Some(Modal::Finder(FinderDialog {
             panel: active,
             base_dir,
+            tab: FinderTab::General,
             root: root_display,
             mask,
             contains: String::new(),
             case_sensitive: false,
             include_subdirs: true,
+            advanced: FinderAdvanced::default(),
             running: None,
             results: Vec::new(),
             selected: None,
@@ -4007,14 +4022,72 @@ struct CommandHistoryDialog {
     history: Vec<String>,
 }
 
+/// Find Files 對話框分頁。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FinderTab {
+    General,
+    Advanced,
+}
+
+/// Find Files 進階篩選條件狀態（大小 / 日期 / 屬性）。
+#[derive(Clone, Debug)]
+struct FinderAdvanced {
+    /// 啟用修改日期區間篩選（YYYY-MM-DD）。
+    use_date_range: bool,
+    date_from: String,
+    date_to: String,
+    /// 啟用「不早於」相對時間篩選。
+    use_not_older: bool,
+    not_older_value: String,
+    not_older_unit: AgeUnit,
+    /// 啟用檔案大小上下限篩選。
+    use_size: bool,
+    min_size: String,
+    min_size_unit: SizeUnit,
+    max_size: String,
+    max_size_unit: SizeUnit,
+    /// 啟用檔案屬性三態篩選。
+    use_attributes: bool,
+    attributes: AttrFilter,
+}
+
+impl Default for FinderAdvanced {
+    fn default() -> Self {
+        Self {
+            use_date_range: false,
+            date_from: String::new(),
+            date_to: String::new(),
+            use_not_older: false,
+            not_older_value: "7".to_string(),
+            not_older_unit: AgeUnit::Days,
+            use_size: false,
+            min_size: String::new(),
+            min_size_unit: SizeUnit::Kilobytes,
+            max_size: String::new(),
+            max_size_unit: SizeUnit::Megabytes,
+            use_attributes: false,
+            attributes: AttrFilter::default(),
+        }
+    }
+}
+
+impl FinderAdvanced {
+    /// 是否有任一進階條件處於啟用狀態。
+    fn is_active(&self) -> bool {
+        self.use_date_range || self.use_not_older || self.use_size || self.use_attributes
+    }
+}
+
 struct FinderDialog {
     panel: usize,
     base_dir: PathBuf,
+    tab: FinderTab,
     root: String,
     mask: String,
     contains: String,
     case_sensitive: bool,
     include_subdirs: bool,
+    advanced: FinderAdvanced,
     running: Option<FinderRunning>,
     results: Vec<SearchMatch>,
     selected: Option<usize>,
@@ -5778,18 +5851,89 @@ fn render_pack_dialog(ctx: &egui::Context, dialog: &mut PackDialog) -> Outcome {
     outcome
 }
 
-fn start_finder_search(ctx: &egui::Context, dialog: &mut FinderDialog) {
+/// 解析並驗證進階大小欄位（空白回傳 `Ok(None)`）。
+fn parse_size_bound(text: &str, unit: SizeUnit, field_label: &str) -> Result<Option<u64>, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let value: u64 = trimmed
+        .parse()
+        .map_err(|_| tr!("Invalid {} value: '{}'.", field_label, trimmed))?;
+    let bytes = unit
+        .to_bytes(value)
+        .ok_or_else(|| tr!("{} value is too large.", field_label))?;
+    Ok(Some(bytes))
+}
+
+/// 依 `FinderDialog` 欄位建構並驗證 `SearchQuery`。
+fn build_finder_query(dialog: &FinderDialog) -> Result<SearchQuery, String> {
     let root_text = dialog.root.trim().trim_matches('"');
     if root_text.is_empty() {
-        dialog.error = Some(tr!("Enter a search root folder.").to_string());
-        return;
+        return Err(tr!("Enter a search root folder.").to_string());
     }
     let root = resolve_typed_path(&dialog.base_dir, root_text);
     if !root.is_dir() {
-        dialog.error = Some(tr!("Search root not found: {}", display_path(&root)));
-        return;
+        return Err(tr!("Search root not found: {}", display_path(&root)));
     }
-    let query = SearchQuery {
+
+    let adv = &dialog.advanced;
+    let mut modified_after: Option<std::time::SystemTime> = None;
+    let mut modified_before: Option<std::time::SystemTime> = None;
+
+    if adv.use_date_range {
+        let (from, to) = parse_date_range(&adv.date_from, &adv.date_to)?;
+        modified_after = from;
+        modified_before = to;
+    }
+
+    if adv.use_not_older {
+        let trimmed = adv.not_older_value.trim();
+        let value: u64 = trimmed
+            .parse()
+            .map_err(|_| tr!("Invalid 'Not older than' value: '{}'.", trimmed))?;
+        if value == 0 {
+            return Err(tr!("'Not older than' must be at least 1.").to_string());
+        }
+        let duration = adv
+            .not_older_unit
+            .to_duration(value)
+            .ok_or_else(|| tr!("'Not older than' value is too large.").to_string())?;
+        let cutoff = std::time::SystemTime::now()
+            .checked_sub(duration)
+            .unwrap_or(std::time::UNIX_EPOCH);
+        modified_after = Some(match modified_after {
+            Some(existing) if existing > cutoff => existing,
+            _ => cutoff,
+        });
+    }
+
+    if let (Some(after), Some(before)) = (modified_after, modified_before) {
+        if after > before {
+            return Err(tr!("Start date must not be after end date.").to_string());
+        }
+    }
+
+    let (min_size, max_size) = if adv.use_size {
+        let min = parse_size_bound(&adv.min_size, adv.min_size_unit, tr!("Min size"))?;
+        let max = parse_size_bound(&adv.max_size, adv.max_size_unit, tr!("Max size"))?;
+        if let (Some(lo), Some(hi)) = (min, max) {
+            if lo > hi {
+                return Err(tr!("Min size must not exceed max size.").to_string());
+            }
+        }
+        (min, max)
+    } else {
+        (None, None)
+    };
+
+    let attributes = if adv.use_attributes {
+        adv.attributes
+    } else {
+        AttrFilter::default()
+    };
+
+    Ok(SearchQuery {
         root,
         mask: if dialog.mask.trim().is_empty() {
             "*.*".to_string()
@@ -5800,6 +5944,34 @@ fn start_finder_search(ctx: &egui::Context, dialog: &mut FinderDialog) {
         case_sensitive: dialog.case_sensitive,
         include_subdirs: dialog.include_subdirs,
         max_results: 5000,
+        min_size,
+        max_size,
+        modified_after,
+        modified_before,
+        attributes,
+    })
+}
+
+/// 依三態屬性渲染循環切換按鈕（`Any` 銀色 / `Yes` 藍色 / `No` 紅色）。
+fn render_attr_toggle(ui: &mut egui::Ui, label: &str, state: &mut AttrState) {
+    let tone = match *state {
+        AttrState::Any => Tone::Silver,
+        AttrState::Required => Tone::Blue,
+        AttrState::Excluded => Tone::Red,
+    };
+    let text = format!("{}: {}", label, state.label());
+    if skin::button_tone(ui, &text, tone).clicked() {
+        *state = state.cycle();
+    }
+}
+
+fn start_finder_search(ctx: &egui::Context, dialog: &mut FinderDialog) {
+    let query = match build_finder_query(dialog) {
+        Ok(q) => q,
+        Err(err) => {
+            dialog.error = Some(err);
+            return;
+        }
     };
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -5892,46 +6064,226 @@ fn render_finder_dialog(ctx: &egui::Context, dialog: &mut FinderDialog) -> Outco
             let running = dialog.running.is_some();
             let mut start_requested = false;
             let mut cancel_requested = false;
-            ui.add_enabled_ui(!running, |ui| {
-                egui::Grid::new("finder_fields")
-                    .num_columns(2)
-                    .spacing([8.0, 4.0])
-                    .show(ui, |ui| {
-                        ui.label(tr!("Search in"));
-                        skin::field(
-                            ui,
-                            egui::TextEdit::singleline(&mut dialog.root)
-                                .desired_width(520.0)
-                                .font(TextStyle::Monospace),
-                        );
-                        ui.end_row();
-                        ui.label(tr!("File mask"));
-                        skin::field(
-                            ui,
-                            egui::TextEdit::singleline(&mut dialog.mask)
-                                .desired_width(300.0)
-                                .font(TextStyle::Monospace),
-                        );
-                        ui.end_row();
-                        ui.label(tr!("Containing text"));
-                        skin::field(
-                            ui,
-                            egui::TextEdit::singleline(&mut dialog.contains)
-                                .desired_width(420.0)
-                                .font(TextStyle::Monospace),
-                        );
-                        ui.end_row();
-                        ui.label(tr!("Options"));
-                        ui.horizontal(|ui| {
-                            skin::checkbox(ui, &mut dialog.case_sensitive, tr!("Case sensitive"));
-                            skin::checkbox(
+            ui.horizontal(|ui| {
+                if skin::button_tone(
+                    ui,
+                    tr!("General"),
+                    if dialog.tab == FinderTab::General {
+                        Tone::Blue
+                    } else {
+                        Tone::Silver
+                    },
+                )
+                .clicked()
+                {
+                    dialog.tab = FinderTab::General;
+                }
+                if skin::button_tone(
+                    ui,
+                    tr!("Advanced"),
+                    if dialog.tab == FinderTab::Advanced {
+                        Tone::Blue
+                    } else {
+                        Tone::Silver
+                    },
+                )
+                .clicked()
+                {
+                    dialog.tab = FinderTab::Advanced;
+                }
+                if dialog.advanced.is_active() {
+                    ui.label(
+                        RichText::new(tr!("(advanced filters active)"))
+                            .small()
+                            .color(text_gray()),
+                    );
+                    if skin::enabled_button(ui, !running, tr!("Clear advanced"), Tone::Silver)
+                        .clicked()
+                    {
+                        dialog.advanced = FinderAdvanced::default();
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            ui.add_enabled_ui(!running, |ui| match dialog.tab {
+                FinderTab::General => {
+                    egui::Grid::new("finder_fields")
+                        .num_columns(2)
+                        .spacing([8.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.label(tr!("Search in"));
+                            skin::field(
                                 ui,
-                                &mut dialog.include_subdirs,
-                                tr!("Include subfolders"),
+                                egui::TextEdit::singleline(&mut dialog.root)
+                                    .desired_width(520.0)
+                                    .font(TextStyle::Monospace),
                             );
+                            ui.end_row();
+                            ui.label(tr!("File mask"));
+                            skin::field(
+                                ui,
+                                egui::TextEdit::singleline(&mut dialog.mask)
+                                    .desired_width(300.0)
+                                    .font(TextStyle::Monospace),
+                            );
+                            ui.end_row();
+                            ui.label(tr!("Containing text"));
+                            skin::field(
+                                ui,
+                                egui::TextEdit::singleline(&mut dialog.contains)
+                                    .desired_width(420.0)
+                                    .font(TextStyle::Monospace),
+                            );
+                            ui.end_row();
+                            ui.label(tr!("Options"));
+                            ui.horizontal(|ui| {
+                                skin::checkbox(
+                                    ui,
+                                    &mut dialog.case_sensitive,
+                                    tr!("Case sensitive"),
+                                );
+                                skin::checkbox(
+                                    ui,
+                                    &mut dialog.include_subdirs,
+                                    tr!("Include subfolders"),
+                                );
+                            });
+                            ui.end_row();
                         });
-                        ui.end_row();
-                    });
+                }
+                FinderTab::Advanced => {
+                    let adv = &mut dialog.advanced;
+                    egui::Grid::new("finder_advanced_fields")
+                        .num_columns(2)
+                        .spacing([8.0, 6.0])
+                        .show(ui, |ui| {
+                            skin::checkbox(ui, &mut adv.use_date_range, tr!("Date between"));
+                            ui.add_enabled_ui(adv.use_date_range, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(tr!("From"));
+                                    skin::field(
+                                        ui,
+                                        egui::TextEdit::singleline(&mut adv.date_from)
+                                            .desired_width(110.0)
+                                            .hint_text("YYYY-MM-DD")
+                                            .font(TextStyle::Monospace),
+                                    );
+                                    ui.label(tr!("To"));
+                                    skin::field(
+                                        ui,
+                                        egui::TextEdit::singleline(&mut adv.date_to)
+                                            .desired_width(110.0)
+                                            .hint_text("YYYY-MM-DD")
+                                            .font(TextStyle::Monospace),
+                                    );
+                                });
+                            });
+                            ui.end_row();
+
+                            skin::checkbox(ui, &mut adv.use_not_older, tr!("Not older than"));
+                            ui.add_enabled_ui(adv.use_not_older, |ui| {
+                                ui.horizontal(|ui| {
+                                    skin::field(
+                                        ui,
+                                        egui::TextEdit::singleline(&mut adv.not_older_value)
+                                            .desired_width(72.0)
+                                            .font(TextStyle::Monospace),
+                                    );
+                                    egui::ComboBox::from_id_salt("finder_age_unit")
+                                        .selected_text(adv.not_older_unit.label())
+                                        .width(110.0)
+                                        .show_ui(ui, |ui| {
+                                            for unit in AgeUnit::ALL {
+                                                ui.selectable_value(
+                                                    &mut adv.not_older_unit,
+                                                    unit,
+                                                    unit.label(),
+                                                );
+                                            }
+                                        });
+                                });
+                            });
+                            ui.end_row();
+
+                            skin::checkbox(ui, &mut adv.use_size, tr!("File size"));
+                            ui.add_enabled_ui(adv.use_size, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(tr!("Min"));
+                                    skin::field(
+                                        ui,
+                                        egui::TextEdit::singleline(&mut adv.min_size)
+                                            .desired_width(80.0)
+                                            .font(TextStyle::Monospace),
+                                    );
+                                    egui::ComboBox::from_id_salt("finder_min_size_unit")
+                                        .selected_text(adv.min_size_unit.label())
+                                        .width(56.0)
+                                        .show_ui(ui, |ui| {
+                                            for unit in SizeUnit::ALL {
+                                                ui.selectable_value(
+                                                    &mut adv.min_size_unit,
+                                                    unit,
+                                                    unit.label(),
+                                                );
+                                            }
+                                        });
+                                    ui.add_space(6.0);
+                                    ui.label(tr!("Max"));
+                                    skin::field(
+                                        ui,
+                                        egui::TextEdit::singleline(&mut adv.max_size)
+                                            .desired_width(80.0)
+                                            .font(TextStyle::Monospace),
+                                    );
+                                    egui::ComboBox::from_id_salt("finder_max_size_unit")
+                                        .selected_text(adv.max_size_unit.label())
+                                        .width(56.0)
+                                        .show_ui(ui, |ui| {
+                                            for unit in SizeUnit::ALL {
+                                                ui.selectable_value(
+                                                    &mut adv.max_size_unit,
+                                                    unit,
+                                                    unit.label(),
+                                                );
+                                            }
+                                        });
+                                });
+                            });
+                            ui.end_row();
+
+                            skin::checkbox(ui, &mut adv.use_attributes, tr!("Attributes"));
+                            ui.add_enabled_ui(adv.use_attributes, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    render_attr_toggle(
+                                        ui,
+                                        tr!("Directory"),
+                                        &mut adv.attributes.directory,
+                                    );
+                                    render_attr_toggle(
+                                        ui,
+                                        tr!("Hidden"),
+                                        &mut adv.attributes.hidden,
+                                    );
+                                    render_attr_toggle(
+                                        ui,
+                                        tr!("Read-only"),
+                                        &mut adv.attributes.readonly,
+                                    );
+                                    render_attr_toggle(
+                                        ui,
+                                        tr!("Archive"),
+                                        &mut adv.attributes.archive,
+                                    );
+                                    render_attr_toggle(
+                                        ui,
+                                        tr!("System"),
+                                        &mut adv.attributes.system,
+                                    );
+                                });
+                            });
+                            ui.end_row();
+                        });
+                }
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -9418,6 +9770,135 @@ mod tests {
         harness.step();
         harness.step();
         assert!(!harness.state().panels[LEFT].active_tab().in_search_feed());
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn find_files_advanced_filters_by_size_and_attributes() {
+        let root = temp_root("finder_adv");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(left.join("sub")).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("small.txt"), vec![b'a'; 20]).unwrap();
+        std::fs::write(left.join("big.txt"), vec![b'b'; 2048]).unwrap();
+        std::fs::write(left.join("sub").join("mid.txt"), vec![b'c'; 600]).unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        harness.key_press_modifiers(egui::Modifiers::ALT, Key::F7);
+        harness.step();
+        harness.step();
+        harness.step();
+
+        // 切至 Advanced 分頁。
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Advanced")
+            .click();
+        harness.step();
+        harness.step();
+
+        // 測試無效日期格式會阻擋搜尋並顯示錯誤。
+        {
+            let Some(Modal::Finder(dialog)) = harness.state_mut().modal.as_mut() else {
+                panic!("expected finder dialog");
+            };
+            assert_eq!(dialog.tab, FinderTab::Advanced);
+            dialog.advanced.use_date_range = true;
+            dialog.advanced.date_from = "not-a-date".to_string();
+        }
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Search")
+            .click();
+        harness.step();
+        match &harness.state().modal {
+            Some(Modal::Finder(dialog)) => {
+                assert!(dialog.error.is_some());
+                assert!(dialog.running.is_none());
+            }
+            _ => panic!("expected finder dialog"),
+        }
+
+        // 點擊「Clear advanced」重置進階條件，再改設大小範圍 [100 B, 1024 B]。
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Clear advanced")
+            .click();
+        harness.step();
+        {
+            let Some(Modal::Finder(dialog)) = harness.state_mut().modal.as_mut() else {
+                panic!("expected finder dialog");
+            };
+            assert!(!dialog.advanced.is_active());
+            dialog.advanced.use_size = true;
+            dialog.advanced.min_size = "100".to_string();
+            dialog.advanced.min_size_unit = SizeUnit::Bytes;
+            dialog.advanced.max_size = "1024".to_string();
+            dialog.advanced.max_size_unit = SizeUnit::Bytes;
+        }
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Search")
+            .click();
+        for _ in 0..200 {
+            harness.step();
+            let done = matches!(
+                harness.state().modal,
+                Some(Modal::Finder(FinderDialog { finished: true, .. }))
+            );
+            if done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        match &harness.state().modal {
+            Some(Modal::Finder(dialog)) => {
+                assert!(dialog.finished);
+                assert!(dialog.error.is_none());
+                assert_eq!(dialog.results.len(), 1);
+                assert_eq!(dialog.results[0].name, "mid.txt");
+            }
+            _ => panic!("expected finder dialog"),
+        }
+
+        // 再透過 Attributes 篩選僅資料夾（停用大小篩選，點擊 Directory 切換為 Yes）。
+        {
+            let Some(Modal::Finder(dialog)) = harness.state_mut().modal.as_mut() else {
+                panic!("expected finder dialog");
+            };
+            dialog.advanced.use_size = false;
+            dialog.advanced.use_attributes = true;
+        }
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Directory: Any")
+            .click();
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Search")
+            .click();
+        for _ in 0..200 {
+            harness.step();
+            let done = matches!(
+                harness.state().modal,
+                Some(Modal::Finder(FinderDialog { finished: true, .. }))
+            );
+            if done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        match &harness.state().modal {
+            Some(Modal::Finder(dialog)) => {
+                assert!(dialog.finished);
+                assert_eq!(dialog.results.len(), 1);
+                assert_eq!(dialog.results[0].name, "sub");
+                assert!(dialog.results[0].is_dir);
+            }
+            _ => panic!("expected finder dialog"),
+        }
 
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);

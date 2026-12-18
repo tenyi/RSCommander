@@ -54,6 +54,58 @@ impl Default for ListOptions {
     }
 }
 
+/// 跨平台計算檔案項目屬性位元（對應 `FILE_ATTRIBUTE_*` 常數），供目錄列表與檔案搜尋共用。
+pub(crate) fn entry_attributes(
+    name: &str,
+    item_path: &Path,
+    is_dir: bool,
+    is_symlink: bool,
+    meta: Option<&fs::Metadata>,
+) -> u32 {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.map(|m| m.file_attributes()).unwrap_or({
+            let mut attr = 0;
+            if is_dir {
+                attr |= FILE_ATTRIBUTE_DIRECTORY;
+            }
+            if is_symlink || (item_path.exists() && meta.is_none()) {
+                attr |= FILE_ATTRIBUTE_REPARSE_POINT;
+            }
+            attr
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        use super::entry::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY};
+        let _ = item_path;
+        let mut attr = if is_dir { FILE_ATTRIBUTE_DIRECTORY } else { 0 };
+        if is_symlink {
+            attr |= FILE_ATTRIBUTE_REPARSE_POINT;
+        }
+        // Unix 慣例：點開頭為隱藏檔；macOS 另有 Finder 隱藏旗標 UF_HIDDEN。
+        if name.starts_with('.') {
+            attr |= FILE_ATTRIBUTE_HIDDEN;
+        }
+        if let Some(m) = meta {
+            use std::os::unix::fs::PermissionsExt;
+            if m.permissions().mode() & 0o200 == 0 {
+                attr |= FILE_ATTRIBUTE_READONLY;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                use std::os::macos::fs::MetadataExt;
+                const UF_HIDDEN: u32 = 0x8000;
+                if m.st_flags() & UF_HIDDEN != 0 {
+                    attr |= FILE_ATTRIBUTE_HIDDEN;
+                }
+            }
+        }
+        attr
+    }
+}
+
 /// Read a directory and return entries sorted according to `options`.
 ///
 /// The synthetic `..` entry (if the directory has a parent) is always first
@@ -91,47 +143,7 @@ pub fn list_directory(path: &Path, options: &ListOptions) -> io::Result<Vec<File
             EntryKind::File
         };
 
-        #[cfg(windows)]
-        let attributes = {
-            use std::os::windows::fs::MetadataExt;
-            meta.as_ref().map(|m| m.file_attributes()).unwrap_or({
-                let mut attr = 0;
-                if is_dir {
-                    attr |= FILE_ATTRIBUTE_DIRECTORY;
-                }
-                if is_symlink || item_path.exists() && meta.is_none() {
-                    attr |= FILE_ATTRIBUTE_REPARSE_POINT;
-                }
-                attr
-            })
-        };
-        #[cfg(not(windows))]
-        let attributes = {
-            use super::entry::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY};
-            let mut attr = if is_dir { FILE_ATTRIBUTE_DIRECTORY } else { 0 };
-            if is_symlink {
-                attr |= FILE_ATTRIBUTE_REPARSE_POINT;
-            }
-            // Unix 慣例：點開頭為隱藏檔；macOS 另有 Finder 隱藏旗標 UF_HIDDEN。
-            if name.starts_with('.') {
-                attr |= FILE_ATTRIBUTE_HIDDEN;
-            }
-            if let Some(m) = meta.as_ref() {
-                use std::os::unix::fs::PermissionsExt;
-                if m.permissions().mode() & 0o200 == 0 {
-                    attr |= FILE_ATTRIBUTE_READONLY;
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    use std::os::macos::fs::MetadataExt;
-                    const UF_HIDDEN: u32 = 0x8000;
-                    if m.st_flags() & UF_HIDDEN != 0 {
-                        attr |= FILE_ATTRIBUTE_HIDDEN;
-                    }
-                }
-            }
-            attr
-        };
+        let attributes = entry_attributes(&name, &item_path, is_dir, is_symlink, meta.as_ref());
 
         let entry = FileEntry {
             extension: if is_dir {
