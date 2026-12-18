@@ -2,3 +2,13 @@
 /.analysis
 *.pdb
 rscommander.ini
+.claude/
+.gemini/
+.vscode/
+.cursor/
+.codegraph/
+.projectmem/
+.projectmem/events.jsonl
+.projectmem/watch.pid
+.projectmem/watch.log
+.projectmem/structure.json
