@@ -163,7 +163,8 @@ impl MarkdownView {
                 let offset = BODY_FONT_SIZE - ui.style().text_styles[&egui::TextStyle::Body].size;
                 let style = ui.style_mut();
                 for font in style.text_styles.values_mut() {
-                    font.size += offset;
+                    // 使用者字型比內文預設大時 offset 為負，避免縮到不可讀或負值。
+                    font.size = (font.size + offset).max(6.0);
                 }
                 style.spacing.item_spacing.y = 8.0;
                 egui::Frame::new()
@@ -182,7 +183,7 @@ impl MarkdownView {
                     CommonMarkViewer::new().show(ui, &mut self.cache, md);
                 }
                 Block::Diagram { texture, size } => {
-                    let scale = (ui.available_width() / size.x).min(1.0);
+                    let scale = (ui.available_width().max(0.0) / size.x.max(1.0)).min(1.0);
                     ui.add(egui::Image::from_texture(egui::load::SizedTexture::new(
                         texture.id(),
                         *size * scale,
@@ -198,6 +199,13 @@ impl MarkdownView {
             });
         }
     }
+}
+
+/// 在背景執行緒預先載入系統字型，第一次顯示 Mermaid 圖表時不必在 UI 執行緒等待。
+pub fn warm_up_in_background() {
+    std::thread::spawn(|| {
+        svg_options();
+    });
 }
 
 /// SVG options with the system fonts loaded once (slow, so only on first use).

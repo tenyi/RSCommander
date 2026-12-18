@@ -15,17 +15,12 @@ use std::path::{Path, PathBuf};
 use super::ops::{OpReport, validate_item_name};
 use super::platform::path_key;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum CaseMode {
+    #[default]
     Keep,
     Lower,
     Upper,
-}
-
-impl Default for CaseMode {
-    fn default() -> Self {
-        CaseMode::Keep
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -96,26 +91,26 @@ fn expand_pattern(
     let mut out = String::new();
     let mut i = 0usize;
     while i < chars.len() {
-        if chars[i] == '[' {
-            if let Some(close_rel) = chars[i + 1..].iter().position(|&c| c == ']') {
-                let close = i + 1 + close_rel;
-                let token: String = chars[i + 1..close].iter().collect();
-                match token.to_uppercase().as_str() {
-                    "N" => out.push_str(original_base),
-                    "E" => out.push_str(extension),
-                    "C" => {
-                        let width = digits.max(1);
-                        out.push_str(&format!("{:0width$}", counter, width = width));
-                    }
-                    _ => {
-                        out.push('[');
-                        out.push_str(&token);
-                        out.push(']');
-                    }
+        if chars[i] == '['
+            && let Some(close_rel) = chars[i + 1..].iter().position(|&c| c == ']')
+        {
+            let close = i + 1 + close_rel;
+            let token: String = chars[i + 1..close].iter().collect();
+            match token.to_uppercase().as_str() {
+                "N" => out.push_str(original_base),
+                "E" => out.push_str(extension),
+                "C" => {
+                    let width = digits.max(1);
+                    out.push_str(&format!("{:0width$}", counter, width = width));
                 }
-                i = close + 1;
-                continue;
+                _ => {
+                    out.push('[');
+                    out.push_str(&token);
+                    out.push(']');
+                }
             }
+            i = close + 1;
+            continue;
         }
         out.push(chars[i]);
         i += 1;
@@ -145,7 +140,7 @@ pub fn build_rename_plan(
     let mut seen: HashMap<String, String> = HashMap::new();
 
     for (index, source) in sources.iter().enumerate() {
-        let (base, ext, is_dir) = split_name(source);
+        let (base, ext, _) = split_name(source);
         let old_name = source
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -159,9 +154,8 @@ pub fn build_rename_plan(
         };
         let cased = transform_case(&replaced, rules.case_mode);
         let base_name = format!("{}{}{}", rules.prefix, cased, rules.suffix);
-        let new_name = if ext.is_empty() && is_dir {
-            base_name
-        } else if ext.is_empty() {
+        // 樣式已用 `[E]` 自行放入副檔名時，不再自動附加一次。
+        let new_name = if ext.is_empty() || rules.pattern.to_ascii_uppercase().contains("[E]") {
             base_name
         } else {
             format!("{base_name}.{ext}")
@@ -204,6 +198,11 @@ pub fn build_rename_plan(
     }
 }
 
+/// Existence check that does not follow symlinks (a broken link still exists).
+fn exists_no_follow(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
 /// Execute a rename plan safely using a temporary-name phase, which also
 /// supports case-only renames and swapping two names (A<->B).
 pub fn execute_rename_plan(plan: &[RenamePlanItem]) -> io::Result<OpReport> {
@@ -215,13 +214,14 @@ pub fn execute_rename_plan(plan: &[RenamePlanItem]) -> io::Result<OpReport> {
 
     // Validate names and duplicate destinations.
     let mut targets: HashMap<String, ()> = HashMap::new();
-    let source_keys: HashMap<String, ()> = plan
+    // 只有實際要改名的來源會讓出名稱；未變更的項目仍佔用其名稱。
+    let source_keys: HashMap<String, ()> = active
         .iter()
-        .filter(|item| item.from.exists())
+        .filter(|item| exists_no_follow(&item.from))
         .map(|item| (path_key(&item.from), ()))
         .collect();
     for item in &active {
-        if !item.from.exists() {
+        if !exists_no_follow(&item.from) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 tr!("Source not found: {}", item.from.display()),
@@ -254,7 +254,7 @@ pub fn execute_rename_plan(plan: &[RenamePlanItem]) -> io::Result<OpReport> {
                 tr!("Two or more items would be renamed to '{}'.", item.new_name),
             ));
         }
-        if item.to.exists() && !source_keys.contains_key(&key) {
+        if exists_no_follow(&item.to) && !source_keys.contains_key(&key) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 tr!("Target already exists: {}", item.to.display()),
@@ -274,7 +274,7 @@ pub fn execute_rename_plan(plan: &[RenamePlanItem]) -> io::Result<OpReport> {
         })?;
         let mut temp = parent.join(format!(".rscommander_tmp_{}_{}", pid, idx));
         let mut counter = 0u32;
-        while temp.exists() {
+        while exists_no_follow(&temp) {
             counter += 1;
             temp = parent.join(format!(".rscommander_tmp_{}_{}_{}", pid, idx, counter));
         }
@@ -303,13 +303,13 @@ pub fn execute_rename_plan(plan: &[RenamePlanItem]) -> io::Result<OpReport> {
                 // Best-effort rollback: move completed targets back to their
                 // temporary names, then restore every temporary to its source.
                 for &done_idx in completed.iter().rev() {
-                    let _ = fs::rename(&active[done_idx].to, &temps[done_idx].as_ref().unwrap());
+                    let _ = fs::rename(&active[done_idx].to, temps[done_idx].as_ref().unwrap());
                 }
                 for (rollback_idx, temp_path) in temps.iter().enumerate() {
-                    if let Some(t) = temp_path {
-                        if t.exists() {
-                            let _ = fs::rename(t, &active[rollback_idx].from);
-                        }
+                    if let Some(t) = temp_path
+                        && exists_no_follow(t)
+                    {
+                        let _ = fs::rename(t, &active[rollback_idx].from);
                     }
                 }
                 return Err(err);
@@ -361,6 +361,14 @@ mod tests {
         assert!(root.join("two_002.txt").is_file());
         assert!(!root.join("one.txt").exists());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extension_token_is_not_appended_twice() {
+        let mut rules = RenameRules::default();
+        rules.pattern = "[N]-copy.[E]".to_string();
+        let plan = build_rename_plan(&[PathBuf::from("/tmp/file.txt")], &rules).unwrap();
+        assert_eq!(plan[0].new_name, "file-copy.txt");
     }
 
     #[test]

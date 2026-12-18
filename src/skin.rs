@@ -213,12 +213,12 @@ fn emboss_strong() -> Color32 {
     }
 }
 
-fn button_stops(p: &Palette, hovered: bool, pressed: bool) -> Vec<(f32, Color32)> {
+fn button_stops(p: &Palette, hovered: bool, pressed: bool) -> [(f32, Color32); 4] {
     let [a, b, c, d] = p.stops;
     if pressed {
         // 按下：顏色整體變暗並反轉亮暗，看起來往內凹。
         let dim = |col: Color32| lerp_color(col, Color32::BLACK, 0.18);
-        return vec![(0.0, dim(d)), (0.5, dim(c)), (0.52, dim(b)), (1.0, dim(a))];
+        return [(0.0, dim(d)), (0.5, dim(c)), (0.52, dim(b)), (1.0, dim(a))];
     }
     let lift = |col: Color32| {
         if hovered {
@@ -227,7 +227,7 @@ fn button_stops(p: &Palette, hovered: bool, pressed: bool) -> Vec<(f32, Color32)
             col
         }
     };
-    vec![
+    [
         (0.0, lift(a)),
         (0.5, lift(b)),
         (0.52, lift(c)),

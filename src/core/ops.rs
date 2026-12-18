@@ -149,14 +149,50 @@ fn invalid_input(message: &str) -> io::Error {
 }
 
 /// Remove the read-only attribute so that a file can be deleted or replaced.
+/// Symlinks are left alone (`set_permissions` would change their target). On
+/// Unix only the owner write bit is added.
 fn clear_readonly(path: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(path)?;
-    if meta.permissions().readonly() {
-        let mut perms = meta.permissions();
-        perms.set_readonly(false);
-        fs::set_permissions(path, perms)?;
+    if meta.file_type().is_symlink() || !meta.permissions().readonly() {
+        return Ok(());
     }
-    Ok(())
+    #[cfg(unix)]
+    let perms = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::Permissions::from_mode(meta.permissions().mode() | 0o200)
+    };
+    #[cfg(not(unix))]
+    let perms = {
+        let mut perms = meta.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        perms
+    };
+    fs::set_permissions(path, perms)
+}
+
+/// Delete a symlink itself (never its target). Windows directory links need
+/// `remove_dir`; on Unix every symlink is removed with `unlink`.
+fn remove_symlink(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    if path.is_dir() {
+        return fs::remove_dir(path);
+    }
+    fs::remove_file(path)
+}
+
+/// Windows device names that cannot be used as file names (with any extension).
+fn is_reserved_device_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
 }
 
 /// Validate a new item name typed by the user (no path separators or illegal
@@ -169,8 +205,11 @@ pub fn validate_item_name(name: &str) -> Result<(), String> {
     if trimmed == "." || trimmed == ".." {
         return Err(tr!("The name is reserved.").to_string());
     }
-    if trimmed.ends_with(' ') || trimmed.ends_with('.') {
+    if name.ends_with(' ') || trimmed.ends_with('.') {
         return Err(tr!("The name must not end with a space or a dot.").to_string());
+    }
+    if is_reserved_device_name(trimmed) {
+        return Err(tr!("The name is reserved.").to_string());
     }
     const ILLEGAL: &[char] = &['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
     if trimmed
@@ -268,7 +307,7 @@ fn collect_conflict(src: &Path, dest: &Path, conflicts: &mut Vec<PathBuf>) {
     if !path_exists(dest) {
         return;
     }
-    if src.is_dir() && dest.is_dir() {
+    if is_real_dir(src) && is_real_dir(dest) {
         if let Ok(reader) = fs::read_dir(src) {
             for item in reader.flatten() {
                 collect_conflict(&item.path(), &dest.join(item.file_name()), conflicts);
@@ -497,6 +536,24 @@ fn copy_item(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
 
+    if meta.file_type().is_symlink() {
+        if path_exists(dest) {
+            if !policy.should_overwrite(dest) {
+                report.skipped += 1;
+                state.items_done += 1;
+                emit(progress, state, &name);
+                return Ok(());
+            }
+            remove_path(dest)?;
+        }
+        copy_symlink(src, dest)?;
+        report.copied_files += 1;
+        state.items_done += 1;
+        state.bytes_done += meta.len();
+        emit(progress, state, &name);
+        return Ok(());
+    }
+
     if meta.is_dir() {
         if path_exists(dest) {
             let dest_meta = fs::symlink_metadata(dest)?;
@@ -551,6 +608,7 @@ fn copy_item(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn copy_file_contents(
     src: &Path,
     dest: &Path,
@@ -564,36 +622,56 @@ fn copy_file_contents(
     let mut reader = File::open(src)?;
     let mut writer = File::create(dest)?;
     let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            drop(writer);
-            let _ = fs::remove_file(dest);
-            return Err(OpError::Cancelled(report.clone()));
+    let result = (|| -> Result<(), OpError> {
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(OpError::Cancelled(report.clone()));
+            }
+            let read = reader.read(&mut buffer)?;
+            if read == 0 {
+                return Ok(());
+            }
+            writer.write_all(&buffer[..read])?;
+            state.bytes_done += read as u64;
+            emit(progress, state, name);
         }
-        let read = reader.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        writer.write_all(&buffer[..read])?;
-        state.bytes_done += read as u64;
-        emit(progress, state, name);
-    }
+    })();
     drop(writer);
+    if result.is_err() {
+        // Never leave a half-written destination behind.
+        let _ = fs::remove_file(dest);
+        return result;
+    }
     let _ = fs::set_permissions(dest, meta.permissions());
     Ok(())
+}
+
+/// Recreate the symlink `src` at `dest` (the link itself, not its target).
+fn copy_symlink(src: &Path, dest: &Path) -> io::Result<()> {
+    let target = fs::read_link(src)?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&target, dest)
+    }
+    #[cfg(windows)]
+    {
+        if src.is_dir() {
+            std::os::windows::fs::symlink_dir(&target, dest)
+        } else {
+            std::os::windows::fs::symlink_file(&target, dest)
+        }
+    }
 }
 
 /// Delete a file or directory tree (clears read-only attributes first).
 pub fn remove_path(path: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() {
-        if path.is_dir() {
-            return fs::remove_dir(path);
-        }
-        let _ = clear_readonly(path);
-        return fs::remove_file(path);
+        return remove_symlink(path);
     }
     if meta.is_dir() {
+        // A read-only folder cannot have its entries removed on Unix.
+        let _ = clear_readonly(path);
         for item in fs::read_dir(path)? {
             let item = item?;
             remove_path(&item.path())?;
@@ -630,7 +708,11 @@ pub fn delete_items_controlled(
     let mut report = OpReport::default();
     for path in paths {
         check_cancel(cancel, &report)?;
-        delete_item(path, cancel, progress, &mut state)?;
+        delete_item(path, cancel, progress, &mut state).map_err(|err| match err {
+            // Keep the count of items already deleted before the cancel.
+            OpError::Cancelled(_) => OpError::Cancelled(report.clone()),
+            other => other,
+        })?;
         report.removed += 1;
     }
     emit(progress, &state, "");
@@ -652,17 +734,13 @@ fn delete_item(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string_lossy().into_owned());
     if meta.file_type().is_symlink() {
-        if path.is_dir() {
-            fs::remove_dir(path)?;
-        } else {
-            let _ = clear_readonly(path);
-            fs::remove_file(path)?;
-        }
+        remove_symlink(path)?;
         state.items_done += 1;
         emit(progress, state, &name);
         return Ok(());
     }
     if meta.is_dir() {
+        let _ = clear_readonly(path);
         for item in fs::read_dir(path)? {
             let item = item?;
             delete_item(&item.path(), cancel, progress, state)?;
@@ -750,13 +828,18 @@ fn recycle_each(
 pub fn move_item(src: &Path, dest: &Path) -> io::Result<()> {
     let cancel = AtomicBool::new(false);
     let mut noop: Box<dyn FnMut(&JobProgress)> = Box::new(|_| {});
-    move_item_controlled(src, dest, &cancel, &mut *noop).map_err(OpError::into_io)
+    move_item_controlled(src, dest, false, &cancel, &mut *noop).map_err(OpError::into_io)
 }
 
 /// Move or rename `src` to the exact destination path `dest`.
+///
+/// `replace_existing`：目標已存在且不是資料夾時（使用者已確認覆寫），以來源取代它；
+/// 為 false 時目標已存在一律回報錯誤。資料夾目標永遠不會被整個取代（要合併請用
+/// [`execute_move_to_dir_controlled`]）。
 pub fn move_item_controlled(
     src: &Path,
     dest: &Path,
+    replace_existing: bool,
     cancel: &AtomicBool,
     progress: ProgressFn,
 ) -> Result<(), OpError> {
@@ -802,7 +885,8 @@ pub fn move_item_controlled(
             "Cannot move a folder into itself."
         ))));
     }
-    if path_exists(dest) && !same_path(src, dest) {
+    let replacing = path_exists(dest) && replace_existing && !is_real_dir(dest);
+    if path_exists(dest) && !replacing {
         return Err(OpError::Io(io::Error::new(
             io::ErrorKind::AlreadyExists,
             tr!(
@@ -844,15 +928,28 @@ pub fn move_item_controlled(
     emit(progress, &state, &name);
     check_cancel(cancel, &OpReport::default())?;
 
-    match fs::rename(src, dest) {
+    // 資料夾無法 rename 蓋過檔案：先移除被確認覆寫的目標檔。
+    if replacing && is_real_dir(src) {
+        remove_path(dest)?;
+    }
+    let renamed = match fs::rename(src, dest) {
+        // 同磁碟區的檔案 rename 會直接取代目標；失敗（例如 Windows 唯讀目標）時移除後再試一次。
+        Err(err) if replacing && !is_cross_device(&err) && path_exists(dest) => {
+            remove_path(dest)?;
+            fs::rename(src, dest)
+        }
+        other => other,
+    };
+    match renamed {
         Ok(()) => {
             state.items_done = state.items_total;
             state.bytes_done = state.bytes_total;
             emit(progress, &state, &name);
             Ok(())
         }
+        Err(err) if !is_cross_device(&err) => Err(OpError::Io(err)),
         Err(_) => {
-            // Cross-volume move (or case-only rename failure): copy then delete.
+            // Cross-volume move: copy then delete.
             let mut report = OpReport::default();
             copy_item(
                 src,
@@ -906,6 +1003,22 @@ pub fn execute_move_to_dir_controlled(
         let dest = dest_dir.join(name);
         let name_text = name.to_string_lossy().into_owned();
         if path_exists(&dest) {
+            if is_real_dir(src) && is_real_dir(&dest) {
+                // 資料夾搬到既有同名資料夾：逐項合併，只覆寫政策允許的子項目。
+                merge_move_dir(
+                    src,
+                    &dest,
+                    &policy,
+                    &mut report,
+                    cancel,
+                    progress,
+                    &mut state,
+                )?;
+                report.moved += 1;
+                state.items_done = state.items_done.min(state.items_total);
+                emit(progress, &state, &name_text);
+                continue;
+            }
             if policy.should_overwrite(&dest) {
                 remove_path(&dest)?;
             } else {
@@ -916,32 +1029,122 @@ pub fn execute_move_to_dir_controlled(
                 continue;
             }
         }
-        match fs::rename(src, &dest) {
-            Ok(()) => {
-                report.moved += 1;
-                state.items_done += stats.entries;
-                state.bytes_done += stats.bytes;
-                emit(progress, &state, &name_text);
-            }
-            Err(_) => {
-                copy_item(
-                    src,
-                    &dest,
-                    &ConflictPolicy::Overwrite,
-                    &mut report,
-                    cancel,
-                    progress,
-                    &mut state,
-                )?;
-                remove_path(src)?;
-                report.moved += 1;
-                state.items_done = state.items_done.min(state.items_total);
-                emit(progress, &state, &name_text);
-            }
-        }
+        move_entry(
+            src,
+            &dest,
+            *stats,
+            &mut report,
+            cancel,
+            progress,
+            &mut state,
+        )?;
+        report.moved += 1;
+        state.items_done = state.items_done.min(state.items_total);
+        emit(progress, &state, &name_text);
     }
     emit(progress, &state, "");
     Ok(report)
+}
+
+/// True when `path` itself (not following symlinks) is a directory.
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+fn is_cross_device(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::CrossesDevices
+}
+
+/// Move `src` to a destination that does not exist: rename, or copy + delete
+/// when the rename crosses volumes.
+fn move_entry(
+    src: &Path,
+    dest: &Path,
+    stats: TreeStats,
+    report: &mut OpReport,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&JobProgress),
+    state: &mut JobProgress,
+) -> Result<(), OpError> {
+    match fs::rename(src, dest) {
+        Ok(()) => {
+            state.items_done += stats.entries;
+            state.bytes_done += stats.bytes;
+            Ok(())
+        }
+        Err(err) if is_cross_device(&err) => {
+            copy_item(
+                src,
+                dest,
+                &ConflictPolicy::Overwrite,
+                report,
+                cancel,
+                progress,
+                state,
+            )?;
+            remove_path(src)?;
+            Ok(())
+        }
+        Err(err) => Err(OpError::Io(err)),
+    }
+}
+
+/// Merge the directory `src` into the existing directory `dest`, applying
+/// `policy` to each conflicting child. `src` is removed only when emptied.
+fn merge_move_dir(
+    src: &Path,
+    dest: &Path,
+    policy: &ConflictPolicy,
+    report: &mut OpReport,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&JobProgress),
+    state: &mut JobProgress,
+) -> Result<(), OpError> {
+    for item in fs::read_dir(src)? {
+        check_cancel(cancel, report)?;
+        let item = item?;
+        let child_src = item.path();
+        let child_dest = dest.join(item.file_name());
+        let name = item.file_name().to_string_lossy().into_owned();
+        let stats = tree_stats(&child_src);
+        if path_exists(&child_dest) {
+            if is_real_dir(&child_src) && is_real_dir(&child_dest) {
+                merge_move_dir(
+                    &child_src,
+                    &child_dest,
+                    policy,
+                    report,
+                    cancel,
+                    progress,
+                    state,
+                )?;
+                emit(progress, state, &name);
+                continue;
+            }
+            if !policy.should_overwrite(&child_dest) {
+                report.skipped += 1;
+                state.items_done += stats.entries;
+                state.bytes_done += stats.bytes;
+                emit(progress, state, &name);
+                continue;
+            }
+            remove_path(&child_dest)?;
+        }
+        move_entry(
+            &child_src,
+            &child_dest,
+            stats,
+            report,
+            cancel,
+            progress,
+            state,
+        )?;
+        emit(progress, state, &name);
+    }
+    state.items_done += 1;
+    // 有被略過的子項目時來源資料夾不是空的，保留它。
+    let _ = fs::remove_dir(src);
+    Ok(())
 }
 
 /// Move several sources into `dest_dir` (synchronous convenience API).
@@ -1190,6 +1393,31 @@ mod tests {
     }
 
     #[test]
+    fn single_move_replaces_existing_file_only_when_confirmed() {
+        let root = temp_dir("replace");
+        let src = root.join("a.txt");
+        let dest = root.join("b.txt");
+        fs::write(&src, "new").unwrap();
+        fs::write(&dest, "old").unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut sink = |_p: &JobProgress| {};
+        // Without confirmation the existing file is kept.
+        assert!(move_item_controlled(&src, &dest, false, &cancel, &mut sink).is_err());
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "old");
+        // Confirmed overwrite replaces it.
+        move_item_controlled(&src, &dest, true, &cancel, &mut sink).unwrap();
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "new");
+        assert!(!src.exists());
+        // A folder target is never replaced wholesale, even with confirmation.
+        let folder = root.join("folder");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("keep.txt"), "keep").unwrap();
+        assert!(move_item_controlled(&dest, &folder, true, &cancel, &mut sink).is_err());
+        assert!(folder.join("keep.txt").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn moves_renames_and_deletes() {
         let root = temp_dir("move");
         let src = root.join("a.txt");
@@ -1250,6 +1478,127 @@ mod tests {
         assert!(!b.exists());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn moving_folder_onto_existing_folder_merges_instead_of_deleting() {
+        let root = temp_dir("mergemove");
+        let src = root.join("src").join("docs");
+        let dst_dir = root.join("dst");
+        let dest = dst_dir.join("docs");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::create_dir_all(dest.join("sub")).unwrap();
+        fs::write(src.join("new.txt"), "new").unwrap();
+        fs::write(src.join("keep.txt"), "src-keep").unwrap();
+        fs::write(src.join("over.txt"), "src-over").unwrap();
+        fs::write(src.join("sub").join("deep.txt"), "src-deep").unwrap();
+        fs::write(dest.join("keep.txt"), "dst-keep").unwrap();
+        fs::write(dest.join("over.txt"), "dst-over").unwrap();
+        fs::write(dest.join("only_dst.txt"), "untouched").unwrap();
+        fs::write(dest.join("sub").join("only_dst_deep.txt"), "untouched").unwrap();
+
+        let conflicts = collect_conflicts(&[src.clone()], &dst_dir);
+        assert_eq!(conflicts.len(), 2);
+        let policy =
+            ConflictPolicy::new_overwrite_except(HashSet::from([path_key(&dest.join("keep.txt"))]));
+        let report = move_to_dir(&[src.clone()], &dst_dir, policy).unwrap();
+        assert_eq!(report.skipped, 1);
+        assert_eq!(
+            fs::read_to_string(dest.join("only_dst.txt")).unwrap(),
+            "untouched"
+        );
+        assert_eq!(
+            fs::read_to_string(dest.join("sub").join("only_dst_deep.txt")).unwrap(),
+            "untouched"
+        );
+        assert_eq!(
+            fs::read_to_string(dest.join("keep.txt")).unwrap(),
+            "dst-keep"
+        );
+        assert_eq!(
+            fs::read_to_string(dest.join("over.txt")).unwrap(),
+            "src-over"
+        );
+        assert_eq!(fs::read_to_string(dest.join("new.txt")).unwrap(), "new");
+        assert_eq!(
+            fs::read_to_string(dest.join("sub").join("deep.txt")).unwrap(),
+            "src-deep"
+        );
+        // The skipped file stays in the source folder.
+        assert_eq!(
+            fs::read_to_string(src.join("keep.txt")).unwrap(),
+            "src-keep"
+        );
+        assert!(!src.join("over.txt").exists());
+
+        // Overwrite-all still merges: existing destination-only files survive.
+        let report = move_to_dir(&[src.clone()], &dst_dir, ConflictPolicy::Overwrite).unwrap();
+        assert_eq!(report.skipped, 0);
+        assert!(!src.exists());
+        assert_eq!(
+            fs::read_to_string(dest.join("keep.txt")).unwrap(),
+            "src-keep"
+        );
+        assert_eq!(
+            fs::read_to_string(dest.join("only_dst.txt")).unwrap(),
+            "untouched"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_copied_and_deleted_as_links() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = temp_dir("symlinks");
+        let src_dir = root.join("src");
+        let target_dir = root.join("target_dir");
+        let dst_dir = root.join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        fs::write(target_dir.join("inside.txt"), "x").unwrap();
+        let target_file = root.join("target.txt");
+        fs::write(&target_file, "t").unwrap();
+        fs::set_permissions(&target_file, fs::Permissions::from_mode(0o444)).unwrap();
+        symlink(&target_dir, src_dir.join("dir_link")).unwrap();
+        symlink(&target_file, src_dir.join("file_link")).unwrap();
+        symlink(root.join("missing"), src_dir.join("broken_link")).unwrap();
+
+        execute_copy(&[src_dir.clone()], &dst_dir, ConflictPolicy::Overwrite).unwrap();
+        for name in ["dir_link", "file_link", "broken_link"] {
+            let copied = dst_dir.join("src").join(name);
+            assert!(
+                fs::symlink_metadata(&copied)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(
+                fs::read_link(&copied).unwrap(),
+                fs::read_link(src_dir.join(name)).unwrap()
+            );
+        }
+
+        delete_items(&[src_dir.join("dir_link"), src_dir.join("file_link")]).unwrap();
+        remove_path(&dst_dir.join("src")).unwrap();
+        // Targets are untouched, including their permissions.
+        assert!(target_dir.join("inside.txt").exists());
+        let mode = fs::metadata(&target_file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o444);
+
+        fs::set_permissions(&target_file, fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_reserved_and_trailing_names() {
+        assert!(validate_item_name("CON").is_err());
+        assert!(validate_item_name("com1.txt").is_err());
+        assert!(validate_item_name("name ").is_err());
+        assert!(validate_item_name("console").is_ok());
+        assert!(validate_item_name("COM0").is_ok());
     }
 
     #[test]

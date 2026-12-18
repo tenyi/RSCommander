@@ -51,11 +51,38 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
     path_key(a) == path_key(b)
 }
 
-/// True when `child` is `parent` itself or lies inside `parent`.
+/// True when `child` is `parent` itself or lies inside `parent`. Existing
+/// parts of both paths are resolved first, so a symlink cannot hide that the
+/// child is really inside the parent.
 pub fn is_same_or_inside(parent: &Path, child: &Path) -> bool {
-    let p = path_key(parent);
-    let c = path_key(child);
-    c == p || c.starts_with(&format!("{p}{KEY_SEP}"))
+    let inside = |p: &str, c: &str| c == p || c.starts_with(&format!("{p}{KEY_SEP}"));
+    inside(&path_key(parent), &path_key(child))
+        || inside(
+            &path_key(&resolve_existing(parent)),
+            &path_key(&resolve_existing(child)),
+        )
+}
+
+/// Canonicalize the deepest existing ancestor of `path` and append the rest.
+fn resolve_existing(path: &Path) -> std::path::PathBuf {
+    let mut rest = Vec::new();
+    let mut current = path;
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(current) {
+            let mut out = canonical;
+            for part in rest.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match (current.parent(), current.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                current = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -511,7 +538,9 @@ mod windows_impl {
         }
         let mut from: Vec<u16> = Vec::new();
         for path in paths {
-            let text = path.to_string_lossy();
+            // SHFileOperationW 不接受 `\\?\` 前綴；相對路徑會讓 FOF_ALLOWUNDO 失效而直接刪除。
+            let absolute = std::path::absolute(path)?;
+            let text = super::strip_extended_prefix(&absolute.to_string_lossy());
             from.extend(text.encode_utf16());
             from.push(0);
         }
@@ -544,9 +573,10 @@ mod windows_impl {
         use std::os::windows::process::CommandExt;
         use std::process::Command;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // 用 raw_arg 原樣傳給 cmd，避免整串指令被加引號而變成單一程式名稱。
         Command::new("cmd")
             .current_dir(cwd)
-            .args(["/C", "start", "", command])
+            .raw_arg(format!("/C start \"\" {command}"))
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map(|_| ())
@@ -603,7 +633,7 @@ function run(argv) {
       if (u.isFileURL) { out.push(ObjC.unwrap(u.path)); }
     }
   }
-  return out.join("\n");
+  return out.join("\u0000");
 }"#;
 
     #[cfg(target_os = "macos")]
@@ -635,8 +665,10 @@ function run(argv) {
     #[cfg(target_os = "macos")]
     pub fn clipboard_read_paths() -> io::Result<(Vec<PathBuf>, Option<bool>)> {
         let text = run_jxa(PB_READ, &[])?;
+        // 以 NUL 分隔：檔名本身可能含換行。
         let paths = text
-            .lines()
+            .trim_end_matches('\n')
+            .split('\0')
             .filter(|line| !line.is_empty())
             .map(PathBuf::from)
             .collect();
@@ -714,8 +746,15 @@ function run(argv) {
         if unsafe { libc::statvfs(c_path.as_ptr(), &mut st) } != 0 {
             return None;
         }
-        let frsize = st.f_frsize as u64;
-        Some((st.f_bavail as u64 * frsize, st.f_blocks as u64 * frsize))
+        let frsize = if st.f_frsize == 0 {
+            st.f_bsize
+        } else {
+            st.f_frsize
+        } as u64;
+        Some((
+            (st.f_bavail as u64).saturating_mul(frsize),
+            (st.f_blocks as u64).saturating_mul(frsize),
+        ))
     }
 
     fn drive(root: String, kind: &'static str) -> DriveInfo {
@@ -828,25 +867,51 @@ function run(argv) {
                     Some(i) if i > 0 => (&name[..i], &name[i..]),
                     _ => (name.as_str(), ""),
                 };
+                let origin_line = match &self.info_dir {
+                    Some(_) => Some(percent_encode_path(&resolve_trash_origin(path)?)),
+                    None => None,
+                };
                 let mut target_name = name.clone();
                 let mut n = 1;
-                while self.files_dir.join(&target_name).symlink_metadata().is_ok() {
+                // 先以 create_new 建立 XDG `.trashinfo`（僅非 macOS Unix）作為名稱的原子鎖，
+                // 若後續 rename 失敗則清掉避免殘留孤兒檔。
+                let trashinfo_path = loop {
+                    if self
+                        .files_dir
+                        .join(&target_name)
+                        .symlink_metadata()
+                        .is_err()
+                    {
+                        match (&self.info_dir, &origin_line) {
+                            (Some(info), Some(origin)) => {
+                                let info_path = info.join(format!("{}.trashinfo", target_name));
+                                match std::fs::OpenOptions::new()
+                                    .write(true)
+                                    .create_new(true)
+                                    .open(&info_path)
+                                {
+                                    Ok(mut file) => {
+                                        use std::io::Write;
+                                        let content = format!(
+                                            "[Trash Info]\nPath={}\nDeletionDate={}\n",
+                                            origin,
+                                            trash_timestamp()
+                                        );
+                                        if let Err(err) = file.write_all(content.as_bytes()) {
+                                            let _ = std::fs::remove_file(&info_path);
+                                            return Err(err);
+                                        }
+                                        break Some(info_path);
+                                    }
+                                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                                    Err(err) => return Err(err),
+                                }
+                            }
+                            _ => break None,
+                        }
+                    }
                     n += 1;
                     target_name = format!("{stem} {n}{ext}");
-                }
-                // 先寫入 XDG `.trashinfo`（僅非 macOS Unix），若後續 rename 失敗則清掉避免殘留孤兒檔。
-                let trashinfo_path = if let Some(info) = &self.info_dir {
-                    let origin = resolve_trash_origin(path)?;
-                    let content = format!(
-                        "[Trash Info]\nPath={}\nDeletionDate={}\n",
-                        origin.display(),
-                        trash_timestamp()
-                    );
-                    let info_path = info.join(format!("{}.trashinfo", target_name));
-                    std::fs::write(&info_path, content)?;
-                    Some(info_path)
-                } else {
-                    None
                 };
                 if let Err(err) = std::fs::rename(path, self.files_dir.join(&target_name)) {
                     if let Some(info_path) = trashinfo_path {
@@ -865,6 +930,19 @@ function run(argv) {
         }
     }
 
+    /// XDG Trash 規格要求 `Path=` 以 RFC 2396 percent-encoding 編碼原始位元組。
+    pub(super) fn percent_encode_path(path: &Path) -> String {
+        let mut out = String::new();
+        for &b in path.as_os_str().as_bytes() {
+            if b.is_ascii_alphanumeric() || b"/-_.!~*'()".contains(&b) {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    }
+
     /// 解析要寫入 XDG `.trashinfo` 的原始絕對路徑，不跟隨目標本身的符號連結（壞掉的 symlink 也能處理）。
     fn resolve_trash_origin(path: &Path) -> io::Result<PathBuf> {
         let abs = if path.is_absolute() {
@@ -872,10 +950,10 @@ function run(argv) {
         } else {
             std::env::current_dir()?.join(path)
         };
-        if let (Some(parent), Some(file_name)) = (abs.parent(), abs.file_name()) {
-            if let Ok(canon_parent) = std::fs::canonicalize(parent) {
-                return Ok(canon_parent.join(file_name));
-            }
+        if let (Some(parent), Some(file_name)) = (abs.parent(), abs.file_name())
+            && let Ok(canon_parent) = std::fs::canonicalize(parent)
+        {
+            return Ok(canon_parent.join(file_name));
         }
         Ok(abs)
     }
@@ -910,7 +988,8 @@ function run(argv) {
     pub fn spawn_shell_command(command: &str, cwd: &Path) -> io::Result<()> {
         Command::new("sh")
             .current_dir(cwd)
-            .args(["-c", &format!("{} &", command)])
+            // spawn 本身不會等待；不再附加 `&`（會被 `#` 註解吃掉或與指令尾端的 `&` 衝突）。
+            .args(["-c", command])
             .spawn()
             .map(|_| ())
     }
@@ -996,6 +1075,28 @@ mod tests {
         assert!(bin.recycle(std::slice::from_ref(&missing)).is_err());
         assert!(!info_dir.join("missing.txt.trashinfo").exists());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn trashinfo_paths_are_percent_encoded() {
+        let encoded = unix_impl::percent_encode_path(Path::new("/tmp/a b/中\n.txt"));
+        assert_eq!(encoded, "/tmp/a%20b/%E4%B8%AD%0A.txt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inside_check_sees_through_symlinks() {
+        let root = std::env::temp_dir().join(format!("rscommander_inside_{}", std::process::id()));
+        let parent = root.join("parent");
+        std::fs::create_dir_all(parent.join("child")).unwrap();
+        let link = root.join("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(parent.join("child"), &link).unwrap();
+        assert!(is_same_or_inside(&parent, &link));
+        assert!(is_same_or_inside(&parent, &link.join("not_yet")));
+        assert!(!is_same_or_inside(&parent.join("child"), &root));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

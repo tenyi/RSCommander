@@ -38,7 +38,8 @@ impl FileEntry {
     pub fn is_dir_like(&self) -> bool {
         match self.kind {
             EntryKind::Directory | EntryKind::Parent => true,
-            EntryKind::Symlink => self.path.is_dir(),
+            // 列表建立時已依連結目標設好目錄屬性位元，不必每幀再 stat。
+            EntryKind::Symlink => self.attributes & FILE_ATTRIBUTE_DIRECTORY != 0,
             EntryKind::File => false,
         }
     }
@@ -62,7 +63,7 @@ impl FileEntry {
 
     /// Build the synthetic `..` row for `path`, if it has a parent.
     pub fn parent_entry(path: &Path) -> Option<FileEntry> {
-        let parent = path.parent()?;
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty())?;
         Some(FileEntry {
             name: "..".to_string(),
             path: parent.to_path_buf(),

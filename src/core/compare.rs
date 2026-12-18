@@ -88,8 +88,9 @@ pub fn compare_files(left: &Path, right: &Path) -> io::Result<CompareResult> {
     let right_size = right_meta.len();
 
     if left_size <= MAX_DIFF_BYTES && right_size <= MAX_DIFF_BYTES {
-        let left_bytes = std::fs::read(left)?;
-        let right_bytes = std::fs::read(right)?;
+        // 大小可能在檢查後改變：讀取時仍以上限截斷，避免無上限配置。
+        let left_bytes = read_at_most(left, MAX_DIFF_BYTES)?;
+        let right_bytes = read_at_most(right, MAX_DIFF_BYTES)?;
         if left_bytes == right_bytes {
             return Ok(CompareResult {
                 left_size,
@@ -148,6 +149,12 @@ pub fn compare_files(left: &Path, right: &Path) -> io::Result<CompareResult> {
     }
 }
 
+fn read_at_most(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path)?.take(limit).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 fn first_diff_offset(a: &[u8], b: &[u8]) -> Option<u64> {
     let common = a.len().min(b.len());
     for idx in 0..common {
@@ -193,7 +200,9 @@ fn compare_large_files(left: &Path, right: &Path) -> io::Result<bool> {
 
 fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             if little_endian {
                 u16::from_le_bytes([pair[0], pair[1]])
@@ -202,7 +211,12 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
             }
         })
         .collect();
-    String::from_utf16_lossy(&units)
+    let mut text = String::from_utf16_lossy(&units);
+    if bytes.len() % 2 == 1 {
+        // 奇數長度的尾端位元組不能丟掉，否則差異會被忽略。
+        text.push(char::REPLACEMENT_CHARACTER);
+    }
+    text
 }
 
 /// Decode bytes that look like text. Returns `None` for binary data (a NUL
@@ -210,6 +224,10 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
 fn decode_text(bytes: &[u8]) -> Option<(String, String)> {
     if bytes.is_empty() {
         return Some((String::new(), "UTF-8".to_string()));
+    }
+    if bytes.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
+        // UTF-32 LE BOM：不當成 UTF-16 解碼，改以二進位比較。
+        return None;
     }
     if bytes.starts_with(&[0xFF, 0xFE]) {
         return Some((decode_utf16(&bytes[2..], true), "UTF-16 LE".to_string()));
@@ -442,7 +460,7 @@ impl FileListComparison {
 
 /// 掃描單一目錄「目前層級」的一般檔案，回傳以小寫檔名為 key 的映射。
 /// 資料夾與 symlink 略過；非 UTF-8 檔名略過；`show_hidden == false` 時
-/// 略過 Windows 隱藏屬性的檔案（與 `list_directory` 的顯示規則一致）。
+/// 略過隱藏檔（Windows 隱藏屬性、Unix 以 `.` 開頭；與 `list_directory` 的顯示規則一致）。
 fn scan_listed_files(dir: &Path, show_hidden: bool) -> io::Result<BTreeMap<String, ListedFile>> {
     let mut files = BTreeMap::new();
     for item in std::fs::read_dir(dir)? {
@@ -470,11 +488,17 @@ fn scan_listed_files(dir: &Path, show_hidden: bool) -> io::Result<BTreeMap<Strin
             }
         }
         #[cfg(not(windows))]
-        {
-            let _ = show_hidden;
+        if !show_hidden && name.starts_with('.') {
+            continue;
         }
+        // 只有不分大小寫的檔案系統才把大小寫不同的檔名視為同一個。
+        let key = if cfg!(any(windows, target_os = "macos")) {
+            name.to_lowercase()
+        } else {
+            name.clone()
+        };
         files.insert(
-            name.to_lowercase(),
+            key,
             ListedFile {
                 name,
                 size: meta.len(),
@@ -518,7 +542,8 @@ fn time_relation(left: Option<SystemTime>, right: Option<SystemTime>) -> Orderin
 /// - 兩邊都有：修改時間較新的一側選取；差距 <= 2 秒視為相同時間。
 /// - 修改時間相同但大小不同：無法判斷新舊，兩邊都選取。
 /// - 大小與時間皆相同：不選取，計入 `same_files`。
-/// 檔名比對不分大小寫；資料夾與 symlink 不參與比較。
+///
+/// 檔名比對在 Windows／macOS 不分大小寫；資料夾與 symlink 不參與比較。
 pub fn compare_file_lists(
     left_dir: &Path,
     right_dir: &Path,

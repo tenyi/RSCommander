@@ -525,8 +525,19 @@ impl Keymap {
             let Some(command) = Command::from_id(id) else {
                 continue;
             };
+            let shortcuts: Vec<Shortcut> = keys
+                .split_whitespace()
+                .filter_map(Shortcut::parse)
+                .filter(Shortcut::is_bindable)
+                // 可攜設定檔在 macOS 以外載入時，Cmd 組合鍵按不出來，略過。
+                .filter(|s| cfg!(target_os = "macos") || !s.cmd)
+                .collect();
+            // 空字串代表刻意不綁按鍵；有文字但全部無效時保留預設，避免快速鍵被清空。
+            if shortcuts.is_empty() && !keys.trim().is_empty() {
+                continue;
+            }
             keymap.bindings.retain(|(_, c)| *c != command);
-            for shortcut in keys.split_whitespace().filter_map(Shortcut::parse) {
+            for shortcut in shortcuts {
                 keymap.add(command, shortcut);
             }
         }

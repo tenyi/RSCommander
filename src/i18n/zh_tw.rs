@@ -373,6 +373,11 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ),
     ("Apply choices", "套用選擇"),
     ("Overwrite all", "全部覆蓋"),
+    ("Overwrite", "覆寫"),
+    (
+        "The target already exists. Overwrite it?",
+        "目標已存在，要覆寫嗎？",
+    ),
     ("Skip all", "全部略過"),
     (
         "The new name is created in the folder of the source item.",
@@ -393,10 +398,6 @@ pub const ENTRIES: &[(&str, &str)] = &[
     (
         "The new name is identical to the current name.",
         "新名稱與目前名稱相同。",
-    ),
-    (
-        "The target already exists. Choose another name.",
-        "目標已存在，請選擇其他名稱。",
     ),
     ("The target folder does not exist.", "目標資料夾不存在。"),
     ("Create folder in: {}", "在此建立資料夾：{}"),
@@ -802,6 +803,18 @@ pub const ENTRIES: &[(&str, &str)] = &[
         "無法同步互相包含的資料夾。",
     ),
     ("Destination is a folder: {}", "目標是資料夾：{}"),
+    ("Calculating...", "計算中..."),
+    ("Calculation failed.", "計算失敗。"),
+    ("This is not a regular file.", "這不是一般檔案。"),
+    (
+        "Archive entry is larger than declared: {}",
+        "壓縮檔項目大於宣告的大小：{}",
+    ),
+    (
+        "Refusing to extract through a link: {}",
+        "拒絕透過連結解壓縮：{}",
+    ),
+    ("Invalid relative path: {}", "無效的相對路徑：{}"),
     ("Synchronizing", "同步中"),
     ("Folder not found: {}", "找不到資料夾：{}"),
     ("Not a folder: {}", "不是資料夾：{}"),

@@ -15,7 +15,8 @@ use super::listing::entry_attributes;
 use super::platform::{local_datetime_to_system_time, path_key};
 use super::wildcard::matches_mask;
 
-const MAX_CONTENT_SCAN_BYTES: u64 = 8 * 1024 * 1024;
+/// 內容搜尋每次讀取的區塊大小（串流處理，不把整個檔案讀進記憶體）。
+const CONTENT_CHUNK_BYTES: usize = 1024 * 1024;
 
 /// 檔案大小篩選單位（二進位 1024 進位，與 Total Commander 慣例一致）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -196,7 +197,7 @@ impl AttrFilter {
 
 /// 判斷西元年份是否為閏年。
 fn is_leap_year(year: u16) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
 }
 
 /// 回傳指定年月的最大天數。
@@ -273,10 +274,10 @@ pub fn parse_date_range(
             .ok_or_else(|| tr!("Date '{}' is out of supported range.", to_text.trim()))?;
         Some(time)
     };
-    if let (Some(a), Some(b)) = (from, to) {
-        if a > b {
-            return Err(tr!("Start date must not be after end date.").to_string());
-        }
+    if let (Some(a), Some(b)) = (from, to)
+        && a > b
+    {
+        return Err(tr!("Start date must not be after end date.").to_string());
     }
     Ok((from, to))
 }
@@ -329,15 +330,15 @@ impl SearchQuery {
 
     /// 檢查檔案大小是否符合上下限條件。
     fn matches_size(&self, size: u64) -> bool {
-        if let Some(min) = self.min_size {
-            if size < min {
-                return false;
-            }
+        if let Some(min) = self.min_size
+            && size < min
+        {
+            return false;
         }
-        if let Some(max) = self.max_size {
-            if size > max {
-                return false;
-            }
+        if let Some(max) = self.max_size
+            && size > max
+        {
+            return false;
         }
         true
     }
@@ -350,15 +351,15 @@ impl SearchQuery {
         let Some(mtime) = modified else {
             return false;
         };
-        if let Some(after) = self.modified_after {
-            if mtime < after {
-                return false;
-            }
+        if let Some(after) = self.modified_after
+            && mtime < after
+        {
+            return false;
         }
-        if let Some(before) = self.modified_before {
-            if mtime > before {
-                return false;
-            }
+        if let Some(before) = self.modified_before
+            && mtime > before
+        {
+            return false;
         }
         true
     }
@@ -398,40 +399,59 @@ fn search_content(
     path: &Path,
     needle: &str,
     case_sensitive: bool,
+    cancel: &AtomicBool,
 ) -> io::Result<Option<(u64, String)>> {
     if needle.is_empty() {
         return Ok(None);
     }
-    let file = File::open(path)?;
-    let mut buffer = Vec::new();
-    file.take(MAX_CONTENT_SCAN_BYTES).read_to_end(&mut buffer)?;
-    if buffer.is_empty() {
-        return Ok(None);
-    }
-    let text = String::from_utf8_lossy(&buffer);
-    let (haystack, needle_cmp) = if case_sensitive {
-        (text.to_string(), needle.to_string())
+    let needle_cmp = if case_sensitive {
+        needle.to_string()
     } else {
-        (text.to_lowercase(), needle.to_lowercase())
+        needle.to_lowercase()
     };
-    let Some(pos) = haystack.find(&needle_cmp) else {
-        return Ok(None);
-    };
-    // Character offset is not needed for line counting; count newlines in the
-    // lowercased/haystack prefix (ASCII newlines are unaffected by lowercase).
-    let line_number = haystack[..pos].bytes().filter(|b| *b == b'\n').count() as u64 + 1;
-    let line_index = (line_number.saturating_sub(1)) as usize;
-    let line_text = text
-        .lines()
-        .nth(line_index)
-        .or_else(|| haystack.lines().nth(line_index))
-        .unwrap_or("")
-        .trim();
-    let mut preview: String = line_text.chars().take(200).collect();
-    if preview.chars().count() < line_text.chars().count() {
-        preview.push_str("...");
+    // 區塊之間保留足夠的重疊位元組，跨區塊的符合也找得到。
+    let overlap = needle.len() * 4 + 4;
+    let mut file = File::open(path)?;
+    let mut window: Vec<u8> = Vec::new();
+    // 視窗開頭之前（已丟棄的位元組）出現的換行數。
+    let mut lines_before = 0u64;
+    let mut chunk = vec![0u8; CONTENT_CHUNK_BYTES];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let read = file.read(&mut chunk)?;
+        if read == 0 {
+            return Ok(None);
+        }
+        window.extend_from_slice(&chunk[..read]);
+        let text = String::from_utf8_lossy(&window);
+        let haystack = if case_sensitive {
+            text.to_string()
+        } else {
+            text.to_lowercase()
+        };
+        if let Some(pos) = haystack.find(&needle_cmp) {
+            // ASCII 換行不受小寫轉換影響。
+            let line_in_window = haystack[..pos].bytes().filter(|b| *b == b'\n').count();
+            let line_text = text
+                .lines()
+                .nth(line_in_window)
+                .or_else(|| haystack.lines().nth(line_in_window))
+                .unwrap_or("")
+                .trim();
+            let mut preview: String = line_text.chars().take(200).collect();
+            if preview.chars().count() < line_text.chars().count() {
+                preview.push_str("...");
+            }
+            return Ok(Some((lines_before + line_in_window as u64 + 1, preview)));
+        }
+        if window.len() > overlap {
+            let drop = window.len() - overlap;
+            lines_before += window[..drop].iter().filter(|b| **b == b'\n').count() as u64;
+            window.drain(..drop);
+        }
     }
-    Ok(Some((line_number, preview)))
 }
 
 /// Search `query.root` recursively. Individual unreadable files/folders are
@@ -464,6 +484,7 @@ pub fn search_files(
         query.max_results
     };
 
+    #[allow(clippy::too_many_arguments)]
     fn walk(
         dir: &Path,
         query: &SearchQuery,
@@ -554,7 +575,7 @@ pub fn search_files(
                 continue;
             }
             stats.files_scanned += 1;
-            if stats.files_scanned % 32 == 0 {
+            if stats.files_scanned.is_multiple_of(32) {
                 progress(stats);
             }
             if !matches_mask(&query.mask, &name) {
@@ -563,7 +584,12 @@ pub fn search_files(
             let meta = entry.metadata().ok();
             let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
             let modified = meta.as_ref().and_then(|m| m.modified().ok());
-            if !query.matches_size(size) || !query.matches_modified(modified) {
+            // 讀不到大小時，只有在任何大小都符合條件下才保留（不把未知當成 0）。
+            let size_ok = match &meta {
+                Some(m) => query.matches_size(m.len()),
+                None => query.matches_size(0) && query.matches_size(u64::MAX),
+            };
+            if !size_ok || !query.matches_modified(modified) {
                 continue;
             }
             if query.attributes.is_active() {
@@ -573,7 +599,7 @@ pub fn search_files(
                 }
             }
             if content_search {
-                match search_content(&path, content_needle, query.case_sensitive) {
+                match search_content(&path, content_needle, query.case_sensitive, cancel) {
                     Ok(Some((line_number, line_preview))) => {
                         let key = path_key(&path);
                         if seen.insert(key) {
@@ -646,6 +672,28 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn content_search_streams_across_chunks() {
+        let dir = temp_dir("chunks");
+        let path = dir.join("big.txt");
+        let mut data = "line\n".repeat(3);
+        data.push_str(&"x".repeat(CONTENT_CHUNK_BYTES - data.len() - 3));
+        data.push_str("NeEDle here\n");
+        fs::write(&path, &data).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (line, preview) = search_content(&path, "needle", false, &cancel)
+            .unwrap()
+            .unwrap();
+        assert_eq!(line, 4);
+        assert!(preview.ends_with("NeEDle here"));
+        assert!(
+            search_content(&path, "absent", false, &cancel)
+                .unwrap()
+                .is_none()
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn names(result: &SearchResult) -> Vec<String> {

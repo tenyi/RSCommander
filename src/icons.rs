@@ -225,7 +225,9 @@ const THEMED_ICONS: [Icon; 12] = [
 pub struct IconSet {
     theme: IconTheme,
     textures: HashMap<Icon, TextureHandle>,
-    app_icons: HashMap<AppIconStyle, TextureHandle>,
+    /// App Icon 預覽只在設定畫面用到：第一次需要時才解碼縮放（Lanczos3 很耗時）。
+    app_icons: std::cell::RefCell<HashMap<AppIconStyle, TextureHandle>>,
+    ctx: egui::Context,
 }
 
 /// 檔案列表圖示的光柵化尺寸（像素）；顯示時再由 GPU 以 mipmap 縮小。
@@ -264,19 +266,11 @@ impl IconSet {
                 (icon, handle)
             })
             .collect();
-        let app_icons = AppIconStyle::ALL
-            .iter()
-            .map(|&style| {
-                let rgba = app_icon_rgba_for(style, 128);
-                let image = ColorImage::from_rgba_unmultiplied([128, 128], &rgba);
-                let handle = ctx.load_texture(format!("rsc_app_icon_{style:?}"), image, options);
-                (style, handle)
-            })
-            .collect();
         IconSet {
             theme,
             textures,
-            app_icons,
+            app_icons: Default::default(),
+            ctx: ctx.clone(),
         }
     }
 
@@ -329,10 +323,21 @@ impl IconSet {
 
     /// 給設定畫面預覽 4 款 App Icon 使用的圖片來源。
     pub fn app_icon_image(&self, style: AppIconStyle, size: f32) -> egui::Image<'static> {
-        egui::Image::new(egui::load::SizedTexture::new(
-            self.app_icons[&style].id(),
-            egui::vec2(size, size),
-        ))
+        let id = self
+            .app_icons
+            .borrow_mut()
+            .entry(style)
+            .or_insert_with(|| {
+                let rgba = app_icon_rgba_for(style, 128);
+                let image = ColorImage::from_rgba_unmultiplied([128, 128], &rgba);
+                self.ctx.load_texture(
+                    format!("rsc_app_icon_{style:?}"),
+                    image,
+                    icon_texture_options(),
+                )
+            })
+            .id();
+        egui::Image::new(egui::load::SizedTexture::new(id, egui::vec2(size, size)))
     }
 }
 
@@ -387,6 +392,7 @@ pub struct Canvas {
 
 impl Canvas {
     pub fn new(size: usize, units: f32) -> Canvas {
+        let size = size.max(1);
         Canvas {
             size,
             scale: size as f32 / units,
@@ -509,13 +515,17 @@ fn ellipse(x: f32, y: f32, cx: f32, cy: f32, rx: f32, ry: f32) -> f32 {
 fn segment(x: f32, y: f32, a: (f32, f32), b: (f32, f32), r: f32) -> f32 {
     let (px, py) = (x - a.0, y - a.1);
     let (bx, by) = (b.0 - a.0, b.1 - a.1);
-    let h = ((px * bx + py * by) / (bx * bx + by * by)).clamp(0.0, 1.0);
+    // 零長度線段時分母為 0：退化成圓點，避免 NaN。
+    let h = ((px * bx + py * by) / (bx * bx + by * by).max(f32::EPSILON)).clamp(0.0, 1.0);
     ((px - bx * h).powi(2) + (py - by * h).powi(2)).sqrt() - r
 }
 
 /// 任意簡單多邊形的有號距離（Inigo Quilez 演算法）。
 fn polygon(x: f32, y: f32, pts: &[(f32, f32)]) -> f32 {
     let n = pts.len();
+    if n == 0 {
+        return f32::INFINITY;
+    }
     let mut d = (x - pts[0].0).powi(2) + (y - pts[0].1).powi(2);
     let mut s = 1.0f32;
     let mut j = n - 1;
@@ -523,7 +533,7 @@ fn polygon(x: f32, y: f32, pts: &[(f32, f32)]) -> f32 {
         let (vi, vj) = (pts[i], pts[j]);
         let (ex, ey) = (vj.0 - vi.0, vj.1 - vi.1);
         let (wx, wy) = (x - vi.0, y - vi.1);
-        let h = ((wx * ex + wy * ey) / (ex * ex + ey * ey)).clamp(0.0, 1.0);
+        let h = ((wx * ex + wy * ey) / (ex * ex + ey * ey).max(f32::EPSILON)).clamp(0.0, 1.0);
         let (bx, by) = (wx - ex * h, wy - ey * h);
         d = d.min(bx * bx + by * by);
         let c1 = y >= vi.1;
@@ -1332,7 +1342,8 @@ fn draw_tool_icon(c: &mut Canvas, icon: Icon) {
             } else {
                 (0x7FC6FF, 0x1450A8, 0x0B3F86)
             };
-            let arcs: Vec<(Box<dyn Fn(f32, f32) -> f32>, [(f32, f32); 3])> = if icon == Icon::Sync {
+            type ArcSpec = (Box<dyn Fn(f32, f32) -> f32>, [(f32, f32); 3]);
+            let arcs: Vec<ArcSpec> = if icon == Icon::Sync {
                 vec![
                     (
                         Box::new(|x: f32, y: f32| {
