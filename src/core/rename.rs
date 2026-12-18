@@ -348,9 +348,11 @@ mod tests {
                 p
             })
             .collect();
-        let mut rules = RenameRules::default();
-        rules.pattern = "[N]_[C]".to_string();
-        rules.counter_digits = 3;
+        let rules = RenameRules {
+            pattern: "[N]_[C]".to_string(),
+            counter_digits: 3,
+            ..RenameRules::default()
+        };
         let plan = build_rename_plan(&files, &rules).unwrap();
         assert_eq!(plan[0].new_name, "one_001.txt");
         assert_eq!(plan[1].new_name, "two_002.txt");
@@ -365,8 +367,10 @@ mod tests {
 
     #[test]
     fn extension_token_is_not_appended_twice() {
-        let mut rules = RenameRules::default();
-        rules.pattern = "[N]-copy.[E]".to_string();
+        let rules = RenameRules {
+            pattern: "[N]-copy.[E]".to_string(),
+            ..RenameRules::default()
+        };
         let plan = build_rename_plan(&[PathBuf::from("/tmp/file.txt")], &rules).unwrap();
         assert_eq!(plan[0].new_name, "file-copy.txt");
     }
@@ -376,12 +380,14 @@ mod tests {
         let root = temp_dir("replace");
         let file = root.join("Report_2026.TXT");
         fs::write(&file, "x").unwrap();
-        let mut rules = RenameRules::default();
-        rules.search = "_2026".to_string();
-        rules.replace = "_final".to_string();
-        rules.case_mode = CaseMode::Lower;
-        rules.prefix = "pre-".to_string();
-        rules.suffix = "-v1".to_string();
+        let rules = RenameRules {
+            search: "_2026".to_string(),
+            replace: "_final".to_string(),
+            case_mode: CaseMode::Lower,
+            prefix: "pre-".to_string(),
+            suffix: "-v1".to_string(),
+            ..RenameRules::default()
+        };
         let plan = build_rename_plan(&[file], &rules).unwrap();
         assert_eq!(plan[0].new_name, "pre-report_final-v1.TXT");
         let _ = fs::remove_dir_all(&root);
@@ -395,14 +401,18 @@ mod tests {
         fs::write(&a, "x").unwrap();
         fs::write(&b, "y").unwrap();
 
-        let mut rules = RenameRules::default();
-        rules.pattern = "same".to_string();
+        let rules = RenameRules {
+            pattern: "same".to_string(),
+            ..RenameRules::default()
+        };
         let errs = build_rename_plan(&[a.clone(), b.clone()], &rules).unwrap_err();
         assert!(errs.iter().any(|e| e.contains("collides")));
 
-        let mut bad = RenameRules::default();
-        bad.pattern = "bad/name".to_string();
-        let errs = build_rename_plan(&[a.clone()], &bad).unwrap_err();
+        let bad = RenameRules {
+            pattern: "bad/name".to_string(),
+            ..RenameRules::default()
+        };
+        let errs = build_rename_plan(std::slice::from_ref(&a), &bad).unwrap_err();
         assert!(errs.iter().any(|e| e.contains("not allowed")));
 
         let _ = fs::remove_dir_all(&root);

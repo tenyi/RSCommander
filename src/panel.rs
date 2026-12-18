@@ -1304,7 +1304,7 @@ mod tests {
         fs::write(src.join("a.txt"), b"hello").unwrap();
         fs::write(src.join("sub").join("b.txt"), b"world").unwrap();
         let zip_path = root.join("test.zip");
-        create_zip(&zip_path, &[src.clone()], true).unwrap();
+        create_zip(&zip_path, std::slice::from_ref(&src), true).unwrap();
 
         let mut tab = Tab::new(
             &root,
@@ -1368,7 +1368,7 @@ mod tests {
         fs::write(src.join("large.txt"), vec![0u8; 50]).unwrap();
         fs::write(src.join("data.rs"), b"rs").unwrap();
         let zip_path = root.join("f.zip");
-        create_zip(&zip_path, &[src.clone()], false).unwrap();
+        create_zip(&zip_path, std::slice::from_ref(&src), false).unwrap();
 
         let mut tab = Tab::new(
             &root,

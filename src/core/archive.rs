@@ -891,7 +891,7 @@ mod tests {
         let zip_path = root.join("out.zip");
 
         // Empty dir entries and files are both recorded.
-        let report = create_zip(&zip_path, &[src.clone()], true).unwrap();
+        let report = create_zip(&zip_path, std::slice::from_ref(&src), true).unwrap();
         assert_eq!(report.copied_files, 2);
         assert!(is_zip_file(&zip_path));
 
@@ -927,7 +927,7 @@ mod tests {
         fs::write(&src, &content).unwrap();
         for (name, compress) in [("stored.zip", false), ("deflate.zip", true)] {
             let zip_path = root.join(name);
-            create_zip(&zip_path, &[src.clone()], compress).unwrap();
+            create_zip(&zip_path, std::slice::from_ref(&src), compress).unwrap();
             let out = root.join(format!("out_{name}"));
             fs::create_dir_all(&out).unwrap();
             let report = extract_archive_selection(
@@ -951,7 +951,7 @@ mod tests {
         fs::write(src.join("one.txt"), b"one").unwrap();
         fs::write(src.join("nested").join("two.txt"), b"two").unwrap();
         let zip_path = root.join("a.zip");
-        create_zip(&zip_path, &[src.clone()], false).unwrap();
+        create_zip(&zip_path, std::slice::from_ref(&src), false).unwrap();
 
         let dest = root.join("dest");
         fs::create_dir_all(&dest).unwrap();
@@ -1004,15 +1004,28 @@ mod tests {
         let zip_path = root.join("big.zip");
         let cancel = AtomicBool::new(true);
         let mut sink = |_p: &JobProgress| {};
-        let err =
-            create_zip_controlled(&zip_path, &[src.clone()], true, &cancel, &mut sink).unwrap_err();
+        let err = create_zip_controlled(
+            &zip_path,
+            std::slice::from_ref(&src),
+            true,
+            &cancel,
+            &mut sink,
+        )
+        .unwrap_err();
         assert!(err.is_cancelled());
         assert!(!zip_path.exists());
 
         let cancel = AtomicBool::new(false);
         let mut updates: Vec<JobProgress> = Vec::new();
         let mut sink = |p: &JobProgress| updates.push(p.clone());
-        create_zip_controlled(&zip_path, &[src.clone()], true, &cancel, &mut sink).unwrap();
+        create_zip_controlled(
+            &zip_path,
+            std::slice::from_ref(&src),
+            true,
+            &cancel,
+            &mut sink,
+        )
+        .unwrap();
         assert!(updates.iter().any(|p| p.bytes_total == 200_000));
         assert!(updates.last().unwrap().items_done >= 1);
 
@@ -1048,7 +1061,7 @@ mod tests {
         fs::create_dir_all(&src).unwrap();
         fs::write(src.join("a.txt"), b"a").unwrap();
         let inside = src.join("out.zip");
-        assert!(create_zip(&inside, &[src.clone()], true).is_err());
+        assert!(create_zip(&inside, std::slice::from_ref(&src), true).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -606,34 +606,36 @@ mod tests {
 
     #[test]
     fn round_trips_settings() {
-        let mut cfg = Config::default();
-        cfg.show_hidden = false;
-        cfg.left_tabs = vec![TabConfig {
-            path: r"C:\Windows".to_string(),
-            sort_column: SortColumn::Size,
-            sort_order: SortOrder::Descending,
-            filter: "*.exe".to_string(),
-        }];
-        cfg.right_tabs = vec![TabConfig {
-            path: r"D:\Work = stuff".to_string(),
-            ..TabConfig::default()
-        }];
-        cfg.command_history = vec!["notepad.exe".to_string(), "cmd /c dir".to_string()];
-        cfg.font_family = "Consolas".to_string();
-        cfg.font_size = 16.0;
-        cfg.font_bold = true;
-        cfg.panel_bg = "ececec".to_string();
-        cfg.text_color = "141414".to_string();
-        cfg.selection_color = "0078d7".to_string();
-        cfg.language = Language::TraditionalChinese;
-        cfg.theme = ThemeMode::Dark;
-        cfg.icon_theme = IconTheme::MacOs3D;
-        cfg.app_icon = AppIconStyle::LiquidGlass;
-        cfg.dark_panel_bg = "1e1e1e".to_string();
-        cfg.shortcuts = vec![
-            ("RenameInPlace".to_string(), "Shift+F6 F2".to_string()),
-            ("Refresh".to_string(), String::new()),
-        ];
+        let cfg = Config {
+            show_hidden: false,
+            left_tabs: vec![TabConfig {
+                path: r"C:\Windows".to_string(),
+                sort_column: SortColumn::Size,
+                sort_order: SortOrder::Descending,
+                filter: "*.exe".to_string(),
+            }],
+            right_tabs: vec![TabConfig {
+                path: r"D:\Work = stuff".to_string(),
+                ..TabConfig::default()
+            }],
+            command_history: vec!["notepad.exe".to_string(), "cmd /c dir".to_string()],
+            font_family: "Consolas".to_string(),
+            font_size: 16.0,
+            font_bold: true,
+            panel_bg: "ececec".to_string(),
+            text_color: "141414".to_string(),
+            selection_color: "0078d7".to_string(),
+            language: Language::TraditionalChinese,
+            theme: ThemeMode::Dark,
+            icon_theme: IconTheme::MacOs3D,
+            app_icon: AppIconStyle::LiquidGlass,
+            dark_panel_bg: "1e1e1e".to_string(),
+            shortcuts: vec![
+                ("RenameInPlace".to_string(), "Shift+F6 F2".to_string()),
+                ("Refresh".to_string(), String::new()),
+            ],
+            ..Config::default()
+        };
 
         let text = cfg.serialize();
         let parsed = Config::parse(&text);
@@ -683,8 +685,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rscommander_cfg_{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("rscommander.ini");
-        let mut cfg = Config::default();
-        cfg.show_hidden = true;
+        let cfg = Config {
+            show_hidden: true,
+            ..Config::default()
+        };
         cfg.save_exact(&path).unwrap();
         assert!(Config::try_load(&path).unwrap().show_hidden);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
