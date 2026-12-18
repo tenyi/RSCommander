@@ -11,6 +11,7 @@ pub mod i18n;
 pub mod app;
 pub mod core;
 pub mod icons;
+pub mod keymap;
 pub mod panel;
 pub mod skin;
 pub mod viewer;

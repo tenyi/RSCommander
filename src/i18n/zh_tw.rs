@@ -81,7 +81,6 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("Quick View", "快速檢視"),
     ("(empty)", "（空）"),
     ("Close", "關閉"),
-    ("Close Quick View (Ctrl+Q)", "關閉快速檢視 (Ctrl+Q)"),
     ("Compare by content is only available for filesystem files in both panels.", "比對內容只能用在兩個面板中的一般檔案。"),
     ("Not a regular file: {}", "不是一般檔案：{}"),
     ("Compare failed: {}", "比對失敗：{}"),
@@ -121,35 +120,20 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("Quick search cleared", "已清除快速搜尋"),
     ("Filter cleared", "已清除篩選"),
     ("Help", "說明"),
-    ("F1 Help", "F1 說明"),
     ("Settings", "設定"),
-    ("Settings (Alt+O)", "設定 (Alt+O)"),
     ("Filter", "篩選"),
-    ("Quick filter (Ctrl+S)", "快速篩選 (Ctrl+S)"),
     ("Select", "選取"),
-    ("Select mask (+)", "依條件選取 (+)"),
     ("Drives", "磁碟機"),
-    ("Drives (Alt+F1/F2)", "磁碟機 (Alt+F1/F2)"),
-    ("Quick View (Ctrl+Q)", "快速檢視 (Ctrl+Q)"),
     ("Find", "搜尋"),
-    ("Find Files (Alt+F7)", "搜尋檔案 (Alt+F7)"),
     ("Compare", "比對"),
-    ("Compare (Alt+C)", "比對內容 (Alt+C)"),
     ("Sync", "同步"),
-    ("Sync Dirs (Alt+S)", "同步資料夾 (Alt+S)"),
     ("Compare Lists", "比對清單"),
-    ("Compare Lists (Shift+F2)", "比對檔案清單 (Shift+F2)"),
     ("Hide Same", "隱藏相同"),
-    ("Hide Same (Ctrl+Shift+F2)", "隱藏相同檔案 (Ctrl+Shift+F2)"),
     ("{} free on active drive", "作用中磁碟機剩餘 {}"),
-    ("Close tab (Ctrl+W)", "關閉分頁 (Ctrl+W)"),
-    ("New tab (Ctrl+T)", "新增分頁 (Ctrl+T)"),
     ("Up", "上層"),
     ("Up (Backspace)", "上層 (Backspace)"),
     ("Back", "返回"),
-    ("Back (Alt+Left)", "返回 (Alt+Left)"),
     ("Forward", "前進"),
-    ("Forward (Alt+Right)", "前進 (Alt+Right)"),
     ("Comparison:", "比對："),
     ("Identical files are hidden. Press F2 to restore.", "已隱藏相同的檔案，按 F2 還原。"),
     ("Path - press Enter to go", "路徑 - 按 Enter 前往"),
@@ -164,22 +148,9 @@ pub const ENTRIES: &[(&str, &str)] = &[
     (", {} selected ({})", "，已選取 {} 個（{}）"),
     (", filter: {}", "，篩選：{}"),
     ("{} free", "剩餘 {}"),
-    ("F2 Refresh", "F2 重新整理"),
-    ("F3 View", "F3 檢視"),
-    ("F4 Edit", "F4 編輯"),
-    ("F5 Copy", "F5 複製"),
-    ("F6 Move", "F6 移動"),
-    ("F7 New Folder", "F7 新資料夾"),
-    ("F8 Delete", "F8 刪除"),
-    ("Select All (Ctrl+A)", "全選 (Ctrl+A)"),
     ("Select None", "全部取消選取"),
     ("Invert selection", "反向選取"),
-    ("Cut (Ctrl+X)", "剪下 (Ctrl+X)"),
-    ("Copy Files (Ctrl+C)", "複製檔案 (Ctrl+C)"),
-    ("Paste (Ctrl+V)", "貼上 (Ctrl+V)"),
-    ("Multi Rename (Ctrl+M)", "批次更名 (Ctrl+M)"),
     ("Pack", "壓縮"),
-    ("Pack ZIP (Alt+F5)", "壓縮成 ZIP (Alt+F5)"),
     ("Folders first", "資料夾優先"),
     ("Hidden", "隱藏檔"),
     ("Command line: cd <dir>, md <name>, rd <empty dir>, or a program to run", "命令列：cd <資料夾>、md <名稱>、rd <空資料夾>，或要執行的程式"),
@@ -361,7 +332,14 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("Action", "動作"),
     ("OK", "確定"),
     ("Display", "顯示"),
-    ("Colors", "色彩"),
+    ("Choose the interface language, font family, size and weight.", "設定介面語言、字型家族、大小與粗細。"),
+    ("Appearance", "外觀"),
+    ("Choose light, dark or automatic appearance and customize colors.", "選擇淺色、深色或自動外觀，並自訂配色。"),
+    ("Auto", "自動"),
+    ("Light", "淺色"),
+    ("Dark", "深色"),
+    ("Colors for light appearance", "淺色外觀的配色"),
+    ("Colors for dark appearance", "深色外觀的配色"),
     ("Restore defaults", "還原預設值"),
     ("Language:", "語言："),
     ("Font:", "字型："),
@@ -450,61 +428,64 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("Cannot open file: {}", "無法開啟檔案：{}"),
     ("This is a folder.", "這是資料夾。"),
     ("Read error: {}", "讀取錯誤：{}"),
-    (crate::app::HELP_TEXT, HELP),
+    ("Navigation", "導覽"),
+    ("Selection & view", "選取與檢視"),
+    ("File operations", "檔案作業"),
+    ("Tools", "工具"),
+    ("Drives (left panel)", "磁碟機（左面板）"),
+    ("Drives (right panel)", "磁碟機（右面板）"),
+    ("Go to parent folder", "回到上層資料夾"),
+    ("Open folder", "開啟資料夾"),
+    ("Open folder in new tab", "在新分頁開啟資料夾"),
+    ("Swap panel folders", "交換兩面板的資料夾"),
+    ("Swap whole panels", "交換整個面板"),
+    ("New tab", "新增分頁"),
+    ("New tab in background", "在背景新增分頁"),
+    ("Close tab", "關閉分頁"),
+    ("Next tab", "下一個分頁"),
+    ("Previous tab", "上一個分頁"),
+    ("Select All", "全選"),
+    ("Deselect all", "全部取消選取"),
+    ("Select mask", "依條件選取"),
+    ("Deselect by mask", "依條件取消選取"),
+    ("Select same extension", "選取相同副檔名"),
+    ("Deselect same extension", "取消選取相同副檔名"),
+    ("Quick filter", "快速篩選"),
+    ("Sort by name", "依名稱排序"),
+    ("Sort by extension", "依副檔名排序"),
+    ("Sort by date", "依日期排序"),
+    ("Sort by size", "依大小排序"),
+    ("Refresh", "重新整理"),
+    ("Copy path to command line", "把目前路徑複製到命令列"),
+    ("Edit", "編輯"),
+    ("New text file", "新文字檔"),
+    ("Copy with a new name", "在同一資料夾以新名稱複製"),
+    ("Pack ZIP", "壓縮成 ZIP"),
+    ("Rename in place", "就地更名"),
+    ("New folder in other panel", "在另一面板新增資料夾"),
+    ("Multi Rename", "批次更名"),
+    ("Copy Files", "複製檔案"),
+    ("Cut Files", "剪下檔案"),
+    ("Paste", "貼上"),
+    ("Properties", "內容"),
+    ("Sync Dirs", "同步資料夾"),
+    ("Close Quick View", "關閉快速檢視"),
+    (crate::keymap::FIXED_KEYS_HELP, FIXED_KEYS_HELP),
 ];
 
-const HELP: &str = "\
-導覽
-  Tab            切換作用中面板
-  Enter          開啟資料夾 / 執行檔案
-  Backspace      回到上層資料夾
-  Alt+Left/Right 歷史紀錄 返回 / 前進
-  Alt+F1 / F2    左 / 右面板的磁碟機選單
-  Ctrl+U         交換兩面板的資料夾
-  Ctrl+Shift+U   交換整個面板
-  Ctrl+T         新增分頁（Ctrl+Shift+T：在背景開啟）
-  Ctrl+W         關閉分頁
-  Ctrl+Tab       下一個分頁（Ctrl+Shift+Tab：上一個）
-
-選取與檢視
-  Insert / Space 選取項目並下移
-  Ctrl+A         全選
-  Ctrl+Plus/Minus 全選 / 全部取消選取
-  Plus / Minus   依條件選取 / 取消選取
-  Alt+Plus/Minus 選取 / 取消選取相同副檔名
-  Ctrl+S         依條件快速篩選
-  Esc            清除快速搜尋或篩選
-  Ctrl+F3..F6    依名稱 / 副檔名 / 日期 / 大小排序
-  Ctrl+R / F2    重新整理
-  Ctrl+P         把目前路徑複製到命令列
-  Ctrl+L         計算佔用空間
-  Ctrl+Q         快速檢視：在另一面板預覽游標檔案（切換）
-  Alt+F7         搜尋檔案（名稱條件 / 文字內容）
-  Alt+C          比對內容（選取的檔案，或游標檔案與同名檔）
-  Alt+S          同步資料夾（左右兩個資料夾）
-  Alt+O          設定（語言、字型、粗體、色彩）
-  Shift+F2       比對檔案清單（標記較新 / 缺少的檔案）
-  Ctrl+Shift+F2  標記較新並隱藏相同檔案（F2 還原）
-
-檔案作業（作用中面板；選取項目或游標）
-  F3             檢視檔案           F4      用文字編輯器編輯
-  Shift+F4       新文字檔           Shift+F6 就地更名
-  F5             複製到另一面板 / 解壓縮選取的壓縮檔項目
-  Shift+F5       在同一資料夾以新名稱複製
-  Alt+F5         把選取的檔案/資料夾壓縮成 ZIP
-  在 ZIP 上 Enter 瀏覽壓縮檔內容（F5 解壓縮，F3 檢視項目）
-  F6             移動 / 更名（多選時移到資料夾）
-  F7             新資料夾（Shift+F7：在另一面板）
-  F8 / Delete    刪除到資源回收筒（Shift+F8：永久刪除）
-  Ctrl+M         批次更名工具（樣式可用 [N]、[E]、[C]）
-  Ctrl+C/X/V     複製 / 剪下 / 貼上檔案（CF_HDROP + 內部剪貼簿）
-  Alt+Enter      內容
-  Ctrl+F1        說明（本視窗）
+const FIXED_KEYS_HELP: &str = "\
+固定按鍵
+  Tab              切換作用中面板
+  Enter            開啟資料夾 / 執行檔案（Shift+Enter：交給系統開啟）
+  Backspace        回到上層資料夾
+  Insert / Space   選取項目並下移
+  方向鍵、PgUp/PgDn、Home/End  移動游標
+  Esc              清除快速搜尋、篩選或關閉快速檢視
+  在 ZIP 上 Enter  瀏覽壓縮檔內容（F5 解壓縮，F3 檢視項目）
 
 命令列
-  Alt+F8         開啟命令歷史
-  cd <dir>       切換資料夾
-  md <name>      建立資料夾
-  rd <name>      移除空資料夾
-  <command>      透過系統 shell 執行（cmd.exe / sh）
+  cd <dir>         切換資料夾
+  md <name>        建立資料夾
+  rd <name>        移除空資料夾
+  <command>        透過系統 shell 執行（cmd.exe / sh）
 ";
