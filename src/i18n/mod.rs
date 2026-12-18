@@ -105,7 +105,7 @@ macro_rules! tr {
     ($text:literal) => {
         $crate::i18n::tr($text)
     };
-    ($text:literal, $($arg:expr),+ $(,)?) => {
+    ($text:literal, $($arg:expr_2021),+ $(,)?) => {
         $crate::i18n::fill($crate::i18n::tr($text), &[$(&$arg as &dyn ::std::fmt::Display),+])
     };
 }
