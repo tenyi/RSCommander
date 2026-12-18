@@ -26,7 +26,8 @@ use crate::core::compare::{
     pick_compare_pair,
 };
 use crate::core::config::{
-    Config, DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE, TabConfig, ThemeMode,
+    AppIconStyle, Config, DEFAULT_FONT_SIZE, IconTheme, MAX_FONT_SIZE, MIN_FONT_SIZE, TabConfig,
+    ThemeMode,
 };
 use crate::core::entry::{EntryKind, FileEntry};
 use crate::core::fonts::{self, FontEntry};
@@ -43,7 +44,7 @@ use crate::core::sync::{
     execute_sync_controlled, scan_sync, validate_sync_roots,
 };
 use crate::i18n::{self, Language};
-use crate::icons::{Icon, IconSet, icon_for_extension};
+use crate::icons::{self, Icon, IconSet, icon_for_extension};
 use crate::keymap::{Category, Command, Keymap, Shortcut};
 use crate::panel::{ArchiveLocation, Panel, Tab, fallback_dir};
 use crate::skin::{self, Tone};
@@ -140,6 +141,10 @@ struct DisplaySettings {
     dark_theme: ThemeSettings,
     /// 外觀：跟隨系統 / 淺色 / 深色。
     theme_mode: ThemeMode,
+    /// 工具列與資料夾圖示風格。
+    icon_theme: IconTheme,
+    /// 應用程式視窗／Dock 圖示樣式。
+    app_icon: AppIconStyle,
     /// 介面語言。
     language: Language,
 }
@@ -331,6 +336,10 @@ pub struct App {
     dark_theme: ThemeSettings,
     /// 外觀：跟隨系統 / 淺色 / 深色。
     theme_mode: ThemeMode,
+    /// 工具列與資料夾圖示風格。
+    icon_theme: IconTheme,
+    /// 應用程式視窗／Dock 圖示樣式。
+    app_icon: AppIconStyle,
     /// 介面語言。
     language: Language,
     /// 已安裝字型清單快取（開啟設定畫面時掃描一次即可）。
@@ -381,6 +390,7 @@ impl App {
         )
         .err();
         apply_appearance(ctx, cfg.theme, &theme, &dark_theme);
+        apply_app_icon(ctx, cfg.app_icon);
 
         let make_tabs = |tabs_cfg: &[TabConfig], override_path: &Option<PathBuf>| -> Vec<Tab> {
             if let Some(path) = override_path {
@@ -446,7 +456,7 @@ impl App {
             status_is_error: font_error.is_some(),
             config_path,
             drives: platform::drives(),
-            icons: IconSet::new(ctx),
+            icons: IconSet::new_with_theme(ctx, cfg.icon_theme),
             quick_search: String::new(),
             quick_search_at: None,
             last_window_size: Vec2::new(cfg.window_width, cfg.window_height),
@@ -461,6 +471,8 @@ impl App {
             theme,
             dark_theme,
             theme_mode: cfg.theme,
+            icon_theme: cfg.icon_theme,
+            app_icon: cfg.app_icon,
             language: cfg.language,
             font_list: None,
             keymap: Keymap::with_overrides(
@@ -499,6 +511,8 @@ impl App {
             dark_text_color: color_to_hex(self.dark_theme.text),
             dark_selection_color: color_to_hex(self.dark_theme.selection),
             theme: self.theme_mode,
+            icon_theme: self.icon_theme,
+            app_icon: self.app_icon,
             language: self.language,
             shortcuts: self.keymap.overrides(),
         }
@@ -1414,6 +1428,8 @@ impl App {
             theme: self.theme,
             dark_theme: self.dark_theme,
             theme_mode: self.theme_mode,
+            icon_theme: self.icon_theme,
+            app_icon: self.app_icon,
             language: self.language,
         };
         self.modal = Some(Modal::Settings(SettingsDialog {
@@ -2764,15 +2780,6 @@ impl App {
             let layout = Layout::left_to_right(Align::Center).with_main_wrap(true);
             ui.with_layout(layout, |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                let title = RichText::new("RSCommander")
-                    .strong()
-                    .size(15.0)
-                    .color(by_theme(
-                        Color32::from_rgb(52, 64, 80),
-                        Color32::from_rgb(220, 225, 232),
-                    ));
-                ui.label(title);
-                skin::separator(ui, 44.0);
                 // (圖示, 顯示文字, 無障礙標籤 / 提示)
                 let keymap = &self.keymap;
                 let drives_hint = format!(
@@ -3382,7 +3389,7 @@ impl App {
         let Some(mut modal) = self.modal.take() else {
             return;
         };
-        let outcome = render_modal(ctx, &mut modal);
+        let outcome = render_modal(ctx, &mut modal, &mut self.icons);
         match outcome {
             Outcome::Keep => {
                 self.modal = Some(modal);
@@ -3589,6 +3596,8 @@ impl App {
                 self.theme = settings.theme;
                 self.dark_theme = settings.dark_theme;
                 self.theme_mode = settings.theme_mode;
+                self.icon_theme = settings.icon_theme;
+                self.app_icon = settings.app_icon;
                 self.language = settings.language;
                 match self.save_config() {
                     Ok(path) => {
@@ -4578,7 +4587,7 @@ fn format_job_success(kind: JobKind, report: &OpReport) -> String {
     }
 }
 
-fn render_modal(ctx: &egui::Context, modal: &mut Modal) -> Outcome {
+fn render_modal(ctx: &egui::Context, modal: &mut Modal, icons: &mut IconSet) -> Outcome {
     if ctx.input(|i| i.key_pressed(Key::Escape)) {
         match modal {
             Modal::Finder(dialog) => {
@@ -4593,10 +4602,10 @@ fn render_modal(ctx: &egui::Context, modal: &mut Modal) -> Outcome {
             }
             // 等待按鍵時 Esc 只取消這次輸入（由快速鍵分頁處理）。
             Modal::Settings(dialog) if dialog.capturing.is_some() => {
-                return render_settings_dialog(ctx, dialog);
+                return render_settings_dialog(ctx, dialog, icons);
             }
             // Esc 視同 Cancel：還原開啟對話框前的設定。
-            Modal::Settings(dialog) => restore_original_settings(ctx, dialog),
+            Modal::Settings(dialog) => restore_original_settings(ctx, dialog, icons),
             _ => {}
         }
         return Outcome::Close;
@@ -4619,7 +4628,7 @@ fn render_modal(ctx: &egui::Context, modal: &mut Modal) -> Outcome {
         Modal::Finder(dialog) => render_finder_dialog(ctx, dialog),
         Modal::Compare(dialog) => render_compare_dialog(ctx, dialog),
         Modal::Sync(dialog) => render_sync_dialog(ctx, dialog),
-        Modal::Settings(dialog) => render_settings_dialog(ctx, dialog),
+        Modal::Settings(dialog) => render_settings_dialog(ctx, dialog, icons),
     }
 }
 
@@ -6773,7 +6782,11 @@ fn render_message_dialog(ctx: &egui::Context, dialog: &mut MessageDialog) -> Out
 /// 版面仿 macOS「系統設定」：左側為帶彩色圖示的分類欄，右側為標題卡與圓角分組卡片。
 /// 變更會即時套用（live preview），按 OK 存檔，按 Cancel / Esc 還原開啟對話框
 /// 之前的設定。
-fn render_settings_dialog(ctx: &egui::Context, dialog: &mut SettingsDialog) -> Outcome {
+fn render_settings_dialog(
+    ctx: &egui::Context,
+    dialog: &mut SettingsDialog,
+    icons: &mut IconSet,
+) -> Outcome {
     let mut outcome = Outcome::Keep;
     let frame = egui::Frame::window(&ctx.global_style())
         .inner_margin(0.0)
@@ -6827,7 +6840,7 @@ fn render_settings_dialog(ctx: &egui::Context, dialog: &mut SettingsDialog) -> O
                             ui.set_width(SETTINGS_CONTENT_WIDTH);
                             ui.spacing_mut().item_spacing.x = 6.0;
                             // 字型很大時內容可能超出畫面：卡片區可捲動，底部按鈕固定可見。
-                            let max_height = (ctx.content_rect().height() - 140.0).max(160.0);
+                            let max_height = (ctx.content_rect().height() - 220.0).max(160.0);
                             egui::ScrollArea::vertical()
                                 .max_height(max_height)
                                 .show(ui, |ui| {
@@ -6838,7 +6851,7 @@ fn render_settings_dialog(ctx: &egui::Context, dialog: &mut SettingsDialog) -> O
                                             render_settings_display_tab(ui, &palette, dialog)
                                         }
                                         SettingsTab::Appearance => {
-                                            render_settings_colors_tab(ui, &palette, dialog)
+                                            render_settings_colors_tab(ui, &palette, dialog, icons)
                                         }
                                         SettingsTab::Shortcuts => {
                                             render_settings_shortcuts_tab(ui, &palette, dialog)
@@ -6868,6 +6881,8 @@ fn render_settings_dialog(ctx: &egui::Context, dialog: &mut SettingsDialog) -> O
                                         dialog.settings.theme = ThemeSettings::default();
                                         dialog.settings.dark_theme = ThemeSettings::dark_default();
                                         dialog.settings.theme_mode = ThemeMode::System;
+                                        dialog.settings.icon_theme = IconTheme::default();
+                                        dialog.settings.app_icon = AppIconStyle::default();
                                     }
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -6893,7 +6908,7 @@ fn render_settings_dialog(ctx: &egui::Context, dialog: &mut SettingsDialog) -> O
                                     }
                                     if skin::button(ui, tr!("Cancel")).clicked() {
                                         // 還原開啟對話框前的設定。
-                                        restore_original_settings(ctx, dialog);
+                                        restore_original_settings(ctx, dialog, icons);
                                         outcome = Outcome::Close;
                                     }
                                 });
@@ -6924,7 +6939,7 @@ fn render_settings_dialog(ctx: &egui::Context, dialog: &mut SettingsDialog) -> O
         });
 
     // 設定有變動時即時套用，讓使用者直接看到效果。
-    apply_pending_settings(ctx, dialog);
+    apply_pending_settings(ctx, dialog, icons);
     outcome
 }
 
@@ -7335,11 +7350,32 @@ fn render_settings_shortcuts_tab(
     }
 }
 
-/// 設定畫面 → Appearance 分頁：深淺色模式，以及目前外觀的面板背景、文字與選取高亮色。
+/// 工具列圖示風格的顯示名稱。
+fn icon_theme_label(theme: IconTheme) -> &'static str {
+    match theme {
+        IconTheme::CraftedSkeuo => tr!("Crafted (Classic Pro)"),
+        IconTheme::MacOs3D => tr!("macOS 3D Glass"),
+        IconTheme::ModernDuotone => tr!("Modern Duotone"),
+        IconTheme::Classic => tr!("Built-in Classic"),
+    }
+}
+
+/// 應用程式圖示樣式的顯示名稱。
+fn app_icon_label(style: AppIconStyle) -> &'static str {
+    match style {
+        AppIconStyle::RustCopper => tr!("Rust Copper"),
+        AppIconStyle::DualPane => tr!("Dual Pane"),
+        AppIconStyle::ClassicCompass => tr!("Classic"),
+        AppIconStyle::LiquidGlass => tr!("Liquid Glass"),
+    }
+}
+
+/// 設定畫面 → Appearance 分頁：深淺色模式、面板配色、工具列圖示風格與 App Icon 切換。
 fn render_settings_colors_tab(
     ui: &mut egui::Ui,
     palette: &SettingsPalette,
     dialog: &mut SettingsDialog,
+    icons: &IconSet,
 ) {
     settings_card(ui, palette, |ui| {
         ui.add_space(10.0);
@@ -7402,6 +7438,93 @@ fn render_settings_colors_tab(
         RichText::new(tr!("Colors apply immediately. Selected files stay red."))
             .color(palette.secondary),
     );
+    ui.add_space(10.0);
+
+    // 工具列圖示風格與 App Icon 切換卡片。
+    settings_card(ui, palette, |ui| {
+        settings_row(ui, tr!("Icon theme:"), |ui| {
+            egui::ComboBox::from_id_salt("settings_icon_theme")
+                .width(210.0)
+                .selected_text(icon_theme_label(dialog.settings.icon_theme))
+                .show_ui(ui, |ui| {
+                    for icon_theme in IconTheme::ALL {
+                        ui.selectable_value(
+                            &mut dialog.settings.icon_theme,
+                            icon_theme,
+                            icon_theme_label(icon_theme),
+                        );
+                    }
+                });
+        });
+        settings_row_separator(ui, palette);
+        ui.add_space(10.0);
+        ui.label(tr!("App icon"));
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            for style in AppIconStyle::ALL {
+                let selected = dialog.settings.app_icon == style;
+                if app_icon_tile(ui, palette, icons, style, selected, app_icon_label(style))
+                    .clicked()
+                {
+                    dialog.settings.app_icon = style;
+                }
+            }
+        });
+        ui.add_space(10.0);
+    });
+}
+
+/// 單個 App Icon 選項縮圖卡片；選取時顯示藍色外框。
+fn app_icon_tile(
+    ui: &mut egui::Ui,
+    palette: &SettingsPalette,
+    icons: &IconSet,
+    style: AppIconStyle,
+    selected: bool,
+    label: &str,
+) -> egui::Response {
+    let icon_size = 48.0;
+    let total = Vec2::new(84.0, icon_size + 26.0);
+    let (rect, response) = ui.allocate_exact_size(total, egui::Sense::click());
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, label));
+    let frame_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.center().x, rect.top() + icon_size / 2.0 + 3.0),
+        Vec2::splat(icon_size + 6.0),
+    );
+    let icon_rect = egui::Rect::from_center_size(frame_rect.center(), Vec2::splat(icon_size));
+    let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    let img = icons.app_icon_image(style, icon_size);
+    if let egui::ImageSource::Texture(sized) = img.source(ui.ctx()) {
+        ui.painter().image(sized.id, icon_rect, uv, Color32::WHITE);
+    }
+    let border = if selected {
+        Stroke::new(2.5, palette.accent)
+    } else if response.hovered() {
+        Stroke::new(1.5, palette.secondary)
+    } else {
+        Stroke::new(1.0, palette.card_stroke)
+    };
+    ui.painter().rect_stroke(
+        frame_rect,
+        egui::CornerRadius::same(12),
+        border,
+        egui::StrokeKind::Outside,
+    );
+    let text_color = if selected {
+        ui.visuals().text_color()
+    } else {
+        palette.secondary
+    };
+    ui.painter().text(
+        egui::pos2(rect.center().x, frame_rect.bottom() + 6.0),
+        Align2::CENTER_TOP,
+        label,
+        FontId::proportional(11.5),
+        text_color,
+    );
+    response
 }
 
 /// macOS 風格的外觀縮圖（自動 / 淺色 / 深色），下方為名稱；選取時藍框。
@@ -7485,11 +7608,19 @@ fn theme_mode_tile(
     response
 }
 
-/// 把一組顯示設定套用到 egui（字型 + 配色）。
+/// 即時更新視窗與 Dock 的應用程式圖示。
+fn apply_app_icon(ctx: &egui::Context, style: AppIconStyle) {
+    let icon = Arc::new(icons::app_icon_data(style, 256));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(icon)));
+}
+
+/// 把一組顯示設定套用到 egui（字型 + 配色 + 圖示）。
 fn apply_display_settings(
     ctx: &egui::Context,
     installed: &[FontEntry],
     settings: &DisplaySettings,
+    icons: &mut IconSet,
+    update_app_icon: bool,
 ) -> Result<(), String> {
     apply_font_settings(
         ctx,
@@ -7505,15 +7636,23 @@ fn apply_display_settings(
         &settings.dark_theme,
     );
     i18n::set_language(settings.language);
+    icons.set_theme(ctx, settings.icon_theme);
+    if update_app_icon {
+        apply_app_icon(ctx, settings.app_icon);
+    }
     Ok(())
 }
 
 /// 把設定畫面目前的選擇即時套用到 egui。
-fn apply_pending_settings(ctx: &egui::Context, dialog: &mut SettingsDialog) {
+fn apply_pending_settings(ctx: &egui::Context, dialog: &mut SettingsDialog, icons: &mut IconSet) {
     let desired = dialog.settings.clone();
     if dialog.applied.as_ref() == Some(&desired) {
         return;
     }
+    let app_icon_changed = dialog
+        .applied
+        .as_ref()
+        .is_none_or(|prev| prev.app_icon != desired.app_icon);
     // 粗體：所選家族沒有粗體字重時退回一般字重，並提示使用者。
     let bold_available = fonts::find_bold_variant(&dialog.fonts, &desired.family).is_some();
     dialog.notice = if desired.bold && !bold_available && !desired.family.trim().is_empty() {
@@ -7525,7 +7664,8 @@ fn apply_pending_settings(ctx: &egui::Context, dialog: &mut SettingsDialog) {
         None
     };
 
-    if let Err(err) = apply_display_settings(ctx, &dialog.fonts, &desired) {
+    if let Err(err) = apply_display_settings(ctx, &dialog.fonts, &desired, icons, app_icon_changed)
+    {
         dialog.error = Some(err);
         return;
     }
@@ -7534,9 +7674,17 @@ fn apply_pending_settings(ctx: &egui::Context, dialog: &mut SettingsDialog) {
 }
 
 /// 還原開啟設定對話框前的設定（Cancel / Esc 使用）。
-fn restore_original_settings(ctx: &egui::Context, dialog: &mut SettingsDialog) {
+fn restore_original_settings(
+    ctx: &egui::Context,
+    dialog: &mut SettingsDialog,
+    icons: &mut IconSet,
+) {
     let original = dialog.original.clone();
-    let _ = apply_display_settings(ctx, &dialog.fonts, &original);
+    let app_icon_changed = dialog
+        .applied
+        .as_ref()
+        .is_none_or(|prev| prev.app_icon != original.app_icon);
+    let _ = apply_display_settings(ctx, &dialog.fonts, &original, icons, app_icon_changed);
     dialog.settings = original.clone();
     dialog.applied = Some(original);
     dialog.error = None;
@@ -9105,9 +9253,13 @@ mod tests {
         if let Some(Modal::Settings(dialog)) = harness.state_mut().modal.as_mut() {
             dialog.tab = SettingsTab::Appearance;
             dialog.settings.theme = theme;
+            dialog.settings.icon_theme = IconTheme::MacOs3D;
+            dialog.settings.app_icon = AppIconStyle::LiquidGlass;
         }
-        harness.step();
-        harness.step();
+        // 外觀分頁包含多張卡片，等待 egui 視窗尺寸收斂後再點擊 OK。
+        for _ in 0..4 {
+            harness.step();
+        }
         harness
             .get_by_role_and_label(egui::Role::Button, "OK")
             .click();
@@ -9115,13 +9267,17 @@ mod tests {
         harness.step();
 
         assert_eq!(harness.state().theme, theme);
+        assert_eq!(harness.state().icon_theme, IconTheme::MacOs3D);
+        assert_eq!(harness.state().app_icon, AppIconStyle::LiquidGlass);
         assert!(harness.state().modal.is_none());
 
-        // 配色要寫進設定檔。
+        // 配色與圖示設定要寫進設定檔。
         let ini = std::fs::read_to_string(root.join("test.ini")).unwrap();
         assert!(ini.contains("panel_bg=282c34"), "{ini}");
         assert!(ini.contains("text_color=dcdfe4"), "{ini}");
         assert!(ini.contains("selection_color=e06c75"), "{ini}");
+        assert!(ini.contains("icon_theme=macos_3d"), "{ini}");
+        assert!(ini.contains("app_icon=liquid_glass"), "{ini}");
 
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);

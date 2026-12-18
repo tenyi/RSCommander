@@ -1,13 +1,13 @@
 # RSCommander Handoff
 
-> 更新時間：2026-12-18，已完成繁體中文 i18n、Rust 2024、macOS 風格設定畫面（深淺色外觀 + Shortcuts 分頁）、Quick View Markdown / Mermaid 預覽、macOS 預設 Cmd 快速鍵、關閉視窗背景作業確認、捲動位置記憶、Find Files Feed to listbox、擬物化外觀收尾與 macOS `.app` 打包。下一個任務建議見第 4 節。
+> 更新時間：2026-12-18，已完成繁體中文 i18n、Rust 2024、macOS 風格設定畫面（深淺色外觀 + 圖示主題與 App Icon 切換 + Shortcuts 分頁）、Quick View Markdown / Mermaid 預覽、macOS 預設 Cmd 快速鍵、關閉視窗背景作業確認、捲動位置記憶、Find Files Feed to listbox、擬物化外觀收尾、高解析去背圖示主題包與 macOS `.app` 打包。下一個任務建議見第 4 節。
 > 專案根目錄：目前在 macOS `/Users/tenyi/Projects/RSCommander`（git repo，main 分支）；早期 session 在 Windows `D:\Git\RSCommander` 開發。
 > 使用者語言：繁體中文；文件與回覆用繁中，UI 原始字串用英文（同時是翻譯 key）且避免非 ASCII 裝飾字元；繁中譯文在 `src/i18n/zh_tw.rs`。
 
 ## 1. 專案目標與限制
 
 - 以 **Rust** 乾淨室重製 Total Commander 風格的雙面板檔案管理器；現在同時支援 Windows 與 macOS。
-- 不複製原版二進位、圖示、語言檔、CHM 內容；只依功能規格、公開慣例與隨附文件重建。圖示一律由 `src/icons.rs` 程式繪製。
+- 不複製原版二進位、圖示、語言檔、CHM 內容；只依功能規格、公開慣例與隨附文件重建。高解析工具列與 App 圖示素材為自製生成並內嵌於 `assets/icons/`，其餘圖示由 `src/icons.rs` 程式繪製。
 - 未經使用者要求不要執行原版 `TOTALCMD64.EXE`。
 - Clean-room 分析證據（`.analysis/`）只存在 Windows 那台機器，macOS 上沒有；`.gitignore` 已排除。
 - UI 原始字串只用 ASCII（繁中譯文不受限，但 UI 測試要在英文下跑）；避免 `↑ ← → ▲ ▼ • … —` 等字元，否則 `egui_kittest` 預設字型缺 glyph 會 panic。
@@ -17,14 +17,25 @@
 ## 2. 目前狀態
 
 - 版本：`Cargo.toml` = **0.11.0**（edition 2024）；UI 狀態列顯示 `RSCommander 0.11`。
-- 測試：**107 passed, 0 failed**（macOS：`cargo test --offline`）。`cargo fmt --check` 通過；`./scripts/package_macos.sh` 成功產出 `target/macos/RSCommander.app`。
+- 測試：**108 passed, 0 failed**（macOS：`cargo test --offline`）。`cargo fmt --check` 與 `cargo check --examples` 通過；`./scripts/package_macos.sh` 成功產出 `target/macos/RSCommander.app`。
 - macOS 實機驗證：以臨時 `.app` 包裝 debug 執行檔啟動，截圖確認圖示、擬物化工具列 / 功能鍵列、日期、剩餘空間、磁碟區按鈕（`/`、`Recovery` 等）都正常顯示。
-- Git：`main` 分支（本輪 commit 前為 `a9a323c`，領先 `origin/main` 3 個 commit；本次 commit 後領先 4 個 commit）。功能分支皆已合併並刪除，目前只有 `main`。
+- Git：`main` 分支，本次 commit 後已推送至 `origin/main`。功能分支皆已合併並刪除，目前只有 `main`。
 - 未 commit（刻意）：`.gitignore` 新增的排除項、`.projectmem/` 與 `.codegraph/` 資料夾。新工作請先開分支再改。
 
 ## 3. 近期已完成
 
-### 關閉確認、捲動記憶、Feed to listbox、擬物化收尾與 macOS `.app` 打包
+### 移除左上角標題與新增高解析去背圖示主題／App Icon 切換
+
+- **移除工具列左上角 `RSCommander` 標題與分隔線**：`src/app.rs` `top_summary_ui` 釋放工具列左側版面。
+- **內嵌高解析去背圖示資產（`assets/icons/`）**：透過 `include_bytes!` 將 3 套工具列與資料夾圖示（128×128 RGBA PNG，共 36 張）與 4 款 macOS squircle App Icon（512×512 RGBA PNG，共 4 張）直接編譯進執行檔，零外部路徑依賴。
+- **設定持久化（`src/core/config.rs`）**：新增 `IconTheme`（預設 `CraftedSkeuo` 風格 C，可切換 `MacOs3D` 風格 A、`ModernDuotone` 風格 B、`Classic` 內建 SDF）與 `AppIconStyle`（預設 `RustCopper` Option 2，可切換 `DualPane` Option 1、`ClassicCompass` Option 3、`LiquidGlass` Option 4），以 `icon_theme=` 與 `app_icon=` 寫入 `rscommander.ini`。
+- **即時預覽與還原（`src/app.rs`、`src/icons.rs`、`src/i18n/zh_tw.rs`）**：
+  - 「設定 → 外觀」新增「工具列圖示風格」下拉選單與 4 款「應用程式圖示」縮圖選擇器（選取時藍框高亮），切換即時套用（含 `ViewportCommand::Icon` 更新執行中視窗／Dock 圖示），按 Cancel / Esc 還原。
+  - 調整設定對話框卡片捲動區 `max_height`（`height - 220.0`），避免小視窗下底部 OK / Cancel 按鈕被推至邊緣。
+- **啟動與 `.app` 打包預設圖示（`src/main.rs`、`examples/make_iconset.rs`）**：`main.rs` 啟動前即依 `rscommander.ini` 套用偏好 App Icon；`make_iconset.rs` 預設輸出 `RustCopper`（Option 2），亦支援第二個參數指定款式。
+- 測試：新增 `icons::tests::embedded_icon_themes_and_app_icons_decode_cleanly`，擴充 `config::tests::round_trips_settings` 與 `app::tests::settings_dialog_applies_colors_and_saves_them`，總計 108 passed。
+
+### 關閉確認、捲動記憶、Feed to listbox、擬物化收尾與 macOS `.app` 打包（`30e5593`）
 
 - **背景工作進行中關閉視窗確認**：`src/app.rs` 攔截 `viewport().close_requested()`，有背景工作時送出 `ViewportCommand::CancelClose` 並跳出置中確認視窗（`Continue running` / `Cancel job and exit`）；確認取消後設 `cancel` 旗標並關閉視窗。
 - **精確捲動位置記憶**：`src/panel.rs` 的 `DirMemory` 與 `Tab` 記錄 `scroll_offset_y` / `pending_scroll_offset_y`，離開目錄、切換分頁或對調面板時精確還原垂直捲動位置；`src/app.rs` 改由 `TableBuilder::vertical_scroll_offset` 套用並透過 `scroll_out.state.clamped_offset().y` 回寫。
@@ -193,7 +204,7 @@ src/
   viewer.rs         F3 / Quick View 文字與 hex 載入
   mdview.rs         Quick View Markdown 預覽與 Mermaid SVG 點陣化（egui_commonmark + fermaid + resvg）
   keymap.rs         Command 列舉與 Keymap 快速鍵對照表、序列化 / 覆寫
-  icons.rs          3D 擬物化圖示：CPU SDF 光柵器、IconSet 貼圖、App 圖示、工具列圖示
+  icons.rs          高解析內嵌 PNG 圖示主題（IconTheme）與 App Icon（AppIconStyle）＋ CPU SDF 備援光柵器、IconSet 貼圖管理
   skin.rs           擬物化外觀（淺色 / 深色）：漸層 mesh、光澤按鈕、工具列項目與背景、對話框按鈕 / 核取方塊 / 內凹文字框 / 狀態列
   i18n/
     mod.rs          tr! 巨集與語言狀態（AtomicU8）

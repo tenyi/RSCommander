@@ -4,6 +4,7 @@
 //! 搭配漸層、柔和陰影、上半部光澤與描邊。不使用任何外部圖檔，也不複製既有
 //! 產品的圖示；繪製座標一律使用 64 x 64 的設計單位。
 
+use crate::core::config::{AppIconStyle, IconTheme};
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use std::collections::HashMap;
 
@@ -129,31 +130,168 @@ pub fn icon_for_extension(ext: &str) -> Icon {
     }
 }
 
-/// 已上傳到 egui 的圖示貼圖。
+/// 依圖示主題與圖示種類回傳內嵌的高解析去背 PNG 位元組（若無則回退程式化 SDF 繪製）。
+fn embedded_toolbar_png(theme: IconTheme, icon: Icon) -> Option<&'static [u8]> {
+    match theme {
+        IconTheme::Classic => None,
+        IconTheme::CraftedSkeuo => Some(match icon {
+            Icon::Help => include_bytes!("../assets/icons/crafted_skeuo/help.png"),
+            Icon::Settings => include_bytes!("../assets/icons/crafted_skeuo/settings.png"),
+            Icon::Filter => include_bytes!("../assets/icons/crafted_skeuo/filter.png"),
+            Icon::SelectMask => include_bytes!("../assets/icons/crafted_skeuo/select_mask.png"),
+            Icon::Drive => include_bytes!("../assets/icons/crafted_skeuo/drive.png"),
+            Icon::QuickView => include_bytes!("../assets/icons/crafted_skeuo/quick_view.png"),
+            Icon::Find => include_bytes!("../assets/icons/crafted_skeuo/find.png"),
+            Icon::Compare => include_bytes!("../assets/icons/crafted_skeuo/compare.png"),
+            Icon::Sync => include_bytes!("../assets/icons/crafted_skeuo/sync.png"),
+            Icon::CompareLists => {
+                include_bytes!("../assets/icons/crafted_skeuo/compare_lists.png")
+            }
+            Icon::HideSame => include_bytes!("../assets/icons/crafted_skeuo/hide_same.png"),
+            Icon::Folder => include_bytes!("../assets/icons/crafted_skeuo/folder.png"),
+            _ => return None,
+        }),
+        IconTheme::MacOs3D => Some(match icon {
+            Icon::Help => include_bytes!("../assets/icons/macos_3d/help.png"),
+            Icon::Settings => include_bytes!("../assets/icons/macos_3d/settings.png"),
+            Icon::Filter => include_bytes!("../assets/icons/macos_3d/filter.png"),
+            Icon::SelectMask => include_bytes!("../assets/icons/macos_3d/select_mask.png"),
+            Icon::Drive => include_bytes!("../assets/icons/macos_3d/drive.png"),
+            Icon::QuickView => include_bytes!("../assets/icons/macos_3d/quick_view.png"),
+            Icon::Find => include_bytes!("../assets/icons/macos_3d/find.png"),
+            Icon::Compare => include_bytes!("../assets/icons/macos_3d/compare.png"),
+            Icon::Sync => include_bytes!("../assets/icons/macos_3d/sync.png"),
+            Icon::CompareLists => include_bytes!("../assets/icons/macos_3d/compare_lists.png"),
+            Icon::HideSame => include_bytes!("../assets/icons/macos_3d/hide_same.png"),
+            Icon::Folder => include_bytes!("../assets/icons/macos_3d/folder.png"),
+            _ => return None,
+        }),
+        IconTheme::ModernDuotone => Some(match icon {
+            Icon::Help => include_bytes!("../assets/icons/modern_duotone/help.png"),
+            Icon::Settings => include_bytes!("../assets/icons/modern_duotone/settings.png"),
+            Icon::Filter => include_bytes!("../assets/icons/modern_duotone/filter.png"),
+            Icon::SelectMask => include_bytes!("../assets/icons/modern_duotone/select_mask.png"),
+            Icon::Drive => include_bytes!("../assets/icons/modern_duotone/drive.png"),
+            Icon::QuickView => include_bytes!("../assets/icons/modern_duotone/quick_view.png"),
+            Icon::Find => include_bytes!("../assets/icons/modern_duotone/find.png"),
+            Icon::Compare => include_bytes!("../assets/icons/modern_duotone/compare.png"),
+            Icon::Sync => include_bytes!("../assets/icons/modern_duotone/sync.png"),
+            Icon::CompareLists => {
+                include_bytes!("../assets/icons/modern_duotone/compare_lists.png")
+            }
+            Icon::HideSame => include_bytes!("../assets/icons/modern_duotone/hide_same.png"),
+            Icon::Folder => include_bytes!("../assets/icons/modern_duotone/folder.png"),
+            _ => return None,
+        }),
+    }
+}
+
+/// 依應用程式圖示樣式回傳內嵌的 512×512 去背 PNG 位元組。
+fn embedded_app_icon_png(style: AppIconStyle) -> &'static [u8] {
+    match style {
+        AppIconStyle::RustCopper => include_bytes!("../assets/icons/app/rust_copper.png"),
+        AppIconStyle::DualPane => include_bytes!("../assets/icons/app/dual_pane.png"),
+        AppIconStyle::ClassicCompass => include_bytes!("../assets/icons/app/classic_compass.png"),
+        AppIconStyle::LiquidGlass => include_bytes!("../assets/icons/app/liquid_glass.png"),
+    }
+}
+
+/// 將內嵌 PNG 解碼為 `egui::ColorImage`。
+fn decode_png_color_image(bytes: &[u8]) -> ColorImage {
+    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+        .expect("embedded icon PNG must be valid")
+        .to_rgba8();
+    let (w, h) = img.dimensions();
+    ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw())
+}
+
+/// 支援高解析主題切換的 12 個工具列與資料夾圖示清單。
+const THEMED_ICONS: [Icon; 12] = [
+    Icon::Help,
+    Icon::Settings,
+    Icon::Filter,
+    Icon::SelectMask,
+    Icon::Drive,
+    Icon::QuickView,
+    Icon::Find,
+    Icon::Compare,
+    Icon::Sync,
+    Icon::CompareLists,
+    Icon::HideSame,
+    Icon::Folder,
+];
+
+/// 已上傳到 egui 的圖示貼圖（含目前圖示主題與 4 款 App Icon 預覽貼圖）。
 pub struct IconSet {
+    theme: IconTheme,
     textures: HashMap<Icon, TextureHandle>,
+    app_icons: HashMap<AppIconStyle, TextureHandle>,
 }
 
 /// 檔案列表圖示的光柵化尺寸（像素）；顯示時再由 GPU 以 mipmap 縮小。
 const ICON_PIXELS: usize = 64;
 
+fn icon_texture_options() -> TextureOptions {
+    TextureOptions {
+        magnification: egui::TextureFilter::Linear,
+        minification: egui::TextureFilter::Linear,
+        wrap_mode: egui::TextureWrapMode::ClampToEdge,
+        mipmap_mode: Some(egui::TextureFilter::Linear),
+    }
+}
+
+fn build_icon_image(theme: IconTheme, icon: Icon) -> ColorImage {
+    if let Some(bytes) = embedded_toolbar_png(theme, icon) {
+        decode_png_color_image(bytes)
+    } else {
+        render_icon(icon, ICON_PIXELS).to_color_image()
+    }
+}
+
 impl IconSet {
     pub fn new(ctx: &egui::Context) -> IconSet {
-        let options = TextureOptions {
-            magnification: egui::TextureFilter::Linear,
-            minification: egui::TextureFilter::Linear,
-            wrap_mode: egui::TextureWrapMode::ClampToEdge,
-            mipmap_mode: Some(egui::TextureFilter::Linear),
-        };
+        Self::new_with_theme(ctx, IconTheme::default())
+    }
+
+    /// 依指定的工具列圖示主題建立貼圖快取。
+    pub fn new_with_theme(ctx: &egui::Context, theme: IconTheme) -> IconSet {
+        let options = icon_texture_options();
         let textures = Icon::ALL
             .iter()
             .map(|&icon| {
-                let image = render_icon(icon, ICON_PIXELS).to_color_image();
+                let image = build_icon_image(theme, icon);
                 let handle = ctx.load_texture(format!("rsc_icon_{icon:?}"), image, options);
                 (icon, handle)
             })
             .collect();
-        IconSet { textures }
+        let app_icons = AppIconStyle::ALL
+            .iter()
+            .map(|&style| {
+                let rgba = app_icon_rgba_for(style, 128);
+                let image = ColorImage::from_rgba_unmultiplied([128, 128], &rgba);
+                let handle = ctx.load_texture(format!("rsc_app_icon_{style:?}"), image, options);
+                (style, handle)
+            })
+            .collect();
+        IconSet {
+            theme,
+            textures,
+            app_icons,
+        }
+    }
+
+    /// 切換圖示主題；僅在主題變更時更新有對應高解析素材的貼圖。
+    pub fn set_theme(&mut self, ctx: &egui::Context, theme: IconTheme) {
+        if self.theme == theme {
+            return;
+        }
+        self.theme = theme;
+        let options = icon_texture_options();
+        for icon in THEMED_ICONS {
+            let image = build_icon_image(theme, icon);
+            let handle = ctx.load_texture(format!("rsc_icon_{icon:?}"), image, options);
+            self.textures.insert(icon, handle);
+        }
     }
 
     pub fn texture(&self, icon: Icon) -> &TextureHandle {
@@ -188,11 +326,46 @@ impl IconSet {
             egui::vec2(size, size),
         ))
     }
+
+    /// 給設定畫面預覽 4 款 App Icon 使用的圖片來源。
+    pub fn app_icon_image(&self, style: AppIconStyle, size: f32) -> egui::Image<'static> {
+        egui::Image::new(egui::load::SizedTexture::new(
+            self.app_icons[&style].id(),
+            egui::vec2(size, size),
+        ))
+    }
 }
 
-/// 應用程式圖示（未預乘 alpha 的 RGBA），供視窗 / Dock 圖示使用。
+/// 依指定的應用程式圖示樣式產生未預乘 alpha 的 RGBA 位元組。
+pub fn app_icon_rgba_for(style: AppIconStyle, size: usize) -> Vec<u8> {
+    let img =
+        image::load_from_memory_with_format(embedded_app_icon_png(style), image::ImageFormat::Png)
+            .expect("embedded app icon PNG must be valid");
+    let resized = if img.width() as usize == size && img.height() as usize == size {
+        img.to_rgba8()
+    } else {
+        img.resize_exact(
+            size as u32,
+            size as u32,
+            image::imageops::FilterType::Lanczos3,
+        )
+        .to_rgba8()
+    };
+    resized.into_raw()
+}
+
+/// 建立供 egui 視窗與 Dock 使用的 `IconData`。
+pub fn app_icon_data(style: AppIconStyle, size: usize) -> egui::IconData {
+    egui::IconData {
+        rgba: app_icon_rgba_for(style, size),
+        width: size as u32,
+        height: size as u32,
+    }
+}
+
+/// 預設應用程式圖示（未預乘 alpha 的 RGBA），供視窗 / Dock 圖示與 `.icns` 打包使用。
 pub fn app_icon_rgba(size: usize) -> Vec<u8> {
-    render_app_icon(size).to_straight_rgba()
+    app_icon_rgba_for(AppIconStyle::default(), size)
 }
 
 // ---------------------------------------------------------------------------
@@ -1485,7 +1658,8 @@ fn draw_tool_icon(c: &mut Canvas, icon: Icon) {
     }
 }
 
-/// App 圖示：深藍玻璃質感的圓角方塊，裡面是兩個並排的檔案面板。
+/// App 圖示（舊版程式化 SDF 備援）：深藍玻璃質感的圓角方塊，裡面是兩個並排的檔案面板。
+#[allow(dead_code)]
 fn render_app_icon(size: usize) -> Canvas {
     let mut c = Canvas::new(size, 64.0);
     let base = |x: f32, y: f32| rbox(x, y, 3.0, 3.0, 61.0, 61.0, 13.0);
@@ -1565,5 +1739,33 @@ mod tests {
         // 角落透明、中央不透明。
         assert_eq!(app[3], 0);
         assert_eq!(app[(32 * 64 + 32) * 4 + 3], 255);
+    }
+
+    #[test]
+    fn embedded_icon_themes_and_app_icons_decode_cleanly() {
+        for theme in IconTheme::ALL {
+            for icon in THEMED_ICONS {
+                let img = build_icon_image(theme, icon);
+                assert!(img.size[0] >= 64 && img.size[1] >= 64);
+                let visible = img.pixels.iter().filter(|p| p.a() > 20).count();
+                assert!(
+                    visible > 100,
+                    "{theme:?}/{icon:?} has too few visible pixels"
+                );
+            }
+        }
+        for style in AppIconStyle::ALL {
+            let rgba = app_icon_rgba_for(style, 64);
+            assert_eq!(rgba.len(), 64 * 64 * 4);
+            assert_eq!(
+                rgba[3], 0,
+                "{style:?} top-left corner should be transparent"
+            );
+            assert_eq!(
+                rgba[(32 * 64 + 32) * 4 + 3],
+                255,
+                "{style:?} center should be opaque"
+            );
+        }
     }
 }

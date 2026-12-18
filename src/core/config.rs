@@ -56,6 +56,88 @@ impl ThemeMode {
     }
 }
 
+/// 工具列與資料夾圖示風格（使用者可於設定中自由切換，預設為經典精品擬物風 C）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum IconTheme {
+    /// 風格 C：經典精品擬物風（拉絲金屬與玻璃質感，預設）
+    #[default]
+    CraftedSkeuo,
+    /// 風格 A：現代 macOS 3D 玻璃立體風
+    MacOs3D,
+    /// 風格 B：現代開發者雙色微光風
+    ModernDuotone,
+    /// 內建經典：程式化 SDF 繪製風格
+    Classic,
+}
+
+impl IconTheme {
+    pub const ALL: [IconTheme; 4] = [
+        IconTheme::CraftedSkeuo,
+        IconTheme::MacOs3D,
+        IconTheme::ModernDuotone,
+        IconTheme::Classic,
+    ];
+
+    /// 供 `rscommander.ini` 儲存的識別碼。
+    pub fn code(self) -> &'static str {
+        match self {
+            IconTheme::CraftedSkeuo => "crafted_skeuo",
+            IconTheme::MacOs3D => "macos_3d",
+            IconTheme::ModernDuotone => "modern_duotone",
+            IconTheme::Classic => "classic",
+        }
+    }
+
+    /// 由設定檔字串還原圖示風格，未知值回退為預設。
+    pub fn from_code(code: &str) -> IconTheme {
+        IconTheme::ALL
+            .into_iter()
+            .find(|m| m.code().eq_ignore_ascii_case(code.trim()))
+            .unwrap_or_default()
+    }
+}
+
+/// 應用程式圖示樣式（預設為 Option 2：Rust 銅橘金屬雙面板）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AppIconStyle {
+    /// Option 2：深槍灰鈦金屬框＋Rust 銅橘色雙面板（預設）
+    #[default]
+    RustCopper,
+    /// Option 1：深海藍金屬底＋琥珀金／鋼藍雙面板
+    DualPane,
+    /// Option 3：拉絲鋁合金框＋雙金色資料夾與藍寶石羅盤
+    ClassicCompass,
+    /// Option 4：藍紫毛玻璃＋懸浮雙欄卡片
+    LiquidGlass,
+}
+
+impl AppIconStyle {
+    pub const ALL: [AppIconStyle; 4] = [
+        AppIconStyle::RustCopper,
+        AppIconStyle::DualPane,
+        AppIconStyle::ClassicCompass,
+        AppIconStyle::LiquidGlass,
+    ];
+
+    /// 供 `rscommander.ini` 與打包腳本使用的識別碼。
+    pub fn code(self) -> &'static str {
+        match self {
+            AppIconStyle::RustCopper => "rust_copper",
+            AppIconStyle::DualPane => "dual_pane",
+            AppIconStyle::ClassicCompass => "classic_compass",
+            AppIconStyle::LiquidGlass => "liquid_glass",
+        }
+    }
+
+    /// 由設定檔或命令列參數還原應用程式圖示樣式，未知值回退為預設。
+    pub fn from_code(code: &str) -> AppIconStyle {
+        AppIconStyle::ALL
+            .into_iter()
+            .find(|m| m.code().eq_ignore_ascii_case(code.trim()))
+            .unwrap_or_default()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub show_hidden: bool,
@@ -87,6 +169,10 @@ pub struct Config {
     pub dark_selection_color: String,
     /// 介面外觀（跟隨系統 / 淺色 / 深色）。
     pub theme: ThemeMode,
+    /// 工具列與資料夾圖示風格。
+    pub icon_theme: IconTheme,
+    /// 應用程式視窗／Dock 圖示樣式。
+    pub app_icon: AppIconStyle,
     /// 介面語言。
     pub language: Language,
     /// 自訂快速鍵：(指令識別字, 以空白分隔的按鍵)，只含與預設不同的指令。
@@ -122,6 +208,8 @@ impl Default for Config {
             dark_text_color: String::new(),
             dark_selection_color: String::new(),
             theme: ThemeMode::default(),
+            icon_theme: IconTheme::default(),
+            app_icon: AppIconStyle::default(),
             language: Language::default(),
             shortcuts: Vec::new(),
         }
@@ -298,6 +386,8 @@ impl Config {
                 "dark_text_color" => cfg.dark_text_color = value.trim().to_string(),
                 "dark_selection_color" => cfg.dark_selection_color = value.trim().to_string(),
                 "theme" => cfg.theme = ThemeMode::from_code(&value),
+                "icon_theme" => cfg.icon_theme = IconTheme::from_code(&value),
+                "app_icon" => cfg.app_icon = AppIconStyle::from_code(&value),
                 "language" => cfg.language = Language::from_code(&value).unwrap_or_default(),
                 "right_active" => {
                     if let Ok(v) = value.parse::<usize>() {
@@ -413,6 +503,8 @@ impl Config {
             out.push_str(&format!("{key}={}\n", encode_value(value.trim())));
         }
         out.push_str(&format!("theme={}\n", self.theme.code()));
+        out.push_str(&format!("icon_theme={}\n", self.icon_theme.code()));
+        out.push_str(&format!("app_icon={}\n", self.app_icon.code()));
         out.push_str(&format!("language={}\n", self.language.code()));
         for (id, keys) in &self.shortcuts {
             out.push_str(&format!("shortcut.{id}={}\n", encode_value(keys)));
@@ -488,6 +580,8 @@ mod tests {
         cfg.selection_color = "0078d7".to_string();
         cfg.language = Language::TraditionalChinese;
         cfg.theme = ThemeMode::Dark;
+        cfg.icon_theme = IconTheme::MacOs3D;
+        cfg.app_icon = AppIconStyle::LiquidGlass;
         cfg.dark_panel_bg = "1e1e1e".to_string();
         cfg.shortcuts = vec![
             ("RenameInPlace".to_string(), "Shift+F6 F2".to_string()),
@@ -513,6 +607,8 @@ mod tests {
         assert_eq!(parsed.selection_color, "0078d7");
         assert_eq!(parsed.language, Language::TraditionalChinese);
         assert_eq!(parsed.theme, ThemeMode::Dark);
+        assert_eq!(parsed.icon_theme, IconTheme::MacOs3D);
+        assert_eq!(parsed.app_icon, AppIconStyle::LiquidGlass);
         assert_eq!(parsed.dark_panel_bg, "1e1e1e");
     }
 
