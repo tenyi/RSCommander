@@ -680,9 +680,50 @@ fn delete_item(
     }
 }
 
-/// Move paths to the Windows recycle bin.
-pub fn recycle_items(paths: &[PathBuf]) -> io::Result<()> {
-    recycle_paths(paths)
+/// 把項目逐一移到資源回收筒 / 垃圾桶：每個頂層項目之間檢查取消並回報進度。
+/// 已移走的項目不會還原；取消時 `OpError::Cancelled` 的報告記錄已移走的數量。
+pub fn recycle_items_controlled(
+    paths: &[PathBuf],
+    cancel: &AtomicBool,
+    progress: ProgressFn,
+) -> Result<OpReport, OpError> {
+    recycle_each(paths, cancel, progress, &mut |path| {
+        recycle_paths(&[path.to_path_buf()])
+    })
+}
+
+fn recycle_each(
+    paths: &[PathBuf],
+    cancel: &AtomicBool,
+    progress: ProgressFn,
+    recycle: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> Result<OpReport, OpError> {
+    let stats: Vec<TreeStats> = paths.iter().map(|path| tree_stats(path)).collect();
+    let mut state = JobProgress {
+        phase: tr!("Recycling").to_string(),
+        current: String::new(),
+        items_done: 0,
+        items_total: stats.iter().map(|s| s.entries).sum(),
+        bytes_done: 0,
+        bytes_total: stats.iter().map(|s| s.bytes).sum(),
+    };
+    emit(progress, &state, tr!("Preparing..."));
+    let mut report = OpReport::default();
+    for (path, item) in paths.iter().zip(&stats) {
+        check_cancel(cancel, &report)?;
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        emit(progress, &state, &name);
+        recycle(path)?;
+        state.items_done += item.entries;
+        state.bytes_done += item.bytes;
+        report.removed += 1;
+        emit(progress, &state, &name);
+    }
+    emit(progress, &state, "");
+    Ok(report)
 }
 
 /// Move or rename `src` to the exact destination path `dest` (synchronous).
@@ -1220,6 +1261,55 @@ mod tests {
         let new_file = create_empty_file(&root, "note.txt").unwrap();
         assert!(new_file.is_file());
         assert!(create_empty_file(&root, "note.txt").is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recycle_reports_progress_and_stops_on_cancel() {
+        let root = temp_dir("recycle");
+        let trash = root.join("trash");
+        fs::create_dir_all(&trash).unwrap();
+        let first = root.join("dir");
+        fs::create_dir_all(&first).unwrap();
+        File::create(first.join("a.txt"))
+            .unwrap()
+            .write_all(b"hello")
+            .unwrap();
+        let second = root.join("b.txt");
+        File::create(&second).unwrap().write_all(b"abc").unwrap();
+        let paths = vec![first.clone(), second.clone()];
+
+        // 第一個項目移走後按下取消：第二個項目要保留，報告記錄已移走 1 個。
+        let cancel = AtomicBool::new(false);
+        let mut snapshots: Vec<JobProgress> = Vec::new();
+        let mut progress = |p: &JobProgress| snapshots.push(p.clone());
+        let mut recycle = |path: &Path| {
+            fs::rename(path, trash.join(path.file_name().unwrap()))?;
+            cancel.store(true, Ordering::Relaxed);
+            Ok(())
+        };
+        let result = recycle_each(&paths, &cancel, &mut progress, &mut recycle);
+        match result {
+            Err(OpError::Cancelled(report)) => assert_eq!(report.removed, 1),
+            other => panic!("expected cancellation, got {other:?}"),
+        }
+        assert!(!first.exists());
+        assert!(trash.join("dir").join("a.txt").exists());
+        assert!(second.exists());
+
+        let last = snapshots.last().unwrap();
+        assert_eq!(last.phase, "Recycling");
+        assert_eq!(last.current, "dir");
+        assert_eq!((last.items_done, last.items_total), (2, 3));
+        assert_eq!((last.bytes_done, last.bytes_total), (5, 8));
+
+        // 事先取消時不會移動任何項目。
+        let cancel = AtomicBool::new(true);
+        let mut noop = |_: &JobProgress| {};
+        let result = recycle_items_controlled(&[second.clone()], &cancel, &mut noop);
+        assert!(matches!(result, Err(OpError::Cancelled(ref r)) if r.removed == 0));
+        assert!(second.exists());
 
         let _ = fs::remove_dir_all(&root);
     }

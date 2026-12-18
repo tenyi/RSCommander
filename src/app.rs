@@ -464,7 +464,7 @@ impl App {
             show_hidden,
             dirs_first,
             modal: None,
-            status: tr!("RSCommander 0.11 - F1 Help | Tab switch panel | Insert/Space select")
+            status: tr!("RSCommander 0.12 - F1 Help | Tab switch panel | Insert/Space select")
                 .to_string(),
             status_is_error: font_error.is_some(),
             config_path,
@@ -2055,35 +2055,22 @@ impl App {
         let (tx, cancel) = self.begin_job(kind, false, phase, totals.entries, totals.bytes);
         let ctx = ctx.clone();
         thread::spawn(move || {
-            let result = if permanent {
-                let progress_tx = tx.clone();
-                let repaint_ctx = ctx.clone();
-                let mut last_emit = Instant::now() - Duration::from_secs(1);
-                let mut callback = move |p: &JobProgress| {
-                    if last_emit.elapsed() >= Duration::from_millis(50) {
-                        last_emit = Instant::now();
-                        let _ = progress_tx.send(JobEvent::Progress(p.clone()));
-                        repaint_ctx.request_repaint();
-                    }
-                };
-                ops::delete_items_controlled(&targets, &cancel, &mut callback).map_err(map_op_error)
-            } else {
-                let count = targets.len() as u64;
-                let _ = tx.send(JobEvent::Progress(JobProgress {
-                    phase: tr!("Recycling").to_string(),
-                    current: tr!("{} item(s) to the Recycle Bin", count),
-                    items_done: 0,
-                    items_total: count,
-                    bytes_done: 0,
-                    bytes_total: 0,
-                }));
-                ops::recycle_items(&targets)
-                    .map(|_| OpReport {
-                        removed: count,
-                        ..Default::default()
-                    })
-                    .map_err(|err| JobFailure::Message(err.to_string()))
+            let progress_tx = tx.clone();
+            let repaint_ctx = ctx.clone();
+            let mut last_emit = Instant::now() - Duration::from_secs(1);
+            let mut callback = move |p: &JobProgress| {
+                if last_emit.elapsed() >= Duration::from_millis(50) {
+                    last_emit = Instant::now();
+                    let _ = progress_tx.send(JobEvent::Progress(p.clone()));
+                    repaint_ctx.request_repaint();
+                }
             };
+            let result = if permanent {
+                ops::delete_items_controlled(&targets, &cancel, &mut callback)
+            } else {
+                ops::recycle_items_controlled(&targets, &cancel, &mut callback)
+            }
+            .map_err(map_op_error);
             let _ = tx.send(JobEvent::Finished(result));
             ctx.request_repaint();
         });

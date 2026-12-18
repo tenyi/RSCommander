@@ -1,6 +1,6 @@
 # RSCommander Handoff
 
-> 更新時間：2026-12-18，已完成繁體中文 i18n、Rust 2024、macOS 風格設定畫面（深淺色外觀 + 圖示主題與 App Icon 切換 + Shortcuts 分頁）、Quick View Markdown / Mermaid 預覽、macOS 預設 Cmd 快速鍵、關閉視窗背景作業確認、捲動位置記憶、Find Files Feed to listbox 與進階篩選條件（大小 / 日期 / 屬性）、擬物化外觀收尾、高解析去背圖示主題包與 macOS `.app` 打包。下一個任務建議見第 4 節。
+> 更新時間：2026-12-18，已完成繁體中文 i18n、Rust 2024、macOS 風格設定畫面（深淺色外觀 + 圖示主題與 App Icon 切換 + Shortcuts 分頁）、Quick View Markdown / Mermaid 預覽、macOS 預設 Cmd 快速鍵、關閉視窗背景作業確認、捲動位置記憶、Find Files Feed to listbox 與進階篩選條件（大小 / 日期 / 屬性）、擬物化外觀收尾、高解析去背圖示主題包與 macOS `.app` 打包，以及移到回收筒 / 垃圾桶的細部進度與取消（0.12.0）。下一個任務建議見第 4 節。
 > 專案根目錄：目前在 macOS `/Users/tenyi/Projects/RSCommander`（git repo，main 分支）；早期 session 在 Windows `D:\Git\RSCommander` 開發。
 > 使用者語言：繁體中文；文件與回覆用繁中，UI 原始字串用英文（同時是翻譯 key）且避免非 ASCII 裝飾字元；繁中譯文在 `src/i18n/zh_tw.rs`。
 
@@ -17,13 +17,21 @@
 
 ## 2. 目前狀態
 
-- 版本：`Cargo.toml` = **0.11.0**（edition 2024）；UI 狀態列顯示 `RSCommander 0.11`。
-- 測試：**112 passed, 0 failed**（macOS：`cargo test --offline`）。`cargo fmt --check` 與 `cargo build --release --offline` 通過；`./scripts/package_macos.sh` 成功產出 `target/macos/RSCommander.app`。
+- 版本：`Cargo.toml` = **0.12.0**（edition 2024）；UI 狀態列顯示 `RSCommander 0.12`。
+- 測試：**113 passed, 0 failed**（macOS：`cargo test --offline`）。`cargo fmt --check` 與 `cargo build --release --offline` 通過；`./scripts/package_macos.sh` 成功產出 `target/macos/RSCommander.app`。
 - macOS 實機驗證：以臨時 `.app` 包裝 debug 執行檔啟動，截圖確認圖示、擬物化工具列 / 功能鍵列、日期、剩餘空間、磁碟區按鈕（`/`、`Recovery` 等）都正常顯示。
-- Git：`main` 分支，本次 commit 後已推送至 `origin/main`。功能分支皆已合併並刪除，目前只有 `main`。
+- Git：回收筒進度 / 取消已 commit 並推送至 `origin/feat/trash-progress-cancel`（尚未合併到 `main`）；`main` 停在 `0bf5d4b`。
 - 未 commit（刻意）：`.gitignore` 新增的排除項、`.projectmem/` 與 `.codegraph/` 資料夾。新工作請先開分支再改。
 
 ## 3. 近期已完成
+
+### 回收筒 / 垃圾桶細部進度與取消（0.12.0，分支 `feat/trash-progress-cancel`）
+
+- **核心（`src/core/ops.rs`）**：以 `recycle_items_controlled(paths, cancel, progress)` 取代原本一次批次的 `recycle_items`。先用 `tree_stats` 算出每個頂層項目的 entries / bytes 當總量，再逐項呼叫平台 `recycle_paths`（Windows `SHFileOperationW`、macOS `~/.Trash`、Linux XDG Trash）；每項前檢查取消並回報目前項目名稱，完成後累加 items / bytes。取消回傳 `OpError::Cancelled`（報告含已移走數量），已移走的項目留在回收筒不還原；I/O 錯誤立即停止。
+- 逐項邏輯在私有 `recycle_each`，接受注入的回收函式；測試 `recycle_reports_progress_and_stops_on_cancel` 用假回收函式（rename 到 temp 資料夾），不會碰真正的垃圾桶。
+- **UI（`src/app.rs` `spawn_delete_job`）**：回收筒與永久刪除共用同一個 50 ms 節流進度 callback 與 `map_op_error`；進度視窗與 Cancel 按鈕沿用既有 `job_ui`，取消後狀態列顯示 `Recycle Bin cancelled` 並重新整理面板。
+- 移除不再使用的譯文 `{} item(s) to the Recycle Bin`。
+- 限制：取消粒度為頂層項目（單一大型資料夾移動中無法中斷）；Windows 每項各呼叫一次 `SHFileOperationW`，大量項目時比批次略慢；單一項目內的進度需改用 `IFileOperation`。
 
 ### Find Files 進階篩選條件（大小 / 日期 / 屬性）
 
@@ -203,10 +211,9 @@
 
 ## 4. 後續待辦（建議順序）
 
-1. **Phase 2 遺留**：回收筒細進度 / 取消。
-2. **Phase 3 其他剩餘**：Quick View 獨立視窗、7z / zstd（Rust 套件）與 RAR（外部程式加密，無外部程式時 open source 解密）、自訂欄位。
-3. **設定畫面擴充**（Display / Appearance / Colors / Shortcuts 已完成）：剩滑鼠、螢幕模式、按鈕列、字型集、斜體、每面板分別設定。
-4. **擬物化細節延伸**（視需要）：自訂對話框漸層標題列；新增圖示沿用 `icons.rs` 的 `Canvas`。
+1. **Phase 3 其他剩餘**：Quick View 獨立視窗、7z / zstd（Rust 套件）與 RAR（外部程式加密，無外部程式時 open source 解密）、自訂欄位。
+2. **設定畫面擴充**（Display / Appearance / Colors / Shortcuts 已完成）：剩滑鼠、螢幕模式、按鈕列、字型集、斜體、每面板分別設定。
+3. **擬物化細節延伸**（視需要）：自訂對話框漸層標題列；新增圖示沿用 `icons.rs` 的 `Canvas`。
 
 ## 5. 重要程式位置 / 架構速查
 
@@ -312,8 +319,9 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 - （Windows）桌面自動化（Computer Use）注意：`computer_app_state` 的視窗截圖與實際畫面有約 17–20 px 的垂直偏移（視窗含標題列），用視窗截圖座標點擊會偏高而點不到按鈕；改用 `computer_desktop_state` 的整個桌面截圖（1920x1080，與實際螢幕 1:1）以 `scope: "desktop"` 點擊才準確。
 - （Windows）同一點：`SendInput` 送出的按鍵會遺失 Alt/Ctrl 修飾鍵（Alt+O 變成純字元 o，觸發 quick search）；要驗證快捷鍵得改用程式內狀態或改由按鈕點擊驗證。
 
-## 8. 目前測試分佈（112）
+## 8. 目前測試分佈（113）
 
+- 0.12.0 新增 1 個：ops `recycle_reports_progress_and_stops_on_cancel`（回收筒逐項進度與取消，使用假回收函式）。
 - 近期新增 32 個：i18n 譯表完整度、keymap 對照表與覆寫（含 macOS Cmd 預設對應）、Shortcuts 設定 UI、深淺色外觀設定、Quick View Markdown / Mermaid 預覽、捲動位置記憶、背景作業關閉確認、Find Files Feed to listbox 與進階篩選條件（大小 / 日期 / 屬性）、擬物化小按鈕/清單列、macOS `.app` 設定路徑偵測、內嵌高解析圖示主題與 App Icon 解碼等。
 - MVP 0.11 新增 1 個：skin `checkbox_toggles_and_reports_state`。
 - MVP 0.10 新增 9 個：listing 1（Unix 屬性）、platform 3、icons 2、skin 2、app UI 1（Mark newer hide same）。以下為 0.9 時的 70 個分佈：
@@ -328,13 +336,13 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 - Compare file lists 限制：只比較目前層級一般檔案（非遞迴、資料夾 / symlink / 非 UTF-8 檔名略過）；被 panel filter 隱藏的檔案不在 `entries` 不會被選取；2 秒容忍；`size_diff_same_time` 以左側檔名儲存（不分大小寫選取）。
 - Shift+F5 限制：單選才可改名（多選沿用目標資料夾模式）；不支援封存內使用；不提供 `Rename each file separately` 或萬用字元目標名稱；改名目的已存在時走一般衝突清單（逐項 / Overwrite all / Skip all）。
 - 設定畫面限制：提供 Display（語言 / 字型名稱 / 大小 / 粗體）、Appearance（自動 / 淺色 / 深色）、Colors（淺色與深色各自三組色票）與 Shortcuts（快速鍵自訂）四分頁；只影響比例字型（等寬字型維持內建）；不支援斜體 / 字型集 / 每面板分別設定；字型清單只掃描系統與使用者字型目錄（Windows / macOS / Linux 各自路徑）（非 UTF-8 或缺 `name` 表的字型檔會被略過）；粗體依賴同家族有安裝粗體字型檔，找不到時退回一般字重。
-- Phase 2 遺留：回收筒細進度 / 取消。
+- 回收筒：取消只在頂層項目之間生效；單一項目內的進度 / 取消需 `IFileOperation`（Windows）。
 - macOS 限制：部分 F 鍵仍需按 fn（常用動作已加 Cmd 預設對應，其餘可在 Shortcuts 自訂）；移到垃圾桶跨磁碟區（EXDEV）會回報錯誤而非複製；檔案剪貼簿依賴 `osascript`。
 - 擬物化延伸（視需要）：自訂對話框漸層標題列。
 
 ## 10. 建議給下一個 session 的開場
 
 > 請接手 `/Users/tenyi/Projects/RSCommander`（Rust 乾淨室重製 Total Commander 風格檔案管理器，git repo，macOS；回覆、思考與文件一律用繁體中文，UI 字串只用 ASCII）。
-> 目前版本 0.11.0（edition 2024）、`cargo test --offline` 112 passed；新工作請先開分支。先讀 `Handoff.md`（第 4 節待辦、第 7 節 egui_kittest 注意事項）與 `src/icons.rs`。
+> 目前版本 0.12.0（edition 2024）、`cargo test --offline` 113 passed；新工作請先開分支。先讀 `Handoff.md`（第 4 節待辦、第 7 節 egui_kittest 注意事項）與 `src/icons.rs`。
 > 使用者偏好 3D 寫實 / iOS 5 擬物化風格；工具列 / 功能鍵列 / 面板 / 對話框與深淺色外觀已完成（`src/skin.rs`），高解析圖示主題與 macOS `.app` 打包已完成。
 > 完成後更新 README、`docs/architecture.md`、`docs/features.md`、`Handoff.md` 與版本號；驗證 `cargo fmt --check`、`cargo test --offline`、`cargo build --release --offline`。
