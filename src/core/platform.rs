@@ -197,7 +197,7 @@ mod windows_impl {
         if paths.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "No files to copy to the clipboard.",
+                tr!("No files to copy to the clipboard."),
             ));
         }
         let mut list: Vec<u16> = Vec::new();
@@ -446,12 +446,12 @@ mod windows_impl {
                 let w = wide(&root);
                 let drive_type = unsafe { GetDriveTypeW(w.as_ptr()) };
                 let kind = match drive_type {
-                    2 => "Removable",
-                    3 => "Fixed",
-                    4 => "Network",
-                    5 => "CD-ROM",
-                    6 => "RAM disk",
-                    _ => "Drive",
+                    2 => tr!("Removable"),
+                    3 => tr!("Fixed"),
+                    4 => tr!("Network"),
+                    5 => tr!("CD-ROM"),
+                    6 => tr!("RAM disk"),
+                    _ => tr!("Drive"),
                 };
                 let (free, total) = match free_space(Path::new(&root)) {
                     Some((free, total)) => (Some(free), Some(total)),
@@ -520,7 +520,7 @@ mod windows_impl {
         } else if op.f_any_operations_aborted != 0 {
             Err(io::Error::new(
                 io::ErrorKind::Interrupted,
-                "operation aborted",
+                tr!("operation aborted"),
             ))
         } else {
             Ok(())
@@ -640,7 +640,7 @@ function run(argv) {
     pub fn clipboard_write_paths(_paths: &[PathBuf], _cut: bool) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "file clipboard is not implemented on this platform",
+            tr!("file clipboard is not implemented on this platform"),
         ))
     }
 
@@ -718,7 +718,7 @@ function run(argv) {
     /// 掛載點：根目錄 + macOS `/Volumes/*`（略過指回 `/` 的開機磁碟連結）、
     /// Linux `/media/<user>/*` 與 `/mnt/*`。
     pub fn drives() -> Vec<DriveInfo> {
-        let mut out = vec![drive("/".to_string(), "Fixed")];
+        let mut out = vec![drive("/".to_string(), tr!("Fixed"))];
         let mut bases = vec![PathBuf::from("/Volumes"), PathBuf::from("/mnt")];
         if let Some(user) = std::env::var_os("USER") {
             bases.push(PathBuf::from("/media").join(user));
@@ -744,7 +744,7 @@ function run(argv) {
                 .collect();
             mounts.sort();
             for mount in mounts {
-                out.push(drive(format!("{}/", mount.display()), "Volume"));
+                out.push(drive(format!("{}/", mount.display()), tr!("Volume")));
             }
         }
         out
@@ -762,7 +762,7 @@ function run(argv) {
     fn trash_dir() -> io::Result<(PathBuf, Option<PathBuf>)> {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is not set"))?;
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, tr!("HOME is not set")))?;
         if cfg!(target_os = "macos") {
             return Ok((home.join(".Trash"), None));
         }
@@ -784,7 +784,7 @@ function run(argv) {
         for path in paths {
             let name = path
                 .file_name()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid path"))?
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, tr!("invalid path")))?
                 .to_string_lossy()
                 .into_owned();
             let (stem, ext) = match name.rfind('.') {
@@ -804,14 +804,12 @@ function run(argv) {
                     abs.display(),
                     trash_timestamp()
                 );
-                std::fs::write(info.join(format!("{target_name}.trashinfo")), content)?;
+                std::fs::write(info.join(format!("{}.trashinfo", target_name)), content)?;
             }
             std::fs::rename(path, files_dir.join(&target_name)).map_err(|err| {
                 if err.raw_os_error() == Some(libc::EXDEV) {
-                    io::Error::other(format!(
-                        "{} is on another volume; the Trash only accepts items from the home volume",
-                        path.display()
-                    ))
+                    io::Error::other(tr!(
+                        "{} is on another volume; the Trash only accepts items from the home volume", path.display()))
                 } else {
                     err
                 }

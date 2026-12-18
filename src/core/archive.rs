@@ -273,7 +273,7 @@ pub fn read_archive_entry(
     }
     Err(io::Error::new(
         io::ErrorKind::NotFound,
-        format!("Entry not found in archive: {name}"),
+        tr!("Entry not found in archive: {}", name),
     ))
 }
 
@@ -395,13 +395,13 @@ pub fn extract_archive_selection_controlled(
     let dest_meta = fs::metadata(dest_dir).map_err(|_| {
         io::Error::new(
             io::ErrorKind::NotFound,
-            format!("Target folder not found: {}", dest_dir.display()),
+            tr!("Target folder not found: {}", dest_dir.display()),
         )
     })?;
     if !dest_meta.is_dir() {
         return Err(OpError::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "The target is not a folder.",
+            tr!("The target is not a folder."),
         )));
     }
     let matches = expand_archive_selection(zip_path, selections).map_err(OpError::Io)?;
@@ -412,14 +412,14 @@ pub fn extract_archive_selection_controlled(
         total_bytes += item.size;
     }
     let mut state = JobProgress {
-        phase: "Extracting".to_string(),
+        phase: tr!("Extracting").to_string(),
         current: String::new(),
         items_done: 0,
         items_total: total_entries,
         bytes_done: 0,
         bytes_total: total_bytes,
     };
-    emit(progress, &state, "Preparing...");
+    emit(progress, &state, tr!("Preparing..."));
 
     let file = File::open(zip_path).map_err(|e| OpError::Io(e))?;
     let mut archive = ZipArchive::new(file).map_err(|e| OpError::Io(zip_err(e)))?;
@@ -592,52 +592,52 @@ pub fn create_zip_controlled(
     if sources.is_empty() {
         return Err(OpError::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "No files or folders selected to pack.",
+            tr!("No files or folders selected to pack."),
         )));
     }
     let Some(parent) = zip_path.parent() else {
         return Err(OpError::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "The archive path has no parent folder.",
+            tr!("The archive path has no parent folder."),
         )));
     };
     if !parent.is_dir() {
         return Err(OpError::Io(io::Error::new(
             io::ErrorKind::NotFound,
-            format!("Target folder not found: {}", parent.display()),
+            tr!("Target folder not found: {}", parent.display()),
         )));
     }
     for source in sources {
         if !source.exists() {
             return Err(OpError::Io(io::Error::new(
                 io::ErrorKind::NotFound,
-                format!("Source not found: {}", source.display()),
+                tr!("Source not found: {}", source.display()),
             )));
         }
         if same_path(source, zip_path) {
             return Err(OpError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "The archive cannot be one of the packed files.",
+                tr!("The archive cannot be one of the packed files."),
             )));
         }
         if source.is_dir() && is_same_or_inside(source, zip_path) {
             return Err(OpError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Cannot create an archive inside a folder being packed.",
+                tr!("Cannot create an archive inside a folder being packed."),
             )));
         }
     }
 
     let totals = scan_paths(sources);
     let mut state = JobProgress {
-        phase: "Compressing".to_string(),
+        phase: tr!("Compressing").to_string(),
         current: String::new(),
         items_done: 0,
         items_total: totals.entries,
         bytes_done: 0,
         bytes_total: totals.bytes,
     };
-    emit(progress, &state, "Preparing...");
+    emit(progress, &state, tr!("Preparing..."));
 
     let mut items: Vec<PackItem> = Vec::new();
     for source in sources {

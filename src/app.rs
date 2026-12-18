@@ -40,6 +40,7 @@ use crate::core::sync::{
     execute_sync_controlled, scan_sync, validate_sync_roots, SyncAction, SyncItem, SyncOptions,
     SyncPlan, SyncProgress, SyncStatus, SyncTask,
 };
+use crate::i18n::{self, Language};
 use crate::icons::{icon_for_extension, Icon, IconSet};
 use crate::panel::{fallback_dir, ArchiveLocation, Panel, Tab};
 use crate::skin::{self, Tone};
@@ -50,6 +51,63 @@ const RIGHT: usize = 1;
 
 /// 使用者自選字型在 `FontDefinitions::font_data` 裡的 key。
 const USER_FONT_DATA_KEY: &str = "rsc-user-font-data";
+
+/// F1 說明文字（英文原文，也是翻譯 key）。
+pub(crate) const HELP_TEXT: &str = "\
+Navigation
+  Tab            Switch active panel
+  Enter          Open folder / run file
+  Backspace      Go to parent folder
+  Alt+Left/Right History back / forward
+  Alt+F1 / F2    Drive picker for left / right panel
+  Ctrl+U         Swap panel folders
+  Ctrl+Shift+U   Swap whole panels
+  Ctrl+T         New tab (Ctrl+Shift+T: in background)
+  Ctrl+W         Close tab
+  Ctrl+Tab       Next tab (Ctrl+Shift+Tab: previous)
+
+Selection & view
+  Insert / Space Select item and move down
+  Ctrl+A         Select all
+  Ctrl+Plus/Minus Select all / deselect all
+  Plus / Minus   Select / deselect by mask
+  Alt+Plus/Minus Select / deselect same extension
+  Ctrl+S         Quick filter by mask
+  Esc            Clear quick search or filter
+  Ctrl+F3..F6    Sort by name / ext / date / size
+  Ctrl+R / F2    Refresh
+  Ctrl+P         Copy current path to command line
+  Ctrl+L         Calculate occupied space
+  Ctrl+Q         Quick View: preview cursor file in the other panel (toggle)
+  Alt+F7         Find Files (name mask / text content)
+  Alt+C          Compare by content (selected files or cursor vs same name)
+  Alt+S          Synchronize directories (left and right folders)
+  Alt+O          Settings (language, font, bold, colors)
+  Shift+F2       Compare file lists (mark newer / missing files)
+  Ctrl+Shift+F2  Mark newer and hide identical files (F2 restores)
+
+File operations (active panel; selection or cursor)
+  F3             View file          F4      Edit in text editor
+  Shift+F4       New text file      Shift+F6 Rename in place
+  F5             Copy to other panel / extract selected archive entries
+  Shift+F5       Copy with a new name in the same folder
+  Alt+F5         Pack selected files/folders into a ZIP archive
+  Enter on ZIP   Browse archive contents (F5 extracts, F3 views entries)
+  F6             Move / rename (multi-selection moves into a folder)
+  F7             New folder (Shift+F7: in other panel)
+  F8 / Delete    Delete to Recycle Bin (Shift+F8: permanent)
+  Ctrl+M         Multi-rename tool (pattern with [N], [E], [C])
+  Ctrl+C/X/V     Copy / Cut / Paste files (CF_HDROP + internal clipboard)
+  Alt+Enter      Properties
+  Ctrl+F1        Help (this window)
+
+Command line
+  Alt+F8         Open command history
+  cd <dir>       Change folder
+  md <name>      Create folder
+  rd <name>      Remove an empty folder
+  <command>      Run through the system shell (cmd.exe / sh)
+";
 
 fn panel_bg(active: bool, base: Color32) -> Color32 {
     if active {
@@ -112,6 +170,8 @@ struct DisplaySettings {
     bold: bool,
     /// 配色。
     theme: ThemeSettings,
+    /// 介面語言。
+    language: Language,
 }
 fn text_black() -> Color32 {
     Color32::from_rgb(20, 20, 20)
@@ -215,13 +275,13 @@ enum JobKind {
 impl JobKind {
     fn title(self) -> &'static str {
         match self {
-            JobKind::Copy => "Copy",
-            JobKind::Move => "Move",
-            JobKind::Delete => "Delete",
-            JobKind::Recycle => "Recycle Bin",
-            JobKind::Extract => "Extract",
-            JobKind::Compress => "Create ZIP",
-            JobKind::Sync => "Synchronize",
+            JobKind::Copy => tr!("Copy"),
+            JobKind::Move => tr!("Move"),
+            JobKind::Delete => tr!("Delete"),
+            JobKind::Recycle => tr!("Recycle Bin"),
+            JobKind::Extract => tr!("Extract"),
+            JobKind::Compress => tr!("Create ZIP"),
+            JobKind::Sync => tr!("Synchronize"),
         }
     }
 }
@@ -273,6 +333,8 @@ pub struct App {
     font_bold: bool,
     /// 使用者可設定的配色。
     theme: ThemeSettings,
+    /// 介面語言。
+    language: Language,
     /// 已安裝字型清單快取（開啟設定畫面時掃描一次即可）。
     font_list: Option<Vec<FontEntry>>,
 }
@@ -290,6 +352,8 @@ impl App {
         configure_style(ctx);
         let config_path = config_path_override.unwrap_or_else(Config::default_path);
         let cfg = Config::load_first(&config_path);
+        // 語言要最先套用：後面建立的狀態列訊息等字串都會翻譯。
+        i18n::set_language(cfg.language);
         let show_hidden = cfg.show_hidden;
         let dirs_first = cfg.dirs_first;
         let font_family = cfg.font_family.clone();
@@ -370,7 +434,7 @@ impl App {
             show_hidden,
             dirs_first,
             modal: None,
-            status: "RSCommander 0.11 - F1 Help | Tab switch panel | Insert/Space select"
+            status: tr!("RSCommander 0.11 - F1 Help | Tab switch panel | Insert/Space select")
                 .to_string(),
             status_is_error: font_error.is_some(),
             config_path,
@@ -386,6 +450,7 @@ impl App {
             font_size,
             font_bold,
             theme,
+            language: cfg.language,
             font_list: None,
         };
         // 字型套用失敗（例如字型已被移除）時在狀態列說明，並沿用內建字型。
@@ -414,6 +479,7 @@ impl App {
             panel_bg: color_to_hex(self.theme.panel_bg),
             text_color: color_to_hex(self.theme.text),
             selection_color: color_to_hex(self.theme.selection),
+            language: self.language,
         }
     }
 
@@ -459,7 +525,7 @@ impl App {
             .active_tab_mut()
             .navigate(path, show_hidden, dirs_first);
         match result {
-            Ok(()) => self.set_status(format!(
+            Ok(()) => self.set_status(tr!(
                 "Folder: {}",
                 display_path(&self.panels[panel].active_tab().path)
             )),
@@ -468,7 +534,7 @@ impl App {
                     self.panels[panel].active_tab_mut().path_input =
                         self.panels[panel].active_tab().display_path();
                 }
-                self.set_error(format!("Cannot open folder: {err}"));
+                self.set_error(tr!("Cannot open folder: {}", err));
             }
         }
     }
@@ -480,7 +546,7 @@ impl App {
             .active_tab_mut()
             .go_up(show_hidden, dirs_first);
         if let Err(err) = result {
-            self.set_error(format!("Cannot go up: {err}"));
+            self.set_error(tr!("Cannot go up: {}", err));
         }
     }
 
@@ -491,7 +557,7 @@ impl App {
             .active_tab_mut()
             .go_back(show_hidden, dirs_first);
         if let Err(err) = result {
-            self.set_error(format!("Cannot go back: {err}"));
+            self.set_error(tr!("Cannot go back: {}", err));
         }
     }
 
@@ -502,7 +568,7 @@ impl App {
             .active_tab_mut()
             .go_forward(show_hidden, dirs_first);
         if let Err(err) = result {
-            self.set_error(format!("Cannot go forward: {err}"));
+            self.set_error(tr!("Cannot go forward: {}", err));
         }
     }
 
@@ -534,11 +600,11 @@ impl App {
             || self.panels[RIGHT].active_tab().in_comparison()
         {
             self.clear_comparison_view();
-            self.set_status("Refreshed (comparison view closed)");
+            self.set_status(tr!("Refreshed (comparison view closed)"));
             return;
         }
         self.refresh_panel(self.active);
-        self.set_status("Refreshed");
+        self.set_status(tr!("Refreshed"));
     }
 
     /// 結束比較檢視並重新讀取兩個面板。
@@ -630,17 +696,17 @@ impl App {
             dirs_first,
         );
         match result {
-            Ok(()) => self.set_status(format!(
+            Ok(()) => self.set_status(tr!(
                 "Archive: {}",
                 self.panels[panel].active_tab().display_path()
             )),
-            Err(err) => self.set_error(format!("Cannot open archive: {err}")),
+            Err(err) => self.set_error(tr!("Cannot open archive: {}", err)),
         }
     }
 
     fn view_archive_entry(&mut self, zip_path: &Path, entry: &FileEntry) {
         let Some(inner) = inner_path_from_entry(zip_path, &entry.path) else {
-            self.set_error("Cannot resolve archive entry.");
+            self.set_error(tr!("Cannot resolve archive entry."));
             return;
         };
         if inner.is_empty() {
@@ -650,17 +716,17 @@ impl App {
             Ok(data) => {
                 let content = content_from_bytes(data.bytes, data.size);
                 self.modal = Some(Modal::Viewer(ViewerDialog {
-                    title: format!("View - {} [zip]", entry.name),
+                    title: tr!("View - {} [zip]", entry.name),
                     content,
                 }));
             }
-            Err(err) => self.set_error(format!("Cannot read archive entry: {err}")),
+            Err(err) => self.set_error(tr!("Cannot read archive entry: {}", err)),
         }
     }
 
     fn close_tab_panel(&mut self, panel: usize, index: usize) {
         if self.panels[panel].tabs.len() <= 1 {
-            self.set_error("At least one tab must remain open.");
+            self.set_error(tr!("At least one tab must remain open."));
             return;
         }
         self.panels[panel].close_tab(index);
@@ -738,8 +804,8 @@ impl App {
             }
         } else {
             match platform::open_file(&entry.path) {
-                Ok(()) => self.set_status(format!("Opened: {}", entry.name)),
-                Err(err) => self.set_error(format!("Cannot open {}: {err}", entry.name)),
+                Ok(()) => self.set_status(tr!("Opened: {}", entry.name)),
+                Err(err) => self.set_error(tr!("Cannot open {}: {}", entry.name, err)),
             }
         }
     }
@@ -768,8 +834,8 @@ impl App {
             self.open_archive_panel(panel, &entry.path, "");
         } else {
             match platform::open_file(&entry.path) {
-                Ok(()) => self.set_status(format!("Opened: {}", entry.name)),
-                Err(err) => self.set_error(format!("Cannot open {}: {err}", entry.name)),
+                Ok(()) => self.set_status(tr!("Opened: {}", entry.name)),
+                Err(err) => self.set_error(tr!("Cannot open {}: {}", entry.name, err)),
             }
         }
     }
@@ -788,11 +854,16 @@ impl App {
         let entry = self.panels[active].active_tab().cursor_entry().cloned();
         let Some(entry) = entry else { return };
         if entry.is_parent() {
-            self.set_status("The .. entry is a folder; press Enter to open its parent.");
+            self.set_status(tr!(
+                "The .. entry is a folder; press Enter to open its parent."
+            ));
             return;
         }
         if entry.is_dir_like() {
-            self.show_message("View", "This is a folder. Enter opens it, F3 views files.");
+            self.show_message(
+                tr!("View"),
+                tr!("This is a folder. Enter opens it, F3 views files."),
+            );
             return;
         }
         let archive = self.panels[active].active_tab().archive.clone();
@@ -802,7 +873,7 @@ impl App {
         }
         let content = load_viewer(&entry.path);
         self.modal = Some(Modal::Viewer(ViewerDialog {
-            title: format!("View - {}", entry.name),
+            title: tr!("View - {}", entry.name),
             content,
         }));
     }
@@ -812,18 +883,18 @@ impl App {
         let entry = self.panels[active].active_tab().cursor_entry().cloned();
         let Some(entry) = entry else { return };
         if entry.is_dir_like() {
-            self.set_error("Folders cannot be edited.");
+            self.set_error(tr!("Folders cannot be edited."));
             return;
         }
         if self.panels[active].active_tab().is_archive() {
-            self.set_error(
-                "Editing files inside archives is not supported. Extract them with F5 first.",
-            );
+            self.set_error(tr!(
+                "Editing files inside archives is not supported. Extract them with F5 first."
+            ));
             return;
         }
         match platform::edit_file(&entry.path) {
-            Ok(()) => self.set_status(format!("Editing: {}", entry.name)),
-            Err(err) => self.set_error(format!("Cannot start the text editor: {err}")),
+            Ok(()) => self.set_status(tr!("Editing: {}", entry.name)),
+            Err(err) => self.set_error(tr!("Cannot start the text editor: {}", err)),
         }
     }
 
@@ -832,27 +903,27 @@ impl App {
         let entry = self.panels[active].active_tab().cursor_entry().cloned();
         let Some(entry) = entry else { return };
         let mut text = String::new();
-        text.push_str(&format!("Name: {}\n", entry.name));
-        text.push_str(&format!("Path: {}\n", display_path(&entry.path)));
-        text.push_str(&format!(
+        text.push_str(&tr!("Name: {}\n", entry.name));
+        text.push_str(&tr!("Path: {}\n", display_path(&entry.path)));
+        text.push_str(&tr!(
             "Type: {}\n",
             match entry.kind {
-                crate::core::entry::EntryKind::Parent => "Parent folder",
-                crate::core::entry::EntryKind::Directory => "Folder",
-                crate::core::entry::EntryKind::File => "File",
-                crate::core::entry::EntryKind::Symlink => "Link",
+                crate::core::entry::EntryKind::Parent => tr!("Parent folder"),
+                crate::core::entry::EntryKind::Directory => tr!("Folder"),
+                crate::core::entry::EntryKind::File => tr!("File"),
+                crate::core::entry::EntryKind::Symlink => tr!("Link"),
             }
         ));
         if !entry.is_parent() {
-            text.push_str(&format!(
+            text.push_str(&tr!(
                 "Size: {} bytes ({})\n",
                 format_size(entry.size),
                 format_size_short(entry.size)
             ));
-            text.push_str(&format!("Modified: {}\n", format_datetime(entry.modified)));
-            text.push_str(&format!("Attributes: {}\n", format_attributes(&entry)));
+            text.push_str(&tr!("Modified: {}\n", format_datetime(entry.modified)));
+            text.push_str(&tr!("Attributes: {}\n", format_attributes(&entry)));
         }
-        self.show_message(format!("Properties - {}", entry.name), text);
+        self.show_message(tr!("Properties - {}", entry.name), text);
     }
 
     fn calculate_space(&mut self) {
@@ -862,7 +933,7 @@ impl App {
             (tab.targets(), tab.archive.clone())
         };
         if targets.is_empty() {
-            self.set_error("No file or folder selected for size calculation.");
+            self.set_error(tr!("No file or folder selected for size calculation."));
             return;
         }
         let mut files = 0u64;
@@ -875,7 +946,7 @@ impl App {
                     bytes = total;
                 }
                 Err(err) => {
-                    self.set_error(format!("Cannot read archive: {err}"));
+                    self.set_error(tr!("Cannot read archive: {}", err));
                     return;
                 }
             }
@@ -887,8 +958,8 @@ impl App {
             }
         }
         self.show_message(
-            "Calculate occupied space",
-            format!(
+            tr!("Calculate occupied space"),
+            tr!(
                 "Files: {}\nTotal bytes: {}\nApproximately: {}",
                 files,
                 format_size(bytes),
@@ -903,7 +974,9 @@ impl App {
 
     fn ensure_not_busy(&mut self) -> bool {
         if self.job.is_some() {
-            self.set_error("A file operation is already running. Wait or cancel it first.");
+            self.set_error(tr!(
+                "A file operation is already running. Wait or cancel it first."
+            ));
             false
         } else {
             true
@@ -921,12 +994,12 @@ impl App {
         };
         if let Some(arch) = archive {
             if targets.is_empty() {
-                self.set_error("No file or folder selected to extract.");
+                self.set_error(tr!("No file or folder selected to extract."));
                 return;
             }
             let selections = archive_selection_names(&arch, &targets);
             if selections.is_empty() {
-                self.set_error("No archive entries selected to extract.");
+                self.set_error(tr!("No archive entries selected to extract."));
                 return;
             }
             let base_dir = self.panels[active].active_tab().path.clone();
@@ -945,7 +1018,7 @@ impl App {
         }
         let targets: Vec<PathBuf> = targets.into_iter().map(|e| e.path).collect();
         if targets.is_empty() {
-            self.set_error("No file or folder selected to copy.");
+            self.set_error(tr!("No file or folder selected to copy."));
             return;
         }
         let base_dir = self.panels[active].active_tab().path.clone();
@@ -978,13 +1051,13 @@ impl App {
             (tab.is_archive(), tab.targets(), tab.path.clone())
         };
         if archive {
-            self.set_error(
-                "Copying with rename inside an archive is not supported. Extract first.",
-            );
+            self.set_error(tr!(
+                "Copying with rename inside an archive is not supported. Extract first."
+            ));
             return;
         }
         if targets.is_empty() {
-            self.set_error("No file or folder selected to copy.");
+            self.set_error(tr!("No file or folder selected to copy."));
             return;
         }
         let sources: Vec<PathBuf> = targets.into_iter().map(|e| e.path).collect();
@@ -1014,12 +1087,12 @@ impl App {
         }
         let active = self.active;
         if self.panels[active].active_tab().is_archive() {
-            self.set_error("Packing is not supported from inside an archive.");
+            self.set_error(tr!("Packing is not supported from inside an archive."));
             return;
         }
         let targets = self.panels[active].active_tab().targets();
         if targets.is_empty() {
-            self.set_error("No file or folder selected to pack.");
+            self.set_error(tr!("No file or folder selected to pack."));
             return;
         }
         let base_dir = self.panels[active].active_tab().path.clone();
@@ -1037,13 +1110,13 @@ impl App {
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "archive".to_string())
             };
-            let mut candidate = format!("{stem}.zip");
+            let mut candidate = format!("{}.zip", stem);
             if same_path(source, &base_dir.join(&candidate)) {
                 let full = source
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "archive".to_string());
-                candidate = format!("{full}.zip");
+                candidate = format!("{}.zip", full);
             }
             candidate
         } else {
@@ -1066,19 +1139,21 @@ impl App {
         }
         let active = self.active;
         if self.panels[active].active_tab().is_archive() {
-            self.set_error("Moving or renaming inside an archive is not supported. Extract first.");
+            self.set_error(tr!(
+                "Moving or renaming inside an archive is not supported. Extract first."
+            ));
             return;
         }
         let targets = self.panels[active].active_tab().targets();
         if targets.is_empty() {
-            self.set_error("No file or folder selected to move.");
+            self.set_error(tr!("No file or folder selected to move."));
             return;
         }
         if targets.len() > 1 {
             if rename_in_place {
                 self.show_message(
-                    "Rename",
-                    "Shift+F6 renames one item at a time. Use Ctrl+M for the multi-rename tool.",
+                    tr!("Rename"),
+                    tr!("Shift+F6 renames one item at a time. Use Ctrl+M for the multi-rename tool."),
                 );
                 return;
             }
@@ -1126,7 +1201,7 @@ impl App {
         }
         let active = self.active;
         if self.panels[active].active_tab().is_archive() && !in_other_panel {
-            self.set_error("Creating folders inside an archive is not supported.");
+            self.set_error(tr!("Creating folders inside an archive is not supported."));
             return;
         }
         let parent = if in_other_panel {
@@ -1137,7 +1212,7 @@ impl App {
         self.modal = Some(Modal::Mkdir(MkdirDialog {
             panel: active,
             parent,
-            name: "New Folder".to_string(),
+            name: tr!("New Folder").to_string(),
             error: None,
         }));
     }
@@ -1148,7 +1223,7 @@ impl App {
         }
         let active = self.active;
         if self.panels[active].active_tab().is_archive() {
-            self.set_error("Creating files inside an archive is not supported.");
+            self.set_error(tr!("Creating files inside an archive is not supported."));
             return;
         }
         let parent = self.panels[active].active_tab().path.clone();
@@ -1166,14 +1241,14 @@ impl App {
         }
         let active = self.active;
         if self.panels[active].active_tab().is_archive() {
-            self.set_error(
-                "Deleting entries inside an archive is not supported yet. Extract first.",
-            );
+            self.set_error(tr!(
+                "Deleting entries inside an archive is not supported yet. Extract first."
+            ));
             return;
         }
         let targets = self.panels[active].active_tab().target_paths();
         if targets.is_empty() {
-            self.set_error("No file or folder selected to delete.");
+            self.set_error(tr!("No file or folder selected to delete."));
             return;
         }
         self.modal = Some(Modal::Delete(DeleteDialog { targets, permanent }));
@@ -1225,12 +1300,14 @@ impl App {
         }
         let active = self.active;
         if self.panels[active].active_tab().is_archive() {
-            self.set_error("Multi-rename inside an archive is not supported. Extract first.");
+            self.set_error(tr!(
+                "Multi-rename inside an archive is not supported. Extract first."
+            ));
             return;
         }
         let targets = self.panels[active].active_tab().targets();
         if targets.is_empty() {
-            self.set_error("No file or folder selected for multi-rename.");
+            self.set_error(tr!("No file or folder selected for multi-rename."));
             return;
         }
         let sources: Vec<PathBuf> = targets.into_iter().map(|e| e.path).collect();
@@ -1247,7 +1324,7 @@ impl App {
 
     fn show_command_history(&mut self) {
         if self.cmd_history.is_empty() {
-            self.set_status("Command history is empty.");
+            self.set_status(tr!("Command history is empty."));
             return;
         }
         let history = self.cmd_history.clone();
@@ -1266,6 +1343,7 @@ impl App {
             size: self.font_size,
             bold: self.font_bold,
             theme: self.theme,
+            language: self.language,
         };
         self.modal = Some(Modal::Settings(SettingsDialog {
             tab: SettingsTab::Display,
@@ -1284,14 +1362,14 @@ impl App {
         }
         let active = self.active;
         if self.panels[active].active_tab().is_archive() {
-            self.set_error(
-                "Copying archive entries to the clipboard is not supported. Extract with F5 first.",
-            );
+            self.set_error(tr!(
+                "Copying archive entries to the clipboard is not supported. Extract with F5 first."
+            ));
             return;
         }
         let paths = self.panels[active].active_tab().target_paths();
         if paths.is_empty() {
-            self.set_error("No file or folder selected.");
+            self.set_error(tr!("No file or folder selected."));
             return;
         }
         let write_result = platform::clipboard_write_paths(&paths, cut);
@@ -1301,12 +1379,14 @@ impl App {
             cut,
             system,
         });
-        let verb = if cut { "Cut" } else { "Copied" };
+        let verb = if cut { tr!("Cut") } else { tr!("Copied") };
         match write_result {
-            Ok(()) => self.set_status(format!("{verb} {} item(s) to clipboard", paths.len())),
-            Err(err) => self.set_status(format!(
-                "{verb} {} item(s) (system clipboard unavailable: {err})",
-                paths.len()
+            Ok(()) => self.set_status(tr!("{} {} item(s) to clipboard", verb, paths.len())),
+            Err(err) => self.set_status(tr!(
+                "{} {} item(s) (system clipboard unavailable: {})",
+                verb,
+                paths.len(),
+                err
             )),
         }
     }
@@ -1317,7 +1397,9 @@ impl App {
         }
         let active = self.active;
         if self.panels[active].active_tab().is_archive() {
-            self.set_error("Cannot paste into an archive. Open a filesystem folder first.");
+            self.set_error(tr!(
+                "Cannot paste into an archive. Open a filesystem folder first."
+            ));
             return;
         }
         let (paths, cut) = if let Some(clip) = &self.clipboard {
@@ -1326,14 +1408,14 @@ impl App {
             match platform::clipboard_read_paths() {
                 Ok((paths, cut)) => (paths, cut.unwrap_or(false)),
                 Err(err) => {
-                    self.set_error(format!("Cannot read clipboard: {err}"));
+                    self.set_error(tr!("Cannot read clipboard: {}", err));
                     return;
                 }
             }
         };
         let paths: Vec<PathBuf> = paths.into_iter().filter(|p| p.exists()).collect();
         if paths.is_empty() {
-            self.set_error("Clipboard contains no existing files or folders.");
+            self.set_error(tr!("Clipboard contains no existing files or folders."));
             return;
         }
         let base_dir = self.panels[active].active_tab().path.clone();
@@ -1358,16 +1440,18 @@ impl App {
     fn toggle_quick_view(&mut self) {
         if self.quick_view.is_some() {
             self.quick_view = None;
-            self.set_status("Quick View closed");
+            self.set_status(tr!("Quick View closed"));
         } else {
             let source = self.active;
             self.quick_view = Some(QuickViewState {
                 source_panel: source,
                 target_panel: 1 - source,
                 identity: String::new(),
-                preview: QuickPreview::Empty("Loading preview...".to_string()),
+                preview: QuickPreview::Empty(tr!("Loading preview...").to_string()),
             });
-            self.set_status("Quick View: showing the file under the cursor in the other panel");
+            self.set_status(tr!(
+                "Quick View: showing the file under the cursor in the other panel"
+            ));
         }
     }
 
@@ -1397,18 +1481,18 @@ impl App {
             .unwrap_or(1 - panel_idx);
         let mut close = false;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Quick View").strong());
+            ui.label(RichText::new(tr!("Quick View")).strong());
             ui.separator();
             let name = self.panels[source_panel]
                 .active_tab()
                 .cursor_entry()
                 .map(|e| e.name.clone())
-                .unwrap_or_else(|| "(empty)".to_string());
+                .unwrap_or_else(|| tr!("(empty)").to_string());
             ui.add(egui::Label::new(RichText::new(name).color(accent_blue())).truncate());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
-                    .small_button("Close")
-                    .on_hover_text("Close Quick View (Ctrl+Q)")
+                    .small_button(tr!("Close"))
+                    .on_hover_text(tr!("Close Quick View (Ctrl+Q)"))
                     .clicked()
                 {
                     close = true;
@@ -1421,7 +1505,7 @@ impl App {
         }
         if close {
             self.quick_view = None;
-            self.set_status("Quick View closed");
+            self.set_status(tr!("Quick View closed"));
         }
     }
 
@@ -1491,9 +1575,9 @@ impl App {
         if self.panels[LEFT].active_tab().is_archive()
             || self.panels[RIGHT].active_tab().is_archive()
         {
-            self.set_error(
-                "Compare by content is only available for filesystem files in both panels.",
-            );
+            self.set_error(tr!(
+                "Compare by content is only available for filesystem files in both panels."
+            ));
             return;
         }
         // 依原版 Compare by content 規則解析要比對的兩個檔案：
@@ -1515,11 +1599,11 @@ impl App {
             match std::fs::metadata(path) {
                 Ok(meta) if meta.is_file() => {}
                 Ok(_) => {
-                    self.set_error(format!("Not a regular file: {}", display_path(path)));
+                    self.set_error(tr!("Not a regular file: {}", display_path(path)));
                     return;
                 }
                 Err(err) => {
-                    self.set_error(format!("Cannot open {}: {err}", display_path(path)));
+                    self.set_error(tr!("Cannot open {}: {}", display_path(path), err));
                     return;
                 }
             }
@@ -1545,7 +1629,7 @@ impl App {
                     scroll_to,
                 }));
             }
-            Err(err) => self.set_error(format!("Compare failed: {err}")),
+            Err(err) => self.set_error(tr!("Compare failed: {}", err)),
         }
     }
 
@@ -1556,9 +1640,9 @@ impl App {
         let left_tab = self.panels[LEFT].active_tab();
         let right_tab = self.panels[RIGHT].active_tab();
         if left_tab.is_archive() || right_tab.is_archive() {
-            self.set_error(
-                "Synchronize directories is only available for filesystem folders in both panels.",
-            );
+            self.set_error(tr!(
+                "Synchronize directories is only available for filesystem folders in both panels."
+            ));
             return;
         }
         let left_root = left_tab.path.clone();
@@ -1595,9 +1679,9 @@ impl App {
         if self.panels[LEFT].active_tab().is_archive()
             || self.panels[RIGHT].active_tab().is_archive()
         {
-            self.set_error(
-                "Compare file lists is only available for filesystem folders in both panels.",
-            );
+            self.set_error(tr!(
+                "Compare file lists is only available for filesystem folders in both panels."
+            ));
             return;
         }
         // 先結束先前的比較檢視並重新讀取兩邊目前資料夾，確保標記的項目與磁碟現況一致。
@@ -1611,7 +1695,7 @@ impl App {
         let comparison = match compare_file_lists(&left_root, &right_root, self.show_hidden) {
             Ok(comparison) => comparison,
             Err(err) => {
-                self.set_error(format!("Compare file lists failed: {err}"));
+                self.set_error(tr!("Compare file lists failed: {}", err));
                 return;
             }
         };
@@ -1629,20 +1713,24 @@ impl App {
                     .active_tab_mut()
                     .set_comparison_hidden(&comparison.same_names);
             }
-            self.set_status(format!(
-                "Comparison: marked {left_marked} left, {right_marked} right, hid {} identical (F2 to restore)",
+            self.set_status(tr!(
+                "Comparison: marked {} left, {} right, hid {} identical (F2 to restore)",
+                left_marked,
+                right_marked,
                 comparison.same_files
             ));
             return;
         }
         if left_marked == 0 && right_marked == 0 {
-            self.set_status(format!(
+            self.set_status(tr!(
                 "Compare lists: no differences ({} identical)",
                 comparison.same_files
             ));
         } else {
-            self.set_status(format!(
-                "Compare lists: marked {left_marked} left, {right_marked} right ({} identical)",
+            self.set_status(tr!(
+                "Compare lists: marked {} left, {} right ({} identical)",
+                left_marked,
+                right_marked,
                 comparison.same_files
             ));
         }
@@ -1694,7 +1782,7 @@ impl App {
         let (tx, cancel) = self.begin_job(
             JobKind::Copy,
             clear_cut,
-            "Preparing",
+            tr!("Preparing"),
             totals.entries,
             totals.bytes,
         );
@@ -1746,7 +1834,7 @@ impl App {
         let (tx, cancel) = self.begin_job(
             JobKind::Move,
             clear_cut,
-            "Preparing",
+            tr!("Preparing"),
             totals.entries,
             totals.bytes,
         );
@@ -1790,7 +1878,7 @@ impl App {
         let (tx, cancel) = self.begin_job(
             JobKind::Move,
             false,
-            "Preparing",
+            tr!("Preparing"),
             stats.entries.max(1),
             stats.bytes,
         );
@@ -1827,7 +1915,11 @@ impl App {
         } else {
             JobKind::Recycle
         };
-        let phase = if permanent { "Deleting" } else { "Recycling" };
+        let phase = if permanent {
+            tr!("Deleting")
+        } else {
+            tr!("Recycling")
+        };
         let (tx, cancel) = self.begin_job(kind, false, phase, totals.entries, totals.bytes);
         let ctx = ctx.clone();
         thread::spawn(move || {
@@ -1846,8 +1938,8 @@ impl App {
             } else {
                 let count = targets.len() as u64;
                 let _ = tx.send(JobEvent::Progress(JobProgress {
-                    phase: "Recycling".to_string(),
-                    current: format!("{count} item(s) to the Recycle Bin"),
+                    phase: tr!("Recycling").to_string(),
+                    current: tr!("{} item(s) to the Recycle Bin", count),
                     items_done: 0,
                     items_total: count,
                     bytes_done: 0,
@@ -1879,7 +1971,8 @@ impl App {
         }
         self.active = panel;
         let (entries, bytes) = archive_selection_stats(&zip_path, &selections).unwrap_or((0, 0));
-        let (tx, cancel) = self.begin_job(JobKind::Extract, false, "Preparing", entries, bytes);
+        let (tx, cancel) =
+            self.begin_job(JobKind::Extract, false, tr!("Preparing"), entries, bytes);
         let ctx = ctx.clone();
         thread::spawn(move || {
             let progress_tx = tx.clone();
@@ -1922,7 +2015,7 @@ impl App {
         let (tx, cancel) = self.begin_job(
             JobKind::Compress,
             false,
-            "Preparing",
+            tr!("Preparing"),
             totals.entries,
             totals.bytes,
         );
@@ -1964,7 +2057,7 @@ impl App {
         let (tx, cancel) = self.begin_job(
             JobKind::Sync,
             false,
-            "Preparing",
+            tr!("Preparing"),
             tasks.len() as u64,
             bytes_total,
         );
@@ -2002,7 +2095,9 @@ impl App {
                     Err(mpsc::TryRecvError::Disconnected) => {
                         finished = Some((
                             job.kind,
-                            Err(JobFailure::Message("worker ended unexpectedly".to_string())),
+                            Err(JobFailure::Message(
+                                tr!("worker ended unexpectedly").to_string(),
+                            )),
                             job.clear_cut_on_success,
                         ));
                         break;
@@ -2031,10 +2126,10 @@ impl App {
                 self.set_status(format_job_success(kind, &report));
             }
             Err(JobFailure::Cancelled) => {
-                self.set_status(format!("{} cancelled", kind.title()));
+                self.set_status(tr!("{} cancelled", kind.title()));
             }
             Err(JobFailure::Message(message)) => {
-                self.fail(format!("{} failed", kind.title()), message);
+                self.fail(tr!("{} failed", kind.title()), message);
             }
         }
     }
@@ -2042,7 +2137,7 @@ impl App {
     fn job_ui(&mut self, ctx: &egui::Context) {
         let (title, progress, cancel, elapsed) = match self.job.as_ref() {
             Some(job) => (
-                format!("{} - in progress", job.kind.title()),
+                tr!("{} - in progress", job.kind.title()),
                 job.progress.clone(),
                 job.cancel.clone(),
                 job.started.elapsed().as_secs(),
@@ -2062,9 +2157,9 @@ impl App {
                         .color(text_gray()),
                 );
                 let items_text = if progress.items_total > 0 {
-                    format!("{}/{} items", progress.items_done, progress.items_total)
+                    tr!("{}/{} items", progress.items_done, progress.items_total)
                 } else {
-                    format!("{} items", progress.items_done)
+                    tr!("{} items", progress.items_done)
                 };
                 ui.add(
                     egui::ProgressBar::new(progress.items_ratio())
@@ -2083,12 +2178,12 @@ impl App {
                 );
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!("Elapsed: {elapsed}s"))
+                        RichText::new(tr!("Elapsed: {}s", elapsed))
                             .small()
                             .color(text_gray()),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if skin::button(ui, "Cancel").clicked() {
+                        if skin::button(ui, tr!("Cancel")).clicked() {
                             cancel_clicked = true;
                         }
                     });
@@ -2096,68 +2191,14 @@ impl App {
             });
         if cancel_clicked {
             cancel.store(true, Ordering::Relaxed);
-            self.set_status("Cancelling...");
+            self.set_status(tr!("Cancelling..."));
         }
         ctx.request_repaint_after(Duration::from_millis(100));
     }
 
     fn show_help(&mut self) {
-        let text = "\
-Navigation
-  Tab            Switch active panel
-  Enter          Open folder / run file
-  Backspace      Go to parent folder
-  Alt+Left/Right History back / forward
-  Alt+F1 / F2    Drive picker for left / right panel
-  Ctrl+U         Swap panel folders
-  Ctrl+Shift+U   Swap whole panels
-  Ctrl+T         New tab (Ctrl+Shift+T: in background)
-  Ctrl+W         Close tab
-  Ctrl+Tab       Next tab (Ctrl+Shift+Tab: previous)
-
-Selection & view
-  Insert / Space Select item and move down
-  Ctrl+A         Select all
-  Ctrl+Plus/Minus Select all / deselect all
-  Plus / Minus   Select / deselect by mask
-  Alt+Plus/Minus Select / deselect same extension
-  Ctrl+S         Quick filter by mask
-  Esc            Clear quick search or filter
-  Ctrl+F3..F6    Sort by name / ext / date / size
-  Ctrl+R / F2    Refresh
-  Ctrl+P         Copy current path to command line
-  Ctrl+L         Calculate occupied space
-  Ctrl+Q         Quick View: preview cursor file in the other panel (toggle)
-  Alt+F7         Find Files (name mask / text content)
-  Alt+C          Compare by content (selected files or cursor vs same name)
-  Alt+S          Synchronize directories (left and right folders)
-  Alt+O          Settings (font, bold, colors)
-  Shift+F2       Compare file lists (mark newer / missing files)
-  Ctrl+Shift+F2  Mark newer and hide identical files (F2 restores)
-
-File operations (active panel; selection or cursor)
-  F3             View file          F4      Edit in text editor
-  Shift+F4       New text file      Shift+F6 Rename in place
-  F5             Copy to other panel / extract selected archive entries
-  Shift+F5       Copy with a new name in the same folder
-  Alt+F5         Pack selected files/folders into a ZIP archive
-  Enter on ZIP   Browse archive contents (F5 extracts, F3 views entries)
-  F6             Move / rename (multi-selection moves into a folder)
-  F7             New folder (Shift+F7: in other panel)
-  F8 / Delete    Delete to Recycle Bin (Shift+F8: permanent)
-  Ctrl+M         Multi-rename tool (pattern with [N], [E], [C])
-  Ctrl+C/X/V     Copy / Cut / Paste files (CF_HDROP + internal clipboard)
-  Alt+Enter      Properties
-  Ctrl+F1        Help (this window)
-
-Command line
-  Alt+F8         Open command history
-  cd <dir>       Change folder
-  md <name>      Create folder
-  rd <name>      Remove an empty folder
-  <command>      Run through the system shell (cmd.exe / sh)
-";
-        self.show_message("RSCommander Help - Keyboard & Commands", text);
+        let text = i18n::tr(HELP_TEXT);
+        self.show_message(tr!("RSCommander Help - Keyboard & Commands"), text);
     }
 
     fn execute_command_line(&mut self) {
@@ -2193,15 +2234,15 @@ Command line
                 .trim()
                 .trim_matches('"');
             if name.is_empty() {
-                self.set_error("Usage: md <name>");
+                self.set_error(tr!("Usage: md <name>"));
             } else {
                 let base = self.active_path();
                 match ops::create_directory(&base, name) {
                     Ok(_) => {
                         self.refresh_active_panel();
-                        self.set_status(format!("Created folder: {name}"));
+                        self.set_status(tr!("Created folder: {}", name));
                     }
-                    Err(err) => self.set_error(format!("Cannot create folder: {err}")),
+                    Err(err) => self.set_error(tr!("Cannot create folder: {}", err)),
                 }
             }
         } else if lower == "rd" || lower.starts_with("rd ") || lower.starts_with("rmdir ") {
@@ -2212,7 +2253,7 @@ Command line
                 .trim()
                 .trim_matches('"');
             if arg.is_empty() {
-                self.set_error("Usage: rd <empty folder>");
+                self.set_error(tr!("Usage: rd <empty folder>"));
             } else {
                 let base = self.active_path();
                 let target = resolve_typed_path(&base, arg);
@@ -2221,13 +2262,13 @@ Command line
                     if !meta.is_dir() {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidInput,
-                            "Not a folder",
+                            tr!("Not a folder"),
                         ));
                     }
                     if std::fs::read_dir(&target)?.next().is_some() {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::DirectoryNotEmpty,
-                            "Folder is not empty",
+                            tr!("Folder is not empty"),
                         ));
                     }
                     std::fs::remove_dir(&target)
@@ -2235,16 +2276,16 @@ Command line
                 match result {
                     Ok(()) => {
                         self.refresh_active_panel();
-                        self.set_status(format!("Removed folder: {arg}"));
+                        self.set_status(tr!("Removed folder: {}", arg));
                     }
-                    Err(err) => self.set_error(format!("Cannot remove folder: {err}")),
+                    Err(err) => self.set_error(tr!("Cannot remove folder: {}", err)),
                 }
             }
         } else {
             let cwd = self.active_path();
             match platform::spawn_shell_command(&command, &cwd) {
-                Ok(()) => self.set_status(format!("Started: {command}")),
-                Err(err) => self.set_error(format!("Cannot start command: {err}")),
+                Ok(()) => self.set_status(tr!("Started: {}", command)),
+                Err(err) => self.set_error(tr!("Cannot start command: {}", err)),
             }
         }
         self.cmdline.clear();
@@ -2304,9 +2345,9 @@ Command line
         let active = self.active;
         let found = self.panels[active].active_tab_mut().quick_search(&buffer);
         if found {
-            self.set_status(format!("Quick search: {buffer}"));
+            self.set_status(tr!("Quick search: {}", buffer));
         } else {
-            self.set_status(format!("Quick search (no match): {buffer}"));
+            self.set_status(tr!("Quick search (no match): {}", buffer));
         }
     }
 
@@ -2473,7 +2514,7 @@ Command line
                 }
                 Key::P => {
                     self.cmdline = self.active_path().display().to_string();
-                    self.set_status("Current path copied to command line.");
+                    self.set_status(tr!("Current path copied to command line."));
                     return;
                 }
                 Key::L => {
@@ -2552,7 +2593,7 @@ Command line
                 if !self.quick_search.is_empty() {
                     self.quick_search.clear();
                     self.quick_search_at = None;
-                    self.set_status("Quick search cleared");
+                    self.set_status(tr!("Quick search cleared"));
                 } else {
                     let active = self.active;
                     if !self.panels[active].active_tab().filter.is_empty() {
@@ -2563,10 +2604,10 @@ Command line
                             show_hidden,
                             dirs_first,
                         );
-                        self.set_status("Filter cleared");
+                        self.set_status(tr!("Filter cleared"));
                     } else if self.quick_view.is_some() {
                         self.quick_view = None;
-                        self.set_status("Quick View closed");
+                        self.set_status(tr!("Quick View closed"));
                     } else {
                         self.status.clear();
                     }
@@ -2716,21 +2757,29 @@ Command line
                 skin::separator(ui, 44.0);
                 // (圖示, 顯示文字, 無障礙標籤 / 提示)
                 let items = [
-                    (Icon::Help, "Help", "F1 Help"),
-                    (Icon::Settings, "Settings", "Settings (Alt+O)"),
-                    (Icon::Filter, "Filter", "Quick filter (Ctrl+S)"),
-                    (Icon::SelectMask, "Select", "Select mask (+)"),
-                    (Icon::Drive, "Drives", "Drives (Alt+F1/F2)"),
-                    (Icon::QuickView, "Quick View", "Quick View (Ctrl+Q)"),
-                    (Icon::Find, "Find", "Find Files (Alt+F7)"),
-                    (Icon::Compare, "Compare", "Compare (Alt+C)"),
-                    (Icon::Sync, "Sync", "Sync Dirs (Alt+S)"),
+                    (Icon::Help, tr!("Help"), tr!("F1 Help")),
+                    (Icon::Settings, tr!("Settings"), tr!("Settings (Alt+O)")),
+                    (Icon::Filter, tr!("Filter"), tr!("Quick filter (Ctrl+S)")),
+                    (Icon::SelectMask, tr!("Select"), tr!("Select mask (+)")),
+                    (Icon::Drive, tr!("Drives"), tr!("Drives (Alt+F1/F2)")),
+                    (
+                        Icon::QuickView,
+                        tr!("Quick View"),
+                        tr!("Quick View (Ctrl+Q)"),
+                    ),
+                    (Icon::Find, tr!("Find"), tr!("Find Files (Alt+F7)")),
+                    (Icon::Compare, tr!("Compare"), tr!("Compare (Alt+C)")),
+                    (Icon::Sync, tr!("Sync"), tr!("Sync Dirs (Alt+S)")),
                     (
                         Icon::CompareLists,
-                        "Compare Lists",
-                        "Compare Lists (Shift+F2)",
+                        tr!("Compare Lists"),
+                        tr!("Compare Lists (Shift+F2)"),
                     ),
-                    (Icon::HideSame, "Hide Same", "Hide Same (Ctrl+Shift+F2)"),
+                    (
+                        Icon::HideSame,
+                        tr!("Hide Same"),
+                        tr!("Hide Same (Ctrl+Shift+F2)"),
+                    ),
                 ];
                 for (idx, (icon, label, tip)) in items.into_iter().enumerate() {
                     if idx == 5 || idx == 7 {
@@ -2745,7 +2794,7 @@ Command line
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
-                        RichText::new(format!(
+                        RichText::new(tr!(
                             "{} free on active drive",
                             self.panels[self.active]
                                 .active_tab()
@@ -2810,7 +2859,7 @@ Command line
                     if tab_count > 1 {
                         if ui
                             .small_button("x")
-                            .on_hover_text("Close tab (Ctrl+W)")
+                            .on_hover_text(tr!("Close tab (Ctrl+W)"))
                             .clicked()
                         {
                             actions.push(Action::CloseTab {
@@ -2822,7 +2871,7 @@ Command line
                 }
                 if ui
                     .small_button("+")
-                    .on_hover_text("New tab (Ctrl+T)")
+                    .on_hover_text(tr!("New tab (Ctrl+T)"))
                     .clicked()
                 {
                     actions.push(Action::NewTab {
@@ -2835,22 +2884,29 @@ Command line
             // Drive buttons, history and path box
             let tab = panel.active_tab_mut();
             ui.horizontal(|ui| {
-                if skin::bar_button(ui, icons, Some(Icon::Parent), "Up", Tone::Silver, "Up")
-                    .on_hover_text("Up (Backspace)")
-                    .clicked()
+                if skin::bar_button(
+                    ui,
+                    icons,
+                    Some(Icon::Parent),
+                    tr!("Up"),
+                    Tone::Silver,
+                    tr!("Up"),
+                )
+                .on_hover_text(tr!("Up (Backspace)"))
+                .clicked()
                 {
                     actions.push(Action::GoUp { panel: panel_idx });
                 }
                 let back = ui.add_enabled_ui(tab.can_go_back(), |ui| {
-                    skin::bar_button(ui, icons, None, "<", Tone::Silver, "Back")
-                        .on_hover_text("Back (Alt+Left)")
+                    skin::bar_button(ui, icons, None, "<", Tone::Silver, tr!("Back"))
+                        .on_hover_text(tr!("Back (Alt+Left)"))
                 });
                 if back.inner.clicked() {
                     actions.push(Action::Back { panel: panel_idx });
                 }
                 let forward = ui.add_enabled_ui(tab.can_go_forward(), |ui| {
-                    skin::bar_button(ui, icons, None, ">", Tone::Silver, "Forward")
-                        .on_hover_text("Forward (Alt+Right)")
+                    skin::bar_button(ui, icons, None, ">", Tone::Silver, tr!("Forward"))
+                        .on_hover_text(tr!("Forward (Alt+Right)"))
                 });
                 if forward.inner.clicked() {
                     actions.push(Action::Forward { panel: panel_idx });
@@ -2874,8 +2930,12 @@ Command line
                     }
                 }
                 if tab.in_comparison() {
-                    ui.label(RichText::new("Comparison:").strong().color(error_red()))
-                        .on_hover_text("Identical files are hidden. Press F2 to restore.");
+                    ui.label(
+                        RichText::new(tr!("Comparison:"))
+                            .strong()
+                            .color(error_red()),
+                    )
+                    .on_hover_text(tr!("Identical files are hidden. Press F2 to restore."));
                 }
                 let avail = ui.available_width().max(120.0);
                 let resp = skin::field_sized(
@@ -2883,7 +2943,7 @@ Command line
                     [avail, 21.0],
                     egui::TextEdit::singleline(&mut tab.path_input)
                         .font(TextStyle::Monospace)
-                        .hint_text("Path - press Enter to go"),
+                        .hint_text(tr!("Path - press Enter to go")),
                 );
                 if resp.clicked() || resp.has_focus() {
                     actions.push(Action::ActivatePanel(panel_idx));
@@ -2949,7 +3009,7 @@ Command line
                                             egui::Button::new(RichText::new(text).strong())
                                                 .frame(false),
                                         )
-                                        .on_hover_text("Click to sort")
+                                        .on_hover_text(tr!("Click to sort"))
                                         .clicked()
                                     {
                                         actions.push(Action::Sort {
@@ -2958,13 +3018,13 @@ Command line
                                         });
                                     }
                                 };
-                            header.col(|ui| header_cell(ui, "Name", SortColumn::Name));
-                            header.col(|ui| header_cell(ui, "Ext", SortColumn::Ext));
-                            header.col(|ui| header_cell(ui, "Size", SortColumn::Size));
-                            header.col(|ui| header_cell(ui, "Date", SortColumn::Date));
+                            header.col(|ui| header_cell(ui, tr!("Name"), SortColumn::Name));
+                            header.col(|ui| header_cell(ui, tr!("Ext"), SortColumn::Ext));
+                            header.col(|ui| header_cell(ui, tr!("Size"), SortColumn::Size));
+                            header.col(|ui| header_cell(ui, tr!("Date"), SortColumn::Date));
                             header.col(|ui| {
                                 ui.painter().add(skin::header_shape(ui.max_rect()));
-                                ui.add(egui::Label::new(RichText::new("Attr").strong()));
+                                ui.add(egui::Label::new(RichText::new(tr!("Attr")).strong()));
                             });
                         })
                         .body(|body| {
@@ -3089,19 +3149,20 @@ Command line
             ui.horizontal(|ui| {
                 ui.set_min_height(16.0);
                 if let Some(err) = &tab.error {
-                    ui.colored_label(error_red(), RichText::new(format!("Error: {err}")).small());
+                    ui.colored_label(error_red(), RichText::new(tr!("Error: {}", err)).small());
                 } else {
                     let item_count = tab.entries.iter().filter(|e| e.is_selectable()).count();
                     let selected_count = tab.selected.len();
-                    let mut text = format!("{item_count} item(s)");
+                    let mut text = tr!("{} item(s)", item_count);
                     if selected_count > 0 {
-                        text.push_str(&format!(
-                            ", {selected_count} selected ({})",
+                        text.push_str(&tr!(
+                            ", {} selected ({})",
+                            selected_count,
                             format_size(tab.selected_bytes())
                         ));
                     }
                     if !tab.filter.is_empty() {
-                        text.push_str(&format!(", filter: {}", tab.filter));
+                        text.push_str(&tr!(", filter: {}", tab.filter));
                     }
                     ui.add(egui::Label::new(
                         RichText::new(text).small().color(text_gray()),
@@ -3109,7 +3170,7 @@ Command line
                 }
                 if quick_search_active {
                     ui.add(egui::Label::new(
-                        RichText::new(format!("Quick search: {quick_search}"))
+                        RichText::new(tr!("Quick search: {}", quick_search))
                             .small()
                             .color(accent_blue()),
                     ));
@@ -3117,7 +3178,7 @@ Command line
                 if let Some(free) = tab.free_bytes {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add(egui::Label::new(
-                            RichText::new(format!("{} free", format_size_short(free)))
+                            RichText::new(tr!("{} free", format_size_short(free)))
                                 .small()
                                 .color(text_gray()),
                         ));
@@ -3143,13 +3204,13 @@ Command line
             let icons = &self.icons;
             // (圖示, 文字, 色調)；文字同時作為無障礙標籤。
             let keys = [
-                (Icon::Refresh, "F2 Refresh", Tone::Silver),
-                (Icon::View, "F3 View", Tone::Silver),
-                (Icon::Edit, "F4 Edit", Tone::Silver),
-                (Icon::Copy, "F5 Copy", Tone::Silver),
-                (Icon::Move, "F6 Move", Tone::Silver),
-                (Icon::NewFolder, "F7 New Folder", Tone::Silver),
-                (Icon::Delete, "F8 Delete", Tone::Red),
+                (Icon::Refresh, tr!("F2 Refresh"), Tone::Silver),
+                (Icon::View, tr!("F3 View"), Tone::Silver),
+                (Icon::Edit, tr!("F4 Edit"), Tone::Silver),
+                (Icon::Copy, tr!("F5 Copy"), Tone::Silver),
+                (Icon::Move, tr!("F6 Move"), Tone::Silver),
+                (Icon::NewFolder, tr!("F7 New Folder"), Tone::Silver),
+                (Icon::Delete, tr!("F8 Delete"), Tone::Red),
             ];
             for (icon, label, tone) in keys {
                 if skin::bar_button(ui, icons, Some(icon), label, tone, label).clicked() {
@@ -3159,14 +3220,14 @@ Command line
             skin::separator(ui, 22.0);
             // (圖示, 顯示文字, 無障礙標籤 / 提示)；選取與剪貼簿類只顯示圖示，讓整列放得下。
             let extras = [
-                (Icon::SelectAll, "", "Select All (Ctrl+A)"),
-                (Icon::SelectNone, "", "Select None"),
-                (Icon::Invert, "", "Invert selection"),
-                (Icon::Cut, "", "Cut (Ctrl+X)"),
-                (Icon::CopyClip, "", "Copy Files (Ctrl+C)"),
-                (Icon::Paste, "", "Paste (Ctrl+V)"),
-                (Icon::Rename, "Rename", "Multi Rename (Ctrl+M)"),
-                (Icon::Archive, "Pack", "Pack ZIP (Alt+F5)"),
+                (Icon::SelectAll, "", tr!("Select All (Ctrl+A)")),
+                (Icon::SelectNone, "", tr!("Select None")),
+                (Icon::Invert, "", tr!("Invert selection")),
+                (Icon::Cut, "", tr!("Cut (Ctrl+X)")),
+                (Icon::CopyClip, "", tr!("Copy Files (Ctrl+C)")),
+                (Icon::Paste, "", tr!("Paste (Ctrl+V)")),
+                (Icon::Rename, tr!("Rename"), tr!("Multi Rename (Ctrl+M)")),
+                (Icon::Archive, tr!("Pack"), tr!("Pack ZIP (Alt+F5)")),
             ];
             for (idx, (icon, label, tip)) in extras.into_iter().enumerate() {
                 if idx == 3 || idx == 6 {
@@ -3180,10 +3241,10 @@ Command line
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if skin::checkbox(ui, &mut self.dirs_first, "Folders first").changed() {
+                if skin::checkbox(ui, &mut self.dirs_first, tr!("Folders first")).changed() {
                     self.refresh_both_active_panels();
                 }
-                if skin::checkbox(ui, &mut self.show_hidden, "Hidden").changed() {
+                if skin::checkbox(ui, &mut self.show_hidden, tr!("Hidden")).changed() {
                     self.refresh_both_active_panels();
                 }
             });
@@ -3216,17 +3277,24 @@ Command line
                 [width, 22.0],
                 egui::TextEdit::singleline(&mut self.cmdline)
                     .font(TextStyle::Monospace)
-                    .hint_text(
-                        "Command line: cd <dir>, md <name>, rd <empty dir>, or a program to run",
-                    ),
+                    .hint_text(tr!(
+                        "Command line: cd <dir>, md <name>, rd <empty dir>, or a program to run"
+                    )),
             );
             let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
                 self.cmdline.clear();
                 resp.surrender_focus();
             }
-            if skin::bar_button(ui, &self.icons, Some(Icon::Run), "Run", Tone::Green, "Run")
-                .clicked()
+            if skin::bar_button(
+                ui,
+                &self.icons,
+                Some(Icon::Run),
+                tr!("Run"),
+                Tone::Green,
+                tr!("Run"),
+            )
+            .clicked()
                 || enter
             {
                 self.execute_command_line();
@@ -3235,9 +3303,9 @@ Command line
                 ui,
                 &self.icons,
                 Some(Icon::History),
-                "History",
+                tr!("History"),
                 Tone::Silver,
-                "History",
+                tr!("History"),
             )
             .clicked()
             {
@@ -3315,9 +3383,9 @@ Command line
                 match ops::create_directory(&parent, &name) {
                     Ok(path) => {
                         self.refresh_both_active_panels();
-                        self.set_status(format!("Created folder: {}", display_path(&path)));
+                        self.set_status(tr!("Created folder: {}", display_path(&path)));
                     }
-                    Err(err) => self.fail("Create folder failed", err),
+                    Err(err) => self.fail(tr!("Create folder failed"), err),
                 }
             }
             Outcome::CreateFile {
@@ -3329,10 +3397,10 @@ Command line
                 match ops::create_empty_file(&parent, &name) {
                     Ok(path) => {
                         self.refresh_both_active_panels();
-                        self.set_status(format!("Created file: {}", display_path(&path)));
+                        self.set_status(tr!("Created file: {}", display_path(&path)));
                         let _ = platform::edit_file(&path);
                     }
-                    Err(err) => self.fail("Create file failed", err),
+                    Err(err) => self.fail(tr!("Create file failed"), err),
                 }
             }
             Outcome::Delete { targets, permanent } => {
@@ -3351,7 +3419,7 @@ Command line
                 self.panels[panel]
                     .active_tab_mut()
                     .select_by_mask(&mask, select);
-                self.set_status(format!(
+                self.set_status(tr!(
                     "Selected {} item(s)",
                     self.panels[panel].active_tab().selected_count()
                 ));
@@ -3368,9 +3436,9 @@ Command line
                             dirs_first,
                         );
                         self.set_status(if mask.is_empty() {
-                            "Filter cleared".to_string()
+                            tr!("Filter cleared").to_string()
                         } else {
-                            format!("Filter: {mask}")
+                            tr!("Filter: {}", mask)
                         });
                     }
                     None => {
@@ -3379,7 +3447,7 @@ Command line
                             show_hidden,
                             dirs_first,
                         );
-                        self.set_status("Filter cleared");
+                        self.set_status(tr!("Filter cleared"));
                     }
                 }
             }
@@ -3389,17 +3457,17 @@ Command line
                     Ok(report) => {
                         self.refresh_both_active_panels();
                         if report.moved == 0 {
-                            self.set_status("No items needed renaming.");
+                            self.set_status(tr!("No items needed renaming."));
                         } else {
-                            self.set_status(format!("Renamed {} item(s)", report.moved));
+                            self.set_status(tr!("Renamed {} item(s)", report.moved));
                         }
                     }
-                    Err(err) => self.fail("Multi-rename failed", err),
+                    Err(err) => self.fail(tr!("Multi-rename failed"), err),
                 }
             }
             Outcome::SetCommandLine(command) => {
                 self.cmdline = command;
-                self.set_status("Command loaded from history.");
+                self.set_status(tr!("Command loaded from history."));
             }
             Outcome::Extract {
                 panel,
@@ -3432,7 +3500,7 @@ Command line
                     .unwrap_or_else(|| display_path(&path));
                 let content = load_viewer(&path);
                 self.modal = Some(Modal::Viewer(ViewerDialog {
-                    title: format!("View - {name}"),
+                    title: tr!("View - {}", name),
                     content,
                 }));
             }
@@ -3446,7 +3514,7 @@ Command line
                     .filter(|task| task.action != SyncAction::Skip)
                     .collect();
                 if tasks.is_empty() {
-                    self.set_status("No synchronization actions selected.");
+                    self.set_status(tr!("No synchronization actions selected."));
                 } else {
                     self.spawn_sync_job(ctx, left_root, right_root, tasks);
                 }
@@ -3456,20 +3524,22 @@ Command line
                 self.font_size = settings.size;
                 self.font_bold = settings.bold;
                 self.theme = settings.theme;
+                self.language = settings.language;
                 match self.save_config() {
                     Ok(path) => {
                         let label = if settings.family.trim().is_empty() {
-                            "built-in font".to_string()
+                            tr!("built-in font").to_string()
                         } else {
                             settings.family.trim().to_string()
                         };
-                        self.set_status(format!(
-                            "Settings saved (font: {label}, size: {:.0} pt) -> {}",
-                            settings.size,
+                        self.set_status(tr!(
+                            "Settings saved (font: {}, size: {} pt) -> {}",
+                            label,
+                            format!("{:.0}", settings.size),
                             display_path(&path)
                         ));
                     }
-                    Err(err) => self.fail("Save settings failed", err),
+                    Err(err) => self.fail(tr!("Save settings failed"), err),
                 }
             }
         }
@@ -3609,7 +3679,7 @@ fn apply_font_settings(
         fonts::find_font_file(installed, family)
     };
     let Some(entry) = entry else {
-        return Err(format!("Font not found: {family}"));
+        return Err(tr!("Font not found: {}", family));
     };
     let bytes = fonts::read_font_file(&entry.path).map_err(|err| err.to_string())?;
     install_user_font(ctx, size, Arc::new(egui::FontData::from_owned(bytes)));
@@ -3722,9 +3792,9 @@ fn default_copy_name(source: &Path) -> String {
     let full = source
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "Item".to_string());
+        .unwrap_or_else(|| tr!("Item").to_string());
     if source.is_dir() {
-        return format!("{full} - Copy");
+        return format!("{} - Copy", full);
     }
     match (source.file_stem(), source.extension()) {
         (Some(stem), Some(ext)) => {
@@ -3734,7 +3804,7 @@ fn default_copy_name(source: &Path) -> String {
                 ext.to_string_lossy()
             )
         }
-        _ => format!("{full} - Copy"),
+        _ => format!("{} - Copy", full),
     }
 }
 
@@ -3766,8 +3836,8 @@ enum TransferKind {
 impl TransferKind {
     fn title(self) -> &'static str {
         match self {
-            TransferKind::Copy => "Copy",
-            TransferKind::Move => "Move",
+            TransferKind::Copy => tr!("Copy"),
+            TransferKind::Move => tr!("Move"),
         }
     }
 }
@@ -4142,25 +4212,27 @@ fn build_quick_preview(
     let Some(entry) = entry else {
         return (
             key,
-            QuickPreview::Empty("No item under the cursor.".to_string()),
+            QuickPreview::Empty(tr!("No item under the cursor.").to_string()),
         );
     };
     if entry.is_parent() {
         return (
             key,
-            QuickPreview::Folder("Parent folder\nPress Enter or Backspace to go up.".to_string()),
+            QuickPreview::Folder(
+                tr!("Parent folder\nPress Enter or Backspace to go up.").to_string(),
+            ),
         );
     }
     if entry.is_dir_like() {
         let text = if let Some(arch) = &tab.archive {
             let inner = inner_path_from_entry(&arch.zip_path, &entry.path).unwrap_or_default();
-            format!(
+            tr!(
                 "Folder inside archive\nArchive: {}\nPath: {}/",
                 display_path(&arch.zip_path),
                 inner.trim_matches('/')
             )
         } else {
-            format!("Folder\n{}", display_path(&entry.path))
+            tr!("Folder\n{}", display_path(&entry.path))
         };
         return (key, QuickPreview::Folder(text));
     }
@@ -4169,24 +4241,24 @@ fn build_quick_preview(
             Ok(entries) => {
                 let count = entries.iter().filter(|e| e.is_selectable()).count();
                 let mut lines = vec![
-                    "ZIP archive".to_string(),
+                    tr!("ZIP archive").to_string(),
                     display_path(&entry.path),
-                    format!("{count} item(s) at archive root"),
+                    tr!("{} item(s) at archive root", count),
                     String::new(),
                 ];
                 for item in entries.iter().filter(|e| e.is_selectable()).take(50) {
                     if item.is_dir() {
-                        lines.push(format!("[DIR] {}", item.name));
+                        lines.push(tr!("[DIR] {}", item.name));
                     } else {
                         lines.push(format!("{:>12}  {}", format_size(item.size), item.name));
                     }
                 }
                 if count > 50 {
-                    lines.push(format!("... and {} more", count - 50));
+                    lines.push(tr!("... and {} more", count - 50));
                 }
                 lines.join("\n")
             }
-            Err(err) => format!("Cannot read archive: {err}"),
+            Err(err) => tr!("Cannot read archive: {}", err),
         };
         return (key, QuickPreview::Folder(summary));
     }
@@ -4195,7 +4267,7 @@ fn build_quick_preview(
         if entry.size > MAX_IMAGE_BYTES {
             return (
                 key,
-                QuickPreview::Empty(format!(
+                QuickPreview::Empty(tr!(
                     "Image too large for preview ({} bytes)",
                     format_size(entry.size)
                 )),
@@ -4206,7 +4278,7 @@ fn build_quick_preview(
                 Some(inner) => read_archive_entry(&arch.zip_path, &inner, Some(MAX_IMAGE_BYTES))
                     .map(|d| d.bytes)
                     .map_err(|e| e.to_string()),
-                None => Err("Cannot resolve archive entry".to_string()),
+                None => Err(tr!("Cannot resolve archive entry").to_string()),
             }
         } else {
             std::fs::read(&entry.path).map_err(|e| e.to_string())
@@ -4221,8 +4293,10 @@ fn build_quick_preview(
                         if width == 0 || height == 0 || width > 8192 || height > 8192 {
                             (
                                 key,
-                                QuickPreview::Empty(format!(
-                                    "Image dimensions not supported: {width} x {height}"
+                                QuickPreview::Empty(tr!(
+                                    "Image dimensions not supported: {} x {}",
+                                    width,
+                                    height
                                 )),
                             )
                         } else {
@@ -4250,14 +4324,11 @@ fn build_quick_preview(
                     }
                     Err(err) => (
                         key,
-                        QuickPreview::Empty(format!("Cannot decode image: {err}")),
+                        QuickPreview::Empty(tr!("Cannot decode image: {}", err)),
                     ),
                 }
             }
-            Err(err) => (
-                key,
-                QuickPreview::Empty(format!("Cannot read image: {err}")),
-            ),
+            Err(err) => (key, QuickPreview::Empty(tr!("Cannot read image: {}", err))),
         };
     }
 
@@ -4269,9 +4340,9 @@ fn build_quick_preview(
                 Some(crate::viewer::MAX_TEXT_BYTES as u64),
             ) {
                 Ok(data) => content_from_bytes(data.bytes, data.size),
-                Err(err) => ViewerContent::Message(format!("Cannot read archive entry: {err}")),
+                Err(err) => ViewerContent::Message(tr!("Cannot read archive entry: {}", err)),
             },
-            None => ViewerContent::Message("Cannot resolve archive entry.".to_string()),
+            None => ViewerContent::Message(tr!("Cannot resolve archive entry.").to_string()),
         }
     } else {
         load_viewer(&entry.path)
@@ -4310,7 +4381,7 @@ fn render_quick_preview_ui(ui: &mut egui::Ui, preview: &QuickPreview, max_height
             );
             ui.vertical_centered(|ui| {
                 ui.label(
-                    RichText::new(format!("Image: {width} x {img_height}"))
+                    RichText::new(tr!("Image: {} x {}", width, img_height))
                         .small()
                         .color(text_gray()),
                 );
@@ -4332,12 +4403,12 @@ fn map_op_error(err: OpError) -> JobFailure {
 
 fn format_job_success(kind: JobKind, report: &OpReport) -> String {
     let skipped = if report.skipped > 0 {
-        format!(", skipped {}", report.skipped)
+        tr!(", skipped {}", report.skipped)
     } else {
         String::new()
     };
     match kind {
-        JobKind::Copy => format!(
+        JobKind::Copy => tr!(
             "Copied {} file(s), {} bytes{}",
             report.copied_files,
             format_size(report.copied_bytes),
@@ -4349,25 +4420,27 @@ fn format_job_success(kind: JobKind, report: &OpReport) -> String {
             } else {
                 report.moved
             };
-            format!("Moved {} item(s){}", moved, skipped)
+            tr!("Moved {} item(s){}", moved, skipped)
         }
-        JobKind::Delete => format!("Permanently deleted {} item(s)", report.removed),
-        JobKind::Recycle => format!("Moved {} item(s) to the Recycle Bin", report.removed),
-        JobKind::Extract => format!(
+        JobKind::Delete => tr!("Permanently deleted {} item(s)", report.removed),
+        JobKind::Recycle => tr!("Moved {} item(s) to the Recycle Bin", report.removed),
+        JobKind::Extract => tr!(
             "Extracted {} file(s), {} bytes{}",
             report.copied_files,
             format_size(report.copied_bytes),
             skipped
         ),
-        JobKind::Compress => format!(
+        JobKind::Compress => tr!(
             "Created ZIP with {} file(s), {} bytes{}",
             report.copied_files,
             format_size(report.copied_bytes),
             skipped
         ),
-        JobKind::Sync => format!(
+        JobKind::Sync => tr!(
             "Synchronized: {} copied, {} deleted{}",
-            report.copied_files, report.removed, skipped
+            report.copied_files,
+            report.removed,
+            skipped
         ),
     }
 }
@@ -4418,9 +4491,9 @@ fn render_transfer_dialog(ctx: &egui::Context, dialog: &mut TransferDialog) -> O
     let title = dialog.kind.title();
     let same_dir_rename = dialog.rename_to.is_some();
     let window_title = if dialog.kind == TransferKind::Move && dialog.cut_after_success {
-        "Move (cut from clipboard)"
+        tr!("Move (cut from clipboard)")
     } else if same_dir_rename {
-        "Copy (same folder)"
+        tr!("Copy (same folder)")
     } else {
         title
     };
@@ -4431,13 +4504,9 @@ fn render_transfer_dialog(ctx: &egui::Context, dialog: &mut TransferDialog) -> O
         .default_width(500.0)
         .show(ctx, |ui| {
             if same_dir_rename {
-                ui.label("Copy 1 item in the same folder with a new name:");
+                ui.label(tr!("Copy 1 item in the same folder with a new name:"));
             } else {
-                ui.label(format!(
-                    "{} {} item(s) to folder:",
-                    title,
-                    dialog.sources.len()
-                ));
+                ui.label(tr!("{} {} item(s) to folder:", title, dialog.sources.len()));
             }
             for source in dialog.sources.iter().take(4) {
                 let name = source
@@ -4447,7 +4516,7 @@ fn render_transfer_dialog(ctx: &egui::Context, dialog: &mut TransferDialog) -> O
                 ui.label(format!("  - {name}"));
             }
             if dialog.sources.len() > 4 {
-                ui.label(format!("  ... and {} more", dialog.sources.len() - 4));
+                ui.label(tr!("  ... and {} more", dialog.sources.len() - 4));
             }
             ui.add_space(6.0);
             let dest_before = dialog.dest_dir.clone();
@@ -4456,7 +4525,7 @@ fn render_transfer_dialog(ctx: &egui::Context, dialog: &mut TransferDialog) -> O
                 // 同目錄複製改名模式：顯示可編輯的新檔名與固定所在資料夾。
                 if let Some(name) = dialog.rename_to.as_mut() {
                     ui.horizontal(|ui| {
-                        ui.label("New name:");
+                        ui.label(tr!("New name:"));
                         skin::field(
                             ui,
                             egui::TextEdit::singleline(name)
@@ -4466,13 +4535,13 @@ fn render_transfer_dialog(ctx: &egui::Context, dialog: &mut TransferDialog) -> O
                     });
                 }
                 ui.label(
-                    RichText::new(format!("Folder: {}", display_path(&dialog.base_dir)))
+                    RichText::new(tr!("Folder: {}", display_path(&dialog.base_dir)))
                         .small()
                         .color(text_gray()),
                 );
             } else {
                 ui.horizontal(|ui| {
-                    ui.label("Target folder:");
+                    ui.label(tr!("Target folder:"));
                     skin::field(
                         ui,
                         egui::TextEdit::singleline(&mut dialog.dest_dir)
@@ -4497,7 +4566,7 @@ fn render_transfer_dialog(ctx: &egui::Context, dialog: &mut TransferDialog) -> O
                 ui.add_space(4.0);
                 ui.colored_label(
                     error_red(),
-                    format!(
+                    tr!(
                         "{} destination item(s) already exist - check items to overwrite:",
                         conflicts.len()
                     ),
@@ -4513,7 +4582,7 @@ fn render_transfer_dialog(ctx: &egui::Context, dialog: &mut TransferDialog) -> O
                     });
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    if skin::button_tone(ui, "Apply choices", Tone::Blue).clicked() {
+                    if skin::button_tone(ui, tr!("Apply choices"), Tone::Blue).clicked() {
                         match validate_transfer_target(dialog) {
                             Err(err) => dialog.error = Some(err),
                             Ok((dest, rename_to)) => {
@@ -4530,7 +4599,7 @@ fn render_transfer_dialog(ctx: &egui::Context, dialog: &mut TransferDialog) -> O
                             }
                         }
                     }
-                    if skin::button(ui, "Overwrite all").clicked() {
+                    if skin::button(ui, tr!("Overwrite all")).clicked() {
                         match validate_transfer_target(dialog) {
                             Err(err) => dialog.error = Some(err),
                             Ok((dest, rename_to)) => {
@@ -4546,7 +4615,7 @@ fn render_transfer_dialog(ctx: &egui::Context, dialog: &mut TransferDialog) -> O
                             }
                         }
                     }
-                    if skin::button(ui, "Skip all").clicked() {
+                    if skin::button(ui, tr!("Skip all")).clicked() {
                         match validate_transfer_target(dialog) {
                             Err(err) => dialog.error = Some(err),
                             Ok((dest, rename_to)) => {
@@ -4562,7 +4631,7 @@ fn render_transfer_dialog(ctx: &egui::Context, dialog: &mut TransferDialog) -> O
                             }
                         }
                     }
-                    if skin::button(ui, "Cancel").clicked() {
+                    if skin::button(ui, tr!("Cancel")).clicked() {
                         outcome = Outcome::Close;
                     }
                 });
@@ -4602,7 +4671,7 @@ fn render_transfer_dialog(ctx: &egui::Context, dialog: &mut TransferDialog) -> O
                             }
                         }
                     }
-                    if skin::button(ui, "Cancel").clicked() {
+                    if skin::button(ui, tr!("Cancel")).clicked() {
                         outcome = Outcome::Close;
                     }
                 });
@@ -4610,9 +4679,9 @@ fn render_transfer_dialog(ctx: &egui::Context, dialog: &mut TransferDialog) -> O
             ui.add_space(2.0);
             ui.label(
                 RichText::new(if same_dir_rename {
-                    "The new name is created in the folder of the source item."
+                    tr!("The new name is created in the folder of the source item.")
                 } else {
-                    "Destination may be an absolute path or relative to the source folder."
+                    tr!("Destination may be an absolute path or relative to the source folder.")
                 })
                 .small()
                 .color(text_gray()),
@@ -4628,10 +4697,10 @@ fn validate_transfer_target(dialog: &TransferDialog) -> Result<(PathBuf, Option<
     if let Some(name) = &dialog.rename_to {
         let trimmed = name.trim();
         let Some(source) = dialog.sources.first() else {
-            return Err("No file or folder selected to copy.".to_string());
+            return Err(tr!("No file or folder selected to copy.").to_string());
         };
         if dialog.sources.len() != 1 {
-            return Err("Copy with rename only works with one item at a time.".to_string());
+            return Err(tr!("Copy with rename only works with one item at a time.").to_string());
         }
         ops::validate_item_name(trimmed)?;
         let dest = dialog.base_dir.join(trimmed);
@@ -4667,9 +4736,9 @@ fn policy_from_flags(conflicts: &[PathBuf], flags: &[bool]) -> ConflictPolicy {
 fn render_move_dialog(ctx: &egui::Context, dialog: &mut MoveDialog) -> Outcome {
     let mut outcome = Outcome::Keep;
     let title = if dialog.rename_in_place {
-        "Rename"
+        tr!("Rename")
     } else {
-        "Move / Rename"
+        tr!("Move / Rename")
     };
     egui::Window::new(title)
         .collapsible(false)
@@ -4677,9 +4746,9 @@ fn render_move_dialog(ctx: &egui::Context, dialog: &mut MoveDialog) -> Outcome {
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .default_width(480.0)
         .show(ctx, |ui| {
-            ui.label(format!("Source: {}", display_path(&dialog.source)));
+            ui.label(tr!("Source: {}", display_path(&dialog.source)));
             ui.add_space(4.0);
-            ui.label("Target path:");
+            ui.label(tr!("Target path:"));
             skin::field(
                 ui,
                 egui::TextEdit::singleline(&mut dialog.target)
@@ -4694,15 +4763,16 @@ fn render_move_dialog(ctx: &egui::Context, dialog: &mut MoveDialog) -> Outcome {
                 if skin::button_tone(ui, title, Tone::Blue).clicked() {
                     let target = resolve_typed_path(&dialog.base_dir, &dialog.target);
                     if dialog.target.trim().is_empty() {
-                        dialog.error = Some("Enter a target path.".to_string());
+                        dialog.error = Some(tr!("Enter a target path.").to_string());
                     } else if same_path(&dialog.source, &target) {
                         dialog.error =
-                            Some("The new name is identical to the current name.".to_string());
+                            Some(tr!("The new name is identical to the current name.").to_string());
                     } else if target.exists() {
-                        dialog.error =
-                            Some("The target already exists. Choose another name.".to_string());
+                        dialog.error = Some(
+                            tr!("The target already exists. Choose another name.").to_string(),
+                        );
                     } else if !target.parent().map(|p| p.is_dir()).unwrap_or(false) {
-                        dialog.error = Some("The target folder does not exist.".to_string());
+                        dialog.error = Some(tr!("The target folder does not exist.").to_string());
                     } else {
                         outcome = Outcome::Move {
                             panel: dialog.panel,
@@ -4712,7 +4782,7 @@ fn render_move_dialog(ctx: &egui::Context, dialog: &mut MoveDialog) -> Outcome {
                         };
                     }
                 }
-                if skin::button(ui, "Cancel").clicked() {
+                if skin::button(ui, tr!("Cancel")).clicked() {
                     outcome = Outcome::Close;
                 }
             });
@@ -4722,16 +4792,13 @@ fn render_move_dialog(ctx: &egui::Context, dialog: &mut MoveDialog) -> Outcome {
 
 fn render_mkdir_dialog(ctx: &egui::Context, dialog: &mut MkdirDialog) -> Outcome {
     let mut outcome = Outcome::Keep;
-    egui::Window::new("New Folder")
+    egui::Window::new(tr!("New Folder"))
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .default_width(420.0)
         .show(ctx, |ui| {
-            ui.label(format!(
-                "Create folder in: {}",
-                display_path(&dialog.parent)
-            ));
+            ui.label(tr!("Create folder in: {}", display_path(&dialog.parent)));
             ui.add_space(4.0);
             skin::field(
                 ui,
@@ -4744,14 +4811,14 @@ fn render_mkdir_dialog(ctx: &egui::Context, dialog: &mut MkdirDialog) -> Outcome
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if skin::button_tone(ui, "Create", Tone::Blue).clicked() {
+                if skin::button_tone(ui, tr!("Create"), Tone::Blue).clicked() {
                     match ops::validate_item_name(&dialog.name) {
                         Err(err) => dialog.error = Some(err),
                         Ok(()) => {
                             let path = dialog.parent.join(dialog.name.trim());
                             if path.exists() {
                                 dialog.error =
-                                    Some("An item with this name already exists.".to_string());
+                                    Some(tr!("An item with this name already exists.").to_string());
                             } else {
                                 outcome = Outcome::CreateDir {
                                     panel: dialog.panel,
@@ -4762,7 +4829,7 @@ fn render_mkdir_dialog(ctx: &egui::Context, dialog: &mut MkdirDialog) -> Outcome
                         }
                     }
                 }
-                if skin::button(ui, "Cancel").clicked() {
+                if skin::button(ui, tr!("Cancel")).clicked() {
                     outcome = Outcome::Close;
                 }
             });
@@ -4772,13 +4839,13 @@ fn render_mkdir_dialog(ctx: &egui::Context, dialog: &mut MkdirDialog) -> Outcome
 
 fn render_new_file_dialog(ctx: &egui::Context, dialog: &mut NewFileDialog) -> Outcome {
     let mut outcome = Outcome::Keep;
-    egui::Window::new("New Text File")
+    egui::Window::new(tr!("New Text File"))
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .default_width(420.0)
         .show(ctx, |ui| {
-            ui.label(format!("Create file in: {}", display_path(&dialog.parent)));
+            ui.label(tr!("Create file in: {}", display_path(&dialog.parent)));
             ui.add_space(4.0);
             skin::field(
                 ui,
@@ -4791,14 +4858,14 @@ fn render_new_file_dialog(ctx: &egui::Context, dialog: &mut NewFileDialog) -> Ou
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if skin::button_tone(ui, "Create and edit", Tone::Blue).clicked() {
+                if skin::button_tone(ui, tr!("Create and edit"), Tone::Blue).clicked() {
                     match ops::validate_item_name(&dialog.name) {
                         Err(err) => dialog.error = Some(err),
                         Ok(()) => {
                             let path = dialog.parent.join(dialog.name.trim());
                             if path.exists() {
                                 dialog.error =
-                                    Some("An item with this name already exists.".to_string());
+                                    Some(tr!("An item with this name already exists.").to_string());
                             } else {
                                 outcome = Outcome::CreateFile {
                                     panel: dialog.panel,
@@ -4809,7 +4876,7 @@ fn render_new_file_dialog(ctx: &egui::Context, dialog: &mut NewFileDialog) -> Ou
                         }
                     }
                 }
-                if skin::button(ui, "Cancel").clicked() {
+                if skin::button(ui, tr!("Cancel")).clicked() {
                     outcome = Outcome::Close;
                 }
             });
@@ -4820,9 +4887,9 @@ fn render_new_file_dialog(ctx: &egui::Context, dialog: &mut NewFileDialog) -> Ou
 fn render_delete_dialog(ctx: &egui::Context, dialog: &mut DeleteDialog) -> Outcome {
     let mut outcome = Outcome::Keep;
     let title = if dialog.permanent {
-        "Delete permanently"
+        tr!("Delete permanently")
     } else {
-        "Delete"
+        tr!("Delete")
     };
     egui::Window::new(title)
         .collapsible(false)
@@ -4830,7 +4897,7 @@ fn render_delete_dialog(ctx: &egui::Context, dialog: &mut DeleteDialog) -> Outco
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .default_width(420.0)
         .show(ctx, |ui| {
-            ui.label(format!(
+            ui.label(tr!(
                 "{} item(s) selected for deletion:",
                 dialog.targets.len()
             ));
@@ -4842,20 +4909,20 @@ fn render_delete_dialog(ctx: &egui::Context, dialog: &mut DeleteDialog) -> Outco
                 ui.label(format!("  - {name}"));
             }
             if dialog.targets.len() > 5 {
-                ui.label(format!("  ... and {} more", dialog.targets.len() - 5));
+                ui.label(tr!("  ... and {} more", dialog.targets.len() - 5));
             }
             ui.add_space(4.0);
             if dialog.permanent {
-                ui.colored_label(error_red(), "These items will be permanently deleted.");
+                ui.colored_label(error_red(), tr!("These items will be permanently deleted."));
             } else {
-                ui.label("These items will be moved to the Recycle Bin.");
+                ui.label(tr!("These items will be moved to the Recycle Bin."));
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let button_text = if dialog.permanent {
-                    "Delete permanently"
+                    tr!("Delete permanently")
                 } else {
-                    "Delete"
+                    tr!("Delete")
                 };
                 if skin::button_tone(ui, button_text, Tone::Red).clicked() {
                     outcome = Outcome::Delete {
@@ -4863,7 +4930,7 @@ fn render_delete_dialog(ctx: &egui::Context, dialog: &mut DeleteDialog) -> Outco
                         permanent: dialog.permanent,
                     };
                 }
-                if skin::button(ui, "Cancel").clicked() {
+                if skin::button(ui, tr!("Cancel")).clicked() {
                     outcome = Outcome::Close;
                 }
             });
@@ -4877,7 +4944,7 @@ fn render_viewer_content_ui(ui: &mut egui::Ui, content: &ViewerContent, max_heig
             ui.label(message);
         }
         ViewerContent::Empty => {
-            ui.label("The file is empty.");
+            ui.label(tr!("The file is empty."));
         }
         ViewerContent::Text {
             text,
@@ -4887,11 +4954,14 @@ fn render_viewer_content_ui(ui: &mut egui::Ui, content: &ViewerContent, max_heig
         } => {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(format!("Encoding: {encoding} | read {bytes_read} bytes"))
+                    RichText::new(tr!("Encoding: {} | read {} bytes", encoding, bytes_read))
                         .small(),
                 );
                 if *truncated {
-                    ui.colored_label(error_red(), RichText::new("(truncated preview)").small());
+                    ui.colored_label(
+                        error_red(),
+                        RichText::new(tr!("(truncated preview)")).small(),
+                    );
                 }
             });
             ui.separator();
@@ -4909,13 +4979,14 @@ fn render_viewer_content_ui(ui: &mut egui::Ui, content: &ViewerContent, max_heig
         } => {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(format!(
-                        "Binary / hex preview | file size: {file_size} bytes"
-                    ))
-                    .small(),
+                    RichText::new(tr!("Binary / hex preview | file size: {} bytes", file_size))
+                        .small(),
                 );
                 if *truncated {
-                    ui.colored_label(error_red(), RichText::new("(truncated preview)").small());
+                    ui.colored_label(
+                        error_red(),
+                        RichText::new(tr!("(truncated preview)")).small(),
+                    );
                 }
             });
             ui.separator();
@@ -4942,7 +5013,7 @@ fn render_viewer_dialog(ctx: &egui::Context, dialog: &mut ViewerDialog) -> Outco
             render_viewer_content_ui(ui, &dialog.content, 440.0);
             ui.separator();
             ui.horizontal(|ui| {
-                if skin::button(ui, "Close").clicked() {
+                if skin::button(ui, tr!("Close")).clicked() {
                     outcome = Outcome::Close;
                 }
             });
@@ -4952,13 +5023,13 @@ fn render_viewer_dialog(ctx: &egui::Context, dialog: &mut ViewerDialog) -> Outco
 
 fn render_select_mask_dialog(ctx: &egui::Context, dialog: &mut SelectMaskDialog) -> Outcome {
     let mut outcome = Outcome::Keep;
-    egui::Window::new("Select by mask")
+    egui::Window::new(tr!("Select by mask"))
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .default_width(400.0)
         .show(ctx, |ui| {
-            ui.label("File mask (wildcards * and ?, separate with ;):");
+            ui.label(tr!("File mask (wildcards * and ?, separate with ;):"));
             skin::field(
                 ui,
                 egui::TextEdit::singleline(&mut dialog.mask)
@@ -4967,21 +5038,21 @@ fn render_select_mask_dialog(ctx: &egui::Context, dialog: &mut SelectMaskDialog)
             );
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if skin::button_tone(ui, "Select matching", Tone::Blue).clicked() {
+                if skin::button_tone(ui, tr!("Select matching"), Tone::Blue).clicked() {
                     outcome = Outcome::SelectMask {
                         panel: dialog.panel,
                         mask: dialog.mask.clone(),
                         select: true,
                     };
                 }
-                if skin::button(ui, "Deselect matching").clicked() {
+                if skin::button(ui, tr!("Deselect matching")).clicked() {
                     outcome = Outcome::SelectMask {
                         panel: dialog.panel,
                         mask: dialog.mask.clone(),
                         select: false,
                     };
                 }
-                if skin::button(ui, "Cancel").clicked() {
+                if skin::button(ui, tr!("Cancel")).clicked() {
                     outcome = Outcome::Close;
                 }
             });
@@ -4991,15 +5062,15 @@ fn render_select_mask_dialog(ctx: &egui::Context, dialog: &mut SelectMaskDialog)
 
 fn render_quick_filter_dialog(ctx: &egui::Context, dialog: &mut QuickFilterDialog) -> Outcome {
     let mut outcome = Outcome::Keep;
-    egui::Window::new("Quick Filter")
+    egui::Window::new(tr!("Quick Filter"))
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .default_width(400.0)
         .show(ctx, |ui| {
-            ui.label(
-                "Show only files matching this mask (empty = all files). Folders stay visible.",
-            );
+            ui.label(tr!(
+                "Show only files matching this mask (empty = all files). Folders stay visible."
+            ));
             skin::field(
                 ui,
                 egui::TextEdit::singleline(&mut dialog.mask)
@@ -5008,19 +5079,19 @@ fn render_quick_filter_dialog(ctx: &egui::Context, dialog: &mut QuickFilterDialo
             );
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if skin::button_tone(ui, "Apply", Tone::Blue).clicked() {
+                if skin::button_tone(ui, tr!("Apply"), Tone::Blue).clicked() {
                     outcome = Outcome::QuickFilter {
                         panel: dialog.panel,
                         mask: Some(dialog.mask.trim().to_string()),
                     };
                 }
-                if skin::button(ui, "Clear filter").clicked() {
+                if skin::button(ui, tr!("Clear filter")).clicked() {
                     outcome = Outcome::QuickFilter {
                         panel: dialog.panel,
                         mask: None,
                     };
                 }
-                if skin::button(ui, "Cancel").clicked() {
+                if skin::button(ui, tr!("Cancel")).clicked() {
                     outcome = Outcome::Close;
                 }
             });
@@ -5031,9 +5102,9 @@ fn render_quick_filter_dialog(ctx: &egui::Context, dialog: &mut QuickFilterDialo
 fn render_drives_dialog(ctx: &egui::Context, dialog: &mut DrivesDialog) -> Outcome {
     let mut outcome = Outcome::Keep;
     let title = if dialog.panel == LEFT {
-        "Drive - left panel"
+        tr!("Drive - left panel")
     } else {
-        "Drive - right panel"
+        tr!("Drive - right panel")
     };
     egui::Window::new(title)
         .collapsible(false)
@@ -5042,12 +5113,12 @@ fn render_drives_dialog(ctx: &egui::Context, dialog: &mut DrivesDialog) -> Outco
         .default_width(380.0)
         .show(ctx, |ui| {
             if dialog.drives.is_empty() {
-                ui.label("No drives were found.");
+                ui.label(tr!("No drives were found."));
             }
             for drive in &dialog.drives {
                 let mut text = format!("{}  ({})", drive.root, drive.kind);
                 if let Some(free) = drive.free_bytes {
-                    text.push_str(&format!("  - {} free", format_size_short(free)));
+                    text.push_str(&tr!("  - {} free", format_size_short(free)));
                 }
                 if ui
                     .add(egui::Button::new(RichText::new(text).monospace()).frame(false))
@@ -5061,7 +5132,7 @@ fn render_drives_dialog(ctx: &egui::Context, dialog: &mut DrivesDialog) -> Outco
             }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                if skin::button(ui, "Cancel").clicked() {
+                if skin::button(ui, tr!("Cancel")).clicked() {
                     outcome = Outcome::Close;
                 }
             });
@@ -5075,19 +5146,19 @@ fn render_multi_rename_dialog(ctx: &egui::Context, dialog: &mut MultiRenameDialo
         dialog.preview = build_rename_plan(&dialog.sources, &dialog.rules);
         dialog.dirty = false;
     }
-    egui::Window::new("Multi-rename tool")
+    egui::Window::new(tr!("Multi-rename tool"))
         .collapsible(false)
         .resizable(true)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .default_width(650.0)
         .show(ctx, |ui| {
-            ui.label(format!("{} item(s) selected", dialog.sources.len()));
+            ui.label(tr!("{} item(s) selected", dialog.sources.len()));
             let mut changed = false;
             egui::Grid::new("multi_rename_rules")
                 .num_columns(2)
                 .spacing([8.0, 4.0])
                 .show(ui, |ui| {
-                    ui.label("Name pattern");
+                    ui.label(tr!("Name pattern"));
                     changed |= skin::field(
                         ui,
                         egui::TextEdit::singleline(&mut dialog.rules.pattern)
@@ -5096,14 +5167,14 @@ fn render_multi_rename_dialog(ctx: &egui::Context, dialog: &mut MultiRenameDialo
                     )
                     .changed();
                     ui.end_row();
-                    ui.label("Tokens");
+                    ui.label(tr!("Tokens"));
                     ui.label(
-                        RichText::new("[N] original name, [E] extension, [C] counter")
+                        RichText::new(tr!("[N] original name, [E] extension, [C] counter"))
                             .small()
                             .color(text_gray()),
                     );
                     ui.end_row();
-                    ui.label("Search");
+                    ui.label(tr!("Search"));
                     changed |= skin::field(
                         ui,
                         egui::TextEdit::singleline(&mut dialog.rules.search)
@@ -5112,7 +5183,7 @@ fn render_multi_rename_dialog(ctx: &egui::Context, dialog: &mut MultiRenameDialo
                     )
                     .changed();
                     ui.end_row();
-                    ui.label("Replace");
+                    ui.label(tr!("Replace"));
                     changed |= skin::field(
                         ui,
                         egui::TextEdit::singleline(&mut dialog.rules.replace)
@@ -5121,33 +5192,33 @@ fn render_multi_rename_dialog(ctx: &egui::Context, dialog: &mut MultiRenameDialo
                     )
                     .changed();
                     ui.end_row();
-                    ui.label("Prefix");
+                    ui.label(tr!("Prefix"));
                     changed |= skin::field(
                         ui,
                         egui::TextEdit::singleline(&mut dialog.rules.prefix).desired_width(200.0),
                     )
                     .changed();
                     ui.end_row();
-                    ui.label("Suffix");
+                    ui.label(tr!("Suffix"));
                     changed |= skin::field(
                         ui,
                         egui::TextEdit::singleline(&mut dialog.rules.suffix).desired_width(200.0),
                     )
                     .changed();
                     ui.end_row();
-                    ui.label("Case");
+                    ui.label(tr!("Case"));
                     egui::ComboBox::from_id_salt("multi_rename_case")
                         .selected_text(match dialog.rules.case_mode {
-                            CaseMode::Keep => "Keep",
-                            CaseMode::Lower => "lowercase",
-                            CaseMode::Upper => "UPPERCASE",
+                            CaseMode::Keep => tr!("Keep"),
+                            CaseMode::Lower => tr!("lowercase"),
+                            CaseMode::Upper => tr!("UPPERCASE"),
                         })
                         .show_ui(ui, |ui| {
                             if ui
                                 .selectable_value(
                                     &mut dialog.rules.case_mode,
                                     CaseMode::Keep,
-                                    "Keep",
+                                    tr!("Keep"),
                                 )
                                 .changed()
                             {
@@ -5157,7 +5228,7 @@ fn render_multi_rename_dialog(ctx: &egui::Context, dialog: &mut MultiRenameDialo
                                 .selectable_value(
                                     &mut dialog.rules.case_mode,
                                     CaseMode::Lower,
-                                    "lowercase",
+                                    tr!("lowercase"),
                                 )
                                 .changed()
                             {
@@ -5167,7 +5238,7 @@ fn render_multi_rename_dialog(ctx: &egui::Context, dialog: &mut MultiRenameDialo
                                 .selectable_value(
                                     &mut dialog.rules.case_mode,
                                     CaseMode::Upper,
-                                    "UPPERCASE",
+                                    tr!("UPPERCASE"),
                                 )
                                 .changed()
                             {
@@ -5175,7 +5246,7 @@ fn render_multi_rename_dialog(ctx: &egui::Context, dialog: &mut MultiRenameDialo
                             }
                         });
                     ui.end_row();
-                    ui.label("Counter start / digits");
+                    ui.label(tr!("Counter start / digits"));
                     ui.horizontal(|ui| {
                         changed |= ui
                             .add(
@@ -5199,7 +5270,7 @@ fn render_multi_rename_dialog(ctx: &egui::Context, dialog: &mut MultiRenameDialo
             match &dialog.preview {
                 Ok(plan) => {
                     let changes = plan.iter().filter(|item| !item.unchanged).count();
-                    ui.label(format!(
+                    ui.label(tr!(
                         "Preview: {} item(s), {} will be renamed",
                         plan.len(),
                         changes
@@ -5210,7 +5281,7 @@ fn render_multi_rename_dialog(ctx: &egui::Context, dialog: &mut MultiRenameDialo
                             for item in plan.iter().take(300) {
                                 if item.unchanged {
                                     ui.add(egui::Label::new(
-                                        RichText::new(format!("{}  (unchanged)", item.old_name))
+                                        RichText::new(tr!("{}  (unchanged)", item.old_name))
                                             .small()
                                             .color(text_gray()),
                                     ));
@@ -5225,24 +5296,26 @@ fn render_multi_rename_dialog(ctx: &egui::Context, dialog: &mut MultiRenameDialo
                                 }
                             }
                             if plan.len() > 300 {
-                                ui.label(format!("... and {} more", plan.len() - 300));
+                                ui.label(tr!("... and {} more", plan.len() - 300));
                             }
                         });
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if skin::enabled_button(ui, changes > 0, "Rename", Tone::Blue).clicked() {
+                        if skin::enabled_button(ui, changes > 0, tr!("Rename"), Tone::Blue)
+                            .clicked()
+                        {
                             outcome = Outcome::MultiRename {
                                 panel: dialog.panel,
                                 plan: plan.clone(),
                             };
                         }
-                        if skin::button(ui, "Cancel").clicked() {
+                        if skin::button(ui, tr!("Cancel")).clicked() {
                             outcome = Outcome::Close;
                         }
                     });
                 }
                 Err(errors) => {
-                    ui.colored_label(error_red(), "Fix these issues before renaming:");
+                    ui.colored_label(error_red(), tr!("Fix these issues before renaming:"));
                     egui::ScrollArea::vertical()
                         .max_height(160.0)
                         .show(ui, |ui| {
@@ -5252,11 +5325,11 @@ fn render_multi_rename_dialog(ctx: &egui::Context, dialog: &mut MultiRenameDialo
                                 ));
                             }
                             if errors.len() > 50 {
-                                ui.label(format!("... and {} more", errors.len() - 50));
+                                ui.label(tr!("... and {} more", errors.len() - 50));
                             }
                         });
                     ui.add_space(6.0);
-                    if skin::button(ui, "Cancel").clicked() {
+                    if skin::button(ui, tr!("Cancel")).clicked() {
                         outcome = Outcome::Close;
                     }
                 }
@@ -5270,7 +5343,7 @@ fn render_command_history_dialog(
     dialog: &mut CommandHistoryDialog,
 ) -> Outcome {
     let mut outcome = Outcome::Keep;
-    egui::Window::new("Command history")
+    egui::Window::new(tr!("Command history"))
         .collapsible(false)
         .resizable(true)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
@@ -5289,7 +5362,7 @@ fn render_command_history_dialog(
                     }
                 });
             ui.separator();
-            if skin::button(ui, "Close").clicked() {
+            if skin::button(ui, tr!("Close")).clicked() {
                 outcome = Outcome::Close;
             }
         });
@@ -5299,36 +5372,34 @@ fn render_command_history_dialog(
 fn validate_extract_target(dialog: &ExtractDialog) -> Result<PathBuf, String> {
     let dest = resolve_typed_path(&dialog.base_dir, &dialog.dest_dir);
     let meta = std::fs::metadata(&dest)
-        .map_err(|_| format!("Target folder not found: {}", display_path(&dest)))?;
+        .map_err(|_| tr!("Target folder not found: {}", display_path(&dest)))?;
     if !meta.is_dir() {
-        return Err("The target is not a folder.".to_string());
+        return Err(tr!("The target is not a folder.").to_string());
     }
     Ok(dest)
 }
 
 fn render_extract_dialog(ctx: &egui::Context, dialog: &mut ExtractDialog) -> Outcome {
     let mut outcome = Outcome::Keep;
-    egui::Window::new("Extract from ZIP")
+    egui::Window::new(tr!("Extract from ZIP"))
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .default_width(520.0)
         .show(ctx, |ui| {
-            ui.label(format!("Archive: {}", display_path(&dialog.zip_path)));
-            ui.label(format!(
-                "{} selected item(s) to extract:",
-                dialog.selections.len()
-            ));
+            ui.label(tr!("Archive: {}", display_path(&dialog.zip_path)));
+            ui.label(tr!(
+                "{} selected item(s) to extract:", dialog.selections.len()));
             for selection in dialog.selections.iter().take(4) {
                 ui.label(format!("  - {selection}"));
             }
             if dialog.selections.len() > 4 {
-                ui.label(format!("  ... and {} more", dialog.selections.len() - 4));
+                ui.label(tr!("  ... and {} more", dialog.selections.len() - 4));
             }
             ui.add_space(6.0);
             let dest_before = dialog.dest_dir.clone();
             ui.horizontal(|ui| {
-                ui.label("Target folder:");
+                ui.label(tr!("Target folder:"));
                 skin::field(ui, egui::TextEdit::singleline(&mut dialog.dest_dir)
                         .desired_width(360.0)
                         .font(TextStyle::Monospace),
@@ -5348,10 +5419,8 @@ fn render_extract_dialog(ctx: &egui::Context, dialog: &mut ExtractDialog) -> Out
                 ui.add_space(4.0);
                 ui.colored_label(
                     error_red(),
-                    format!(
-                        "{} destination item(s) already exist - check items to overwrite:",
-                        conflicts.len()
-                    ),
+                    tr!(
+                        "{} destination item(s) already exist - check items to overwrite:", conflicts.len()),
                 );
                 egui::ScrollArea::vertical()
                     .max_height(160.0)
@@ -5364,7 +5433,7 @@ fn render_extract_dialog(ctx: &egui::Context, dialog: &mut ExtractDialog) -> Out
                     });
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    if skin::button_tone(ui, "Apply choices", Tone::Blue).clicked() {
+                    if skin::button_tone(ui, tr!("Apply choices"), Tone::Blue).clicked() {
                         match validate_extract_target(dialog) {
                             Err(err) => dialog.error = Some(err),
                             Ok(dest) => {
@@ -5380,7 +5449,7 @@ fn render_extract_dialog(ctx: &egui::Context, dialog: &mut ExtractDialog) -> Out
                             }
                         }
                     }
-                    if skin::button(ui, "Overwrite all").clicked() {
+                    if skin::button(ui, tr!("Overwrite all")).clicked() {
                         if let Ok(dest) = validate_extract_target(dialog) {
                             outcome = Outcome::Extract {
                                 panel: dialog.panel,
@@ -5391,7 +5460,7 @@ fn render_extract_dialog(ctx: &egui::Context, dialog: &mut ExtractDialog) -> Out
                             };
                         }
                     }
-                    if skin::button(ui, "Skip all").clicked() {
+                    if skin::button(ui, tr!("Skip all")).clicked() {
                         if let Ok(dest) = validate_extract_target(dialog) {
                             outcome = Outcome::Extract {
                                 panel: dialog.panel,
@@ -5402,14 +5471,14 @@ fn render_extract_dialog(ctx: &egui::Context, dialog: &mut ExtractDialog) -> Out
                             };
                         }
                     }
-                    if skin::button(ui, "Cancel").clicked() {
+                    if skin::button(ui, tr!("Cancel")).clicked() {
                         outcome = Outcome::Close;
                     }
                 });
             } else {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if skin::button_tone(ui, "Extract", Tone::Blue).clicked() {
+                    if skin::button_tone(ui, tr!("Extract"), Tone::Blue).clicked() {
                         match validate_extract_target(dialog) {
                             Err(err) => dialog.error = Some(err),
                             Ok(dest_path) => {
@@ -5420,7 +5489,7 @@ fn render_extract_dialog(ctx: &egui::Context, dialog: &mut ExtractDialog) -> Out
                                 ) {
                                     Err(err) => {
                                         dialog.error =
-                                            Some(format!("Cannot read archive: {err}"));
+                                            Some(tr!("Cannot read archive: {}", err));
                                     }
                                     Ok(conflicts) => {
                                         if conflicts.is_empty() {
@@ -5442,7 +5511,7 @@ fn render_extract_dialog(ctx: &egui::Context, dialog: &mut ExtractDialog) -> Out
                             }
                         }
                     }
-                    if skin::button(ui, "Cancel").clicked() {
+                    if skin::button(ui, tr!("Cancel")).clicked() {
                         outcome = Outcome::Close;
                     }
                 });
@@ -5450,7 +5519,7 @@ fn render_extract_dialog(ctx: &egui::Context, dialog: &mut ExtractDialog) -> Out
             ui.add_space(2.0);
             ui.label(
                 RichText::new(
-                    "Extraction runs in the background with progress and Cancel. Unsafe paths are skipped.",
+                    tr!("Extraction runs in the background with progress and Cancel. Unsafe paths are skipped."),
                 )
                 .small()
                 .color(text_gray()),
@@ -5461,13 +5530,13 @@ fn render_extract_dialog(ctx: &egui::Context, dialog: &mut ExtractDialog) -> Out
 
 fn render_pack_dialog(ctx: &egui::Context, dialog: &mut PackDialog) -> Outcome {
     let mut outcome = Outcome::Keep;
-    egui::Window::new("Pack to ZIP")
+    egui::Window::new(tr!("Pack to ZIP"))
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .default_width(520.0)
         .show(ctx, |ui| {
-            ui.label(format!(
+            ui.label(tr!(
                 "Pack {} item(s) into a ZIP archive:",
                 dialog.sources.len()
             ));
@@ -5479,11 +5548,11 @@ fn render_pack_dialog(ctx: &egui::Context, dialog: &mut PackDialog) -> Outcome {
                 ui.label(format!("  - {name}"));
             }
             if dialog.sources.len() > 4 {
-                ui.label(format!("  ... and {} more", dialog.sources.len() - 4));
+                ui.label(tr!("  ... and {} more", dialog.sources.len() - 4));
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.label("ZIP file:");
+                ui.label(tr!("ZIP file:"));
                 skin::field(
                     ui,
                     egui::TextEdit::singleline(&mut dialog.zip_path)
@@ -5494,13 +5563,13 @@ fn render_pack_dialog(ctx: &egui::Context, dialog: &mut PackDialog) -> Outcome {
             skin::checkbox(
                 ui,
                 &mut dialog.compress,
-                "Compress contents (Deflate; unchecked = store only)",
+                tr!("Compress contents (Deflate; unchecked = store only)"),
             );
             let target_preview = resolve_typed_path(&dialog.base_dir, &dialog.zip_path);
             if target_preview.exists() {
                 ui.colored_label(
                     Color32::from_rgb(180, 100, 0),
-                    "Target exists and will be overwritten when packing succeeds.",
+                    tr!("Target exists and will be overwritten when packing succeeds."),
                 );
             }
             if let Some(err) = &dialog.error {
@@ -5508,22 +5577,23 @@ fn render_pack_dialog(ctx: &egui::Context, dialog: &mut PackDialog) -> Outcome {
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if skin::button_tone(ui, "Pack", Tone::Blue).clicked() {
+                if skin::button_tone(ui, tr!("Pack"), Tone::Blue).clicked() {
                     let text = dialog.zip_path.trim().trim_matches('"');
                     if text.is_empty() {
-                        dialog.error = Some("Enter a ZIP file path.".to_string());
+                        dialog.error = Some(tr!("Enter a ZIP file path.").to_string());
                     } else {
                         let target = resolve_typed_path(&dialog.base_dir, text);
                         if target.is_dir() {
-                            dialog.error = Some("The target is a folder.".to_string());
+                            dialog.error = Some(tr!("The target is a folder.").to_string());
                         } else if !target.parent().map(|p| p.is_dir()).unwrap_or(false) {
-                            dialog.error = Some("The target folder does not exist.".to_string());
+                            dialog.error =
+                                Some(tr!("The target folder does not exist.").to_string());
                         } else if let Some(source) = dialog
                             .sources
                             .iter()
                             .find(|source| same_path(source, &target))
                         {
-                            dialog.error = Some(format!(
+                            dialog.error = Some(tr!(
                                 "The archive cannot be one of the packed files: {}",
                                 display_path(source)
                             ));
@@ -5532,7 +5602,7 @@ fn render_pack_dialog(ctx: &egui::Context, dialog: &mut PackDialog) -> Outcome {
                             .iter()
                             .find(|source| source.is_dir() && is_same_or_inside(source, &target))
                         {
-                            dialog.error = Some(format!(
+                            dialog.error = Some(tr!(
                                 "Cannot create an archive inside a folder being packed: {}",
                                 display_path(source)
                             ));
@@ -5546,15 +5616,17 @@ fn render_pack_dialog(ctx: &egui::Context, dialog: &mut PackDialog) -> Outcome {
                         }
                     }
                 }
-                if skin::button(ui, "Cancel").clicked() {
+                if skin::button(ui, tr!("Cancel")).clicked() {
                     outcome = Outcome::Close;
                 }
             });
             ui.add_space(2.0);
             ui.label(
-                RichText::new("ZIP creation runs in the background with progress and Cancel.")
-                    .small()
-                    .color(text_gray()),
+                RichText::new(tr!(
+                    "ZIP creation runs in the background with progress and Cancel."
+                ))
+                .small()
+                .color(text_gray()),
             );
         });
     outcome
@@ -5563,12 +5635,12 @@ fn render_pack_dialog(ctx: &egui::Context, dialog: &mut PackDialog) -> Outcome {
 fn start_finder_search(ctx: &egui::Context, dialog: &mut FinderDialog) {
     let root_text = dialog.root.trim().trim_matches('"');
     if root_text.is_empty() {
-        dialog.error = Some("Enter a search root folder.".to_string());
+        dialog.error = Some(tr!("Enter a search root folder.").to_string());
         return;
     }
     let root = resolve_typed_path(&dialog.base_dir, root_text);
     if !root.is_dir() {
-        dialog.error = Some(format!("Search root not found: {}", display_path(&root)));
+        dialog.error = Some(tr!("Search root not found: {}", display_path(&root)));
         return;
     }
     let query = SearchQuery {
@@ -5628,7 +5700,7 @@ fn render_finder_dialog(ctx: &egui::Context, dialog: &mut FinderDialog) -> Outco
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    finished = Some(Err("Search worker ended unexpectedly".to_string()));
+                    finished = Some(Err(tr!("Search worker ended unexpectedly").to_string()));
                     break;
                 }
             }
@@ -5665,7 +5737,7 @@ fn render_finder_dialog(ctx: &egui::Context, dialog: &mut FinderDialog) -> Outco
     }
 
     let mut outcome = Outcome::Keep;
-    egui::Window::new("Find Files")
+    egui::Window::new(tr!("Find Files"))
         .collapsible(false)
         .resizable(true)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
@@ -5679,7 +5751,7 @@ fn render_finder_dialog(ctx: &egui::Context, dialog: &mut FinderDialog) -> Outco
                     .num_columns(2)
                     .spacing([8.0, 4.0])
                     .show(ui, |ui| {
-                        ui.label("Search in");
+                        ui.label(tr!("Search in"));
                         skin::field(
                             ui,
                             egui::TextEdit::singleline(&mut dialog.root)
@@ -5687,7 +5759,7 @@ fn render_finder_dialog(ctx: &egui::Context, dialog: &mut FinderDialog) -> Outco
                                 .font(TextStyle::Monospace),
                         );
                         ui.end_row();
-                        ui.label("File mask");
+                        ui.label(tr!("File mask"));
                         skin::field(
                             ui,
                             egui::TextEdit::singleline(&mut dialog.mask)
@@ -5695,7 +5767,7 @@ fn render_finder_dialog(ctx: &egui::Context, dialog: &mut FinderDialog) -> Outco
                                 .font(TextStyle::Monospace),
                         );
                         ui.end_row();
-                        ui.label("Containing text");
+                        ui.label(tr!("Containing text"));
                         skin::field(
                             ui,
                             egui::TextEdit::singleline(&mut dialog.contains)
@@ -5703,26 +5775,30 @@ fn render_finder_dialog(ctx: &egui::Context, dialog: &mut FinderDialog) -> Outco
                                 .font(TextStyle::Monospace),
                         );
                         ui.end_row();
-                        ui.label("Options");
+                        ui.label(tr!("Options"));
                         ui.horizontal(|ui| {
-                            skin::checkbox(ui, &mut dialog.case_sensitive, "Case sensitive");
-                            skin::checkbox(ui, &mut dialog.include_subdirs, "Include subfolders");
+                            skin::checkbox(ui, &mut dialog.case_sensitive, tr!("Case sensitive"));
+                            skin::checkbox(
+                                ui,
+                                &mut dialog.include_subdirs,
+                                tr!("Include subfolders"),
+                            );
                         });
                         ui.end_row();
                     });
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                if skin::enabled_button(ui, !running, "Search", Tone::Blue)
-                    .on_hover_text("Finds at most 5000 matches")
+                if skin::enabled_button(ui, !running, tr!("Search"), Tone::Blue)
+                    .on_hover_text(tr!("Finds at most 5000 matches"))
                     .clicked()
                 {
                     start_requested = true;
                 }
-                if skin::enabled_button(ui, running, "Cancel search", Tone::Silver).clicked() {
+                if skin::enabled_button(ui, running, tr!("Cancel search"), Tone::Silver).clicked() {
                     cancel_requested = true;
                 }
-                if skin::button(ui, "Close").clicked() {
+                if skin::button(ui, tr!("Close")).clicked() {
                     if let Some(running) = &dialog.running {
                         running.cancel.store(true, Ordering::Relaxed);
                     }
@@ -5743,9 +5819,11 @@ fn render_finder_dialog(ctx: &egui::Context, dialog: &mut FinderDialog) -> Outco
             if dialog.running.is_some() {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(format!(
+                    ui.label(tr!(
                         "Searching: {} folder(s), {} file(s), {} match(es)",
-                        dialog.stats.dirs_scanned, dialog.stats.files_scanned, dialog.stats.matches
+                        dialog.stats.dirs_scanned,
+                        dialog.stats.files_scanned,
+                        dialog.stats.matches
                     ));
                 });
                 if !dialog.stats.current_dir.is_empty() {
@@ -5759,17 +5837,17 @@ fn render_finder_dialog(ctx: &egui::Context, dialog: &mut FinderDialog) -> Outco
                     );
                 }
             } else if dialog.finished && dialog.error.is_none() {
-                ui.label(format!(
+                ui.label(tr!(
                     "Found {} match(es){}",
                     dialog.results.len(),
                     if dialog.truncated {
-                        " (result limit reached)"
+                        tr!(" (result limit reached)")
                     } else {
                         ""
                     }
                 ));
                 if dialog.cancelled {
-                    ui.colored_label(error_red(), "Search cancelled - partial results.");
+                    ui.colored_label(error_red(), tr!("Search cancelled - partial results."));
                 }
             }
             ui.separator();
@@ -5781,9 +5859,9 @@ fn render_finder_dialog(ctx: &egui::Context, dialog: &mut FinderDialog) -> Outco
                 .show(ui, |ui| {
                     for (idx, item) in dialog.results.iter().enumerate() {
                         let label = if item.is_dir {
-                            format!("[DIR] {}", display_path(&item.path))
+                            tr!("[DIR] {}", display_path(&item.path))
                         } else if let Some(line) = item.line_number {
-                            format!(
+                            tr!(
                                 "{}  ({} bytes) line {}: {}",
                                 display_path(&item.path),
                                 format_size(item.size),
@@ -5805,7 +5883,7 @@ fn render_finder_dialog(ctx: &egui::Context, dialog: &mut FinderDialog) -> Outco
                         }
                     }
                     if dialog.results.is_empty() && dialog.finished && !running {
-                        ui.label("No matches.");
+                        ui.label(tr!("No matches."));
                     }
                 });
             if let Some(idx) = clicked_idx {
@@ -5828,24 +5906,21 @@ fn render_finder_dialog(ctx: &egui::Context, dialog: &mut FinderDialog) -> Outco
                         if let Some(item) = dialog.results.get(idx) {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(format!(
-                                        "Selected: {}",
-                                        display_path(&item.path)
-                                    ))
-                                    .small()
-                                    .color(text_gray()),
+                                    RichText::new(tr!("Selected: {}", display_path(&item.path)))
+                                        .small()
+                                        .color(text_gray()),
                                 )
                                 .truncate(),
                             );
                             ui.horizontal(|ui| {
-                                if skin::button(ui, "Go to folder").clicked() {
+                                if skin::button(ui, tr!("Go to folder")).clicked() {
                                     outcome = Outcome::SearchGoTo {
                                         panel: dialog.panel,
                                         path: item.path.clone(),
                                         is_dir: item.is_dir,
                                     };
                                 }
-                                if skin::enabled_button(ui, !item.is_dir, "View", Tone::Silver)
+                                if skin::enabled_button(ui, !item.is_dir, tr!("View"), Tone::Silver)
                                     .clicked()
                                 {
                                     outcome = Outcome::SearchView {
@@ -5856,7 +5931,7 @@ fn render_finder_dialog(ctx: &egui::Context, dialog: &mut FinderDialog) -> Outco
                         }
                     } else {
                         ui.label(
-                            RichText::new("Run a search and select a result.")
+                            RichText::new(tr!("Run a search and select a result."))
                                 .small()
                                 .color(text_gray()),
                         );
@@ -5884,7 +5959,7 @@ fn render_compare_dialog(ctx: &egui::Context, dialog: &mut CompareDialog) -> Out
     let left_size = dialog.result.left_size;
     let right_size = dialog.result.right_size;
 
-    egui::Window::new("Compare by content")
+    egui::Window::new(tr!("Compare by content"))
         .collapsible(false)
         .resizable(true)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
@@ -5892,7 +5967,7 @@ fn render_compare_dialog(ctx: &egui::Context, dialog: &mut CompareDialog) -> Out
         .show(ctx, |ui| {
             ui.set_min_height(540.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Left:").strong());
+                ui.label(RichText::new(tr!("Left:")).strong());
                 ui.add(
                     egui::Label::new(
                         RichText::new(format!(
@@ -5907,7 +5982,7 @@ fn render_compare_dialog(ctx: &egui::Context, dialog: &mut CompareDialog) -> Out
                 );
             });
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Right:").strong());
+                ui.label(RichText::new(tr!("Right:")).strong());
                 ui.add(
                     egui::Label::new(
                         RichText::new(format!(
@@ -5927,12 +6002,12 @@ fn render_compare_dialog(ctx: &egui::Context, dialog: &mut CompareDialog) -> Out
                 CompareKind::Identical => {
                     ui.colored_label(
                         Color32::from_rgb(0, 130, 0),
-                        RichText::new("Files are identical.").strong(),
+                        RichText::new(tr!("Files are identical.")).strong(),
                     );
                     ui.add_space(8.0);
                     ui.label(
                         RichText::new(
-                            "Both files have exactly the same bytes.",
+                            tr!("Both files have exactly the same bytes."),
                         )
                         .small()
                         .color(text_gray()),
@@ -5949,13 +6024,11 @@ fn render_compare_dialog(ctx: &egui::Context, dialog: &mut CompareDialog) -> Out
                 } => {
                     if *format_only {
                         ui.label(
-                            "Text content is the same; files differ only in encoding or line endings.",
+                            tr!("Text content is the same; files differ only in encoding or line endings."),
                         );
                     } else {
-                        ui.label(format!(
-                            "{} differing row(s) | left {} line(s), right {} line(s) | {} / {}",
-                            diff_count, left_line_count, right_line_count, left_encoding, right_encoding
-                        ));
+                        ui.label(tr!(
+                            "{} differing row(s) | left {} line(s), right {} line(s) | {} / {}", diff_count, left_line_count, right_line_count, left_encoding, right_encoding));
                     }
                     ui.add_space(3.0);
                     ui.allocate_ui_with_layout(
@@ -5979,22 +6052,22 @@ fn render_compare_dialog(ctx: &egui::Context, dialog: &mut CompareDialog) -> Out
                                 .header(20.0, |mut header| {
                                     header.col(|ui| {
                                         ui.add(egui::Label::new(
-                                            RichText::new("Ln").strong(),
+                                            RichText::new(tr!("Ln")).strong(),
                                         ));
                                     });
                                     header.col(|ui| {
                                         ui.add(egui::Label::new(
-                                            RichText::new("Left").strong(),
+                                            RichText::new(tr!("Left")).strong(),
                                         ));
                                     });
                                     header.col(|ui| {
                                         ui.add(egui::Label::new(
-                                            RichText::new("Ln").strong(),
+                                            RichText::new(tr!("Ln")).strong(),
                                         ));
                                     });
                                     header.col(|ui| {
                                         ui.add(egui::Label::new(
-                                            RichText::new("Right").strong(),
+                                            RichText::new(tr!("Right")).strong(),
                                         ));
                                     });
                                 })
@@ -6073,13 +6146,11 @@ fn render_compare_dialog(ctx: &egui::Context, dialog: &mut CompareDialog) -> Out
                     right_size,
                 } => {
                     let first_text = match first_diff_offset {
-                        Some(offset) => format!("offset {offset} (0x{offset:X})"),
-                        None => "unknown".to_string(),
+                        Some(offset) => tr!("offset {} ({})", offset, format!("0x{offset:X}")),
+                        None => tr!("unknown").to_string(),
                     };
-                    let text = format!(
-                        "Binary files differ.\n\nLeft size:  {} bytes\nRight size: {} bytes\nFirst difference: {}",
-                        left_size, right_size, first_text
-                    );
+                    let text = tr!(
+                        "Binary files differ.\n\nLeft size:  {} bytes\nRight size: {} bytes\nFirst difference: {}", left_size, right_size, first_text);
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .max_height(table_height)
@@ -6093,12 +6164,8 @@ fn render_compare_dialog(ctx: &egui::Context, dialog: &mut CompareDialog) -> Out
                     left_size,
                     right_size,
                 } => {
-                    let text = format!(
-                        "Files differ, but they are too large for a line diff.\n\nLeft size:  {} bytes\nRight size: {} bytes\nLine diff limit: {} per file.\nOnly byte equality was checked.",
-                        left_size,
-                        right_size,
-                        format_size(crate::core::compare::MAX_DIFF_BYTES)
-                    );
+                    let text = tr!(
+                        "Files differ, but they are too large for a line diff.\n\nLeft size:  {} bytes\nRight size: {} bytes\nLine diff limit: {} per file.\nOnly byte equality was checked.", left_size, right_size, format_size(crate::core::compare::MAX_DIFF_BYTES));
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .max_height(table_height)
@@ -6112,24 +6179,21 @@ fn render_compare_dialog(ctx: &egui::Context, dialog: &mut CompareDialog) -> Out
             ui.separator();
             ui.horizontal(|ui| {
                 let has_diff = !dialog.diff_rows.is_empty();
-                if skin::enabled_button(ui, has_diff, "Previous difference", Tone::Silver)
+                if skin::enabled_button(ui, has_diff, tr!("Previous difference"), Tone::Silver)
                     .clicked()
                 {
                     prev_clicked = true;
                 }
-                if skin::enabled_button(ui, has_diff, "Next difference", Tone::Silver)
+                if skin::enabled_button(ui, has_diff, tr!("Next difference"), Tone::Silver)
                     .clicked()
                 {
                     next_clicked = true;
                 }
                 if has_diff {
-                    ui.label(format!(
-                        "Difference {} / {}",
-                        dialog.current_diff + 1,
-                        dialog.diff_rows.len()
-                    ));
+                    ui.label(tr!(
+                        "Difference {} / {}", dialog.current_diff + 1, dialog.diff_rows.len()));
                 }
-                if skin::button(ui, "Close").clicked() {
+                if skin::button(ui, tr!("Close")).clicked() {
                     outcome = Outcome::Close;
                 }
             });
@@ -6176,7 +6240,7 @@ fn start_sync_scan(ctx: &egui::Context, dialog: &mut SyncDialog) {
     dialog.scanned_dirs = 0;
     dialog.same_files = 0;
     dialog.progress = SyncProgress {
-        phase: "Scanning".to_string(),
+        phase: tr!("Scanning").to_string(),
         ..Default::default()
     };
     let left_root = dialog.left_root.clone();
@@ -6216,7 +6280,7 @@ fn render_sync_dialog(ctx: &egui::Context, dialog: &mut SyncDialog) -> Outcome {
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    finished = Some(Err("Sync scan worker ended unexpectedly".to_string()));
+                    finished = Some(Err(tr!("Sync scan worker ended unexpectedly").to_string()));
                     break;
                 }
             }
@@ -6239,9 +6303,9 @@ fn render_sync_dialog(ctx: &egui::Context, dialog: &mut SyncDialog) -> Outcome {
                     .collect();
                 dialog.progress = SyncProgress {
                     phase: if dialog.cancelled {
-                        "Cancelled".to_string()
+                        tr!("Cancelled").to_string()
                     } else {
-                        "Done".to_string()
+                        tr!("Done").to_string()
                     },
                     current: String::new(),
                     dirs_scanned: dialog.scanned_dirs,
@@ -6268,7 +6332,7 @@ fn render_sync_dialog(ctx: &egui::Context, dialog: &mut SyncDialog) -> Outcome {
     let mut sync_clicked = false;
     let mut action_cycles: Vec<usize> = Vec::new();
 
-    egui::Window::new("Synchronize directories")
+    egui::Window::new(tr!("Synchronize directories"))
         .collapsible(false)
         .resizable(true)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
@@ -6277,7 +6341,7 @@ fn render_sync_dialog(ctx: &egui::Context, dialog: &mut SyncDialog) -> Outcome {
             ui.set_min_height(560.0);
             let running = dialog.running.is_some();
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Left:").strong());
+                ui.label(RichText::new(tr!("Left:")).strong());
                 ui.add(
                     egui::Label::new(
                         RichText::new(display_path(&dialog.left_root))
@@ -6288,7 +6352,7 @@ fn render_sync_dialog(ctx: &egui::Context, dialog: &mut SyncDialog) -> Outcome {
                 );
             });
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Right:").strong());
+                ui.label(RichText::new(tr!("Right:")).strong());
                 ui.add(
                     egui::Label::new(
                         RichText::new(display_path(&dialog.right_root))
@@ -6301,15 +6365,19 @@ fn render_sync_dialog(ctx: &egui::Context, dialog: &mut SyncDialog) -> Outcome {
             ui.add_space(2.0);
             ui.add_enabled_ui(!running, |ui| {
                 ui.horizontal(|ui| {
-                    if skin::checkbox(ui, &mut dialog.include_subdirs, "Include subdirectories")
-                        .changed()
+                    if skin::checkbox(
+                        ui,
+                        &mut dialog.include_subdirs,
+                        tr!("Include subdirectories"),
+                    )
+                    .changed()
                     {
                         rescan_requested = true;
                     }
                     if skin::checkbox(
                         ui,
                         &mut dialog.compare_content,
-                        "Compare file contents (slower)",
+                        tr!("Compare file contents (slower)"),
                     )
                     .changed()
                     {
@@ -6318,19 +6386,19 @@ fn render_sync_dialog(ctx: &egui::Context, dialog: &mut SyncDialog) -> Outcome {
                 });
             });
             ui.horizontal(|ui| {
-                if skin::button(ui, "Close").clicked() {
+                if skin::button(ui, tr!("Close")).clicked() {
                     if let Some(running) = &dialog.running {
                         running.cancel.store(true, Ordering::Relaxed);
                     }
                     outcome = Outcome::Close;
                 }
-                if skin::enabled_button(ui, !running, "Rescan", Tone::Silver).clicked() {
+                if skin::enabled_button(ui, !running, tr!("Rescan"), Tone::Silver).clicked() {
                     rescan_requested = true;
                 }
                 if skin::enabled_button(
                     ui,
                     dialog.finished && !running && !dialog.items.is_empty(),
-                    "Synchronize",
+                    tr!("Synchronize"),
                     Tone::Blue,
                 )
                 .clicked()
@@ -6338,20 +6406,20 @@ fn render_sync_dialog(ctx: &egui::Context, dialog: &mut SyncDialog) -> Outcome {
                     sync_clicked = true;
                 }
                 if running {
-                    if skin::button(ui, "Cancel scan").clicked() {
+                    if skin::button(ui, tr!("Cancel scan")).clicked() {
                         if let Some(running) = &dialog.running {
                             running.cancel.store(true, Ordering::Relaxed);
                         }
                     }
                     ui.spinner();
-                    ui.label(format!(
+                    ui.label(tr!(
                         "Scanning: {} folder(s), {} file(s), {} difference(s)",
                         dialog.progress.dirs_scanned,
                         dialog.progress.files_scanned,
                         dialog.progress.differences
                     ));
                 } else if dialog.finished {
-                    ui.label(format!(
+                    ui.label(tr!(
                         "Scanned {} file(s) in {} folder(s): {} difference(s), {} identical",
                         dialog.scanned_files,
                         dialog.scanned_dirs,
@@ -6364,7 +6432,7 @@ fn render_sync_dialog(ctx: &egui::Context, dialog: &mut SyncDialog) -> Outcome {
                 ui.colored_label(error_red(), err);
             }
             if dialog.finished && dialog.cancelled {
-                ui.colored_label(error_red(), "Scan cancelled.");
+                ui.colored_label(error_red(), tr!("Scan cancelled."));
             }
             if running && !dialog.progress.current.is_empty() {
                 ui.add(
@@ -6384,13 +6452,13 @@ fn render_sync_dialog(ctx: &egui::Context, dialog: &mut SyncDialog) -> Outcome {
                 |ui| {
                     if dialog.items.is_empty() {
                         if dialog.finished && dialog.cancelled {
-                            ui.label("Scan cancelled - no comparison result.");
+                            ui.label(tr!("Scan cancelled - no comparison result."));
                         } else if dialog.finished && dialog.error.is_none() {
-                            ui.label("No differences found.");
+                            ui.label(tr!("No differences found."));
                         } else if dialog.error.is_some() {
-                            ui.label("Scan failed.");
+                            ui.label(tr!("Scan failed."));
                         } else {
-                            ui.label("Scanning folders...");
+                            ui.label(tr!("Scanning folders..."));
                         }
                     } else {
                         let items = &dialog.items;
@@ -6407,8 +6475,13 @@ fn render_sync_dialog(ctx: &egui::Context, dialog: &mut SyncDialog) -> Outcome {
                             .column(Column::initial(96.0).clip(true));
                         builder
                             .header(20.0, |mut header| {
-                                for label in ["Relative path", "Left", "Right", "Status", "Action"]
-                                {
+                                for label in [
+                                    tr!("Relative path"),
+                                    tr!("Left"),
+                                    tr!("Right"),
+                                    tr!("Status"),
+                                    tr!("Action"),
+                                ] {
                                     header.col(|ui| {
                                         ui.add(egui::Label::new(RichText::new(label).strong()));
                                     });
@@ -6525,7 +6598,7 @@ fn render_message_dialog(ctx: &egui::Context, dialog: &mut MessageDialog) -> Out
                 });
             ui.separator();
             ui.horizontal(|ui| {
-                if skin::button_tone(ui, "OK", Tone::Blue).clicked() {
+                if skin::button_tone(ui, tr!("OK"), Tone::Blue).clicked() {
                     outcome = Outcome::Close;
                 }
             });
@@ -6542,7 +6615,7 @@ fn render_message_dialog(ctx: &egui::Context, dialog: &mut MessageDialog) -> Out
 /// 之前的設定。
 fn render_settings_dialog(ctx: &egui::Context, dialog: &mut SettingsDialog) -> Outcome {
     let mut outcome = Outcome::Keep;
-    egui::Window::new("Settings")
+    egui::Window::new(tr!("Settings"))
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
@@ -6551,13 +6624,13 @@ fn render_settings_dialog(ctx: &egui::Context, dialog: &mut SettingsDialog) -> O
             // 分頁列。
             ui.horizontal(|ui| {
                 if ui
-                    .selectable_label(dialog.tab == SettingsTab::Display, "Display")
+                    .selectable_label(dialog.tab == SettingsTab::Display, tr!("Display"))
                     .clicked()
                 {
                     dialog.tab = SettingsTab::Display;
                 }
                 if ui
-                    .selectable_label(dialog.tab == SettingsTab::Colors, "Colors")
+                    .selectable_label(dialog.tab == SettingsTab::Colors, tr!("Colors"))
                     .clicked()
                 {
                     dialog.tab = SettingsTab::Colors;
@@ -6579,22 +6652,22 @@ fn render_settings_dialog(ctx: &egui::Context, dialog: &mut SettingsDialog) -> O
 
             ui.separator();
             ui.horizontal(|ui| {
-                if skin::button_tone(ui, "OK", Tone::Blue).clicked() {
+                if skin::button_tone(ui, tr!("OK"), Tone::Blue).clicked() {
                     let settings = dialog.settings.clone();
                     if settings.family.trim().is_empty()
                         || fonts::find_font_file(&dialog.fonts, &settings.family).is_some()
                     {
                         outcome = Outcome::Settings { settings };
                     } else {
-                        dialog.error = Some(format!("Font not found: {}", settings.family.trim()));
+                        dialog.error = Some(tr!("Font not found: {}", settings.family.trim()));
                     }
                 }
-                if skin::button(ui, "Cancel").clicked() {
+                if skin::button(ui, tr!("Cancel")).clicked() {
                     // 還原開啟對話框前的設定。
                     restore_original_settings(ctx, dialog);
                     outcome = Outcome::Close;
                 }
-                if skin::button(ui, "Restore defaults").clicked() {
+                if skin::button(ui, tr!("Restore defaults")).clicked() {
                     dialog.settings.family.clear();
                     dialog.settings.size = DEFAULT_FONT_SIZE;
                     dialog.settings.bold = false;
@@ -6610,19 +6683,29 @@ fn render_settings_dialog(ctx: &egui::Context, dialog: &mut SettingsDialog) -> O
 
 /// 設定畫面 → Display 分頁：字型家族、大小與粗體。
 fn render_settings_display_tab(ui: &mut egui::Ui, dialog: &mut SettingsDialog) {
+    ui.horizontal(|ui| {
+        ui.label(tr!("Language:"));
+        egui::ComboBox::from_id_salt("settings_language")
+            .selected_text(dialog.settings.language.native_name())
+            .show_ui(ui, |ui| {
+                for lang in Language::ALL {
+                    ui.selectable_value(&mut dialog.settings.language, lang, lang.native_name());
+                }
+            });
+    });
     // 字型家族：下拉清單列出已安裝的字型。
     ui.horizontal(|ui| {
-        ui.label("Font:");
+        ui.label(tr!("Font:"));
         egui::ComboBox::from_id_salt("settings_font_family")
             .width(280.0)
             .selected_text(if dialog.settings.family.trim().is_empty() {
-                "(built-in)".to_string()
+                tr!("(built-in)").to_string()
             } else {
                 dialog.settings.family.trim().to_string()
             })
             .show_ui(ui, |ui| {
                 if ui
-                    .selectable_label(dialog.settings.family.trim().is_empty(), "(built-in)")
+                    .selectable_label(dialog.settings.family.trim().is_empty(), tr!("(built-in)"))
                     .clicked()
                 {
                     dialog.settings.family.clear();
@@ -6643,18 +6726,18 @@ fn render_settings_display_tab(ui: &mut egui::Ui, dialog: &mut SettingsDialog) {
 
     // 也允許直接輸入家族名稱。
     ui.horizontal(|ui| {
-        ui.label("Font name:");
+        ui.label(tr!("Font name:"));
         skin::field(
             ui,
             egui::TextEdit::singleline(&mut dialog.settings.family)
                 .desired_width(280.0)
-                .hint_text("Family name, e.g. Consolas"),
+                .hint_text(tr!("Family name, e.g. Consolas")),
         );
     });
 
     // 字型大小。
     ui.horizontal(|ui| {
-        ui.label("Size:");
+        ui.label(tr!("Size:"));
         ui.add(
             egui::DragValue::new(&mut dialog.settings.size)
                 .range(MIN_FONT_SIZE..=MAX_FONT_SIZE)
@@ -6675,16 +6758,18 @@ fn render_settings_display_tab(ui: &mut egui::Ui, dialog: &mut SettingsDialog) {
         skin::checkbox(
             ui,
             &mut dialog.settings.bold,
-            "Bold (use the bold face of this family)",
+            tr!("Bold (use the bold face of this family)"),
         );
     });
 
     // 預覽。
     ui.horizontal(|ui| {
-        ui.label("Preview:");
+        ui.label(tr!("Preview:"));
         ui.add(egui::Label::new(
-            RichText::new("The quick brown fox jumps over the lazy dog 0123456789")
-                .size(dialog.settings.size),
+            RichText::new(tr!(
+                "The quick brown fox jumps over the lazy dog 0123456789"
+            ))
+            .size(dialog.settings.size),
         ));
     });
 }
@@ -6692,7 +6777,7 @@ fn render_settings_display_tab(ui: &mut egui::Ui, dialog: &mut SettingsDialog) {
 /// 設定畫面 → Colors 分頁：面板背景、文字與選取高亮色。
 fn render_settings_colors_tab(ui: &mut egui::Ui, dialog: &mut SettingsDialog) {
     ui.horizontal(|ui| {
-        ui.label("Panel background:");
+        ui.label(tr!("Panel background:"));
         egui::color_picker::color_edit_button_srgba(
             ui,
             &mut dialog.settings.theme.panel_bg,
@@ -6700,7 +6785,7 @@ fn render_settings_colors_tab(ui: &mut egui::Ui, dialog: &mut SettingsDialog) {
         );
     });
     ui.horizontal(|ui| {
-        ui.label("Text color:");
+        ui.label(tr!("Text color:"));
         egui::color_picker::color_edit_button_srgba(
             ui,
             &mut dialog.settings.theme.text,
@@ -6708,14 +6793,14 @@ fn render_settings_colors_tab(ui: &mut egui::Ui, dialog: &mut SettingsDialog) {
         );
     });
     ui.horizontal(|ui| {
-        ui.label("Selection color:");
+        ui.label(tr!("Selection color:"));
         egui::color_picker::color_edit_button_srgba(
             ui,
             &mut dialog.settings.theme.selection,
             egui::color_picker::Alpha::Opaque,
         );
     });
-    ui.label("Colors apply immediately. Selected files stay red.");
+    ui.label(tr!("Colors apply immediately. Selected files stay red."));
 }
 
 /// 把一組顯示設定套用到 egui（字型 + 配色）。
@@ -6732,6 +6817,7 @@ fn apply_display_settings(
         settings.bold,
     )?;
     apply_theme(ctx, &settings.theme);
+    i18n::set_language(settings.language);
     Ok(())
 }
 
@@ -6744,7 +6830,7 @@ fn apply_pending_settings(ctx: &egui::Context, dialog: &mut SettingsDialog) {
     // 粗體：所選家族沒有粗體字重時退回一般字重，並提示使用者。
     let bold_available = fonts::find_bold_variant(&dialog.fonts, &desired.family).is_some();
     dialog.notice = if desired.bold && !bold_available && !desired.family.trim().is_empty() {
-        Some(format!(
+        Some(tr!(
             "No bold face installed for {}; using the regular face.",
             desired.family.trim()
         ))

@@ -27,15 +27,15 @@ pub enum ViewerContent {
 pub fn load_viewer(path: &Path) -> ViewerContent {
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
-        Err(err) => return ViewerContent::Message(format!("Cannot open file: {err}")),
+        Err(err) => return ViewerContent::Message(tr!("Cannot open file: {}", err)),
     };
     if meta.is_dir() {
-        return ViewerContent::Message("This is a folder.".to_string());
+        return ViewerContent::Message(tr!("This is a folder.").to_string());
     }
     let file_size = meta.len();
     let mut file = match File::open(path) {
         Ok(f) => f,
-        Err(err) => return ViewerContent::Message(format!("Cannot open file: {err}")),
+        Err(err) => return ViewerContent::Message(tr!("Cannot open file: {}", err)),
     };
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 64 * 1024];
@@ -49,7 +49,7 @@ pub fn load_viewer(path: &Path) -> ViewerContent {
                     break;
                 }
             }
-            Err(err) => return ViewerContent::Message(format!("Read error: {err}")),
+            Err(err) => return ViewerContent::Message(tr!("Read error: {}", err)),
         }
     }
     content_from_bytes(buffer, file_size)
@@ -85,7 +85,7 @@ pub fn content_from_bytes(buffer: Vec<u8>, file_size: u64) -> ViewerContent {
     let (body, encoding) = if buffer.starts_with(&[0xEF, 0xBB, 0xBF]) {
         (&buffer[3..], "UTF-8 (BOM)")
     } else {
-        (&buffer[..], "UTF-8 / ANSI (lossy)")
+        (&buffer[..], tr!("UTF-8 / ANSI (lossy)"))
     };
 
     // Binary detection: NUL byte in the first 8 KiB (after BOM).

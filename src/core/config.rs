@@ -7,6 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::listing::{SortColumn, SortOrder};
+use crate::i18n::Language;
 
 #[derive(Clone, Debug)]
 pub struct TabConfig {
@@ -50,6 +51,8 @@ pub struct Config {
     pub text_color: String,
     /// 游標／選取高亮色（hex）；空字串代表使用預設色。
     pub selection_color: String,
+    /// 介面語言。
+    pub language: Language,
 }
 
 /// 字型大小下限：太小會難以閱讀。
@@ -77,6 +80,7 @@ impl Default for Config {
             panel_bg: String::new(),
             text_color: String::new(),
             selection_color: String::new(),
+            language: Language::default(),
         }
     }
 }
@@ -208,6 +212,7 @@ impl Config {
                 "panel_bg" => cfg.panel_bg = value.trim().to_string(),
                 "text_color" => cfg.text_color = value.trim().to_string(),
                 "selection_color" => cfg.selection_color = value.trim().to_string(),
+                "language" => cfg.language = Language::from_code(&value).unwrap_or_default(),
                 "right_active" => {
                     if let Ok(v) = value.parse::<usize>() {
                         right_active = v;
@@ -309,6 +314,7 @@ impl Config {
             "selection_color={}\n",
             encode_value(self.selection_color.trim())
         ));
+        out.push_str(&format!("language={}\n", self.language.code()));
         for tab in &self.left_tabs {
             out.push_str(&format!("left_tab={}\n", encode_value(&tab.path)));
             out.push_str(&format!(
@@ -378,6 +384,7 @@ mod tests {
         cfg.panel_bg = "ececec".to_string();
         cfg.text_color = "141414".to_string();
         cfg.selection_color = "0078d7".to_string();
+        cfg.language = Language::TraditionalChinese;
 
         let text = cfg.serialize();
         let parsed = Config::parse(&text);
@@ -395,6 +402,7 @@ mod tests {
         assert_eq!(parsed.panel_bg, "ececec");
         assert_eq!(parsed.text_color, "141414");
         assert_eq!(parsed.selection_color, "0078d7");
+        assert_eq!(parsed.language, Language::TraditionalChinese);
     }
 
     #[test]

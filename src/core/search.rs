@@ -117,13 +117,13 @@ pub fn search_files(
     let root_meta = fs::metadata(&query.root).map_err(|_| {
         io::Error::new(
             io::ErrorKind::NotFound,
-            format!("Search root not found: {}", query.root.display()),
+            tr!("Search root not found: {}", query.root.display()),
         )
     })?;
     if !root_meta.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "The search root is not a folder.",
+            tr!("The search root is not a folder."),
         ));
     }
     let mut result = SearchResult::default();

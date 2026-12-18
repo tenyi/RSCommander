@@ -81,7 +81,7 @@ pub fn compare_files(left: &Path, right: &Path) -> io::Result<CompareResult> {
     if !left_meta.is_file() || !right_meta.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Compare by content requires two files.",
+            tr!("Compare by content requires two files."),
         ));
     }
     let left_size = left_meta.len();
@@ -220,7 +220,7 @@ fn decode_text(bytes: &[u8]) -> Option<(String, String)> {
     let (body, encoding) = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         (&bytes[3..], "UTF-8 (BOM)")
     } else {
-        (bytes, "UTF-8 / ANSI (lossy)")
+        (bytes, tr!("UTF-8 / ANSI (lossy)"))
     };
     let probe = &body[..body.len().min(8192)];
     if probe.contains(&0) {
@@ -599,10 +599,10 @@ impl std::fmt::Display for ComparePickError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ComparePickError::NoFileUnderCursor => {
-                write!(f, "No file under the cursor to compare.")
+                f.write_str(tr!("No file under the cursor to compare."))
             }
             ComparePickError::CursorNotFile => {
-                write!(f, "Place the cursor on a file to compare by content.")
+                f.write_str(tr!("Place the cursor on a file to compare by content."))
             }
             ComparePickError::NoMatchingFile(name) => write!(
                 f,
