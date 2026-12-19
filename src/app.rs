@@ -1740,7 +1740,10 @@ impl App {
             return;
         };
         let render_md = self.effective_prefs().quick_view_markdown;
-        let max_bytes = self.effective_prefs().viewer_max_mb.saturating_mul(1024 * 1024);
+        let max_bytes = self
+            .effective_prefs()
+            .viewer_max_mb
+            .saturating_mul(1024 * 1024);
         let tab = self.panels[qv.source_panel].active_tab();
         // The theme, markdown toggle and max size are part of the identity.
         let identity = format!(
@@ -3872,16 +3875,19 @@ impl App {
                                                 ui.max_rect().expand2(Vec2::new(3.0, 0.0)),
                                             ));
                                         }
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            let text = if entry.is_dir() {
-                                                "<DIR>".to_string()
-                                            } else {
-                                                format_size_with(entry.size, prefs.size_format)
-                                            };
-                                            ui.add(egui::Label::new(
-                                                RichText::new(text).color(color).monospace(),
-                                            ));
-                                        });
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                let text = if entry.is_dir() {
+                                                    "<DIR>".to_string()
+                                                } else {
+                                                    format_size_with(entry.size, prefs.size_format)
+                                                };
+                                                ui.add(egui::Label::new(
+                                                    RichText::new(text).color(color).monospace(),
+                                                ));
+                                            },
+                                        );
                                     });
                                 }
                                 if prefs.show_col_date {
@@ -6259,9 +6265,7 @@ fn render_viewer_content_ui(
                             let expanded = opts.expand_tabs(line);
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(expanded.as_ref())
-                                        .monospace()
-                                        .size(font_size),
+                                    RichText::new(expanded.as_ref()).monospace().size(font_size),
                                 )
                                 .wrap(),
                             );
@@ -6279,9 +6283,7 @@ fn render_viewer_content_ui(
                             let expanded = opts.expand_tabs(line);
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(expanded.as_ref())
-                                        .monospace()
-                                        .size(font_size),
+                                    RichText::new(expanded.as_ref()).monospace().size(font_size),
                                 )
                                 .extend(),
                             );
