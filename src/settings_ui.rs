@@ -9,7 +9,9 @@
 //! 6. Archives（壓縮與封存）：預設壓縮方式、雙擊開啟行為、解壓縮建立子資料夾。
 //! 7. Shortcuts（快速鍵）：可搜尋過濾的指令快速鍵編輯器。
 
-use eframe::egui::{self, Align, Align2, Color32, FontId, Key, Layout, RichText, Stroke, TextStyle, Vec2};
+use eframe::egui::{
+    self, Align, Align2, Color32, FontId, Key, Layout, RichText, Stroke, TextStyle, Vec2,
+};
 
 use crate::core::config::{
     AppIconStyle, ArchiveOpenAction, Config, DEFAULT_FONT_SIZE, DEFAULT_HISTORY_LIMIT,
@@ -415,11 +417,9 @@ pub(crate) fn render_settings_dialog(
                                         SettingsTab::Display => {
                                             render_settings_display_tab(ui, &palette, dialog)
                                         }
-                                        SettingsTab::Appearance => {
-                                            render_settings_appearance_tab(
-                                                ui, &palette, dialog, icons,
-                                            )
-                                        }
+                                        SettingsTab::Appearance => render_settings_appearance_tab(
+                                            ui, &palette, dialog, icons,
+                                        ),
                                         SettingsTab::Operation => {
                                             render_settings_operation_tab(ui, &palette, dialog)
                                         }
@@ -457,11 +457,12 @@ pub(crate) fn render_settings_dialog(
                                             )
                                             .is_some()
                                         {
-                                            outcome = SettingsOutcome::Save(Box::new(SettingsSave {
-                                                settings,
-                                                keymap: dialog.keymap.clone(),
-                                                clear_history: dialog.clear_history,
-                                            }));
+                                            outcome =
+                                                SettingsOutcome::Save(Box::new(SettingsSave {
+                                                    settings,
+                                                    keymap: dialog.keymap.clone(),
+                                                    clear_history: dialog.clear_history,
+                                                }));
                                         } else {
                                             dialog.error = Some(tr!(
                                                 "Font not found: {}",
@@ -654,10 +655,7 @@ fn paint_settings_icon(painter: &egui::Painter, rect: egui::Rect, tab: SettingsT
             let y_bot = rect.center().y + rect.height() * 0.14;
             let head = rect.width() * 0.13;
             // 上方往右箭頭
-            painter.line_segment(
-                [egui::pos2(left, y_top), egui::pos2(right, y_top)],
-                stroke,
-            );
+            painter.line_segment([egui::pos2(left, y_top), egui::pos2(right, y_top)], stroke);
             painter.line_segment(
                 [
                     egui::pos2(right - head, y_top - head * 0.7),
@@ -673,10 +671,7 @@ fn paint_settings_icon(painter: &egui::Painter, rect: egui::Rect, tab: SettingsT
                 stroke,
             );
             // 下方往左箭頭
-            painter.line_segment(
-                [egui::pos2(left, y_bot), egui::pos2(right, y_bot)],
-                stroke,
-            );
+            painter.line_segment([egui::pos2(left, y_bot), egui::pos2(right, y_bot)], stroke);
             painter.line_segment(
                 [
                     egui::pos2(left + head, y_bot - head * 0.7),

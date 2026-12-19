@@ -755,11 +755,7 @@ impl Config {
                 "viewer_word_wrap" => cfg.viewer_word_wrap = flag,
                 "viewer_font_size" => {
                     if let Some(v) = number {
-                        cfg.viewer_font_size = if v <= 0.0 {
-                            0.0
-                        } else {
-                            v.clamp(8.0, 36.0)
-                        };
+                        cfg.viewer_font_size = if v <= 0.0 { 0.0 } else { v.clamp(8.0, 36.0) };
                     }
                 }
                 "viewer_tab_width" => {

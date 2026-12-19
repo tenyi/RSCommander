@@ -1032,11 +1032,17 @@ pub const ENTRIES: &[(&str, &str)] = &[
         "設定 ZIP 封存預設值、雙擊行為與解壓縮選項。",
     ),
     ("Startup & Session", "啟動與工作區"),
-    ("Restore tabs and folders on startup", "啟動時還原上次的分頁與資料夾"),
+    (
+        "Restore tabs and folders on startup",
+        "啟動時還原上次的分頁與資料夾",
+    ),
     ("Default left folder:", "左面板預設資料夾："),
     ("Leave empty for system default", "留空則使用系統預設"),
     ("Default right folder:", "右面板預設資料夾："),
-    ("Save window size and tabs on exit", "結束時自動儲存視窗大小與分頁"),
+    (
+        "Save window size and tabs on exit",
+        "結束時自動儲存視窗大小與分頁",
+    ),
     ("Command history limit:", "指令歷史記錄上限："),
     ("Will clear on OK", "按確定後清除"),
     ("Clear history", "清除歷史記錄"),
@@ -1101,7 +1107,10 @@ pub const ENTRIES: &[(&str, &str)] = &[
         "複製／移動前顯示確認對話框",
     ),
     ("Mouse & Selection", "滑鼠與選取"),
-    ("Single-click to open folders and files", "單擊即開啟資料夾與檔案"),
+    (
+        "Single-click to open folders and files",
+        "單擊即開啟資料夾與檔案",
+    ),
     (
         "Right-click marks/unmarks items (Total Commander mouse mode)",
         "右鍵標記／取消選取項目（Total Commander 滑鼠模式）",

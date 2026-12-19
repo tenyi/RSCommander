@@ -1293,7 +1293,9 @@ mod tests {
             vec!["code", "-g", "%1"]
         );
         assert_eq!(
-            split_command_tokens(r#""/Applications/Sublime Text.app/Contents/SharedSupport/bin/subl" '%1'"#),
+            split_command_tokens(
+                r#""/Applications/Sublime Text.app/Contents/SharedSupport/bin/subl" '%1'"#
+            ),
             vec![
                 "/Applications/Sublime Text.app/Contents/SharedSupport/bin/subl",
                 "%1"
