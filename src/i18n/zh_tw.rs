@@ -1153,6 +1153,13 @@ pub const ENTRIES: &[(&str, &str)] = &[
         "Extract into a subfolder named after the archive by default",
         "解壓縮預設建立與壓縮檔同名的子資料夾",
     ),
+    ("Preset:", "配置方案："),
+    (
+        "Switching presets replaces all custom shortcuts with the preset's defaults.",
+        "切換配置方案會將所有自訂快速鍵重設為該方案的預設值。",
+    ),
+    ("Total Commander", "Total Commander"),
+    ("macOS", "macOS"),
     ("Filter:", "篩選："),
     ("Search command or shortcut...", "搜尋指令名稱或快速鍵..."),
     ("Press key...", "請按下按鍵..."),

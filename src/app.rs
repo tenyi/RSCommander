@@ -478,6 +478,7 @@ impl App {
             prefs,
             font_list,
             keymap: Keymap::with_overrides(
+                cfg.keymap_preset,
                 cfg.shortcuts
                     .iter()
                     .map(|(id, keys)| (id.as_str(), keys.as_str())),
@@ -557,6 +558,7 @@ impl App {
             zip_compress_default: self.prefs.zip_compress_default,
             archive_open_action: self.prefs.archive_open_action,
             extract_to_subfolder: self.prefs.extract_to_subfolder,
+            keymap_preset: self.keymap.preset(),
             shortcuts: self.keymap.overrides(),
         }
     }
@@ -9194,8 +9196,9 @@ mod tests {
 
         let mut harness = build_harness(&root, &left, &right);
         harness.step();
+        let find_hint = harness.state().keymap.hint(Command::FindFiles);
         harness
-            .get_by_role_and_label(egui::Role::Button, "Find Files (Alt+F7)")
+            .get_by_role_and_label(egui::Role::Button, &find_hint)
             .click();
         harness.step();
         harness.step();
@@ -9277,8 +9280,9 @@ mod tests {
             tab.set_cursor(idx);
         }
         harness.step();
+        let compare_hint = harness.state().keymap.hint(Command::Compare);
         harness
-            .get_by_role_and_label(egui::Role::Button, "Compare (Alt+C)")
+            .get_by_role_and_label(egui::Role::Button, &compare_hint)
             .click();
         harness.step();
         harness.step();
@@ -9350,8 +9354,9 @@ mod tests {
         }
         assert_eq!(harness.state().active, LEFT);
         harness.step();
+        let compare_hint = harness.state().keymap.hint(Command::Compare);
         harness
-            .get_by_role_and_label(egui::Role::Button, "Compare (Alt+C)")
+            .get_by_role_and_label(egui::Role::Button, &compare_hint)
             .click();
         harness.step();
         harness.step();
@@ -9405,8 +9410,9 @@ mod tests {
         }
         assert_eq!(harness.state().active, LEFT);
         harness.step();
+        let compare_hint = harness.state().keymap.hint(Command::Compare);
         harness
-            .get_by_role_and_label(egui::Role::Button, "Compare (Alt+C)")
+            .get_by_role_and_label(egui::Role::Button, &compare_hint)
             .click();
         harness.step();
         harness.step();
@@ -9442,8 +9448,9 @@ mod tests {
 
         let mut harness = build_harness(&root, &left, &right);
         harness.step();
+        let sync_hint = harness.state().keymap.hint(Command::SyncDirs);
         harness
-            .get_by_role_and_label(egui::Role::Button, "Sync Dirs (Alt+S)")
+            .get_by_role_and_label(egui::Role::Button, &sync_hint)
             .click();
         harness.step();
         harness.step();
@@ -9951,8 +9958,10 @@ mod tests {
             Some(Command::RenameInPlace)
         );
         let ini = std::fs::read_to_string(root.join("test.ini")).unwrap();
+        let expected_preset = format!("keymap_preset={}\n", Keymap::default().preset().code());
+        assert!(ini.contains(&expected_preset), "{ini}");
         let expected_refresh = if cfg!(target_os = "macos") {
-            "shortcut.Refresh=Ctrl+R Cmd+R\n"
+            "shortcut.Refresh=Cmd+R Ctrl+R\n"
         } else {
             "shortcut.Refresh=Ctrl+R\n"
         };
