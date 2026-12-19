@@ -79,6 +79,57 @@ const RIGHT: usize = 1;
 /// 使用者自選字型在 `FontDefinitions::font_data` 裡的 key。
 const USER_FONT_DATA_KEY: &str = "rsc-user-font-data";
 
+/// 慢點兩下就地編輯檔名的等待時間（確認非雙擊開啟後才進入編輯）。
+const SLOW_CLICK_RENAME_DELAY: Duration = Duration::from_millis(400);
+
+/// 計算進入就地編輯檔名時的預設選取字元數（以 Unicode 字元計，供 `egui::text::CCursor` 使用）。
+/// 檔案僅預選主檔名（不含最後一個 `.ext` 副檔名）；資料夾、無副檔名檔案、或 `.gitignore` 類隱藏檔則全選。
+fn inline_rename_select_len(name: &str, is_dir: bool) -> usize {
+    let total_chars = name.chars().count();
+    if is_dir {
+        return total_chars;
+    }
+    if let Some(dot_idx) = name.rfind('.')
+        && dot_idx > 0
+        && dot_idx + 1 < name.len()
+    {
+        return name[..dot_idx].chars().count();
+    }
+    total_chars
+}
+
+/// 等待雙擊判定視窗結束後進入就地編輯檔名的預約狀態。
+#[derive(Clone, Debug)]
+struct PendingInlineRename {
+    panel: usize,
+    tab_idx: usize,
+    path: PathBuf,
+    name: String,
+    is_dir: bool,
+    trigger_at: Instant,
+}
+
+/// 進行中的就地編輯檔名狀態。
+#[derive(Clone, Debug)]
+struct InlineRenameState {
+    panel: usize,
+    tab_idx: usize,
+    path: PathBuf,
+    original_name: String,
+    buffer: String,
+    is_dir: bool,
+    /// 剛啟動時自動請求輸入焦點並預選文字範圍。
+    needs_init_focus: bool,
+    /// 連續未繪製編輯列的幀數（捲出可視範圍時用來自動結束編輯）。
+    undrawn_frames: u8,
+}
+
+/// 就地編輯輸入框於繪製階段產生的互動事件。
+enum InlineRenameEvent {
+    Commit { keep_open_on_error: bool },
+    Cancel,
+}
+
 /// 作用中面板以強調色外框標示；非作用中用透明外框，維持相同版面尺寸。
 fn panel_border(active: bool, visuals: &egui::Visuals) -> egui::Stroke {
     let color = if active {
@@ -320,6 +371,10 @@ pub struct App {
     focus_path_input: Option<usize>,
     /// 跳過確認對話框時（例如關閉刪除／複製確認），暫存待下一幀執行的動作。
     pending_outcome: Option<Outcome>,
+    /// 等待雙擊視窗結束後觸發就地編輯檔名的預約。
+    pending_inline_rename: Option<PendingInlineRename>,
+    /// 目前進行中的就地編輯檔名狀態。
+    inline_rename: Option<InlineRenameState>,
 }
 
 impl App {
@@ -507,6 +562,8 @@ impl App {
             ),
             focus_path_input: None,
             pending_outcome: None,
+            pending_inline_rename: None,
+            inline_rename: None,
         };
         // 字型套用失敗（例如字型已被移除）時在狀態列說明，並沿用內建字型。
         if let Some(err) = font_error {
@@ -569,6 +626,7 @@ impl App {
             default_conflict_policy: self.prefs.default_conflict_policy,
             confirm_transfer: self.prefs.confirm_transfer,
             single_click_open: self.prefs.single_click_open,
+            slow_click_rename: self.prefs.slow_click_rename,
             right_click_select: self.prefs.right_click_select,
             external_editor: self.prefs.external_editor.clone(),
             external_terminal: self.prefs.external_terminal.clone(),
@@ -3201,7 +3259,7 @@ impl App {
     // ------------------------------------------------------------------
 
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
-        if self.modal.is_some() || self.job.is_some() {
+        if self.modal.is_some() || self.job.is_some() || self.inline_rename.is_some() {
             return;
         }
         let events = ctx.input(|i| i.events.clone());
@@ -3215,6 +3273,7 @@ impl App {
                     if text.trim().is_empty() || text.chars().any(|c| c.is_control()) {
                         continue;
                     }
+                    self.pending_inline_rename = None;
                     self.handle_quick_search(&text);
                 }
                 egui::Event::Key {
@@ -3223,6 +3282,7 @@ impl App {
                     modifiers,
                     ..
                 } => {
+                    self.pending_inline_rename = None;
                     self.handle_key(ctx, key, modifiers, wants_kb);
                 }
                 _ => {}
@@ -3422,7 +3482,138 @@ impl App {
     // Actions from UI widgets
     // ------------------------------------------------------------------
 
+    /// 取消預約中與進行中的就地編輯檔名狀態。
+    fn cancel_inline_rename(&mut self) {
+        self.pending_inline_rename = None;
+        self.inline_rename = None;
+    }
+
+    /// 每幀檢查慢點兩下預約是否已超過雙擊等待時間，並驗證進行中的編輯狀態是否仍有效。
+    fn poll_inline_rename(&mut self, ctx: &egui::Context) {
+        if self.modal.is_some() || self.job.is_some() {
+            // 編輯到一半被對話框或背景工作打斷時，提示使用者輸入內容已捨棄。
+            if self
+                .inline_rename
+                .as_ref()
+                .is_some_and(|st| st.buffer != st.original_name)
+            {
+                self.set_status(tr!("Inline rename cancelled."));
+            }
+            self.cancel_inline_rename();
+            return;
+        }
+        // 驗證進行中的就地編輯是否仍對應目前面板與分頁的同一項目。
+        if let Some(state) = &self.inline_rename {
+            let valid = self.active == state.panel
+                && self.panels[state.panel].active == state.tab_idx
+                && !self.panels[state.panel].active_tab().is_archive()
+                && !self.panels[state.panel].active_tab().in_search_feed()
+                && self.panels[state.panel]
+                    .active_tab()
+                    .entries
+                    .iter()
+                    .any(|e| e.path == state.path);
+            if !valid {
+                self.inline_rename = None;
+            }
+        }
+        // 檢查預約中的慢點兩下是否到期。
+        let Some(pending) = self.pending_inline_rename.clone() else {
+            return;
+        };
+        let prefs = self.effective_prefs();
+        let still_valid = prefs.slow_click_rename
+            && !prefs.single_click_open
+            && self.active == pending.panel
+            && self.panels[pending.panel].active == pending.tab_idx
+            && !self.panels[pending.panel].active_tab().is_archive()
+            && !self.panels[pending.panel].active_tab().in_search_feed()
+            && self.panels[pending.panel]
+                .active_tab()
+                .cursor_entry()
+                .is_some_and(|e| e.path == pending.path && e.name == pending.name);
+        if !still_valid {
+            self.pending_inline_rename = None;
+            return;
+        }
+        let now = Instant::now();
+        if now >= pending.trigger_at {
+            self.pending_inline_rename = None;
+            self.inline_rename = Some(InlineRenameState {
+                panel: pending.panel,
+                tab_idx: pending.tab_idx,
+                path: pending.path,
+                original_name: pending.name.clone(),
+                buffer: pending.name,
+                is_dir: pending.is_dir,
+                needs_init_focus: true,
+                undrawn_frames: 0,
+            });
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(pending.trigger_at.saturating_duration_since(now));
+        }
+    }
+
+    /// 處理就地編輯輸入框回傳的提交或取消事件。
+    fn handle_inline_rename_event(&mut self, event: InlineRenameEvent) {
+        match event {
+            InlineRenameEvent::Cancel => {
+                self.inline_rename = None;
+            }
+            InlineRenameEvent::Commit { keep_open_on_error } => {
+                self.commit_inline_rename(keep_open_on_error);
+            }
+        }
+    }
+
+    /// 執行就地改名並刷新面板與游標位置。
+    fn commit_inline_rename(&mut self, keep_open_on_error: bool) {
+        let Some(mut state) = self.inline_rename.take() else {
+            return;
+        };
+        // 先以原始內容比對，避免原名含前後空白時未修改也被 trim 後改名。
+        if state.buffer == state.original_name {
+            return;
+        }
+        let new_name = state.buffer.trim().to_string();
+        // 失焦時內容為空：靜默結束編輯。
+        if new_name.is_empty() && !keep_open_on_error {
+            return;
+        }
+        let panel = state.panel;
+        let tab_idx = state.tab_idx;
+        // 使用者同一幀可能已點選其他列；僅在游標仍停在被改名項目時才移到新名稱。
+        let cursor_on_renamed = self.panels[panel]
+            .tabs
+            .get(tab_idx)
+            .and_then(|tab| tab.cursor_entry())
+            .is_some_and(|e| e.path == state.path);
+        match ops::rename_in_place(&state.path, &new_name) {
+            Ok(new_path) => {
+                self.refresh_both_active_panels();
+                if cursor_on_renamed
+                    && let Some(tab) = self.panels[panel].tabs.get_mut(tab_idx)
+                    && let Some(pos) = tab.entries.iter().position(|e| e.path == new_path)
+                {
+                    tab.set_cursor(pos);
+                }
+                self.set_status(tr!("Renamed {} to {}", state.original_name, new_name));
+            }
+            Err(err) => {
+                self.set_error(tr!("Cannot rename {}: {}", state.original_name, err));
+                if keep_open_on_error {
+                    state.needs_init_focus = true;
+                    self.inline_rename = Some(state);
+                }
+            }
+        }
+    }
+
     fn apply_action(&mut self, action: Action) {
+        if !matches!(action, Action::RowClicked { .. }) {
+            self.pending_inline_rename = None;
+        }
         match action {
             Action::ActivatePanel(panel) => {
                 self.active = panel;
@@ -3475,11 +3666,45 @@ impl App {
                 self.active = panel;
                 self.sort_active(column);
             }
-            Action::RowClicked { panel, idx } => {
+            Action::RowClicked {
+                panel,
+                idx,
+                on_name_col,
+            } => {
+                let was_active_cursor =
+                    self.active == panel && self.panels[panel].active_tab().cursor == idx;
                 self.active = panel;
                 self.panels[panel].active_tab_mut().set_cursor(idx);
                 if self.prefs.single_click_open {
+                    self.pending_inline_rename = None;
                     self.activate_row(panel, idx);
+                } else if self.prefs.slow_click_rename
+                    && was_active_cursor
+                    && on_name_col
+                    && self.modal.is_none()
+                    && self.job.is_none()
+                    && self.inline_rename.is_none()
+                {
+                    let tab_idx = self.panels[panel].active;
+                    let tab = self.panels[panel].active_tab();
+                    if !tab.is_archive()
+                        && !tab.in_search_feed()
+                        && let Some(entry) = tab.entries.get(idx)
+                        && entry.is_selectable()
+                    {
+                        self.pending_inline_rename = Some(PendingInlineRename {
+                            panel,
+                            tab_idx,
+                            path: entry.path.clone(),
+                            name: entry.name.clone(),
+                            is_dir: entry.is_dir_like(),
+                            trigger_at: Instant::now() + SLOW_CLICK_RENAME_DELAY,
+                        });
+                    } else {
+                        self.pending_inline_rename = None;
+                    }
+                } else {
+                    self.pending_inline_rename = None;
                 }
             }
             Action::RowContextClicked { panel, idx } => {
@@ -4090,6 +4315,8 @@ impl App {
         let quick_search_active = !quick_search.is_empty();
         let mut actions: Vec<Action> = Vec::new();
         let mut menu_actions: Vec<ContextMenuAction> = Vec::new();
+        let mut inline_event: Option<InlineRenameEvent> = None;
+        let mut inline_drawn = false;
         let close_tab_hint = self.keymap.hint(Command::CloseTab);
         let new_tab_hint = self.keymap.hint(Command::NewTab);
         let back_hint = self.keymap.hint(Command::Back);
@@ -4107,6 +4334,7 @@ impl App {
         {
             let icons = &self.icons;
             let keymap = &self.keymap;
+            let inline_rename = &mut self.inline_rename;
             let panel = &mut self.panels[panel_idx];
             let active_index = panel.active;
 
@@ -4401,7 +4629,16 @@ impl App {
                                     (false, false) => normal_color,
                                 };
 
+                                let mut name_col_rect = egui::Rect::NOTHING;
+                                let is_editing_this_row =
+                                    inline_rename.as_ref().is_some_and(|st| {
+                                        st.panel == panel_idx
+                                            && st.tab_idx == active_index
+                                            && st.path == entry.path
+                                    });
+
                                 row.col(|ui| {
+                                    name_col_rect = ui.max_rect();
                                     if is_cursor {
                                         ui.painter().add(skin::selection_shape(
                                             ui.max_rect().expand2(Vec2::new(3.0, 0.0)),
@@ -4427,10 +4664,54 @@ impl App {
                                             entry.kind == EntryKind::Symlink,
                                         );
                                     }
-                                    ui.add(
-                                        egui::Label::new(RichText::new(&entry.name).color(color))
+                                    if is_editing_this_row && let Some(st) = inline_rename.as_mut()
+                                    {
+                                        inline_drawn = true;
+                                        let edit_id = ui.make_persistent_id((
+                                            "inline_rename_edit",
+                                            panel_idx,
+                                            active_index,
+                                        ));
+                                        let avail_w = ui.available_width().max(80.0);
+                                        let mut output = egui::TextEdit::singleline(&mut st.buffer)
+                                            .id(edit_id)
+                                            .desired_width(avail_w)
+                                            .show(ui);
+                                        let just_focused = st.needs_init_focus;
+                                        if st.needs_init_focus {
+                                            st.needs_init_focus = false;
+                                            output.response.request_focus();
+                                            let sel_len =
+                                                inline_rename_select_len(&st.buffer, st.is_dir);
+                                            output.state.cursor.set_char_range(Some(
+                                                egui::text::CCursorRange::two(
+                                                    egui::text::CCursor::new(0),
+                                                    egui::text::CCursor::new(sel_len),
+                                                ),
+                                            ));
+                                            output.state.store(ui.ctx(), output.response.id);
+                                        }
+                                        let enter_pressed = ui.input(|i| i.key_pressed(Key::Enter));
+                                        let esc_pressed = ui.input(|i| i.key_pressed(Key::Escape));
+                                        if esc_pressed {
+                                            inline_event = Some(InlineRenameEvent::Cancel);
+                                        } else if enter_pressed {
+                                            inline_event = Some(InlineRenameEvent::Commit {
+                                                keep_open_on_error: true,
+                                            });
+                                        } else if !just_focused && output.response.lost_focus() {
+                                            inline_event = Some(InlineRenameEvent::Commit {
+                                                keep_open_on_error: false,
+                                            });
+                                        }
+                                    } else {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&entry.name).color(color),
+                                            )
                                             .truncate(),
-                                    );
+                                        );
+                                    }
                                 });
                                 if prefs.show_col_ext {
                                     row.col(|ui| {
@@ -4500,27 +4781,36 @@ impl App {
                                 }
 
                                 let response = row.response();
-                                if response.clicked() {
-                                    actions.push(Action::RowClicked {
-                                        panel: panel_idx,
-                                        idx,
-                                    });
-                                }
-                                if response.secondary_clicked() {
-                                    if entry.is_parent() {
-                                        actions.push(Action::ActivatePanel(panel_idx));
-                                    } else {
-                                        actions.push(Action::RowContextClicked {
+                                if !is_editing_this_row {
+                                    if response.clicked() {
+                                        let on_name_col = response
+                                            .ctx
+                                            .pointer_interact_pos()
+                                            .is_some_and(|p| name_col_rect.contains(p));
+                                        let no_modifiers =
+                                            !response.ctx.input(|i| i.modifiers.any());
+                                        actions.push(Action::RowClicked {
+                                            panel: panel_idx,
+                                            idx,
+                                            on_name_col: on_name_col && no_modifiers,
+                                        });
+                                    }
+                                    if response.secondary_clicked() {
+                                        if entry.is_parent() {
+                                            actions.push(Action::ActivatePanel(panel_idx));
+                                        } else {
+                                            actions.push(Action::RowContextClicked {
+                                                panel: panel_idx,
+                                                idx,
+                                            });
+                                        }
+                                    }
+                                    if response.double_clicked() && !prefs.single_click_open {
+                                        actions.push(Action::RowActivated {
                                             panel: panel_idx,
                                             idx,
                                         });
                                     }
-                                }
-                                if response.double_clicked() && !prefs.single_click_open {
-                                    actions.push(Action::RowActivated {
-                                        panel: panel_idx,
-                                        idx,
-                                    });
                                 }
                                 // Total Commander 滑鼠模式：檔案列右鍵改為標記選取，不彈出右鍵選單。
                                 if !prefs.right_click_select || entry.is_parent() {
@@ -4643,8 +4933,33 @@ impl App {
             });
         }
 
+        // 編輯列未被繪製（例如捲出可視範圍）時輸入框收不到 Enter／Esc／失焦，
+        // 而鍵盤又被編輯狀態擋下；連續兩幀未繪製即視同失焦提交，避免卡死。
+        // （容許一幀是因為剛觸發時列可能尚未完成版面配置。）
+        if inline_event.is_none()
+            && let Some(st) = self.inline_rename.as_mut()
+            && st.panel == panel_idx
+        {
+            if inline_drawn {
+                st.undrawn_frames = 0;
+            } else {
+                st.undrawn_frames += 1;
+                if st.undrawn_frames >= 2 {
+                    inline_event = Some(InlineRenameEvent::Commit {
+                        keep_open_on_error: false,
+                    });
+                } else {
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        // 先套用本幀的列點擊（索引以改名前的列表計算），再提交改名並重新整理，
+        // 避免重新排序後套用到錯誤的項目；右鍵選單動作則在改名後依最新狀態執行。
         for action in actions {
             self.apply_action(action);
+        }
+        if let Some(event) = inline_event {
+            self.handle_inline_rename_event(event);
         }
         for action in menu_actions {
             self.apply_context_menu_action(ui.ctx(), action);
@@ -5129,6 +5444,7 @@ impl eframe::App for App {
         self.follow_system_theme(ui.ctx());
         self.poll_job();
         self.poll_space_calc(ui.ctx());
+        self.poll_inline_rename(ui.ctx());
         self.handle_close_request(ui.ctx());
         self.handle_keyboard(ui.ctx());
         if self.job.is_none() {
@@ -5481,18 +5797,52 @@ fn default_copy_name(source: &Path) -> String {
 
 enum Action {
     ActivatePanel(usize),
-    ActivateTab { panel: usize, idx: usize },
-    CloseTab { panel: usize, idx: usize },
-    NewTab { panel: usize, activate: bool },
-    GoUp { panel: usize },
-    Back { panel: usize },
-    Forward { panel: usize },
-    NavigatePath { panel: usize, path: PathBuf },
-    NavigateText { panel: usize, text: String },
-    Sort { panel: usize, column: SortColumn },
-    RowClicked { panel: usize, idx: usize },
-    RowContextClicked { panel: usize, idx: usize },
-    RowActivated { panel: usize, idx: usize },
+    ActivateTab {
+        panel: usize,
+        idx: usize,
+    },
+    CloseTab {
+        panel: usize,
+        idx: usize,
+    },
+    NewTab {
+        panel: usize,
+        activate: bool,
+    },
+    GoUp {
+        panel: usize,
+    },
+    Back {
+        panel: usize,
+    },
+    Forward {
+        panel: usize,
+    },
+    NavigatePath {
+        panel: usize,
+        path: PathBuf,
+    },
+    NavigateText {
+        panel: usize,
+        text: String,
+    },
+    Sort {
+        panel: usize,
+        column: SortColumn,
+    },
+    RowClicked {
+        panel: usize,
+        idx: usize,
+        on_name_col: bool,
+    },
+    RowContextClicked {
+        panel: usize,
+        idx: usize,
+    },
+    RowActivated {
+        panel: usize,
+        idx: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12138,6 +12488,235 @@ mod tests {
         wait_for_job(&mut harness);
 
         assert!(matches!(harness.state().modal, Some(Modal::Message(_))));
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inline_rename_selects_stem_for_files_and_full_name_for_dirs() {
+        assert_eq!(inline_rename_select_len("report.pdf", false), 6);
+        assert_eq!(inline_rename_select_len("archive.tar.gz", false), 11);
+        assert_eq!(inline_rename_select_len("中文檔案.txt", false), 4);
+        assert_eq!(inline_rename_select_len(".gitignore", false), 10);
+        assert_eq!(inline_rename_select_len(".env.local", false), 4);
+        assert_eq!(inline_rename_select_len("README", false), 6);
+        assert_eq!(inline_rename_select_len("trailing.", false), 9);
+        assert_eq!(inline_rename_select_len("v1.0.folder", true), 11);
+    }
+
+    #[test]
+    fn slow_click_inline_rename_renames_file_and_respects_setting() {
+        let root = temp_root("slow_click_inline_rename");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("alpha.txt"), b"hello").unwrap();
+        std::fs::write(left.join("beta.txt"), b"world").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        for _ in 0..3 {
+            harness.step();
+        }
+        assert!(harness.state().prefs.slow_click_rename);
+
+        let alpha_idx = harness.state().panels[LEFT]
+            .active_tab()
+            .entries
+            .iter()
+            .position(|e| e.name == "alpha.txt")
+            .unwrap();
+
+        // 第一次點擊設定游標；若原本游標不在該列上不預約。
+        harness.state_mut().panels[LEFT].active_tab_mut().cursor = 0;
+        harness.state_mut().apply_action(Action::RowClicked {
+            panel: LEFT,
+            idx: alpha_idx,
+            on_name_col: true,
+        });
+        assert!(harness.state().pending_inline_rename.is_none());
+
+        // 點在非檔名欄位也不應預約。
+        harness.state_mut().apply_action(Action::RowClicked {
+            panel: LEFT,
+            idx: alpha_idx,
+            on_name_col: false,
+        });
+        assert!(harness.state().pending_inline_rename.is_none());
+
+        // 再次點擊已選中列的檔名欄位 → 預約就地編輯。
+        harness.state_mut().apply_action(Action::RowClicked {
+            panel: LEFT,
+            idx: alpha_idx,
+            on_name_col: true,
+        });
+        assert!(harness.state().pending_inline_rename.is_some());
+
+        // 模擬等待雙擊視窗結束，進入就地編輯模式。
+        harness
+            .state_mut()
+            .pending_inline_rename
+            .as_mut()
+            .unwrap()
+            .trigger_at = Instant::now() - Duration::from_millis(10);
+        harness.step();
+        assert!(harness.state().pending_inline_rename.is_none());
+        assert_eq!(
+            harness
+                .state()
+                .inline_rename
+                .as_ref()
+                .map(|s| s.buffer.as_str()),
+            Some("alpha.txt")
+        );
+
+        // 嘗試更名為已存在的 beta.txt → 顯示錯誤且保留編輯狀態。
+        harness.state_mut().inline_rename.as_mut().unwrap().buffer = "beta.txt".to_string();
+        harness.key_press(Key::Enter);
+        harness.step();
+        assert!(harness.state().inline_rename.is_some());
+        assert!(harness.state().status_is_error);
+        assert!(left.join("alpha.txt").exists());
+
+        // 改為合法新檔名並按 Enter → 成功更名、游標移至新檔名。
+        harness.state_mut().inline_rename.as_mut().unwrap().buffer = "renamed.txt".to_string();
+        harness.key_press(Key::Enter);
+        harness.step();
+        assert!(harness.state().inline_rename.is_none());
+        assert!(!left.join("alpha.txt").exists());
+        assert!(left.join("renamed.txt").exists());
+        assert_eq!(
+            harness.state().panels[LEFT]
+                .active_tab()
+                .cursor_entry()
+                .map(|e| e.name.as_str()),
+            Some("renamed.txt")
+        );
+
+        // 關閉設定開關後，再次點擊已選中列檔名不會預約就地編輯。
+        harness.state_mut().prefs.slow_click_rename = false;
+        let renamed_idx = harness.state().panels[LEFT].active_tab().cursor;
+        harness.state_mut().apply_action(Action::RowClicked {
+            panel: LEFT,
+            idx: renamed_idx,
+            on_name_col: true,
+        });
+        assert!(harness.state().pending_inline_rename.is_none());
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 建立指向 `name` 的就地編輯狀態（測試用）。
+    fn start_inline_rename_for(app: &mut App, panel: usize, name: &str, buffer: &str) {
+        let tab_idx = app.panels[panel].active;
+        let entry = app.panels[panel]
+            .active_tab()
+            .entries
+            .iter()
+            .find(|e| e.name == name)
+            .unwrap()
+            .clone();
+        app.active = panel;
+        app.inline_rename = Some(InlineRenameState {
+            panel,
+            tab_idx,
+            path: entry.path.clone(),
+            original_name: entry.name.clone(),
+            buffer: buffer.to_string(),
+            is_dir: entry.is_dir_like(),
+            needs_init_focus: true,
+            undrawn_frames: 0,
+        });
+    }
+
+    #[test]
+    fn inline_rename_ends_when_row_is_not_drawn() {
+        let root = temp_root("inline_rename_offscreen");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        for i in 0..300 {
+            std::fs::write(left.join(format!("f{i:03}.txt")), b"x").unwrap();
+        }
+        let mut harness = build_harness(&root, &left, &right);
+        for _ in 0..3 {
+            harness.step();
+        }
+        // 游標在最上方，編輯列（最後一個檔案）不在可視範圍內 → 不應讓鍵盤永久卡在編輯狀態。
+        harness.state_mut().panels[LEFT].active_tab_mut().cursor = 0;
+        start_inline_rename_for(harness.state_mut(), LEFT, "f299.txt", "f299.txt");
+        for _ in 0..3 {
+            harness.step();
+        }
+        assert!(harness.state().inline_rename.is_none());
+        assert!(left.join("f299.txt").exists());
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inline_rename_commit_keeps_cursor_clicked_elsewhere() {
+        let root = temp_root("inline_rename_keep_cursor");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        for name in ["alpha.txt", "beta.txt", "gamma.txt"] {
+            std::fs::write(left.join(name), b"x").unwrap();
+        }
+        let mut harness = build_harness(&root, &left, &right);
+        for _ in 0..3 {
+            harness.step();
+        }
+        start_inline_rename_for(harness.state_mut(), LEFT, "alpha.txt", "zeta.txt");
+        // 模擬同一幀先點選了 beta.txt，再因失焦提交改名（排序會改變）。
+        let beta_idx = harness.state().panels[LEFT]
+            .active_tab()
+            .entries
+            .iter()
+            .position(|e| e.name == "beta.txt")
+            .unwrap();
+        harness.state_mut().apply_action(Action::RowClicked {
+            panel: LEFT,
+            idx: beta_idx,
+            on_name_col: true,
+        });
+        assert!(harness.state().pending_inline_rename.is_none());
+        harness.state_mut().commit_inline_rename(false);
+        assert!(left.join("zeta.txt").exists());
+        assert_eq!(
+            harness.state().panels[LEFT]
+                .active_tab()
+                .cursor_entry()
+                .map(|e| e.name.as_str()),
+            Some("beta.txt")
+        );
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inline_rename_unchanged_name_with_surrounding_spaces_is_kept() {
+        let root = temp_root("inline_rename_spaces");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join(" spaced.txt"), b"x").unwrap();
+        let mut harness = build_harness(&root, &left, &right);
+        for _ in 0..3 {
+            harness.step();
+        }
+        start_inline_rename_for(harness.state_mut(), LEFT, " spaced.txt", " spaced.txt");
+        harness.state_mut().commit_inline_rename(true);
+        assert!(harness.state().inline_rename.is_none());
+        assert!(left.join(" spaced.txt").exists());
+        assert!(!left.join("spaced.txt").exists());
 
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);

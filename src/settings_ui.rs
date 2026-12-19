@@ -133,6 +133,7 @@ pub(crate) struct AppPrefs {
     pub(crate) default_conflict_policy: DefaultConflictPolicy,
     pub(crate) confirm_transfer: bool,
     pub(crate) single_click_open: bool,
+    pub(crate) slow_click_rename: bool,
     pub(crate) right_click_select: bool,
     // --- Tools & Viewer ---
     pub(crate) external_editor: String,
@@ -186,6 +187,7 @@ impl AppPrefs {
             default_conflict_policy: cfg.default_conflict_policy,
             confirm_transfer: cfg.confirm_transfer,
             single_click_open: cfg.single_click_open,
+            slow_click_rename: cfg.slow_click_rename,
             right_click_select: cfg.right_click_select,
             external_editor: cfg.external_editor.clone(),
             external_terminal: cfg.external_terminal.clone(),
@@ -555,6 +557,7 @@ fn restore_tab_defaults(dialog: &mut SettingsDialog) {
             dialog.settings.prefs.default_conflict_policy = def.default_conflict_policy;
             dialog.settings.prefs.confirm_transfer = def.confirm_transfer;
             dialog.settings.prefs.single_click_open = def.single_click_open;
+            dialog.settings.prefs.slow_click_rename = def.slow_click_rename;
             dialog.settings.prefs.right_click_select = def.right_click_select;
         }
         SettingsTab::Tools => {
@@ -1356,6 +1359,15 @@ fn render_settings_operation_tab(
             &mut prefs.single_click_open,
             tr!("Single-click to open folders and files"),
         );
+        settings_row_separator(ui, palette);
+        // 啟用「單擊開啟」時慢點兩下就地編輯會與之衝突，故在介面上以停用狀態提示。
+        ui.add_enabled_ui(!prefs.single_click_open, |ui| {
+            settings_checkbox_row(
+                ui,
+                &mut prefs.slow_click_rename,
+                tr!("Slow double-click on filename to rename inline"),
+            );
+        });
         settings_row_separator(ui, palette);
         settings_checkbox_row(
             ui,

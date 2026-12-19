@@ -288,6 +288,9 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("Filter: {}", "篩選：{}"),
     ("No items needed renaming.", "沒有需要更名的項目。"),
     ("Renamed {} item(s)", "已更名 {} 個項目"),
+    ("Renamed {} to {}", "已將 {} 更名為 {}"),
+    ("Cannot rename {}: {}", "無法更名 {}：{}"),
+    ("Inline rename cancelled.", "已取消就地更名。"),
     ("Multi-rename failed", "批次更名失敗"),
     ("Command loaded from history.", "已從歷史載入命令。"),
     (
@@ -1110,6 +1113,10 @@ pub const ENTRIES: &[(&str, &str)] = &[
     (
         "Single-click to open folders and files",
         "單擊即開啟資料夾與檔案",
+    ),
+    (
+        "Slow double-click on filename to rename inline",
+        "慢點兩下檔名就地編輯更名",
     ),
     (
         "Right-click marks/unmarks items (Total Commander mouse mode)",
