@@ -1249,6 +1249,117 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("Copy report", "複製報告"),
     ("Copied to clipboard", "已複製到剪貼簿"),
     ("No errors to display.", "沒有錯誤項目可顯示。"),
+    // 檔案分割與合併（.001/.002... + .crc）
+    ("Split File", "分割檔案"),
+    ("Combine Files", "合併檔案"),
+    ("Split file...", "分割檔案…"),
+    ("Combine files...", "合併檔案…"),
+    (
+        "Splitting files is not supported inside an archive.",
+        "壓縮檔內部不支援分割檔案。",
+    ),
+    (
+        "Select only one file to split.",
+        "請僅選取單一檔案進行分割。",
+    ),
+    ("Select a file to split.", "請選取要分割的檔案。"),
+    (
+        "Select a regular file (not a folder) to split.",
+        "請選取一般檔案（不可為資料夾）進行分割。",
+    ),
+    (
+        "Combining files is not supported inside an archive.",
+        "壓縮檔內部不支援合併檔案。",
+    ),
+    (
+        "Select only one .001 or .crc file to combine.",
+        "請僅選取單一 .001 分片或 .crc 檔進行合併。",
+    ),
+    (
+        "Select a .001 split part or .crc file to combine.",
+        "請選取 .001 分片檔或 .crc 描述檔進行合併。",
+    ),
+    ("Splitting", "分割中"),
+    ("Combining", "合併中"),
+    (
+        "Split into {} part(s) + .crc ({}, CRC-32 {})",
+        "已分割為 {} 個分片 + .crc（{}，CRC-32 {}）",
+    ),
+    (
+        "Combined {} part(s) -> {} ({}, CRC-32 {} OK)",
+        "已合併 {} 個分片 -> {}（{}，CRC-32 {} 驗證通過）",
+    ),
+    (
+        "Combined {} part(s) -> {} ({}, no .crc file, CRC-32 {})",
+        "已合併 {} 個分片 -> {}（{}，無 .crc 檔，CRC-32 {}）",
+    ),
+    (
+        "Combined {} part(s) into '{}', but CRC verification failed!\nExpected size: {} bytes, actual: {} bytes\nExpected CRC-32: {}, actual: {}",
+        "已將 {} 個分片合併為「{}」，但 CRC 校驗失敗！\n預期大小：{} 位元組，實際：{} 位元組\n預期 CRC-32：{}，實際：{}",
+    ),
+    ("CRC verification failed", "CRC 校驗失敗"),
+    ("Split", "分割"),
+    (
+        "Split a file into parts or combine split parts",
+        "將檔案分割為多個分片，或合併分片檔案",
+    ),
+    (
+        "Enter a valid whole number of parts.",
+        "請輸入有效的整數份數。",
+    ),
+    (
+        "Number of parts must be at least 1.",
+        "分割份數至少須為 1。",
+    ),
+    (
+        "Enter a valid positive part size.",
+        "請輸入有效的正數分片大小。",
+    ),
+    (
+        "Part size must be greater than zero.",
+        "分片大小必須大於 0。",
+    ),
+    ("Part size is out of range.", "分片大小超出允許範圍。"),
+    (
+        "Split '{}' ({}) into .001/.002... parts + .crc file:",
+        "將「{}」（{}）分割為 .001/.002… 分片與 .crc 檔：",
+    ),
+    ("Output folder:", "輸出資料夾："),
+    ("Split mode:", "分割方式："),
+    ("By size", "依大小"),
+    ("By parts", "依份數"),
+    ("Presets:", "常用預設："),
+    ("Part size:", "每片大小："),
+    ("Number of parts:", "分割份數："),
+    (
+        "Preview: {} part(s), up to {} each + .crc file",
+        "預覽：共 {} 個分片，每片上限 {} + .crc 檔",
+    ),
+    ("Overwrite existing output files", "覆寫已存在的輸出檔案"),
+    ("Output folder cannot be empty.", "輸出資料夾不可為空。"),
+    (
+        "Combine {} part(s) (total {}):",
+        "合併 {} 個分片（總計 {}）：",
+    ),
+    (
+        "CRC file found: '{}' ({}, CRC-32 {})",
+        "已偵測到 .crc 檔：「{}」（{}，CRC-32 {}）",
+    ),
+    (
+        "No .crc file found; files will be combined without CRC-32 verification.",
+        "未找到 .crc 檔；將直接合併分片但不進行 CRC-32 校驗。",
+    ),
+    ("Output file:", "輸出檔案："),
+    (
+        "Target file already exists; enable overwrite or choose another name.",
+        "目標檔案已存在；請勾選覆寫或改用其他檔名。",
+    ),
+    ("Overwrite existing output file", "覆寫已存在的輸出檔案"),
+    ("Combine", "合併"),
+    (
+        "Output file path cannot be empty.",
+        "輸出檔案路徑不可為空。",
+    ),
     (crate::keymap::FIXED_KEYS_HELP, FIXED_KEYS_HELP),
 ];
 
