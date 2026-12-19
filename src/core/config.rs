@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use super::listing::{SortColumn, SortOrder};
 use crate::i18n::Language;
+use crate::keymap::KeymapPreset;
 
 #[derive(Clone, Debug)]
 pub struct TabConfig {
@@ -433,7 +434,9 @@ pub struct Config {
     pub archive_open_action: ArchiveOpenAction,
     /// 解壓縮預設是否建立與壓縮檔同名的子資料夾。
     pub extract_to_subfolder: bool,
-    /// 自訂快速鍵：(指令識別字, 以空白分隔的按鍵)，只含與預設不同的指令。
+    /// 快速鍵預設配置方案（Total Commander 或 macOS）。
+    pub keymap_preset: KeymapPreset,
+    /// 自訂快速鍵：(指令識別字, 以空白分隔的按鍵)，只含與目前方案預設不同的指令。
     pub shortcuts: Vec<(String, String)>,
 }
 
@@ -516,6 +519,7 @@ impl Default for Config {
             zip_compress_default: true,
             archive_open_action: ArchiveOpenAction::default(),
             extract_to_subfolder: false,
+            keymap_preset: KeymapPreset::default(),
             shortcuts: Vec::new(),
         }
     }
@@ -778,6 +782,7 @@ impl Config {
                     cfg.archive_open_action = ArchiveOpenAction::from_code(&value)
                 }
                 "extract_to_subfolder" => cfg.extract_to_subfolder = flag,
+                "keymap_preset" => cfg.keymap_preset = KeymapPreset::from_code(&value),
                 "right_active" => {
                     if let Some(v) = index {
                         right_active = v;
@@ -952,6 +957,7 @@ impl Config {
             self.archive_open_action.code()
         ));
         bool_line(&mut out, "extract_to_subfolder", self.extract_to_subfolder);
+        out.push_str(&format!("keymap_preset={}\n", self.keymap_preset.code()));
         for (id, keys) in &self.shortcuts {
             out.push_str(&format!("shortcut.{id}={}\n", encode_value(keys)));
         }

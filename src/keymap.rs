@@ -6,6 +6,67 @@
 
 use eframe::egui::{Key, Modifiers};
 
+/// 快速鍵預設配置方案。
+///
+/// - `TotalCommander`：經典 Total Commander / Windows 風格（以 `Ctrl` / `Alt` / 功能鍵為主）；
+///   在 macOS 上另附 `Cmd+C` / `Cmd+V` 等 Mac 慣用備用鍵。
+/// - `MacOs`：以 Mac / Finder 慣例的 `Cmd` 鍵為主要按鍵、TC 鍵為備用鍵（僅 macOS 提供）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeymapPreset {
+    TotalCommander,
+    MacOs,
+}
+
+impl Default for KeymapPreset {
+    fn default() -> Self {
+        if cfg!(target_os = "macos") {
+            KeymapPreset::MacOs
+        } else {
+            KeymapPreset::TotalCommander
+        }
+    }
+}
+
+impl KeymapPreset {
+    /// 所有配置方案。
+    pub const ALL: [KeymapPreset; 2] = [KeymapPreset::TotalCommander, KeymapPreset::MacOs];
+
+    /// 目前平台可用的配置方案（設定畫面依此順序顯示）。
+    /// macOS 方案以 `Cmd` 為主要按鍵，其他平台按不出來，因此只在 macOS 提供。
+    pub fn available() -> &'static [KeymapPreset] {
+        if cfg!(target_os = "macos") {
+            &KeymapPreset::ALL
+        } else {
+            &[KeymapPreset::TotalCommander]
+        }
+    }
+
+    /// 供 `rscommander.ini` 儲存的識別碼。
+    pub fn code(self) -> &'static str {
+        match self {
+            KeymapPreset::TotalCommander => "total_commander",
+            KeymapPreset::MacOs => "macos",
+        }
+    }
+
+    /// 由設定檔字串還原配置方案；未知值或本平台不提供的方案回退為平台預設。
+    pub fn from_code(code: &str) -> KeymapPreset {
+        KeymapPreset::available()
+            .iter()
+            .copied()
+            .find(|p| p.code().eq_ignore_ascii_case(code.trim()))
+            .unwrap_or_default()
+    }
+
+    /// 顯示名稱。
+    pub fn label(self) -> &'static str {
+        match self {
+            KeymapPreset::TotalCommander => tr!("Total Commander"),
+            KeymapPreset::MacOs => tr!("macOS"),
+        }
+    }
+}
+
 /// 可綁定快速鍵的指令。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Command {
@@ -310,9 +371,15 @@ impl Shortcut {
     /// 由 egui 的按鍵事件建立。macOS 上 Ctrl 與 Command 分開；
     /// 其他平台 egui 的 `command` 就是 Ctrl。
     /// `+` 在多數鍵盤上要按 Shift+=，所以 `=`／`+` 一律視為 Plus 且忽略 Shift。
+    /// `{`／`}` 是 Shift+`[`／`]` 的結果，還原成方括號鍵（Shift 保留）。
     pub fn from_event(key: Key, m: Modifiers) -> Self {
         let mac = cfg!(target_os = "macos");
         let plus = matches!(key, Key::Plus | Key::Equals);
+        let key = match key {
+            Key::OpenCurlyBracket => Key::OpenBracket,
+            Key::CloseCurlyBracket => Key::CloseBracket,
+            other => other,
+        };
         Self {
             key: if plus { Key::Plus } else { key },
             ctrl: if mac { m.ctrl } else { m.ctrl || m.command },
@@ -364,13 +431,15 @@ impl Shortcut {
             "Plus" => Key::Plus,
             "Minus" => Key::Minus,
             "," => Key::Comma,
+            "[" => Key::OpenBracket,
+            "]" => Key::CloseBracket,
             name => Key::from_name(name)?,
         };
         let mut shortcut = Shortcut::key(key);
         for part in parts {
             match part {
                 "Ctrl" => shortcut.ctrl = true,
-                "Alt" => shortcut.alt = true,
+                "Alt" | "Opt" => shortcut.alt = true,
                 "Shift" => shortcut.shift = true,
                 "Cmd" => shortcut.cmd = true,
                 _ => return None,
@@ -379,7 +448,8 @@ impl Shortcut {
         Some(shortcut)
     }
 
-    /// 顯示用文字，例如 `Ctrl+Shift+F2`。
+    /// 序列化與跨平台內部表示文字，例如 `Ctrl+Shift+F2`。
+    /// 與 [`Shortcut::parse`] 一對一對應，用於 `rscommander.ini`。
     pub fn label(&self) -> String {
         let mut out = String::new();
         for (on, name) in [
@@ -392,7 +462,33 @@ impl Shortcut {
                 out.push_str(name);
             }
         }
-        out.push_str(match self.key {
+        out.push_str(self.key_name());
+        out
+    }
+
+    /// 介面顯示用文字：在 macOS 上將 `Alt` 顯示為 `Opt` 並把 `Cmd` 排在最前
+    /// （例如 `Cmd+Opt+C`）；其他平台與 [`Shortcut::label`] 相同。
+    pub fn display_label(&self) -> String {
+        if !cfg!(target_os = "macos") {
+            return self.label();
+        }
+        let mut out = String::new();
+        for (on, name) in [
+            (self.cmd, "Cmd+"),
+            (self.ctrl, "Ctrl+"),
+            (self.alt, "Opt+"),
+            (self.shift, "Shift+"),
+        ] {
+            if on {
+                out.push_str(name);
+            }
+        }
+        out.push_str(self.key_name());
+        out
+    }
+
+    fn key_name(&self) -> &'static str {
+        match self.key {
             Key::ArrowLeft => "Left",
             Key::ArrowRight => "Right",
             Key::ArrowUp => "Up",
@@ -402,20 +498,44 @@ impl Shortcut {
             Key::Plus => "Plus",
             Key::Minus => "Minus",
             Key::Comma => ",",
+            Key::OpenBracket => "[",
+            Key::CloseBracket => "]",
             other => other.name(),
-        });
-        out
+        }
     }
 }
 
 /// 快速鍵對照表；同一指令可綁多組按鍵，第一組為顯示用的主要按鍵。
 #[derive(Clone, Debug)]
 pub struct Keymap {
+    preset: KeymapPreset,
     bindings: Vec<(Shortcut, Command)>,
 }
 
 impl Default for Keymap {
     fn default() -> Self {
+        Self::for_preset(KeymapPreset::default())
+    }
+}
+
+impl Keymap {
+    /// 依指定的預設配置方案建立快速鍵對照表。
+    pub fn for_preset(preset: KeymapPreset) -> Self {
+        let bindings = match preset {
+            KeymapPreset::TotalCommander => {
+                let mut bindings = Self::total_commander_bindings();
+                if cfg!(target_os = "macos") {
+                    bindings.extend(Self::total_commander_mac_extras());
+                }
+                bindings
+            }
+            KeymapPreset::MacOs => Self::macos_bindings(),
+        };
+        Self { preset, bindings }
+    }
+
+    /// 經典 Total Commander / Windows 預設快速鍵表。
+    fn total_commander_bindings() -> Vec<(Shortcut, Command)> {
         use Command::*;
         let k = Shortcut::key;
         let settings_shortcut = if cfg!(target_os = "macos") {
@@ -423,7 +543,7 @@ impl Default for Keymap {
         } else {
             k(Key::Comma).ctrl()
         };
-        let mut bindings = vec![
+        vec![
             // 導覽
             (k(Key::F1).alt(), DrivesLeft),
             (k(Key::F2).alt(), DrivesRight),
@@ -488,39 +608,170 @@ impl Default for Keymap {
             (k(Key::C).alt(), Compare),
             (k(Key::S).alt(), SyncDirs),
             (k(Key::F8).alt(), CommandHistory),
-        ];
-        // macOS 慣用 Cmd 快速鍵（附於主要按鍵之後，保留原本工具列提示與 F 鍵習慣，
-        // 避開系統保留的 Cmd+Q / Cmd+H / Cmd+M）
-        if cfg!(target_os = "macos") {
-            bindings.extend([
-                (k(Key::ArrowLeft).cmd(), Back),
-                (k(Key::ArrowRight).cmd(), Forward),
-                (k(Key::ArrowUp).cmd(), GoUp),
-                (k(Key::ArrowDown).cmd(), OpenCursor),
-                (k(Key::T).cmd(), NewTab),
-                (k(Key::T).cmd().shift(), NewTabBackground),
-                (k(Key::W).cmd(), CloseTab),
-                (k(Key::A).cmd(), SelectAll),
-                (k(Key::R).cmd(), Refresh),
-                (k(Key::N).cmd().shift(), NewFolder),
-                (k(Key::Backspace).cmd(), Delete),
-                (k(Key::Backspace).cmd().shift(), DeletePermanently),
-                (k(Key::C).cmd(), CopyFiles),
-                (k(Key::X).cmd(), CutFiles),
-                (k(Key::V).cmd(), PasteFiles),
-                (k(Key::I).cmd(), Properties),
-                (k(Key::F).cmd(), FindFiles),
-            ]);
-        }
-        Self { bindings }
+        ]
     }
-}
 
-impl Keymap {
-    /// 預設表套用設定檔中的自訂值：(指令識別字, 以空白分隔的按鍵文字)。
+    /// Total Commander 方案在 macOS 上附加的 `Cmd` 備用鍵（排在 TC 主鍵之後，
+    /// 不改變工具列與功能鍵列顯示），讓 Mac 慣用的複製／貼上等按鍵仍可使用。
+    fn total_commander_mac_extras() -> Vec<(Shortcut, Command)> {
+        use Command::*;
+        let k = Shortcut::key;
+        vec![
+            (k(Key::OpenBracket).cmd(), Back),
+            (k(Key::CloseBracket).cmd(), Forward),
+            (k(Key::ArrowUp).cmd(), GoUp),
+            (k(Key::ArrowDown).cmd(), OpenCursor),
+            (k(Key::T).cmd(), NewTab),
+            (k(Key::T).cmd().shift(), NewTabBackground),
+            (k(Key::W).cmd(), CloseTab),
+            (k(Key::A).cmd(), SelectAll),
+            (k(Key::R).cmd(), Refresh),
+            (k(Key::Y).cmd(), QuickView),
+            (k(Key::D).cmd(), CopyInPlace),
+            (k(Key::N).cmd().shift(), NewFolder),
+            (k(Key::Backspace).cmd(), Delete),
+            (k(Key::Backspace).cmd().alt(), DeletePermanently),
+            (k(Key::C).cmd(), CopyFiles),
+            (k(Key::X).cmd(), CutFiles),
+            (k(Key::V).cmd(), PasteFiles),
+            (k(Key::I).cmd(), Properties),
+            (k(Key::F).cmd(), FindFiles),
+        ]
+    }
+
+    /// macOS 預設快速鍵表：每個指令先列 Mac / Finder 慣用的 `Cmd` 鍵（主要顯示），
+    /// 再列原 TC 鍵作為相容備用鍵。底部功能鍵列的指令（F2–F8）仍以 F 鍵為主。
+    ///
+    /// 主要鍵避開系統保留鍵：`Cmd+Q/H/M`、`Cmd+Opt+H/M`、`Cmd+Space`、`Ctrl+Space`、
+    /// `Ctrl+方向鍵`（Mission Control）與 `Ctrl+F1`–`F8`（鍵盤導覽）。
+    /// 相容備用鍵（如 `Ctrl+F3`、`Ctrl+Up`、`Opt+F1`）可能被系統先攔截，
+    /// 只有在使用者關閉對應系統快捷鍵時才會生效。
+    fn macos_bindings() -> Vec<(Shortcut, Command)> {
+        use Command::*;
+        let k = Shortcut::key;
+        vec![
+            // 導覽
+            (k(Key::Num1).cmd(), DrivesLeft),
+            (k(Key::F1).alt(), DrivesLeft),
+            (k(Key::Num2).cmd(), DrivesRight),
+            (k(Key::F2).alt(), DrivesRight),
+            (k(Key::OpenBracket).cmd(), Back),
+            (k(Key::ArrowLeft).cmd(), Back),
+            (k(Key::ArrowLeft).alt(), Back),
+            (k(Key::CloseBracket).cmd(), Forward),
+            (k(Key::ArrowRight).cmd(), Forward),
+            (k(Key::ArrowRight).alt(), Forward),
+            (k(Key::ArrowUp).cmd(), GoUp),
+            (k(Key::PageUp).ctrl(), GoUp),
+            (k(Key::ArrowDown).cmd(), OpenCursor),
+            (k(Key::PageDown).ctrl(), OpenCursor),
+            (k(Key::ArrowDown).cmd().shift(), OpenInNewTab),
+            (k(Key::ArrowUp).ctrl(), OpenInNewTab),
+            (k(Key::U).cmd(), SwapDirs),
+            (k(Key::U).ctrl(), SwapDirs),
+            (k(Key::U).cmd().shift(), SwapPanels),
+            (k(Key::U).ctrl().shift(), SwapPanels),
+            (k(Key::T).cmd(), NewTab),
+            (k(Key::T).ctrl(), NewTab),
+            (k(Key::T).cmd().shift(), NewTabBackground),
+            (k(Key::T).ctrl().shift(), NewTabBackground),
+            (k(Key::W).cmd(), CloseTab),
+            (k(Key::W).ctrl(), CloseTab),
+            (k(Key::Tab).ctrl(), NextTab),
+            (k(Key::CloseBracket).cmd().shift(), NextTab),
+            (k(Key::Tab).ctrl().shift(), PrevTab),
+            (k(Key::OpenBracket).cmd().shift(), PrevTab),
+            // 選取與檢視
+            (k(Key::A).cmd(), SelectAll),
+            (k(Key::A).ctrl(), SelectAll),
+            (k(Key::Plus).ctrl(), SelectAll),
+            (k(Key::A).cmd().alt(), DeselectAll),
+            (k(Key::Minus).ctrl(), DeselectAll),
+            (k(Key::Plus), SelectMask),
+            (k(Key::Minus), DeselectMask),
+            (k(Key::Plus).alt(), SelectSameExt),
+            (k(Key::Minus).alt(), DeselectSameExt),
+            (k(Key::F).cmd().shift(), QuickFilter),
+            (k(Key::S).ctrl(), QuickFilter),
+            (k(Key::Num1).cmd().alt(), SortName),
+            (k(Key::F3).ctrl(), SortName),
+            (k(Key::Num2).cmd().alt(), SortExt),
+            (k(Key::F4).ctrl(), SortExt),
+            (k(Key::Num3).cmd().alt(), SortDate),
+            (k(Key::F5).ctrl(), SortDate),
+            (k(Key::Num4).cmd().alt(), SortSize),
+            (k(Key::F6).ctrl(), SortSize),
+            (k(Key::F2), Refresh),
+            (k(Key::R).cmd(), Refresh),
+            (k(Key::R).ctrl(), Refresh),
+            (k(Key::Y).cmd(), QuickView),
+            (k(Key::Q).ctrl(), QuickView),
+            (k(Key::F2).shift(), CompareLists),
+            (k(Key::F2).ctrl().shift(), HideSame),
+            (k(Key::P).ctrl(), CopyPathToCommandLine),
+            (k(Key::L).ctrl(), CalculateSpace),
+            // 檔案作業（F3–F8 維持為底部功能鍵列主鍵）
+            (k(Key::F3), View),
+            (k(Key::F4), Edit),
+            (k(Key::F4).shift(), NewFile),
+            (k(Key::F5), Copy),
+            (k(Key::F5).shift(), CopyInPlace),
+            (k(Key::D).cmd(), CopyInPlace),
+            (k(Key::P).cmd().alt(), Pack),
+            (k(Key::F5).alt(), Pack),
+            (k(Key::F6), Move),
+            (k(Key::F6).shift(), RenameInPlace),
+            (k(Key::F7), NewFolder),
+            (k(Key::N).cmd().shift(), NewFolder),
+            (k(Key::F7).shift(), NewFolderInOtherPanel),
+            (k(Key::F8), Delete),
+            (k(Key::Backspace).cmd(), Delete),
+            (k(Key::Delete), Delete),
+            (k(Key::F8).shift(), DeletePermanently),
+            (k(Key::Backspace).cmd().alt(), DeletePermanently),
+            (k(Key::Delete).shift(), DeletePermanently),
+            (k(Key::M).cmd().shift(), MultiRename),
+            (k(Key::M).ctrl(), MultiRename),
+            (k(Key::C).cmd(), CopyFiles),
+            (k(Key::C).ctrl(), CopyFiles),
+            (k(Key::X).cmd(), CutFiles),
+            (k(Key::X).ctrl(), CutFiles),
+            (k(Key::V).cmd(), PasteFiles),
+            (k(Key::V).ctrl(), PasteFiles),
+            (k(Key::I).cmd(), Properties),
+            (k(Key::Enter).alt(), Properties),
+            // 工具
+            (k(Key::F1), Help),
+            (k(Key::Comma).cmd(), Settings),
+            (k(Key::O).alt(), Settings),
+            (k(Key::F).cmd(), FindFiles),
+            (k(Key::F7).alt(), FindFiles),
+            (k(Key::C).cmd().alt(), Compare),
+            (k(Key::C).alt(), Compare),
+            (k(Key::S).cmd().alt(), SyncDirs),
+            (k(Key::S).alt(), SyncDirs),
+            (k(Key::L).cmd().alt(), CommandHistory),
+            (k(Key::F8).alt(), CommandHistory),
+        ]
+    }
+
+    /// 目前使用的預設配置方案。
+    pub fn preset(&self) -> KeymapPreset {
+        self.preset
+    }
+
+    /// 切換配置方案並重設為該方案的預設快速鍵。
+    pub fn set_preset(&mut self, preset: KeymapPreset) {
+        *self = Self::for_preset(preset);
+    }
+
+    /// 以指定配置方案為基底，套用設定檔中的自訂值：(指令識別字, 以空白分隔的按鍵文字)。
     /// 無法辨識的指令或按鍵直接略過。
-    pub fn with_overrides<'a>(overrides: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
-        let mut keymap = Keymap::default();
+    pub fn with_overrides<'a>(
+        preset: KeymapPreset,
+        overrides: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Self {
+        let mut keymap = Keymap::for_preset(preset);
         for (id, keys) in overrides {
             let Some(command) = Command::from_id(id) else {
                 continue;
@@ -544,9 +795,9 @@ impl Keymap {
         keymap
     }
 
-    /// 與預設不同的指令，格式同 [`Keymap::with_overrides`]；空字串代表沒有按鍵。
+    /// 與目前配置方案預設不同的指令，格式同 [`Keymap::with_overrides`]；空字串代表沒有按鍵。
     pub fn overrides(&self) -> Vec<(String, String)> {
-        let defaults = Keymap::default();
+        let defaults = Keymap::for_preset(self.preset);
         Command::ALL
             .into_iter()
             .filter(|c| !self.shortcuts(*c).eq(defaults.shortcuts(*c)))
@@ -570,17 +821,20 @@ impl Keymap {
             .retain(|(s, c)| !(*s == shortcut && *c == command));
     }
 
-    /// 指令恢復預設按鍵（被其他指令占用的會搶回來）。
+    /// 指令恢復為目前配置方案的預設按鍵（被其他指令占用的會搶回來）。
     pub fn reset(&mut self, command: Command) {
         self.bindings.retain(|(_, c)| *c != command);
-        for shortcut in Keymap::default().shortcuts(command).collect::<Vec<_>>() {
+        for shortcut in Keymap::for_preset(self.preset)
+            .shortcuts(command)
+            .collect::<Vec<_>>()
+        {
             self.add(command, shortcut);
         }
     }
 
     pub fn is_default(&self, command: Command) -> bool {
         self.shortcuts(command)
-            .eq(Keymap::default().shortcuts(command))
+            .eq(Keymap::for_preset(self.preset).shortcuts(command))
     }
 
     pub fn lookup(&self, shortcut: Shortcut) -> Option<Command> {
@@ -598,11 +852,11 @@ impl Keymap {
             .map(|(s, _)| *s)
     }
 
-    /// 指令的主要按鍵文字；未綁定時為空字串。
+    /// 指令的主要按鍵顯示文字；未綁定時為空字串。
     pub fn label(&self, command: Command) -> String {
         self.shortcuts(command)
             .next()
-            .map(|s| s.label())
+            .map(|s| s.display_label())
             .unwrap_or_default()
     }
 
@@ -623,7 +877,10 @@ impl Keymap {
             out.push_str(category.title());
             out.push('\n');
             for command in Command::ALL.iter().filter(|c| c.category() == category) {
-                let keys: Vec<String> = self.shortcuts(*command).map(|s| s.label()).collect();
+                let keys: Vec<String> = self
+                    .shortcuts(*command)
+                    .map(|s| s.display_label())
+                    .collect();
                 if keys.is_empty() {
                     continue;
                 }
@@ -659,46 +916,60 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_command_listed_once_and_bound() {
-        let keymap = Keymap::default();
-        for (i, command) in Command::ALL.iter().enumerate() {
-            assert!(
-                !Command::ALL[..i].contains(command),
-                "{command:?} listed twice"
-            );
-            assert!(
-                keymap.shortcuts(*command).next().is_some(),
-                "{command:?} has no default shortcut"
-            );
+    fn every_command_listed_once_and_bound_in_all_presets() {
+        for preset in KeymapPreset::ALL {
+            let keymap = Keymap::for_preset(preset);
+            for (i, command) in Command::ALL.iter().enumerate() {
+                assert!(
+                    !Command::ALL[..i].contains(command),
+                    "{command:?} listed twice"
+                );
+                assert!(
+                    keymap.shortcuts(*command).next().is_some(),
+                    "{command:?} has no default shortcut in {preset:?}"
+                );
+            }
         }
     }
 
     #[test]
-    fn default_bindings_have_no_conflicts() {
-        let keymap = Keymap::default();
-        for (i, (shortcut, _)) in keymap.bindings.iter().enumerate() {
-            assert!(
-                !keymap.bindings[..i].iter().any(|(s, _)| s == shortcut),
-                "duplicate binding {}",
-                shortcut.label()
-            );
+    fn default_bindings_have_no_conflicts_in_all_presets() {
+        for preset in KeymapPreset::ALL {
+            let keymap = Keymap::for_preset(preset);
+            for (i, (shortcut, _)) in keymap.bindings.iter().enumerate() {
+                assert!(
+                    !keymap.bindings[..i].iter().any(|(s, _)| s == shortcut),
+                    "duplicate binding {} in {preset:?}",
+                    shortcut.label()
+                );
+            }
         }
     }
 
     #[test]
     fn lookup_and_labels() {
-        let keymap = Keymap::default();
+        let tc = Keymap::for_preset(KeymapPreset::TotalCommander);
         assert_eq!(
-            keymap.lookup(Shortcut::key(Key::F2).ctrl().shift()),
+            tc.lookup(Shortcut::key(Key::F2).ctrl().shift()),
             Some(Command::HideSame)
         );
-        assert_eq!(
-            keymap.lookup(Shortcut::key(Key::F2)),
-            Some(Command::Refresh)
-        );
-        assert_eq!(keymap.label(Command::HideSame), "Ctrl+Shift+F2");
-        assert_eq!(keymap.label(Command::Back), "Alt+Left");
-        assert_eq!(keymap.hint(Command::Compare), "Compare (Alt+C)");
+        assert_eq!(tc.lookup(Shortcut::key(Key::F2)), Some(Command::Refresh));
+        assert_eq!(tc.label(Command::HideSame), "Ctrl+Shift+F2");
+        if cfg!(target_os = "macos") {
+            assert_eq!(tc.label(Command::Back), "Opt+Left");
+            assert_eq!(tc.hint(Command::Compare), "Compare (Opt+C)");
+        } else {
+            assert_eq!(tc.label(Command::Back), "Alt+Left");
+            assert_eq!(tc.hint(Command::Compare), "Compare (Alt+C)");
+        }
+
+        let mac = Keymap::for_preset(KeymapPreset::MacOs);
+        assert_eq!(mac.label(Command::Back), "Cmd+[");
+        assert_eq!(mac.label(Command::FindFiles), "Cmd+F");
+        assert_eq!(mac.label(Command::DrivesLeft), "Cmd+1");
+        if cfg!(target_os = "macos") {
+            assert_eq!(mac.hint(Command::Compare), "Compare (Cmd+Opt+C)");
+        }
     }
 
     #[test]
@@ -725,20 +996,24 @@ mod tests {
 
     #[test]
     fn labels_parse_back() {
-        let keymap = Keymap::default();
-        for (shortcut, _) in &keymap.bindings {
-            assert_eq!(Shortcut::parse(&shortcut.label()), Some(*shortcut));
+        for preset in KeymapPreset::ALL {
+            let keymap = Keymap::for_preset(preset);
+            for (shortcut, _) in &keymap.bindings {
+                assert_eq!(Shortcut::parse(&shortcut.label()), Some(*shortcut));
+                assert_eq!(Shortcut::parse(&shortcut.display_label()), Some(*shortcut));
+            }
         }
         assert_eq!(Shortcut::parse("Ctrl+Nope"), None);
     }
 
     #[test]
     fn overrides_round_trip_and_steal_keys() {
-        let mut keymap = Keymap::default();
+        let mut keymap = Keymap::for_preset(KeymapPreset::TotalCommander);
         assert_eq!(
             keymap.add(Command::RenameInPlace, Shortcut::key(Key::F2)),
             Some(Command::Refresh)
         );
+        // macOS 上 TC 方案附加 Cmd+R 備用鍵
         let expected_refresh = if cfg!(target_os = "macos") {
             "Ctrl+R Cmd+R"
         } else {
@@ -752,8 +1027,10 @@ mod tests {
                 ("RenameInPlace".to_string(), "Shift+F6 F2".to_string()),
             ]
         );
-        let loaded =
-            Keymap::with_overrides(overrides.iter().map(|(a, b)| (a.as_str(), b.as_str())));
+        let loaded = Keymap::with_overrides(
+            KeymapPreset::TotalCommander,
+            overrides.iter().map(|(a, b)| (a.as_str(), b.as_str())),
+        );
         assert_eq!(loaded.overrides(), overrides);
         assert_eq!(
             loaded.lookup(Shortcut::key(Key::F2)),
@@ -768,6 +1045,11 @@ mod tests {
         assert!(keymap.is_default(Command::Refresh));
         assert!(keymap.is_default(Command::RenameInPlace));
         assert!(keymap.overrides().is_empty());
+
+        keymap.set_preset(KeymapPreset::MacOs);
+        assert_eq!(keymap.preset(), KeymapPreset::MacOs);
+        assert!(keymap.overrides().is_empty());
+        assert_eq!(keymap.label(Command::FindFiles), "Cmd+F");
     }
 
     #[test]
@@ -788,8 +1070,10 @@ mod tests {
     #[test]
     fn macos_default_cmd_shortcuts() {
         let keymap = Keymap::default();
+        assert_eq!(keymap.preset(), KeymapPreset::MacOs);
         let cmd = Modifiers::MAC_CMD;
         let cmd_shift = Modifiers::MAC_CMD | Modifiers::SHIFT;
+        let cmd_alt = Modifiers::MAC_CMD | Modifiers::ALT;
 
         assert_eq!(
             keymap.lookup(Shortcut::from_event(Key::C, cmd)),
@@ -811,9 +1095,24 @@ mod tests {
             keymap.lookup(Shortcut::from_event(Key::Backspace, cmd)),
             Some(Command::Delete)
         );
+        // Finder 慣例：Cmd+Opt+Backspace 立即刪除；Cmd+Shift+Backspace（清空垃圾桶）不綁
+        assert_eq!(
+            keymap.lookup(Shortcut::from_event(Key::Backspace, cmd_alt)),
+            Some(Command::DeletePermanently)
+        );
         assert_eq!(
             keymap.lookup(Shortcut::from_event(Key::Backspace, cmd_shift)),
-            Some(Command::DeletePermanently)
+            None
+        );
+        // Cmd+Opt+H 是系統「隱藏其他」，不可綁定
+        assert_eq!(keymap.lookup(Shortcut::from_event(Key::H, cmd_alt)), None);
+        assert_eq!(keymap.label(Command::CommandHistory), "Cmd+Opt+L");
+        assert_eq!(keymap.label(Command::Back), "Cmd+[");
+        assert_eq!(keymap.label(Command::SortName), "Cmd+Opt+1");
+        // Shift+] 由 egui 回報為 `}`，仍對應 Cmd+Shift+]
+        assert_eq!(
+            keymap.lookup(Shortcut::from_event(Key::CloseCurlyBracket, cmd_shift)),
+            Some(Command::NextTab)
         );
         assert_eq!(
             keymap.lookup(Shortcut::from_event(Key::F, cmd)),
@@ -823,8 +1122,47 @@ mod tests {
             keymap.lookup(Shortcut::from_event(Key::N, cmd_shift)),
             Some(Command::NewFolder)
         );
-        // 主要顯示按鍵維持原本設定，不影響工具列與按鈕提示
+        assert_eq!(
+            keymap.lookup(Shortcut::from_event(Key::C, cmd_alt)),
+            Some(Command::Compare)
+        );
+        assert_eq!(
+            keymap.lookup(Shortcut::from_event(Key::Y, cmd)),
+            Some(Command::QuickView)
+        );
+        // 底部功能鍵列保留 F 鍵為主顯示；一般操作改顯示 Cmd
         assert_eq!(keymap.label(Command::Delete), "F8");
+        assert_eq!(keymap.label(Command::CopyFiles), "Cmd+C");
+        assert_eq!(keymap.label(Command::Compare), "Cmd+Opt+C");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn total_commander_preset_keeps_cmd_extras_on_macos() {
+        let keymap = Keymap::for_preset(KeymapPreset::TotalCommander);
+        let cmd = Modifiers::MAC_CMD;
+        for (key, command) in [
+            (Key::C, Command::CopyFiles),
+            (Key::X, Command::CutFiles),
+            (Key::V, Command::PasteFiles),
+            (Key::A, Command::SelectAll),
+            (Key::F, Command::FindFiles),
+        ] {
+            assert_eq!(keymap.lookup(Shortcut::from_event(key, cmd)), Some(command));
+        }
+        // TC 主鍵仍為主要顯示
         assert_eq!(keymap.label(Command::CopyFiles), "Ctrl+C");
+        assert_eq!(keymap.label(Command::Back), "Opt+Left");
+        assert_eq!(KeymapPreset::from_code("macos"), KeymapPreset::MacOs);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn macos_preset_unavailable_elsewhere() {
+        assert_eq!(KeymapPreset::available(), &[KeymapPreset::TotalCommander]);
+        assert_eq!(
+            KeymapPreset::from_code("macos"),
+            KeymapPreset::TotalCommander
+        );
     }
 }

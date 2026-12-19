@@ -22,7 +22,7 @@ use crate::core::config::{
 use crate::core::fonts::{self, FontEntry};
 use crate::i18n::Language;
 use crate::icons::IconSet;
-use crate::keymap::{Category, Command, Keymap, Shortcut};
+use crate::keymap::{Category, Command, Keymap, KeymapPreset, Shortcut};
 use crate::skin::{self, Tone};
 
 const SETTINGS_SIDEBAR_WIDTH: f32 = 176.0;
@@ -1531,13 +1531,13 @@ fn render_settings_shortcuts_tab(
             } else if !shortcut.is_bindable() {
                 dialog.notice = Some(tr!(
                     "{} is reserved for navigation or quick search.",
-                    shortcut.label()
+                    shortcut.display_label()
                 ));
             } else {
                 dialog.notice = dialog.keymap.add(command, shortcut).map(|previous| {
                     tr!(
                         "{} was removed from \"{}\".",
-                        shortcut.label(),
+                        shortcut.display_label(),
                         previous.name()
                     )
                 });
@@ -1546,8 +1546,32 @@ fn render_settings_shortcuts_tab(
         }
     }
 
-    // 搜尋過濾框（快速依指令名稱或快速鍵過濾）。
+    // 配置方案切換與搜尋過濾框（快速依指令名稱或快速鍵過濾）。
     settings_card(ui, palette, |ui| {
+        // 只有一個可用方案（非 macOS）時不顯示切換列。
+        if KeymapPreset::available().len() > 1 {
+            let mut selected_preset = dialog.keymap.preset();
+            settings_row(ui, tr!("Preset:"), |ui| {
+                egui::ComboBox::from_id_salt("settings_keymap_preset")
+                    .width(220.0)
+                    .selected_text(selected_preset.label())
+                    .show_ui(ui, |ui| {
+                        for &preset in KeymapPreset::available() {
+                            ui.selectable_value(&mut selected_preset, preset, preset.label());
+                        }
+                    })
+                    .response
+                    .on_hover_text(tr!(
+                        "Switching presets replaces all custom shortcuts with the preset's defaults."
+                    ));
+            });
+            if selected_preset != dialog.keymap.preset() {
+                dialog.keymap.set_preset(selected_preset);
+                dialog.capturing = None;
+                dialog.notice = None;
+            }
+            settings_row_separator(ui, palette);
+        }
         settings_row(ui, tr!("Filter:"), |ui| {
             if !dialog.shortcut_filter.is_empty() && skin::small_button(ui, "x").clicked() {
                 dialog.shortcut_filter.clear();
@@ -1575,10 +1599,10 @@ fn render_settings_shortcuts_tab(
                 if cmd.name().to_lowercase().contains(&query) {
                     return true;
                 }
-                dialog
-                    .keymap
-                    .shortcuts(*cmd)
-                    .any(|s| s.label().to_lowercase().contains(&query))
+                dialog.keymap.shortcuts(*cmd).any(|s| {
+                    s.display_label().to_lowercase().contains(&query)
+                        || s.label().to_lowercase().contains(&query)
+                })
             })
             .collect();
         if commands.is_empty() {
@@ -1606,7 +1630,7 @@ fn render_settings_shortcuts_tab(
                     }
                     let keys: Vec<Shortcut> = dialog.keymap.shortcuts(command).collect();
                     for shortcut in keys.into_iter().rev() {
-                        let label = shortcut.label();
+                        let label = shortcut.display_label();
                         if skin::button(ui, &label)
                             .on_hover_text(tr!("Click to remove"))
                             .clicked()
