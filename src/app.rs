@@ -69,6 +69,16 @@ const RIGHT: usize = 1;
 /// 使用者自選字型在 `FontDefinitions::font_data` 裡的 key。
 const USER_FONT_DATA_KEY: &str = "rsc-user-font-data";
 
+/// 作用中面板以強調色外框標示；非作用中用透明外框，維持相同版面尺寸。
+fn panel_border(active: bool, visuals: &egui::Visuals) -> egui::Stroke {
+    let color = if active {
+        visuals.selection.bg_fill
+    } else {
+        Color32::TRANSPARENT
+    };
+    egui::Stroke::new(2.0, color)
+}
+
 fn panel_bg(active: bool, base: Color32) -> Color32 {
     if active {
         base
@@ -4541,6 +4551,8 @@ impl eframe::App for App {
                         left_active || left_quick_view,
                         ui.visuals().panel_fill,
                     ))
+                    .stroke(panel_border(left_active, ui.visuals()))
+                    .corner_radius(4)
                     .inner_margin(egui::Margin::same(4)),
             )
             .show(ui, |ui| {
@@ -4563,6 +4575,8 @@ impl eframe::App for App {
                         right_active || right_quick_view,
                         ui.visuals().panel_fill,
                     ))
+                    .stroke(panel_border(right_active, ui.visuals()))
+                    .corner_radius(4)
                     .inner_margin(egui::Margin::same(4)),
             )
             .show(ui, |ui| {
@@ -4800,6 +4814,19 @@ fn archive_selection_names(archive: &ArchiveLocation, targets: &[FileEntry]) -> 
 
 fn resolve_typed_path(base: &Path, text: &str) -> PathBuf {
     let trimmed = text.trim().trim_matches('"');
+    // `~` 或 `~/...` 展開為使用者家目錄。
+    let home_rest = if trimmed == "~" {
+        Some("")
+    } else {
+        trimmed
+            .strip_prefix("~/")
+            .or_else(|| cfg!(windows).then(|| trimmed.strip_prefix("~\\")).flatten())
+    };
+    if let Some(rest) = home_rest
+        && let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+    {
+        return PathBuf::from(home).join(rest);
+    }
     let path = PathBuf::from(trimmed);
     if path.is_absolute() {
         path
@@ -8363,6 +8390,11 @@ mod tests {
     fn resolves_relative_and_quoted_paths() {
         let base = Path::new("/work");
         assert_eq!(resolve_typed_path(base, "sub"), PathBuf::from("/work/sub"));
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert_eq!(resolve_typed_path(base, "~"), home);
+        assert_eq!(resolve_typed_path(base, "~/"), home);
+        assert_eq!(resolve_typed_path(base, "~/docs"), home.join("docs"));
+        assert_eq!(resolve_typed_path(base, "~x"), PathBuf::from("/work/~x"));
         assert_eq!(
             resolve_typed_path(base, r#""/other""#),
             PathBuf::from("/other")
