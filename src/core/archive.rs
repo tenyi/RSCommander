@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
+use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
+use encoding_rs::Encoding;
+use unicode_normalization::UnicodeNormalization;
 use zip::read::ZipArchive;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -93,6 +96,70 @@ fn normalized_archive_name(name: &str) -> String {
     }
 }
 
+/// 若字串含有非 ASCII 字元，進行 Unicode NFC 正規化（統一 macOS 的 NFD 分解形式）。
+fn normalize_nfc(text: &str) -> String {
+    if text.is_ascii() {
+        text.to_string()
+    } else {
+        text.nfc().collect()
+    }
+}
+
+/// 判斷是否為 macOS 壓縮工具產生的 `__MACOSX/` 資源分叉雜訊目錄或其底下項目。
+fn is_macos_metadata_entry(normalized_inner: &str) -> bool {
+    normalized_inner == "__MACOSX" || normalized_inner.starts_with("__MACOSX/")
+}
+
+/// 預先掃描壓縮檔內所有非 ASCII 且非合法 UTF-8 的原始檔名位元組，
+/// 合併餵給 `chardetng` 以偵測整份壓縮檔的傳統編碼（如 CP950/Big5、GBK、Shift-JIS、EUC-KR）。
+/// 單一短檔名樣本數過少易誤判，合併整份壓縮檔可顯著提升準確度。
+fn detect_archive_encoding(archive: &mut ZipArchive<File>) -> Option<&'static Encoding> {
+    let mut detector = EncodingDetector::new(Iso2022JpDetection::Deny);
+    let mut has_legacy_bytes = false;
+    for idx in 0..archive.len() {
+        let Ok(zf) = archive.by_index(idx) else {
+            continue;
+        };
+        let raw = zf.name_raw();
+        if raw.is_ascii() || std::str::from_utf8(raw).is_ok() {
+            continue;
+        }
+        has_legacy_bytes = true;
+        // 補上換行作為檔名分隔，避免相鄰檔名的尾/首 byte 湊成不存在的雙位元組字元。
+        detector.feed(raw, false);
+        detector.feed(b"\n", false);
+    }
+    if !has_legacy_bytes {
+        return None;
+    }
+    detector.feed(&[], true);
+    Some(detector.guess(None, Utf8Detection::Deny))
+}
+
+/// 取得 ZIP 項目檔名（含跨平台編碼與 Unicode 正規化）。
+/// 優先順序：
+/// 1. 純 ASCII：直接回傳，避免多餘轉換。
+/// 2. 合法 UTF-8（含 bit 11、`0x7075` 擴充欄位，及未標記旗標的舊版 Mac/Linux UTF-8 zip）。
+/// 3. 透過 `legacy_encoding`（由 `chardetng` 偵測）使用 `encoding_rs` 解碼舊版 Windows 編碼。
+/// 4. Fallback 回 `zf.name()`（`zip` crate 預設 CP437 結果）。
+/// 最後對非 ASCII 字串做 NFC 正規化，避免 macOS NFD 分解形式影響比對與搜尋。
+fn entry_name(zf: &zip::read::ZipFile<'_, File>, legacy_encoding: Option<&'static Encoding>) -> String {
+    let raw = zf.name_raw();
+    if raw.is_ascii() {
+        return zf.name().to_string();
+    }
+    if let Ok(utf8) = std::str::from_utf8(raw) {
+        return normalize_nfc(utf8);
+    }
+    if let Some(encoding) = legacy_encoding {
+        let (decoded, had_errors) = encoding.decode_without_bom_handling(raw);
+        if !had_errors {
+            return normalize_nfc(&decoded);
+        }
+    }
+    normalize_nfc(zf.name())
+}
+
 fn entry_modified(zf: &zip::read::ZipFile<'_, File>) -> Option<SystemTime> {
     let dt = zf.last_modified()?;
     local_datetime_to_system_time(
@@ -131,9 +198,10 @@ pub fn inner_path_from_entry(zip_path: &Path, entry_path: &Path) -> Option<Strin
 /// The returned list starts with a synthetic `..` entry and is sorted with
 /// default name sorting (callers usually re-sort with their own options).
 pub fn list_archive_directory(zip_path: &Path, inner_dir: &str) -> io::Result<Vec<FileEntry>> {
-    let inner = normalize_inner_dir(inner_dir);
+    let inner = normalize_nfc(&normalize_inner_dir(inner_dir));
     let file = File::open(zip_path)?;
     let mut archive = ZipArchive::new(file).map_err(zip_err)?;
+    let legacy_enc = detect_archive_encoding(&mut archive);
 
     let mut dirs: BTreeMap<String, FileEntry> = BTreeMap::new();
     let mut files: BTreeMap<String, FileEntry> = BTreeMap::new();
@@ -143,10 +211,13 @@ pub fn list_archive_directory(zip_path: &Path, inner_dir: &str) -> io::Result<Ve
             Ok(zf) => zf,
             Err(_) => continue,
         };
-        let raw_name = zf.name().to_string();
+        let raw_name = entry_name(&zf, legacy_enc);
         let is_dir = zf.is_dir() || raw_name.ends_with('/') || raw_name.ends_with('\\');
         let full_name = normalized_archive_name(&raw_name);
-        if full_name.is_empty() || !full_name.starts_with(&inner) {
+        if full_name.is_empty()
+            || is_macos_metadata_entry(&full_name)
+            || !full_name.starts_with(&inner)
+        {
             continue;
         }
         let remainder = &full_name[inner.len()..];
@@ -239,12 +310,13 @@ pub fn read_archive_entry(
     name: &str,
     max_bytes: Option<u64>,
 ) -> io::Result<ArchiveEntryData> {
-    let target = normalized_archive_name(name);
+    let target = normalize_nfc(&normalized_archive_name(name));
     let file = File::open(zip_path)?;
     let mut archive = ZipArchive::new(file).map_err(zip_err)?;
+    let legacy_enc = detect_archive_encoding(&mut archive);
     for idx in 0..archive.len() {
         let mut zf = archive.by_index(idx).map_err(zip_err)?;
-        if normalized_archive_name(zf.name()) != target {
+        if normalized_archive_name(&entry_name(&zf, legacy_enc)) != target {
             continue;
         }
         let size = zf.size();
@@ -310,6 +382,7 @@ pub fn expand_archive_selection(
 ) -> io::Result<Vec<ArchiveMatch>> {
     let file = File::open(zip_path)?;
     let mut archive = ZipArchive::new(file).map_err(zip_err)?;
+    let legacy_enc = detect_archive_encoding(&mut archive);
     let mut matches = Vec::new();
     let mut seen: BTreeMap<String, ()> = BTreeMap::new();
     for idx in 0..archive.len() {
@@ -317,11 +390,12 @@ pub fn expand_archive_selection(
             Ok(zf) => zf,
             Err(_) => continue,
         };
-        let inner = normalized_archive_name(zf.name());
-        if inner.is_empty() {
+        let raw_name = entry_name(&zf, legacy_enc);
+        let inner = normalized_archive_name(&raw_name);
+        if inner.is_empty() || is_macos_metadata_entry(&inner) {
             continue;
         }
-        let is_dir = zf.is_dir() || zf.name().ends_with('/') || zf.name().ends_with('\\');
+        let is_dir = zf.is_dir() || raw_name.ends_with('/') || raw_name.ends_with('\\');
         if !selection_matches(selections, &inner, is_dir) {
             continue;
         }
@@ -425,6 +499,7 @@ pub fn extract_archive_selection_controlled(
 
     let file = File::open(zip_path).map_err(OpError::Io)?;
     let mut archive = ZipArchive::new(file).map_err(|e| OpError::Io(zip_err(e)))?;
+    let legacy_enc = detect_archive_encoding(&mut archive);
     let mut report = OpReport::default();
     // Collection of selected entry metadata keyed by normalized name so we
     // can iterate by index and stream each selected file.
@@ -441,11 +516,12 @@ pub fn extract_archive_selection_controlled(
             let Ok(zf) = archive.by_index(idx) else {
                 continue;
             };
-            let inner = normalized_archive_name(zf.name());
-            if inner.is_empty() {
+            let raw_name = entry_name(&zf, legacy_enc);
+            let inner = normalized_archive_name(&raw_name);
+            if inner.is_empty() || is_macos_metadata_entry(&inner) {
                 continue;
             }
-            let is_dir = zf.is_dir() || zf.name().ends_with('/') || zf.name().ends_with('\\');
+            let is_dir = zf.is_dir() || raw_name.ends_with('/') || raw_name.ends_with('\\');
             let included = selected_names.contains(&inner);
             if !included {
                 continue;
@@ -1062,6 +1138,287 @@ mod tests {
         fs::write(src.join("a.txt"), b"a").unwrap();
         let inside = src.join("out.zip");
         assert!(create_zip(&inside, std::slice::from_ref(&src), true).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reads_utf8_filename_with_and_without_utf8_flag() {
+        let root = temp_dir("utf8");
+        let dir_name = "測試資料夾";
+        let file_name = "中文檔案_日本語.txt";
+        let inner_file = format!("{dir_name}/{file_name}");
+        let src = root.join(dir_name);
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join(file_name), "哈囉 Unicode").unwrap();
+
+        let zip_path = root.join("unicode.zip");
+        create_zip(&zip_path, std::slice::from_ref(&src), true).unwrap();
+
+        // 驗證一般（有標記 UTF-8 flag）的打包與讀取。
+        let listing = list_archive_directory(&zip_path, &format!("{dir_name}/")).unwrap();
+        assert!(listing.iter().any(|e| e.name == file_name));
+
+        // 複製一份並手動清除所有 Local/Central Header 的 UTF-8 flag (bit 11 = 0x0800)，
+        // 模擬舊版 Mac/Linux 工具塞入 UTF-8 檔名卻未標記旗標的情境。
+        let mut bytes = fs::read(&zip_path).unwrap();
+        let mut i = 0;
+        let mut cleared = 0usize;
+        while i + 8 <= bytes.len() {
+            if &bytes[i..i + 4] == b"PK\x03\x04" && i + 8 <= bytes.len() {
+                bytes[i + 7] &= !0x08;
+                cleared += 1;
+            } else if &bytes[i..i + 4] == b"PK\x01\x02" && i + 10 <= bytes.len() {
+                bytes[i + 9] &= !0x08;
+                cleared += 1;
+            }
+            i += 1;
+        }
+        assert!(cleared >= 2);
+        let unflagged_zip = root.join("unflagged_utf8.zip");
+        fs::write(&unflagged_zip, &bytes).unwrap();
+
+        let listing = list_archive_directory(&unflagged_zip, &format!("{dir_name}/")).unwrap();
+        assert!(
+            listing.iter().any(|e| e.name == file_name),
+            "expected UTF-8 filename in listing, got: {:?}",
+            listing.iter().map(|e| &e.name).collect::<Vec<_>>()
+        );
+
+        let data = read_archive_entry(&unflagged_zip, &inner_file, None).unwrap();
+        assert_eq!(String::from_utf8(data.bytes).unwrap(), "哈囉 Unicode");
+
+        let dest = root.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        extract_archive_selection(
+            &unflagged_zip,
+            &[format!("{dir_name}/")],
+            &dest,
+            ConflictPolicy::Overwrite,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(dest.join(dir_name).join(file_name)).unwrap(),
+            "哈囉 Unicode"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 簡易建立未標記 UTF-8 flag（bit 11 = 0）的 Stored ZIP，直接寫入指定的原始檔名位元組，
+    /// 用於模擬舊版 Windows 工具產生的 CP950/Big5、GBK、Shift-JIS 壓縮檔。
+    fn write_raw_stored_zip(path: &Path, entries: &[(&[u8], &[u8])]) {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &byte in data {
+                crc ^= byte as u32;
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for (name, data) in entries {
+            let offset = out.len() as u32;
+            let crc = crc32(data);
+            let len = data.len() as u32;
+            let name_len = name.len() as u16;
+
+            // Local File Header（flags = 0，明確不設 UTF-8 bit 11）
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0u16.to_le_bytes()); // general purpose flags
+            out.extend_from_slice(&0u16.to_le_bytes()); // method = Stored
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            out.extend_from_slice(name);
+            out.extend_from_slice(data);
+
+            // Central Directory Header
+            cd.extend_from_slice(b"PK\x01\x02");
+            cd.extend_from_slice(&20u16.to_le_bytes()); // version made by
+            cd.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            cd.extend_from_slice(&0u16.to_le_bytes()); // flags
+            cd.extend_from_slice(&0u16.to_le_bytes()); // method = Stored
+            cd.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            cd.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&len.to_le_bytes());
+            cd.extend_from_slice(&len.to_le_bytes());
+            cd.extend_from_slice(&name_len.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            cd.extend_from_slice(&0u16.to_le_bytes()); // comment len
+            cd.extend_from_slice(&0u16.to_le_bytes()); // disk number
+            cd.extend_from_slice(&0u16.to_le_bytes()); // internal attr
+            cd.extend_from_slice(&0u32.to_le_bytes()); // external attr
+            cd.extend_from_slice(&offset.to_le_bytes());
+            cd.extend_from_slice(name);
+        }
+
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        let count = entries.len() as u16;
+        out.extend_from_slice(&cd);
+
+        // End of Central Directory
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+
+        fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn decodes_legacy_windows_encodings() {
+        let root = temp_dir("legacy_enc");
+        let cases: &[(&str, &str, &[&[u8]], &[&str])] = &[
+            (
+                "big5.zip",
+                "big5",
+                &[
+                    b"\xb4\xfa\xb8\xd5\xa4\xe5\xa5\xf3.txt",           // 測試文件.txt (CP950/Big5)
+                    b"\xad\xab\xad\x6e\xb8\xea\xae\xc6\xb3\xc6\xa5\xf7.txt", // 重要資料備份.txt (CP950/Big5)
+                ],
+                &["測試文件.txt", "重要資料備份.txt"],
+            ),
+            (
+                "sjis.zip",
+                "sjis",
+                &[
+                    b"\x83\x65\x83\x58\x83\x67\x8f\x91\x97\xde.txt",     // テスト書類.txt (Shift-JIS)
+                    b"\x93\xfa\x96\x7b\x8c\xea\x83\x74\x83\x40\x83\x43\x83\x8b.txt", // 日本語ファイル.txt (Shift-JIS)
+                ],
+                &["テスト書類.txt", "日本語ファイル.txt"],
+            ),
+            (
+                "gbk.zip",
+                "gbk",
+                &[
+                    b"\xb2\xe2\xca\xd4\xce\xc4\xb5\xb5\xd7\xca\xc1\xcf.txt", // 测试文档资料.txt (GBK)
+                    b"\xd6\xd0\xce\xc4\xce\xc4\xbc\xfe\xc3\xfb\xc1\xd0\xb1\xed.txt", // 中文文件名列表.txt (GBK)
+                ],
+                &["测试文档资料.txt", "中文文件名列表.txt"],
+            ),
+        ];
+
+        for (zip_name, label, raw_names, expected_names) in cases {
+            let zip_path = root.join(zip_name);
+            let entries: Vec<(&[u8], &[u8])> = raw_names.iter().map(|&n| (n, b"ok".as_slice())).collect();
+            write_raw_stored_zip(&zip_path, &entries);
+
+            let listing = list_archive_directory(&zip_path, "").unwrap();
+            let got: Vec<&str> = listing.iter().map(|e| e.name.as_str()).collect();
+            for &expected in *expected_names {
+                assert!(
+                    got.contains(&expected),
+                    "[{label}] expected {expected:?} in listing, got {got:?}"
+                );
+            }
+
+            let dest = root.join(format!("out_{label}"));
+            fs::create_dir_all(&dest).unwrap();
+            let selections: Vec<String> = expected_names.iter().map(|s| s.to_string()).collect();
+            extract_archive_selection(&zip_path, &selections, &dest, ConflictPolicy::Overwrite)
+                .unwrap();
+            for &expected in *expected_names {
+                assert_eq!(fs::read_to_string(dest.join(expected)).unwrap(), "ok");
+            }
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn normalizes_macos_nfd_filenames_to_nfc() {
+        let root = temp_dir("nfd");
+        let nfd_cafe = "cafe\u{0301}.txt";
+        let nfc_cafe = "caf\u{00e9}.txt";
+        let nfd_ga = "\u{304b}\u{3099}.txt";
+        let nfc_ga = "\u{304c}.txt";
+
+        let zip_path = root.join("nfd.zip");
+        write_raw_stored_zip(
+            &zip_path,
+            &[(nfd_cafe.as_bytes(), b"latte"), (nfd_ga.as_bytes(), b"kana")],
+        );
+
+        let listing = list_archive_directory(&zip_path, "").unwrap();
+        let names: Vec<&str> = listing.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&nfc_cafe), "got {names:?}");
+        assert!(names.contains(&nfc_ga), "got {names:?}");
+
+        // 無論用 NFC 或 NFD 查詢都能讀到同一個項目。
+        let data_nfc = read_archive_entry(&zip_path, nfc_cafe, None).unwrap();
+        assert_eq!(data_nfc.bytes, b"latte");
+        let data_nfd = read_archive_entry(&zip_path, nfd_cafe, None).unwrap();
+        assert_eq!(data_nfd.bytes, b"latte");
+
+        let dest = root.join("out");
+        fs::create_dir_all(&dest).unwrap();
+        extract_archive_selection(
+            &zip_path,
+            &[nfc_cafe.to_string(), nfc_ga.to_string()],
+            &dest,
+            ConflictPolicy::Overwrite,
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(dest.join(nfc_cafe)).unwrap(), "latte");
+        assert_eq!(fs::read_to_string(dest.join(nfc_ga)).unwrap(), "kana");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn filters_macos_metadata_directory() {
+        let root = temp_dir("macosx");
+        let zip_path = root.join("finder.zip");
+        write_raw_stored_zip(
+            &zip_path,
+            &[
+                (b"__MACOSX/", b""),
+                (b"__MACOSX/._hello.txt", b"appledouble"),
+                (b"__MACOSX/sub/._nested.txt", b"appledouble"),
+                (b"hello.txt", b"world"),
+            ],
+        );
+
+        let listing = list_archive_directory(&zip_path, "").unwrap();
+        let names: Vec<&str> = listing.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["..", "hello.txt"]);
+
+        let matches = expand_archive_selection(
+            &zip_path,
+            &["__MACOSX/".to_string(), "hello.txt".to_string()],
+        )
+        .unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].inner, "hello.txt");
+
+        let dest = root.join("out");
+        fs::create_dir_all(&dest).unwrap();
+        extract_archive_selection(
+            &zip_path,
+            &["__MACOSX/".to_string(), "hello.txt".to_string()],
+            &dest,
+            ConflictPolicy::Overwrite,
+        )
+        .unwrap();
+        assert!(!dest.join("__MACOSX").exists());
+        assert_eq!(fs::read_to_string(dest.join("hello.txt")).unwrap(), "world");
+
         let _ = fs::remove_dir_all(&root);
     }
 }
