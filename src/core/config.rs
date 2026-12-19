@@ -412,6 +412,8 @@ pub struct Config {
     pub confirm_transfer: bool,
     /// 是否啟用單擊開啟資料夾／檔案（預設雙擊）。
     pub single_click_open: bool,
+    /// 是否啟用慢點兩下就地編輯檔名（點擊已選中列的檔名後進入就地編輯；單擊開啟時自動停用）。
+    pub slow_click_rename: bool,
     /// Total Commander 滑鼠模式：右鍵標記／取消選取項目。
     pub right_click_select: bool,
     /// 自訂外部編輯器命令列（空字串＝系統預設，可用 `%1` 代表檔案路徑）。
@@ -508,6 +510,7 @@ impl Default for Config {
             default_conflict_policy: DefaultConflictPolicy::default(),
             confirm_transfer: true,
             single_click_open: false,
+            slow_click_rename: true,
             right_click_select: false,
             external_editor: String::new(),
             external_terminal: String::new(),
@@ -753,6 +756,7 @@ impl Config {
                 }
                 "confirm_transfer" => cfg.confirm_transfer = flag,
                 "single_click_open" => cfg.single_click_open = flag,
+                "slow_click_rename" => cfg.slow_click_rename = flag,
                 "right_click_select" => cfg.right_click_select = flag,
                 "external_editor" => cfg.external_editor = value.trim().to_string(),
                 "external_terminal" => cfg.external_terminal = value.trim().to_string(),
@@ -933,6 +937,7 @@ impl Config {
         ));
         bool_line(&mut out, "confirm_transfer", self.confirm_transfer);
         bool_line(&mut out, "single_click_open", self.single_click_open);
+        bool_line(&mut out, "slow_click_rename", self.slow_click_rename);
         bool_line(&mut out, "right_click_select", self.right_click_select);
         out.push_str(&format!(
             "external_editor={}\n",
@@ -1123,6 +1128,7 @@ mod tests {
             default_conflict_policy: DefaultConflictPolicy::Overwrite,
             confirm_transfer: false,
             single_click_open: true,
+            slow_click_rename: false,
             right_click_select: true,
             external_editor: "code -g \"%1\"".to_string(),
             external_terminal: "open -a iTerm \"%d\"".to_string(),
@@ -1170,6 +1176,7 @@ mod tests {
         );
         assert!(!parsed.confirm_transfer);
         assert!(parsed.single_click_open);
+        assert!(!parsed.slow_click_rename);
         assert!(parsed.right_click_select);
         assert_eq!(parsed.external_editor, "code -g \"%1\"");
         assert_eq!(parsed.external_terminal, "open -a iTerm \"%d\"");
