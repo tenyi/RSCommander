@@ -50,6 +50,8 @@ pub enum ContextMenuAction {
     SyncDirs { panel: usize },
     CreateChecksum { panel: usize },
     VerifyChecksum { panel: usize },
+    SplitFile { panel: usize },
+    CombineFiles { panel: usize },
     CalculateSpace { panel: usize },
     Properties { panel: usize },
 
@@ -94,6 +96,7 @@ pub struct EntryMenuContext {
     pub is_dir: bool,
     pub is_zip: bool,
     pub is_checksum: bool,
+    pub is_combinable: bool,
     pub in_archive: bool,
     pub in_search_feed: bool,
     pub target_count: usize,
@@ -588,6 +591,36 @@ pub fn render_entry_menu(
         )
     {
         picked = Some(ContextMenuAction::VerifyChecksum { panel });
+    }
+    if writable
+        && !ctx.is_dir
+        && single
+        && menu_item(
+            ui,
+            icons,
+            Some(Icon::Split),
+            tr!("Split file..."),
+            &keymap.label(Command::SplitFile),
+            true,
+            false,
+        )
+    {
+        picked = Some(ContextMenuAction::SplitFile { panel });
+    }
+    if writable
+        && ctx.is_combinable
+        && single
+        && menu_item(
+            ui,
+            icons,
+            Some(Icon::Combine),
+            tr!("Combine files..."),
+            &keymap.label(Command::CombineFiles),
+            true,
+            false,
+        )
+    {
+        picked = Some(ContextMenuAction::CombineFiles { panel });
     }
     if menu_item(
         ui,

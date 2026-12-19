@@ -53,6 +53,11 @@ use crate::core::search::{
     AgeUnit, AttrFilter, AttrState, SearchMatch, SearchProgress, SearchQuery, SearchResult,
     SizeUnit, parse_date_range, search_files,
 };
+use crate::core::split::{
+    CombinePlan, CombineReport, CombineVerification, SPLIT_PRESETS, SizeUnit as SplitSizeUnit,
+    SplitError, SplitMode, SplitReport, combine_files_controlled, compute_part_plan,
+    inspect_combine_target, is_combinable_file, split_file_controlled,
+};
 use crate::core::sync::{
     SyncAction, SyncItem, SyncOptions, SyncPlan, SyncProgress, SyncStatus, SyncTask,
     execute_sync_controlled, scan_sync, validate_sync_roots,
@@ -212,6 +217,8 @@ enum JobKind {
     Sync,
     CreateChecksum,
     VerifyChecksum,
+    Split,
+    Combine,
 }
 
 impl JobKind {
@@ -226,6 +233,8 @@ impl JobKind {
             JobKind::Sync => tr!("Synchronize"),
             JobKind::CreateChecksum => tr!("Create Checksum"),
             JobKind::VerifyChecksum => tr!("Verify Checksums"),
+            JobKind::Split => tr!("Split File"),
+            JobKind::Combine => tr!("Combine Files"),
         }
     }
 }
@@ -235,6 +244,8 @@ enum JobEvent {
     Finished(Result<OpReport, JobFailure>),
     ChecksumCreated(Result<ChecksumCreateReport, ChecksumError>),
     ChecksumVerified(Result<ChecksumVerifyReport, ChecksumError>),
+    SplitDone(Result<SplitReport, SplitError>),
+    CombineDone(Result<CombineReport, SplitError>),
 }
 
 enum JobFailure {
@@ -1439,6 +1450,124 @@ impl App {
         self.start_create_checksum();
     }
 
+    /// 取得對面面板可寫入的預設目錄；若對面面板處於壓縮檔或搜尋結果，則退回來源面板目錄。
+    fn default_other_panel_dir(&self, active: usize) -> PathBuf {
+        let other = 1 - active;
+        let other_tab = self.panels[other].active_tab();
+        if !other_tab.is_archive() && !other_tab.in_search_feed() {
+            other_tab.path.clone()
+        } else {
+            self.panels[active].active_tab().path.clone()
+        }
+    }
+
+    /// 開啟「分割檔案」對話框（Total Commander `.001`/`.002`... + `.crc` 格式）。
+    fn start_split_file(&mut self) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        let active = self.active;
+        if self.panels[active].active_tab().is_archive() {
+            self.set_error(tr!("Splitting files is not supported inside an archive."));
+            return;
+        }
+        let targets = self.panels[active].active_tab().targets();
+        if targets.len() > 1 {
+            self.set_error(tr!("Select only one file to split."));
+            return;
+        }
+        let Some(entry) = targets.first() else {
+            self.set_error(tr!("Select a file to split."));
+            return;
+        };
+        if entry.is_dir_like() {
+            self.set_error(tr!("Select a regular file (not a folder) to split."));
+            return;
+        }
+        let source = entry.path.clone();
+        let file_size = entry.size;
+        let dest_dir = self.default_other_panel_dir(active);
+        let base_dir = self.panels[active].active_tab().path.clone();
+        self.modal = Some(Modal::Split(SplitDialog {
+            panel: active,
+            source,
+            file_size,
+            base_dir,
+            dest_dir: display_path(&dest_dir),
+            by_parts: false,
+            size_input: "100".to_string(),
+            size_unit: SplitSizeUnit::Megabytes,
+            exact_preset_bytes: None,
+            parts_input: "2".to_string(),
+            overwrite: false,
+            error: None,
+        }));
+    }
+
+    /// 開啟「合併檔案」對話框（從 `.001`/`.002`... 或 `.crc` 自動偵測分片）。
+    fn start_combine_files(&mut self) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        let active = self.active;
+        if self.panels[active].active_tab().is_archive() {
+            self.set_error(tr!("Combining files is not supported inside an archive."));
+            return;
+        }
+        let targets = self.panels[active].active_tab().targets();
+        if targets.len() > 1 {
+            self.set_error(tr!("Select only one .001 or .crc file to combine."));
+            return;
+        }
+        let Some(entry) = targets.first() else {
+            self.set_error(tr!("Select a .001 split part or .crc file to combine."));
+            return;
+        };
+        if entry.is_dir_like() || !is_combinable_file(&entry.path) {
+            self.set_error(tr!("Select a .001 split part or .crc file to combine."));
+            return;
+        }
+        let plan = match inspect_combine_target(&entry.path) {
+            Ok(plan) => plan,
+            Err(err) => {
+                self.set_error(err.to_string());
+                return;
+            }
+        };
+        let dest_dir = self.default_other_panel_dir(active);
+        let mut dest_file = dest_dir.join(&plan.suggested_filename);
+        if plan.parts.iter().any(|p| p == &dest_file) {
+            dest_file = dest_dir.join(format!("{}.combined", plan.suggested_filename));
+        }
+        let base_dir = self.panels[active].active_tab().path.clone();
+        self.modal = Some(Modal::Combine(CombineDialog {
+            panel: active,
+            plan,
+            base_dir,
+            target_exists: dest_file.exists(),
+            dest_file: display_path(&dest_file),
+            overwrite: false,
+            error: None,
+        }));
+    }
+
+    /// 工具列「Split」智慧按鈕：單選／游標為可合併分片或 `.crc` 時開啟合併，否則開啟分割。
+    fn start_split_or_combine_smart(&mut self) {
+        let active = self.active;
+        let tab = self.panels[active].active_tab();
+        if !tab.is_archive() {
+            let targets = tab.targets();
+            if targets.len() == 1
+                && !targets[0].is_dir_like()
+                && is_combinable_file(&targets[0].path)
+            {
+                self.start_combine_files();
+                return;
+            }
+        }
+        self.start_split_file();
+    }
+
     fn start_move(&mut self, rename_in_place: bool) {
         if !self.ensure_not_busy() {
             return;
@@ -2531,11 +2660,90 @@ impl App {
         });
     }
 
+    /// 啟動背景執行緒將大檔分割為 `.001`/`.002`... 與 `.crc`。
+    fn spawn_split_job(
+        &mut self,
+        ctx: &egui::Context,
+        panel: usize,
+        source: PathBuf,
+        dest_dir: PathBuf,
+        mode: SplitMode,
+        overwrite: bool,
+    ) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        let (tx, cancel) = self.begin_job(JobKind::Split, false, tr!("Splitting"), 0, 0);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let progress_tx = tx.clone();
+            let repaint_ctx = ctx.clone();
+            let mut last_emit = Instant::now() - Duration::from_secs(1);
+            let mut saw_work = false;
+            let mut callback = move |p: &JobProgress| {
+                let first_work = !saw_work && p.items_total > 0;
+                if first_work || last_emit.elapsed() >= Duration::from_millis(50) {
+                    if first_work {
+                        saw_work = true;
+                    }
+                    last_emit = Instant::now();
+                    let _ = progress_tx.send(JobEvent::Progress(p.clone()));
+                    repaint_ctx.request_repaint();
+                }
+            };
+            let result =
+                split_file_controlled(&source, &dest_dir, mode, overwrite, &cancel, &mut callback);
+            let _ = tx.send(JobEvent::SplitDone(result));
+            ctx.request_repaint();
+        });
+        self.panels[panel].active_tab_mut().deselect_all();
+    }
+
+    /// 啟動背景執行緒將分片合併回單一檔案並執行 CRC-32 驗證。
+    fn spawn_combine_job(
+        &mut self,
+        ctx: &egui::Context,
+        panel: usize,
+        plan: CombinePlan,
+        dest_file: PathBuf,
+        overwrite: bool,
+    ) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        let (tx, cancel) = self.begin_job(JobKind::Combine, false, tr!("Combining"), 0, 0);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let progress_tx = tx.clone();
+            let repaint_ctx = ctx.clone();
+            let mut last_emit = Instant::now() - Duration::from_secs(1);
+            let mut saw_work = false;
+            let mut callback = move |p: &JobProgress| {
+                let first_work = !saw_work && p.items_total > 0;
+                if first_work || last_emit.elapsed() >= Duration::from_millis(50) {
+                    if first_work {
+                        saw_work = true;
+                    }
+                    last_emit = Instant::now();
+                    let _ = progress_tx.send(JobEvent::Progress(p.clone()));
+                    repaint_ctx.request_repaint();
+                }
+            };
+            let result =
+                combine_files_controlled(&plan, &dest_file, overwrite, &cancel, &mut callback);
+            let _ = tx.send(JobEvent::CombineDone(result));
+            ctx.request_repaint();
+        });
+        self.panels[panel].active_tab_mut().deselect_all();
+    }
+
     fn poll_job(&mut self) {
         enum JobDone {
             Standard(Result<OpReport, JobFailure>),
             ChecksumCreated(Result<ChecksumCreateReport, ChecksumError>),
             ChecksumVerified(Result<ChecksumVerifyReport, ChecksumError>),
+            SplitDone(Result<SplitReport, SplitError>),
+            CombineDone(Result<CombineReport, SplitError>),
         }
         let mut finished: Option<(JobKind, JobDone, bool)> = None;
         if let Some(job) = self.job.as_mut() {
@@ -2562,6 +2770,22 @@ impl App {
                         finished = Some((
                             job.kind,
                             JobDone::ChecksumVerified(result),
+                            job.clear_cut_on_success,
+                        ));
+                        break;
+                    }
+                    Ok(JobEvent::SplitDone(result)) => {
+                        finished = Some((
+                            job.kind,
+                            JobDone::SplitDone(result),
+                            job.clear_cut_on_success,
+                        ));
+                        break;
+                    }
+                    Ok(JobEvent::CombineDone(result)) => {
+                        finished = Some((
+                            job.kind,
+                            JobDone::CombineDone(result),
                             job.clear_cut_on_success,
                         ));
                         break;
@@ -2680,6 +2904,71 @@ impl App {
                 }
             }
             JobDone::ChecksumVerified(Err(ChecksumError::Message(message))) => {
+                self.fail(tr!("{} failed", kind.title()), message);
+            }
+            JobDone::SplitDone(Ok(report)) => {
+                self.set_status(tr!(
+                    "Split into {} part(s) + .crc ({}, CRC-32 {})",
+                    report.parts.len(),
+                    format_size(report.total_bytes),
+                    format!("{:08X}", report.crc32)
+                ));
+            }
+            JobDone::SplitDone(Err(SplitError::Cancelled { .. })) => {
+                self.set_status(tr!("{} cancelled", kind.title()));
+            }
+            JobDone::SplitDone(Err(SplitError::Message(message))) => {
+                self.fail(tr!("{} failed", kind.title()), message);
+            }
+            JobDone::CombineDone(Ok(report)) => match report.verification {
+                CombineVerification::VerifiedOk { crc32 } => {
+                    self.set_status(tr!(
+                        "Combined {} part(s) -> {} ({}, CRC-32 {} OK)",
+                        report.parts_count,
+                        report
+                            .dest_file
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| display_path(&report.dest_file)),
+                        format_size(report.total_bytes),
+                        format!("{crc32:08X}")
+                    ));
+                }
+                CombineVerification::NoCrcFile { actual_crc32 } => {
+                    self.set_status(tr!(
+                        "Combined {} part(s) -> {} ({}, no .crc file, CRC-32 {})",
+                        report.parts_count,
+                        report
+                            .dest_file
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| display_path(&report.dest_file)),
+                        format_size(report.total_bytes),
+                        format!("{actual_crc32:08X}")
+                    ));
+                }
+                CombineVerification::Mismatch {
+                    expected_size,
+                    actual_size,
+                    expected_crc32,
+                    actual_crc32,
+                } => {
+                    let msg = tr!(
+                        "Combined {} part(s) into '{}', but CRC verification failed!\nExpected size: {} bytes, actual: {} bytes\nExpected CRC-32: {}, actual: {}",
+                        report.parts_count,
+                        display_path(&report.dest_file),
+                        expected_size,
+                        actual_size,
+                        format!("{expected_crc32:08X}"),
+                        format!("{actual_crc32:08X}")
+                    );
+                    self.fail(tr!("CRC verification failed"), msg);
+                }
+            },
+            JobDone::CombineDone(Err(SplitError::Cancelled { .. })) => {
+                self.set_status(tr!("{} cancelled", kind.title()));
+            }
+            JobDone::CombineDone(Err(SplitError::Message(message))) => {
                 self.fail(tr!("{} failed", kind.title()), message);
             }
         }
@@ -3123,6 +3412,8 @@ impl App {
             Command::SyncDirs => self.start_sync_dirs(),
             Command::CreateChecksum => self.start_create_checksum(),
             Command::VerifyChecksum => self.start_verify_checksum(ctx),
+            Command::SplitFile => self.start_split_file(),
+            Command::CombineFiles => self.start_combine_files(),
             Command::CommandHistory => self.show_command_history(),
         }
     }
@@ -3417,6 +3708,14 @@ impl App {
             ContextMenuAction::VerifyChecksum { panel } => {
                 self.active = panel;
                 self.start_verify_checksum(ctx);
+            }
+            ContextMenuAction::SplitFile { panel } => {
+                self.active = panel;
+                self.start_split_file();
+            }
+            ContextMenuAction::CombineFiles { panel } => {
+                self.active = panel;
+                self.start_combine_files();
             }
             ContextMenuAction::CalculateSpace { panel } => {
                 self.active = panel;
@@ -3734,6 +4033,11 @@ impl App {
                         tr!("Checksum"),
                         tr!("Create or verify SHA-256 / MD5 checksums").to_string(),
                     ),
+                    (
+                        Icon::Split,
+                        tr!("Split"),
+                        tr!("Split a file into parts or combine split parts").to_string(),
+                    ),
                 ];
                 for (idx, (icon, label, tip)) in items.into_iter().enumerate() {
                     if idx == 5 || idx == 7 {
@@ -3775,6 +4079,7 @@ impl App {
             Some(Icon::CompareLists) => self.start_compare_lists(false),
             Some(Icon::HideSame) => self.start_compare_lists(true),
             Some(Icon::Checksum) => self.start_checksum_smart(ui.ctx()),
+            Some(Icon::Split) => self.start_split_or_combine_smart(),
             _ => {}
         }
     }
@@ -4241,6 +4546,9 @@ impl App {
                                                 is_checksum: !in_archive
                                                     && !entry.is_dir_like()
                                                     && is_checksum_file(&entry.path),
+                                                is_combinable: !in_archive
+                                                    && !entry.is_dir_like()
+                                                    && is_combinable_file(&entry.path),
                                                 in_archive,
                                                 in_search_feed,
                                                 target_count,
@@ -4698,6 +5006,23 @@ impl App {
                 output,
             } => {
                 self.spawn_create_checksum_job(ctx, panel, sources, base_dir, algo, output);
+            }
+            Outcome::SplitFile {
+                panel,
+                source,
+                dest_dir,
+                mode,
+                overwrite,
+            } => {
+                self.spawn_split_job(ctx, panel, source, dest_dir, mode, overwrite);
+            }
+            Outcome::CombineFiles {
+                panel,
+                plan,
+                dest_file,
+                overwrite,
+            } => {
+                self.spawn_combine_job(ctx, panel, plan, dest_file, overwrite);
             }
             Outcome::SearchGoTo {
                 panel,
@@ -5238,6 +5563,36 @@ struct VerifyChecksumDialog {
     copied_notice: bool,
 }
 
+/// 分割檔案對話框狀態。
+struct SplitDialog {
+    panel: usize,
+    source: PathBuf,
+    file_size: u64,
+    base_dir: PathBuf,
+    dest_dir: String,
+    /// `false` 為依每片大小分割，`true` 為依份數平均分割。
+    by_parts: bool,
+    size_input: String,
+    size_unit: SplitSizeUnit,
+    /// 點選精確預設（如 1.44 MB 軟碟或 4.7 GB DVD）時保留精確位元組數，使用者手動修改輸入後歸零。
+    exact_preset_bytes: Option<u64>,
+    parts_input: String,
+    overwrite: bool,
+    error: Option<String>,
+}
+
+/// 合併檔案對話框狀態。
+struct CombineDialog {
+    panel: usize,
+    plan: CombinePlan,
+    base_dir: PathBuf,
+    dest_file: String,
+    /// 輸出檔是否已存在（僅在路徑變更時重新檢查，避免每幀存取檔案系統）。
+    target_exists: bool,
+    overwrite: bool,
+    error: Option<String>,
+}
+
 struct MultiRenameDialog {
     panel: usize,
     sources: Vec<PathBuf>,
@@ -5462,6 +5817,8 @@ enum Modal {
     Pack(PackDialog),
     CreateChecksum(CreateChecksumDialog),
     VerifyChecksum(VerifyChecksumDialog),
+    Split(SplitDialog),
+    Combine(CombineDialog),
     Finder(FinderDialog),
     Compare(CompareDialog),
     Sync(SyncDialog),
@@ -5547,6 +5904,19 @@ enum Outcome {
         base_dir: PathBuf,
         algo: ChecksumAlgo,
         output: ChecksumOutput,
+    },
+    SplitFile {
+        panel: usize,
+        source: PathBuf,
+        dest_dir: PathBuf,
+        mode: SplitMode,
+        overwrite: bool,
+    },
+    CombineFiles {
+        panel: usize,
+        plan: CombinePlan,
+        dest_file: PathBuf,
+        overwrite: bool,
     },
     SearchGoTo {
         panel: usize,
@@ -5962,7 +6332,9 @@ fn format_job_success(kind: JobKind, report: &OpReport) -> String {
             report.removed,
             skipped
         ),
-        JobKind::CreateChecksum | JobKind::VerifyChecksum => String::new(),
+        JobKind::CreateChecksum | JobKind::VerifyChecksum | JobKind::Split | JobKind::Combine => {
+            String::new()
+        }
     }
 }
 
@@ -6012,6 +6384,8 @@ fn render_modal(
         Modal::Pack(dialog) => render_pack_dialog(ctx, dialog),
         Modal::CreateChecksum(dialog) => render_create_checksum_dialog(ctx, dialog),
         Modal::VerifyChecksum(dialog) => render_verify_checksum_dialog(ctx, dialog),
+        Modal::Split(dialog) => render_split_dialog(ctx, dialog),
+        Modal::Combine(dialog) => render_combine_dialog(ctx, dialog),
         Modal::Finder(dialog) => render_finder_dialog(ctx, dialog),
         Modal::Compare(dialog) => render_compare_dialog(ctx, dialog),
         Modal::Sync(dialog) => render_sync_dialog(ctx, dialog),
@@ -7730,6 +8104,335 @@ fn start_finder_search(ctx: &egui::Context, dialog: &mut FinderDialog) {
         let _ = tx.send(FinderEvent::Finished(result));
         ctx_worker.request_repaint();
     });
+}
+
+/// 解析「分割檔案」對話框目前設定的 `SplitMode`。
+fn parse_split_dialog_mode(dialog: &SplitDialog) -> Result<SplitMode, String> {
+    if dialog.by_parts {
+        let trimmed = dialog.parts_input.trim();
+        let parts: u32 = trimmed
+            .parse()
+            .map_err(|_| tr!("Enter a valid whole number of parts.").to_string())?;
+        if parts == 0 {
+            return Err(tr!("Number of parts must be at least 1.").to_string());
+        }
+        Ok(SplitMode::ByParts(parts))
+    } else if let Some(exact) = dialog.exact_preset_bytes {
+        Ok(SplitMode::BySize(exact))
+    } else {
+        let trimmed = dialog.size_input.trim();
+        let value: f64 = trimmed
+            .parse()
+            .map_err(|_| tr!("Enter a valid positive part size.").to_string())?;
+        if !value.is_finite() || value <= 0.0 {
+            return Err(tr!("Part size must be greater than zero.").to_string());
+        }
+        let bytes = (value * dialog.size_unit.multiplier() as f64).round();
+        if !bytes.is_finite() || bytes < 1.0 || bytes > u64::MAX as f64 {
+            return Err(tr!("Part size is out of range.").to_string());
+        }
+        Ok(SplitMode::BySize(bytes as u64))
+    }
+}
+
+/// 繪製「分割檔案」對話框（支援預設容量、自訂容量、依份數平均分割）。
+fn render_split_dialog(ctx: &egui::Context, dialog: &mut SplitDialog) -> Outcome {
+    let mut outcome = Outcome::Keep;
+    egui::Window::new(tr!("Split File"))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(560.0)
+        .show(ctx, |ui| {
+            let src_name = dialog
+                .source
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| display_path(&dialog.source));
+            ui.label(tr!(
+                "Split '{}' ({}) into .001/.002... parts + .crc file:",
+                src_name,
+                format_size(dialog.file_size)
+            ));
+            ui.add_space(6.0);
+
+            ui.horizontal(|ui| {
+                let lbl = ui.label(tr!("Output folder:"));
+                if skin::field(
+                    ui,
+                    egui::TextEdit::singleline(&mut dialog.dest_dir)
+                        .desired_width(420.0)
+                        .font(TextStyle::Monospace),
+                )
+                .labelled_by(lbl.id)
+                .changed()
+                {
+                    dialog.error = None;
+                }
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(tr!("Split mode:"));
+                let by_size_tone = if !dialog.by_parts {
+                    Tone::Blue
+                } else {
+                    Tone::Silver
+                };
+                if skin::button_tone(ui, tr!("By size"), by_size_tone).clicked() && dialog.by_parts
+                {
+                    dialog.by_parts = false;
+                    dialog.error = None;
+                }
+                let by_parts_tone = if dialog.by_parts {
+                    Tone::Blue
+                } else {
+                    Tone::Silver
+                };
+                if skin::button_tone(ui, tr!("By parts"), by_parts_tone).clicked()
+                    && !dialog.by_parts
+                {
+                    dialog.by_parts = true;
+                    dialog.error = None;
+                }
+            });
+
+            ui.add_space(4.0);
+            if !dialog.by_parts {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(tr!("Presets:"));
+                    for preset in SPLIT_PRESETS {
+                        let active = dialog.exact_preset_bytes == Some(preset.bytes);
+                        let tone = if active { Tone::Blue } else { Tone::Silver };
+                        if skin::button_tone(ui, preset.label, tone).clicked() {
+                            dialog.exact_preset_bytes = Some(preset.bytes);
+                            if preset.bytes >= 1024 * 1024 * 1024 {
+                                dialog.size_unit = SplitSizeUnit::Gigabytes;
+                                dialog.size_input = format!(
+                                    "{:.2}",
+                                    preset.bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                                );
+                            } else {
+                                dialog.size_unit = SplitSizeUnit::Megabytes;
+                                let mb = preset.bytes as f64 / (1024.0 * 1024.0);
+                                if (mb - mb.round()).abs() < 1e-6 {
+                                    dialog.size_input = format!("{}", mb.round() as u64);
+                                } else {
+                                    dialog.size_input = format!("{mb:.2}");
+                                }
+                            }
+                            dialog.error = None;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let lbl = ui.label(tr!("Part size:"));
+                    if skin::field(
+                        ui,
+                        egui::TextEdit::singleline(&mut dialog.size_input)
+                            .desired_width(120.0)
+                            .font(TextStyle::Monospace),
+                    )
+                    .labelled_by(lbl.id)
+                    .changed()
+                    {
+                        dialog.exact_preset_bytes = None;
+                        dialog.error = None;
+                    }
+                    for unit in SplitSizeUnit::ALL {
+                        let selected = dialog.size_unit == unit;
+                        let tone = if selected { Tone::Blue } else { Tone::Silver };
+                        if skin::button_tone(ui, unit.label(), tone).clicked() && !selected {
+                            dialog.size_unit = unit;
+                            dialog.exact_preset_bytes = None;
+                            dialog.error = None;
+                        }
+                    }
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    let lbl = ui.label(tr!("Number of parts:"));
+                    if skin::field(
+                        ui,
+                        egui::TextEdit::singleline(&mut dialog.parts_input)
+                            .desired_width(120.0)
+                            .font(TextStyle::Monospace),
+                    )
+                    .labelled_by(lbl.id)
+                    .changed()
+                    {
+                        dialog.error = None;
+                    }
+                });
+            }
+
+            ui.add_space(4.0);
+            let parsed_plan = parse_split_dialog_mode(dialog).and_then(|mode| {
+                compute_part_plan(dialog.file_size, mode)
+                    .map(|(part_size, count)| (mode, part_size, count))
+                    .map_err(|e| e.to_string())
+            });
+            match &parsed_plan {
+                Ok((_, part_size, count)) => {
+                    ui.colored_label(
+                        text_gray(),
+                        tr!(
+                            "Preview: {} part(s), up to {} each + .crc file",
+                            count,
+                            format_size(*part_size)
+                        ),
+                    );
+                }
+                Err(msg) => {
+                    ui.colored_label(error_red(), msg);
+                }
+            }
+
+            ui.add_space(4.0);
+            skin::checkbox(
+                ui,
+                &mut dialog.overwrite,
+                tr!("Overwrite existing output files"),
+            );
+
+            if let Some(err) = &dialog.error {
+                ui.colored_label(error_red(), err);
+            }
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if skin::button_tone(ui, tr!("Split"), Tone::Blue).clicked() {
+                    let trimmed_dir = dialog.dest_dir.trim();
+                    if trimmed_dir.is_empty() {
+                        dialog.error = Some(tr!("Output folder cannot be empty.").to_string());
+                    } else {
+                        match parsed_plan {
+                            Ok((mode, _, _)) => {
+                                let dest_dir = resolve_typed_path(&dialog.base_dir, trimmed_dir);
+                                outcome = Outcome::SplitFile {
+                                    panel: dialog.panel,
+                                    source: dialog.source.clone(),
+                                    dest_dir,
+                                    mode,
+                                    overwrite: dialog.overwrite,
+                                };
+                            }
+                            Err(msg) => {
+                                dialog.error = Some(msg);
+                            }
+                        }
+                    }
+                }
+                if skin::button_tone(ui, tr!("Cancel"), Tone::Silver).clicked() {
+                    outcome = Outcome::Close;
+                }
+            });
+        });
+    outcome
+}
+
+/// 繪製「合併檔案」對話框（顯示分片摘要、`.crc` 資訊與輸出檔案路徑）。
+fn render_combine_dialog(ctx: &egui::Context, dialog: &mut CombineDialog) -> Outcome {
+    let mut outcome = Outcome::Keep;
+    egui::Window::new(tr!("Combine Files"))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(560.0)
+        .show(ctx, |ui| {
+            ui.label(tr!(
+                "Combine {} part(s) (total {}):",
+                dialog.plan.parts.len(),
+                format_size(dialog.plan.total_bytes)
+            ));
+            for part in dialog.plan.parts.iter().take(4) {
+                let name = part
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| display_path(part));
+                ui.label(format!("  - {name}"));
+            }
+            if dialog.plan.parts.len() > 4 {
+                ui.label(tr!("  ... and {} more", dialog.plan.parts.len() - 4));
+            }
+
+            ui.add_space(4.0);
+            if let Some(meta) = &dialog.plan.crc {
+                ui.colored_label(
+                    Color32::from_rgb(30, 130, 60),
+                    tr!(
+                        "CRC file found: '{}' ({}, CRC-32 {})",
+                        &meta.filename,
+                        format_size(meta.size),
+                        format!("{:08X}", meta.crc32)
+                    ),
+                );
+            } else {
+                ui.colored_label(
+                    Color32::from_rgb(180, 100, 0),
+                    tr!("No .crc file found; files will be combined without CRC-32 verification."),
+                );
+            }
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let lbl = ui.label(tr!("Output file:"));
+                if skin::field(
+                    ui,
+                    egui::TextEdit::singleline(&mut dialog.dest_file)
+                        .desired_width(420.0)
+                        .font(TextStyle::Monospace),
+                )
+                .labelled_by(lbl.id)
+                .changed()
+                {
+                    dialog.error = None;
+                    dialog.target_exists =
+                        resolve_typed_path(&dialog.base_dir, &dialog.dest_file).exists();
+                }
+            });
+
+            if dialog.target_exists && !dialog.overwrite {
+                ui.colored_label(
+                    Color32::from_rgb(180, 100, 0),
+                    tr!("Target file already exists; enable overwrite or choose another name."),
+                );
+            }
+
+            ui.add_space(4.0);
+            skin::checkbox(
+                ui,
+                &mut dialog.overwrite,
+                tr!("Overwrite existing output file"),
+            );
+
+            if let Some(err) = &dialog.error {
+                ui.colored_label(error_red(), err);
+            }
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if skin::button_tone(ui, tr!("Combine"), Tone::Blue).clicked() {
+                    let trimmed = dialog.dest_file.trim();
+                    if trimmed.is_empty() {
+                        dialog.error = Some(tr!("Output file path cannot be empty.").to_string());
+                    } else {
+                        let dest_file = resolve_typed_path(&dialog.base_dir, trimmed);
+                        outcome = Outcome::CombineFiles {
+                            panel: dialog.panel,
+                            plan: dialog.plan.clone(),
+                            dest_file,
+                            overwrite: dialog.overwrite,
+                        };
+                    }
+                }
+                if skin::button_tone(ui, tr!("Cancel"), Tone::Silver).clicked() {
+                    outcome = Outcome::Close;
+                }
+            });
+        });
+    outcome
 }
 
 fn render_finder_dialog(ctx: &egui::Context, dialog: &mut FinderDialog) -> Outcome {
@@ -11278,6 +11981,163 @@ mod tests {
 
         assert!(left.join("a.txt.md5").is_file());
         assert!(left.join("b.txt.md5").is_file());
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn split_and_combine_from_ui_roundtrips_with_crc_verification() {
+        let root = temp_root("split_combine_ui");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let payload: Vec<u8> = (0..10_000).map(|i| (i % 251) as u8).collect();
+        std::fs::write(left.join("big.bin"), &payload).unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        for _ in 0..3 {
+            harness.step();
+        }
+
+        // 左面板游標指向 big.bin，點工具列「Split」開啟分割對話框。
+        let big_idx = harness.state().panels[LEFT]
+            .active_tab()
+            .entries
+            .iter()
+            .position(|e| e.name == "big.bin")
+            .unwrap();
+        harness.state_mut().panels[LEFT].active_tab_mut().cursor = big_idx;
+        harness.step();
+
+        harness
+            .get_by_role_and_label(
+                egui::Role::Button,
+                "Split a file into parts or combine split parts",
+            )
+            .click();
+        harness.run();
+
+        assert!(matches!(harness.state().modal, Some(Modal::Split(_))));
+        // 預設輸出資料夾應為對面面板（右面板）。
+        if let Some(Modal::Split(dialog)) = &harness.state().modal {
+            assert_eq!(dialog.dest_dir, display_path(&right));
+        }
+
+        // 切換為「依份數」並設定分成 3 份。
+        harness
+            .get_by_role_and_label(egui::Role::Button, "By parts")
+            .click();
+        harness.run();
+        if let Some(Modal::Split(dialog)) = &mut harness.state_mut().modal {
+            dialog.parts_input = "3".to_string();
+        }
+        harness.run();
+
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Split")
+            .click();
+        harness.step();
+        wait_for_job(&mut harness);
+
+        assert!(right.join("big.bin.001").is_file());
+        assert!(right.join("big.bin.002").is_file());
+        assert!(right.join("big.bin.003").is_file());
+        assert!(right.join("big.bin.crc").is_file());
+
+        // 切到右面板，選取 big.bin.001，再次點工具列「Split」應智慧開啟「合併檔案」對話框。
+        harness.state_mut().active = RIGHT;
+        let part1_idx = harness.state().panels[RIGHT]
+            .active_tab()
+            .entries
+            .iter()
+            .position(|e| e.name == "big.bin.001")
+            .unwrap();
+        harness.state_mut().panels[RIGHT].active_tab_mut().cursor = part1_idx;
+        harness.step();
+
+        harness
+            .get_by_role_and_label(
+                egui::Role::Button,
+                "Split a file into parts or combine split parts",
+            )
+            .click();
+        harness.run();
+
+        assert!(matches!(harness.state().modal, Some(Modal::Combine(_))));
+        // 將輸出檔改名為 restored.bin 避免覆寫左面板原檔，再執行合併。
+        let restored = left.join("restored.bin");
+        if let Some(Modal::Combine(dialog)) = &mut harness.state_mut().modal {
+            assert_eq!(dialog.plan.parts.len(), 3);
+            assert!(dialog.plan.crc.is_some());
+            dialog.dest_file = display_path(&restored);
+        }
+        harness.run();
+
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Combine")
+            .click();
+        harness.step();
+        wait_for_job(&mut harness);
+
+        assert!(harness.state().modal.is_none());
+        assert_eq!(std::fs::read(&restored).unwrap(), payload);
+        assert!(harness.state().status.contains("OK"));
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn combine_from_ui_reports_crc_mismatch_on_corrupted_part() {
+        let root = temp_root("split_combine_mismatch");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let src = left.join("note.txt");
+        std::fs::write(&src, b"0123456789abcdef0123456789abcdef").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let report =
+            split_file_controlled(&src, &right, SplitMode::ByParts(2), false, &cancel, |_| {})
+                .unwrap();
+        // 竄改第二片使 CRC 不符。
+        let mut p2 = std::fs::read(&report.parts[1]).unwrap();
+        p2[0] ^= 0xFF;
+        std::fs::write(&report.parts[1], &p2).unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        for _ in 0..3 {
+            harness.step();
+        }
+
+        harness.state_mut().active = RIGHT;
+        let crc_idx = harness.state().panels[RIGHT]
+            .active_tab()
+            .entries
+            .iter()
+            .position(|e| e.name == "note.txt.crc")
+            .unwrap();
+        harness.state_mut().panels[RIGHT].active_tab_mut().cursor = crc_idx;
+        harness.step();
+
+        harness.state_mut().start_combine_files();
+        harness.run();
+        let out_file = left.join("broken.txt");
+        if let Some(Modal::Combine(dialog)) = &mut harness.state_mut().modal {
+            dialog.dest_file = display_path(&out_file);
+        }
+        harness.run();
+
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Combine")
+            .click();
+        harness.step();
+        wait_for_job(&mut harness);
+
+        assert!(matches!(harness.state().modal, Some(Modal::Message(_))));
 
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);

@@ -10,6 +10,7 @@ pub mod ops;
 pub mod platform;
 pub mod rename;
 pub mod search;
+pub mod split;
 pub mod sync;
 pub mod wildcard;
 

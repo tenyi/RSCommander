@@ -129,6 +129,8 @@ pub enum Command {
     SyncDirs,
     CreateChecksum,
     VerifyChecksum,
+    SplitFile,
+    CombineFiles,
     CommandHistory,
 }
 
@@ -161,7 +163,7 @@ impl Category {
 
 impl Command {
     /// 所有指令（說明畫面依此順序列出）。
-    pub const ALL: [Command; 56] = [
+    pub const ALL: [Command; 58] = [
         Command::DrivesLeft,
         Command::DrivesRight,
         Command::Back,
@@ -217,6 +219,8 @@ impl Command {
         Command::SyncDirs,
         Command::CreateChecksum,
         Command::VerifyChecksum,
+        Command::SplitFile,
+        Command::CombineFiles,
         Command::CommandHistory,
     ];
 
@@ -278,6 +282,8 @@ impl Command {
             Command::SyncDirs => tr!("Sync Dirs"),
             Command::CreateChecksum => tr!("Create Checksum File"),
             Command::VerifyChecksum => tr!("Verify Checksums"),
+            Command::SplitFile => tr!("Split File"),
+            Command::CombineFiles => tr!("Combine Files"),
             Command::CommandHistory => tr!("Command history"),
         }
     }
@@ -333,7 +339,7 @@ impl Command {
             | PasteFiles
             | Properties => Category::Files,
             Help | Settings | FindFiles | Compare | SyncDirs | CreateChecksum | VerifyChecksum
-            | CommandHistory => Category::Tools,
+            | SplitFile | CombineFiles | CommandHistory => Category::Tools,
         }
     }
 }
@@ -616,6 +622,8 @@ impl Keymap {
             (k(Key::S).alt(), SyncDirs),
             (k(Key::H).ctrl().shift(), CreateChecksum),
             (k(Key::H).alt().shift(), VerifyChecksum),
+            (k(Key::S).ctrl().shift(), SplitFile),
+            (k(Key::S).alt().shift(), CombineFiles),
             (k(Key::F8).alt(), CommandHistory),
         ]
     }
@@ -763,6 +771,10 @@ impl Keymap {
             (k(Key::H).ctrl().shift(), CreateChecksum),
             (k(Key::V).cmd().alt(), VerifyChecksum),
             (k(Key::H).alt().shift(), VerifyChecksum),
+            (k(Key::S).cmd().shift(), SplitFile),
+            (k(Key::S).ctrl().shift(), SplitFile),
+            (k(Key::J).cmd().shift(), CombineFiles),
+            (k(Key::S).alt().shift(), CombineFiles),
             (k(Key::L).cmd().alt(), CommandHistory),
             (k(Key::F8).alt(), CommandHistory),
         ]

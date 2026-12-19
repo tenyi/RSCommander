@@ -54,10 +54,12 @@ pub enum Icon {
     Run,
     History,
     Checksum,
+    Split,
+    Combine,
 }
 
 impl Icon {
-    pub const ALL: [Icon; 42] = [
+    pub const ALL: [Icon; 44] = [
         Icon::Parent,
         Icon::Folder,
         Icon::File,
@@ -100,6 +102,8 @@ impl Icon {
         Icon::Run,
         Icon::History,
         Icon::Checksum,
+        Icon::Split,
+        Icon::Combine,
     ];
 }
 
@@ -107,7 +111,7 @@ impl Icon {
 pub fn icon_for_extension(ext: &str) -> Icon {
     match ext.to_ascii_lowercase().as_str() {
         "txt" | "md" | "log" | "ini" | "cfg" | "conf" | "csv" | "nfo" | "rtf" | "sha256"
-        | "md5" => Icon::Text,
+        | "md5" | "crc" => Icon::Text,
         "rs" | "c" | "h" | "cpp" | "hpp" | "cc" | "cs" | "java" | "kt" | "py" | "js" | "ts"
         | "tsx" | "jsx" | "go" | "rb" | "php" | "swift" | "m" | "sh" | "zsh" | "bat" | "ps1"
         | "html" | "htm" | "css" | "json" | "toml" | "yaml" | "yml" | "xml" | "sql" | "lua" => {
@@ -635,7 +639,9 @@ pub fn render_icon(icon: Icon, size: usize) -> Canvas {
         | Icon::Paste
         | Icon::Run
         | Icon::History
-        | Icon::Checksum => draw_tool_icon(&mut c, icon),
+        | Icon::Checksum
+        | Icon::Split
+        | Icon::Combine => draw_tool_icon(&mut c, icon),
         _ => {
             draw_page(&mut c);
             draw_page_decoration(&mut c, icon);
@@ -1703,6 +1709,54 @@ fn draw_tool_icon(c: &mut Canvas, icon: Icon) {
             };
             c.fill_soft(|x, y| check(x, y - 1.5), |_, _| alpha(BLACK, 0.35), 1.5);
             c.fill(check, |_, _| WHITE);
+        }
+        Icon::Split => {
+            // 3D 擬物化琥珀橘上下分離方塊＋中央裁切虛線，象徵將大檔分割成多片。
+            let top = |x: f32, y: f32| rbox(x, y, 13.0, 8.5, 51.0, 27.5, 4.0);
+            let bot = |x: f32, y: f32| rbox(x, y, 13.0, 36.5, 51.0, 55.5, 4.0);
+            c.fill_soft(|x, y| top(x, y - 2.0), |_, _| alpha(BLACK, 0.38), 2.0);
+            c.fill(top, |_, y| {
+                vgrad(y, 8.0, 28.0, hex(0xFFBA52), hex(0xD96B16))
+            });
+            c.stroke(top, 1.3, alpha(hex(0x7A3706), 0.9));
+            gloss(c, top, 8.0, 20.0, 0.36);
+
+            c.fill_soft(|x, y| bot(x, y - 2.0), |_, _| alpha(BLACK, 0.38), 2.0);
+            c.fill(bot, |_, y| {
+                vgrad(y, 36.0, 56.0, hex(0xFFBA52), hex(0xD96B16))
+            });
+            c.stroke(bot, 1.3, alpha(hex(0x7A3706), 0.9));
+            gloss(c, bot, 36.0, 46.0, 0.32);
+
+            // 中央三段水平虛線
+            for &(x0, x1) in &[(11.0, 21.0), (27.0, 37.0), (43.0, 53.0)] {
+                let dash = |x: f32, y: f32| segment(x, y, (x0, 32.0), (x1, 32.0), 2.0);
+                c.fill(dash, |_, _| hex(0xF5F7FA));
+            }
+        }
+        Icon::Combine => {
+            // 3D 擬物化天藍上下合體方塊＋中央接縫光條，象徵將多片合併為單一檔案。
+            let body = |x: f32, y: f32| rbox(x, y, 13.0, 11.0, 51.0, 53.0, 5.0);
+            c.fill_soft(|x, y| body(x, y - 2.2), |_, _| alpha(BLACK, 0.42), 2.4);
+            c.fill(body, |_, y| {
+                vgrad(y, 11.0, 53.0, hex(0x63C2FF), hex(0x1E6BB8))
+            });
+            c.stroke(body, 1.4, alpha(hex(0x0E3D70), 0.92));
+            gloss(c, body, 11.0, 32.0, 0.38);
+
+            // 上下向內合攏的白色箭頭
+            let up_arrow = |x: f32, y: f32| {
+                segment(x, y, (32.0, 17.0), (32.0, 27.0), 2.2)
+                    .min(segment(x, y, (26.5, 22.5), (32.0, 28.0), 2.2))
+                    .min(segment(x, y, (37.5, 22.5), (32.0, 28.0), 2.2))
+            };
+            let down_arrow = |x: f32, y: f32| {
+                segment(x, y, (32.0, 47.0), (32.0, 37.0), 2.2)
+                    .min(segment(x, y, (26.5, 41.5), (32.0, 36.0), 2.2))
+                    .min(segment(x, y, (37.5, 41.5), (32.0, 36.0), 2.2))
+            };
+            c.fill(up_arrow, |_, _| WHITE);
+            c.fill(down_arrow, |_, _| WHITE);
         }
         _ => {}
     }
