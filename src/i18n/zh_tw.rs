@@ -1163,6 +1163,92 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("Filter:", "篩選："),
     ("Search command or shortcut...", "搜尋指令名稱或快速鍵..."),
     ("Press key...", "請按下按鍵..."),
+    // 雜湊值計算與驗證（SHA-256 / MD5）
+    ("Create Checksum", "建立校驗檔"),
+    ("Create Checksum File", "建立校驗檔"),
+    ("Verify Checksums", "驗證校驗檔"),
+    ("Create checksum file...", "建立校驗檔..."),
+    ("Verify checksums", "驗證校驗檔"),
+    ("Checksum", "校驗值"),
+    (
+        "Create or verify SHA-256 / MD5 checksums",
+        "建立或驗證 SHA-256 / MD5 校驗檔",
+    ),
+    (
+        "Checksums are not supported inside an archive.",
+        "壓縮檔內部不支援雜湊計算與驗證。",
+    ),
+    (
+        "No file or folder selected to calculate checksums.",
+        "沒有選取要計算雜湊值的檔案或資料夾。",
+    ),
+    (
+        "Select only one checksum file to verify.",
+        "一次只能驗證一個校驗檔，請只選取一個。",
+    ),
+    (
+        "Select a .sha256 or .md5 checksum file to verify.",
+        "請選取 .sha256 或 .md5 校驗檔以進行驗證。",
+    ),
+    (
+        "Created {} checksum -> {} ({})",
+        "已建立 {} 校驗檔 -> {}（{}）",
+    ),
+    (
+        "Created {} checksums for {} file(s) ({} file(s) written, {})",
+        "已建立 {} 校驗值：共 {} 個檔案（寫入 {} 個校驗檔，{}）",
+    ),
+    (
+        "{} cancelled ({} file(s) hashed)",
+        "{} 已取消（已計算 {} 個檔案）",
+    ),
+    (
+        "Verify finished: {} OK, {} mismatch, {} missing, {} error(s)",
+        "驗證完成：{} 項相符、{} 項不符、{} 項遺失、{} 項錯誤",
+    ),
+    (
+        "Verify passed: all {} file(s) OK ({})",
+        "驗證通過：全部 {} 個檔案皆相符（{}）",
+    ),
+    (
+        "{} cancelled ({} file(s) verified)",
+        "{} 已取消（已驗證 {} 個檔案）",
+    ),
+    (
+        "Calculate checksums for {} item(s) (folders are scanned recursively):",
+        "為 {} 個項目計算雜湊值（資料夾將遞迴掃描）：",
+    ),
+    ("Algorithm:", "演算法："),
+    (
+        "Create separate checksum file for each file",
+        "為每個檔案建立獨立校驗檔",
+    ),
+    ("Checksum file:", "校驗檔路徑："),
+    (
+        "Target exists and will be overwritten when hashing succeeds.",
+        "目標檔案已存在，計算完成後將會覆寫。",
+    ),
+    (
+        "Existing checksum files next to each file will be overwritten; .sha256 / .md5 files are skipped.",
+        "各檔案旁既有的校驗檔將會覆寫；.sha256 / .md5 檔案本身會略過。",
+    ),
+    ("Enter a checksum file path.", "請輸入校驗檔路徑。"),
+    (
+        "Output checksum file cannot overwrite a source file: {}",
+        "輸出校驗檔不能覆寫來源檔案：{}",
+    ),
+    (
+        "Checksum calculation runs in the background with progress and Cancel.",
+        "雜湊計算會在背景執行，支援進度顯示與取消。",
+    ),
+    (
+        "Total: {} | OK: {} | Mismatch: {} | Missing: {} | Errors: {}",
+        "總計：{} | 相符：{} | 不符：{} | 遺失：{} | 錯誤：{}",
+    ),
+    ("Only show errors", "只顯示錯誤項目"),
+    ("Copy report", "複製報告"),
+    ("Copied to clipboard", "已複製到剪貼簿"),
+    ("No errors to display.", "沒有錯誤項目可顯示。"),
     (crate::keymap::FIXED_KEYS_HELP, FIXED_KEYS_HELP),
 ];
 
