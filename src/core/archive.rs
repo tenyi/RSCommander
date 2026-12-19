@@ -111,29 +111,81 @@ fn is_macos_metadata_entry(normalized_inner: &str) -> bool {
 }
 
 /// 預先掃描壓縮檔內所有非 ASCII 且非合法 UTF-8 的原始檔名位元組，
-/// 合併餵給 `chardetng` 以偵測整份壓縮檔的傳統編碼（如 CP950/Big5、GBK、Shift-JIS、EUC-KR）。
-/// 單一短檔名樣本數過少易誤判，合併整份壓縮檔可顯著提升準確度。
+/// 合併交給 [`detect_legacy_encoding`] 偵測整份壓縮檔的傳統編碼。
 fn detect_archive_encoding(archive: &mut ZipArchive<File>) -> Option<&'static Encoding> {
-    let mut detector = EncodingDetector::new(Iso2022JpDetection::Deny);
-    let mut has_legacy_bytes = false;
+    // 檔名全為 ASCII（最常見）時不必讀任何 local header。
+    if archive.file_names().all(str::is_ascii) {
+        return None;
+    }
+    let mut legacy_names = Vec::new();
     for idx in 0..archive.len() {
-        let Ok(zf) = archive.by_index(idx) else {
+        // by_index_raw 不建立解壓器，加密項目也讀得到檔名。
+        let Ok(zf) = archive.by_index_raw(idx) else {
             continue;
         };
         let raw = zf.name_raw();
-        if raw.is_ascii() || std::str::from_utf8(raw).is_ok() {
-            continue;
+        if !raw.is_ascii() && std::str::from_utf8(raw).is_err() {
+            legacy_names.push(raw.to_vec());
         }
-        has_legacy_bytes = true;
+    }
+    let tld: Option<&[u8]> = match crate::i18n::language() {
+        crate::i18n::Language::TraditionalChinese => Some(b"tw"),
+        _ => None,
+    };
+    detect_legacy_encoding(&legacy_names, tld)
+}
+
+/// 以 `chardetng` 偵測舊版東亞編碼（CP950/Big5、GBK、Shift-JIS、EUC-KR、EUC-JP）。
+/// 合併整份壓縮檔的檔名可提升短檔名的準確度；`tld` 為語系提示（如 `b"tw"`）。
+/// 猜到其他編碼（如 windows-1252），或解碼後多數檔名不含漢字／假名／韓文字時回傳
+/// `None`，交由 `zip` crate 以 CP437 解碼（西歐語系 Windows 檔案總管的格式）。
+fn detect_legacy_encoding(names: &[Vec<u8>], tld: Option<&[u8]>) -> Option<&'static Encoding> {
+    if names.is_empty() {
+        return None;
+    }
+    let mut detector = EncodingDetector::new(Iso2022JpDetection::Deny);
+    for raw in names {
         // 補上換行作為檔名分隔，避免相鄰檔名的尾/首 byte 湊成不存在的雙位元組字元。
         detector.feed(raw, false);
         detector.feed(b"\n", false);
     }
-    if !has_legacy_bytes {
+    detector.feed(&[], true);
+    let guess = detector.guess(tld, Utf8Detection::Deny);
+    let east_asian = [
+        encoding_rs::BIG5,
+        encoding_rs::GBK,
+        encoding_rs::GB18030,
+        encoding_rs::SHIFT_JIS,
+        encoding_rs::EUC_KR,
+        encoding_rs::EUC_JP,
+    ];
+    if !east_asian.contains(&guess) {
         return None;
     }
-    detector.feed(&[], true);
-    Some(detector.guess(None, Utf8Detection::Deny))
+    let mut with_letters = 0usize;
+    for raw in names {
+        let (decoded, had_errors) = guess.decode_without_bom_handling(raw);
+        if had_errors {
+            return None;
+        }
+        if decoded.chars().any(is_cjk_letter) {
+            with_letters += 1;
+        }
+    }
+    (with_letters * 2 > names.len()).then_some(guess)
+}
+
+/// 漢字、平假名、片假名（含半形）或韓文字。
+fn is_cjk_letter(c: char) -> bool {
+    matches!(c,
+        '\u{3400}'..='\u{4DBF}'
+        | '\u{4E00}'..='\u{9FFF}'
+        | '\u{F900}'..='\u{FAFF}'
+        | '\u{3040}'..='\u{30FF}'
+        | '\u{FF66}'..='\u{FF9D}'
+        | '\u{1100}'..='\u{11FF}'
+        | '\u{3130}'..='\u{318F}'
+        | '\u{AC00}'..='\u{D7AF}')
 }
 
 /// 取得 ZIP 項目檔名（含跨平台編碼與 Unicode 正規化）。
@@ -142,8 +194,12 @@ fn detect_archive_encoding(archive: &mut ZipArchive<File>) -> Option<&'static En
 /// 2. 合法 UTF-8（含 bit 11、`0x7075` 擴充欄位，及未標記旗標的舊版 Mac/Linux UTF-8 zip）。
 /// 3. 透過 `legacy_encoding`（由 `chardetng` 偵測）使用 `encoding_rs` 解碼舊版 Windows 編碼。
 /// 4. Fallback 回 `zf.name()`（`zip` crate 預設 CP437 結果）。
+///
 /// 最後對非 ASCII 字串做 NFC 正規化，避免 macOS NFD 分解形式影響比對與搜尋。
-fn entry_name(zf: &zip::read::ZipFile<'_, File>, legacy_encoding: Option<&'static Encoding>) -> String {
+fn entry_name(
+    zf: &zip::read::ZipFile<'_, File>,
+    legacy_encoding: Option<&'static Encoding>,
+) -> String {
     let raw = zf.name_raw();
     if raw.is_ascii() {
         return zf.name().to_string();
@@ -358,7 +414,7 @@ fn selection_matches(selections: &[String], entry_inner: &str, is_dir: bool) -> 
         entry_inner.to_string()
     };
     selections.iter().any(|sel| {
-        let sel = sel.replace('\\', "/");
+        let sel = normalize_nfc(&sel.replace('\\', "/"));
         if sel.ends_with('/') {
             name_key == sel || name_key.starts_with(sel.as_str())
         } else {
@@ -383,6 +439,15 @@ pub fn expand_archive_selection(
     let file = File::open(zip_path)?;
     let mut archive = ZipArchive::new(file).map_err(zip_err)?;
     let legacy_enc = detect_archive_encoding(&mut archive);
+    Ok(expand_selection_in(&mut archive, legacy_enc, selections))
+}
+
+/// 在已開啟的壓縮檔上展開選取；同名項目（如 NFD/NFC 兩種寫法）只保留第一個。
+fn expand_selection_in(
+    archive: &mut ZipArchive<File>,
+    legacy_enc: Option<&'static Encoding>,
+    selections: &[String],
+) -> Vec<ArchiveMatch> {
     let mut matches = Vec::new();
     let mut seen: BTreeMap<String, ()> = BTreeMap::new();
     for idx in 0..archive.len() {
@@ -408,7 +473,7 @@ pub fn expand_archive_selection(
             size: if is_dir { 0 } else { zf.size() },
         });
     }
-    Ok(matches)
+    matches
 }
 
 /// Destination paths that already exist and would be overwritten when
@@ -480,7 +545,10 @@ pub fn extract_archive_selection_controlled(
             tr!("The target is not a folder."),
         )));
     }
-    let matches = expand_archive_selection(zip_path, selections).map_err(OpError::Io)?;
+    let file = File::open(zip_path).map_err(OpError::Io)?;
+    let mut archive = ZipArchive::new(file).map_err(|e| OpError::Io(zip_err(e)))?;
+    let legacy_enc = detect_archive_encoding(&mut archive);
+    let matches = expand_selection_in(&mut archive, legacy_enc, selections);
     let mut total_entries = 0u64;
     let mut total_bytes = 0u64;
     for item in &matches {
@@ -497,13 +565,12 @@ pub fn extract_archive_selection_controlled(
     };
     emit(progress, &state, tr!("Preparing..."));
 
-    let file = File::open(zip_path).map_err(OpError::Io)?;
-    let mut archive = ZipArchive::new(file).map_err(|e| OpError::Io(zip_err(e)))?;
-    let legacy_enc = detect_archive_encoding(&mut archive);
     let mut report = OpReport::default();
     // Collection of selected entry metadata keyed by normalized name so we
-    // can iterate by index and stream each selected file.
-    let selected_names: std::collections::HashSet<String> =
+    // can iterate by index and stream each selected file. Each name is
+    // removed once handled, so a later entry with the same name (e.g. the
+    // NFD and NFC spellings of one file) is not extracted twice.
+    let mut selected_names: std::collections::HashSet<String> =
         matches.iter().map(|m| m.inner.clone()).collect();
     // Resolve the target once so links inside it can be detected below.
     let dest_dir = &fs::canonicalize(dest_dir).map_err(OpError::Io)?;
@@ -522,7 +589,7 @@ pub fn extract_archive_selection_controlled(
                 continue;
             }
             let is_dir = zf.is_dir() || raw_name.ends_with('/') || raw_name.ends_with('\\');
-            let included = selected_names.contains(&inner);
+            let included = selected_names.remove(&inner);
             if !included {
                 continue;
             }
@@ -1281,15 +1348,18 @@ mod tests {
         fs::write(path, out).unwrap();
     }
 
+    /// (zip 檔名, 標籤, 原始檔名位元組, 預期解碼結果)
+    type LegacyCase<'a> = (&'a str, &'a str, &'a [&'a [u8]], &'a [&'a str]);
+
     #[test]
     fn decodes_legacy_windows_encodings() {
         let root = temp_dir("legacy_enc");
-        let cases: &[(&str, &str, &[&[u8]], &[&str])] = &[
+        let cases: &[LegacyCase] = &[
             (
                 "big5.zip",
                 "big5",
                 &[
-                    b"\xb4\xfa\xb8\xd5\xa4\xe5\xa5\xf3.txt",           // 測試文件.txt (CP950/Big5)
+                    b"\xb4\xfa\xb8\xd5\xa4\xe5\xa5\xf3.txt", // 測試文件.txt (CP950/Big5)
                     b"\xad\xab\xad\x6e\xb8\xea\xae\xc6\xb3\xc6\xa5\xf7.txt", // 重要資料備份.txt (CP950/Big5)
                 ],
                 &["測試文件.txt", "重要資料備份.txt"],
@@ -1298,10 +1368,28 @@ mod tests {
                 "sjis.zip",
                 "sjis",
                 &[
-                    b"\x83\x65\x83\x58\x83\x67\x8f\x91\x97\xde.txt",     // テスト書類.txt (Shift-JIS)
+                    b"\x83\x65\x83\x58\x83\x67\x8f\x91\x97\xde.txt", // テスト書類.txt (Shift-JIS)
                     b"\x93\xfa\x96\x7b\x8c\xea\x83\x74\x83\x40\x83\x43\x83\x8b.txt", // 日本語ファイル.txt (Shift-JIS)
                 ],
                 &["テスト書類.txt", "日本語ファイル.txt"],
+            ),
+            (
+                // 西歐語系 Windows 檔案總管：CP437，應交由 zip crate 解碼而非誤判成 windows-1252。
+                "cp437.zip",
+                "cp437",
+                &[
+                    b"M\x81ller Bericht.doc", // Müller Bericht.doc
+                    b"\x9Abersicht.xls",      // Übersicht.xls
+                    b"Gr\x94\xE1e.txt",       // Größe.txt
+                ],
+                &["Müller Bericht.doc", "Übersicht.xls", "Größe.txt"],
+            ),
+            (
+                // 單一 CP437 檔名曾被 chardetng 誤判成 Shift_JIS（"M〕ler"）。
+                "cp437_single.zip",
+                "cp437_single",
+                &[b"M\x81ller Bericht.doc"],
+                &["Müller Bericht.doc"],
             ),
             (
                 "gbk.zip",
@@ -1316,7 +1404,8 @@ mod tests {
 
         for (zip_name, label, raw_names, expected_names) in cases {
             let zip_path = root.join(zip_name);
-            let entries: Vec<(&[u8], &[u8])> = raw_names.iter().map(|&n| (n, b"ok".as_slice())).collect();
+            let entries: Vec<(&[u8], &[u8])> =
+                raw_names.iter().map(|&n| (n, b"ok".as_slice())).collect();
             write_raw_stored_zip(&zip_path, &entries);
 
             let listing = list_archive_directory(&zip_path, "").unwrap();
@@ -1352,7 +1441,10 @@ mod tests {
         let zip_path = root.join("nfd.zip");
         write_raw_stored_zip(
             &zip_path,
-            &[(nfd_cafe.as_bytes(), b"latte"), (nfd_ga.as_bytes(), b"kana")],
+            &[
+                (nfd_cafe.as_bytes(), b"latte"),
+                (nfd_ga.as_bytes(), b"kana"),
+            ],
         );
 
         let listing = list_archive_directory(&zip_path, "").unwrap();
@@ -1419,6 +1511,65 @@ mod tests {
         assert!(!dest.join("__MACOSX").exists());
         assert_eq!(fs::read_to_string(dest.join("hello.txt")).unwrap(), "world");
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn short_big5_name_uses_locale_hint() {
+        // 測試.txt (CP950/Big5)：樣本太短，無提示時 chardetng 會猜成 EUC-KR。
+        let names = vec![b"\xb4\xfa\xb8\xd5.txt".to_vec()];
+        assert_eq!(
+            detect_legacy_encoding(&names, Some(b"tw")),
+            Some(encoding_rs::BIG5)
+        );
+        // 解碼後不含漢字／假名／韓文字的結果一律不採用。
+        let cp437 = vec![b"M\x81ller Bericht.doc".to_vec()];
+        assert_eq!(detect_legacy_encoding(&cp437, None), None);
+        assert_eq!(detect_legacy_encoding(&cp437, Some(b"tw")), None);
+        assert_eq!(detect_legacy_encoding(&[], Some(b"tw")), None);
+    }
+
+    #[test]
+    fn nfd_selection_matches_nfc_entry() {
+        let root = temp_dir("nfd_sel");
+        let zip_path = root.join("sel.zip");
+        write_raw_stored_zip(
+            &zip_path,
+            &[("caf\u{00e9}/a.txt".as_bytes(), b"a"), (b"other.txt", b"o")],
+        );
+        let matches = expand_archive_selection(&zip_path, &["cafe\u{0301}/".to_string()]).unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].inner, "caf\u{00e9}/a.txt");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nfd_and_nfc_duplicates_extract_once() {
+        let root = temp_dir("nfd_dup");
+        let zip_path = root.join("dup.zip");
+        write_raw_stored_zip(
+            &zip_path,
+            &[
+                ("cafe\u{0301}.txt".as_bytes(), b"first"),
+                ("caf\u{00e9}.txt".as_bytes(), b"second"),
+            ],
+        );
+        let nfc = "caf\u{00e9}.txt".to_string();
+        let matches = expand_archive_selection(&zip_path, std::slice::from_ref(&nfc)).unwrap();
+        assert_eq!(matches.len(), 1);
+
+        let dest = root.join("out");
+        fs::create_dir_all(&dest).unwrap();
+        let report = extract_archive_selection(
+            &zip_path,
+            std::slice::from_ref(&nfc),
+            &dest,
+            ConflictPolicy::Overwrite,
+        )
+        .unwrap();
+        assert_eq!(report.copied_files, 1);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(fs::read_to_string(dest.join(&nfc)).unwrap(), "first");
         let _ = fs::remove_dir_all(&root);
     }
 }
