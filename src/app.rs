@@ -26,6 +26,11 @@ use crate::core::archive::{
     extract_archive_selection_controlled, inner_path_from_entry, is_zip_file,
     list_archive_directory, read_archive_entry,
 };
+use crate::core::checksum::{
+    ChecksumAlgo, ChecksumCreateReport, ChecksumError, ChecksumOutput, ChecksumVerifyReport,
+    VerifyStatus, create_checksums_controlled, default_checksum_path, is_checksum_file,
+    replace_checksum_ext, validate_checksum_output, verify_checksum_file_controlled,
+};
 use crate::core::compare::{
     CompareKind, CompareResult, DiffRow, RowKind, compare_file_lists, compare_files,
     pick_compare_pair,
@@ -205,6 +210,8 @@ enum JobKind {
     Extract,
     Compress,
     Sync,
+    CreateChecksum,
+    VerifyChecksum,
 }
 
 impl JobKind {
@@ -217,6 +224,8 @@ impl JobKind {
             JobKind::Extract => tr!("Extract"),
             JobKind::Compress => tr!("Create ZIP"),
             JobKind::Sync => tr!("Synchronize"),
+            JobKind::CreateChecksum => tr!("Create Checksum"),
+            JobKind::VerifyChecksum => tr!("Verify Checksums"),
         }
     }
 }
@@ -224,6 +233,8 @@ impl JobKind {
 enum JobEvent {
     Progress(JobProgress),
     Finished(Result<OpReport, JobFailure>),
+    ChecksumCreated(Result<ChecksumCreateReport, ChecksumError>),
+    ChecksumVerified(Result<ChecksumVerifyReport, ChecksumError>),
 }
 
 enum JobFailure {
@@ -1356,6 +1367,78 @@ impl App {
         }));
     }
 
+    /// 開啟「建立校驗檔」對話框（支援 SHA-256 / MD5、單一檔或每檔獨立檔）。
+    fn start_create_checksum(&mut self) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        let active = self.active;
+        if self.panels[active].active_tab().is_archive() {
+            self.set_error(tr!("Checksums are not supported inside an archive."));
+            return;
+        }
+        let targets = self.panels[active].active_tab().targets();
+        if targets.is_empty() {
+            self.set_error(tr!("No file or folder selected to calculate checksums."));
+            return;
+        }
+        let base_dir = self.panels[active].active_tab().path.clone();
+        let sources: Vec<PathBuf> = targets.iter().map(|e| e.path.clone()).collect();
+        let algo = ChecksumAlgo::Sha256;
+        let output_path = default_checksum_path(&sources, &base_dir, algo);
+        self.modal = Some(Modal::CreateChecksum(CreateChecksumDialog {
+            panel: active,
+            sources,
+            base_dir,
+            algo,
+            output_path: display_path(&output_path),
+            separate_per_file: false,
+            error: None,
+        }));
+    }
+
+    /// 驗證目前游標（或單選）指向的 `.sha256` / `.md5` 校驗檔。
+    fn start_verify_checksum(&mut self, ctx: &egui::Context) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        let active = self.active;
+        if self.panels[active].active_tab().is_archive() {
+            self.set_error(tr!("Checksums are not supported inside an archive."));
+            return;
+        }
+        let targets = self.panels[active].active_tab().targets();
+        if targets.len() > 1 {
+            self.set_error(tr!("Select only one checksum file to verify."));
+            return;
+        }
+        let Some(entry) = targets.first() else {
+            self.set_error(tr!("Select a .sha256 or .md5 checksum file to verify."));
+            return;
+        };
+        if entry.is_dir_like() || !is_checksum_file(&entry.path) {
+            self.set_error(tr!("Select a .sha256 or .md5 checksum file to verify."));
+            return;
+        }
+        let path = entry.path.clone();
+        self.spawn_verify_checksum_job(ctx, path);
+    }
+
+    /// 工具列「Checksum」按鈕：單選／游標為校驗檔時直接驗證，否則開啟建立校驗檔對話框。
+    fn start_checksum_smart(&mut self, ctx: &egui::Context) {
+        let active = self.active;
+        let tab = self.panels[active].active_tab();
+        if !tab.is_archive() {
+            let targets = tab.targets();
+            if targets.len() == 1 && !targets[0].is_dir_like() && is_checksum_file(&targets[0].path)
+            {
+                self.start_verify_checksum(ctx);
+                return;
+            }
+        }
+        self.start_create_checksum();
+    }
+
     fn start_move(&mut self, rename_in_place: bool) {
         if !self.ensure_not_busy() {
             return;
@@ -2374,23 +2457,122 @@ impl App {
         });
     }
 
+    /// 啟動背景執行緒計算雜湊並寫入校驗檔。
+    fn spawn_create_checksum_job(
+        &mut self,
+        ctx: &egui::Context,
+        panel: usize,
+        sources: Vec<PathBuf>,
+        base_dir: PathBuf,
+        algo: ChecksumAlgo,
+        output: ChecksumOutput,
+    ) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        self.active = panel;
+        let (tx, cancel) = self.begin_job(JobKind::CreateChecksum, false, tr!("Preparing"), 0, 0);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let progress_tx = tx.clone();
+            let repaint_ctx = ctx.clone();
+            let mut last_emit = Instant::now() - Duration::from_secs(1);
+            let mut saw_work = false;
+            let mut callback = move |p: JobProgress| {
+                let first_work = !saw_work && p.items_total > 0;
+                if first_work || last_emit.elapsed() >= Duration::from_millis(50) {
+                    if first_work {
+                        saw_work = true;
+                    }
+                    last_emit = Instant::now();
+                    let _ = progress_tx.send(JobEvent::Progress(p));
+                    repaint_ctx.request_repaint();
+                }
+            };
+            let result = create_checksums_controlled(
+                &sources,
+                &base_dir,
+                algo,
+                output,
+                &cancel,
+                &mut callback,
+            );
+            let _ = tx.send(JobEvent::ChecksumCreated(result));
+            ctx.request_repaint();
+        });
+    }
+
+    /// 啟動背景執行緒驗證校驗檔內所有檔案。
+    fn spawn_verify_checksum_job(&mut self, ctx: &egui::Context, checksum_file: PathBuf) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        let (tx, cancel) = self.begin_job(JobKind::VerifyChecksum, false, tr!("Preparing"), 0, 0);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let progress_tx = tx.clone();
+            let repaint_ctx = ctx.clone();
+            let mut last_emit = Instant::now() - Duration::from_secs(1);
+            let mut saw_work = false;
+            let mut callback = move |p: JobProgress| {
+                let first_work = !saw_work && p.items_total > 0;
+                if first_work || last_emit.elapsed() >= Duration::from_millis(50) {
+                    if first_work {
+                        saw_work = true;
+                    }
+                    last_emit = Instant::now();
+                    let _ = progress_tx.send(JobEvent::Progress(p));
+                    repaint_ctx.request_repaint();
+                }
+            };
+            let result = verify_checksum_file_controlled(&checksum_file, &cancel, &mut callback);
+            let _ = tx.send(JobEvent::ChecksumVerified(result));
+            ctx.request_repaint();
+        });
+    }
+
     fn poll_job(&mut self) {
-        let mut finished: Option<(JobKind, Result<OpReport, JobFailure>, bool)> = None;
+        enum JobDone {
+            Standard(Result<OpReport, JobFailure>),
+            ChecksumCreated(Result<ChecksumCreateReport, ChecksumError>),
+            ChecksumVerified(Result<ChecksumVerifyReport, ChecksumError>),
+        }
+        let mut finished: Option<(JobKind, JobDone, bool)> = None;
         if let Some(job) = self.job.as_mut() {
             loop {
                 match job.receiver.try_recv() {
                     Ok(JobEvent::Progress(progress)) => job.progress = progress,
                     Ok(JobEvent::Finished(result)) => {
-                        finished = Some((job.kind, result, job.clear_cut_on_success));
+                        finished = Some((
+                            job.kind,
+                            JobDone::Standard(result),
+                            job.clear_cut_on_success,
+                        ));
+                        break;
+                    }
+                    Ok(JobEvent::ChecksumCreated(result)) => {
+                        finished = Some((
+                            job.kind,
+                            JobDone::ChecksumCreated(result),
+                            job.clear_cut_on_success,
+                        ));
+                        break;
+                    }
+                    Ok(JobEvent::ChecksumVerified(result)) => {
+                        finished = Some((
+                            job.kind,
+                            JobDone::ChecksumVerified(result),
+                            job.clear_cut_on_success,
+                        ));
                         break;
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
                         finished = Some((
                             job.kind,
-                            Err(JobFailure::Message(
+                            JobDone::Standard(Err(JobFailure::Message(
                                 tr!("worker ended unexpectedly").to_string(),
-                            )),
+                            ))),
                             job.clear_cut_on_success,
                         ));
                         break;
@@ -2398,15 +2580,15 @@ impl App {
                 }
             }
         }
-        let Some((kind, result, clear_cut)) = finished else {
+        let Some((kind, done, clear_cut)) = finished else {
             return;
         };
         self.job = None;
         self.confirm_close_job = false;
         self.allow_close_with_job = false;
         self.refresh_both_active_panels();
-        match result {
-            Ok(report) => {
+        match done {
+            JobDone::Standard(Ok(report)) => {
                 if clear_cut {
                     let had_system = self
                         .clipboard
@@ -2420,10 +2602,84 @@ impl App {
                 }
                 self.set_status(format_job_success(kind, &report));
             }
-            Err(JobFailure::Cancelled(report)) => {
+            JobDone::Standard(Err(JobFailure::Cancelled(report))) => {
                 self.set_status(format_job_cancelled(kind, &report));
             }
-            Err(JobFailure::Message(message)) => {
+            JobDone::Standard(Err(JobFailure::Message(message))) => {
+                self.fail(tr!("{} failed", kind.title()), message);
+            }
+            JobDone::ChecksumCreated(Ok(report)) => {
+                if report.entries.len() == 1 && report.files_written == 1 {
+                    let entry = &report.entries[0];
+                    let out_name = entry
+                        .output_file
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| display_path(&entry.output_file));
+                    self.set_status(tr!(
+                        "Created {} checksum -> {} ({})",
+                        report.algo.label(),
+                        out_name,
+                        &entry.digest
+                    ));
+                } else {
+                    self.set_status(tr!(
+                        "Created {} checksums for {} file(s) ({} file(s) written, {})",
+                        report.algo.label(),
+                        report.entries.len(),
+                        report.files_written,
+                        format_size(report.bytes_processed)
+                    ));
+                }
+            }
+            JobDone::ChecksumCreated(Err(ChecksumError::Cancelled { done_files, .. })) => {
+                if done_files > 0 {
+                    self.set_status(tr!(
+                        "{} cancelled ({} file(s) hashed)",
+                        kind.title(),
+                        done_files
+                    ));
+                } else {
+                    self.set_status(tr!("{} cancelled", kind.title()));
+                }
+            }
+            JobDone::ChecksumCreated(Err(ChecksumError::Message(message))) => {
+                self.fail(tr!("{} failed", kind.title()), message);
+            }
+            JobDone::ChecksumVerified(Ok(report)) => {
+                if report.has_failures() {
+                    self.set_error(tr!(
+                        "Verify finished: {} OK, {} mismatch, {} missing, {} error(s)",
+                        report.ok_count,
+                        report.mismatch_count,
+                        report.missing_count,
+                        report.error_count
+                    ));
+                } else {
+                    self.set_status(tr!(
+                        "Verify passed: all {} file(s) OK ({})",
+                        report.ok_count,
+                        format_size(report.bytes_processed)
+                    ));
+                }
+                self.modal = Some(Modal::VerifyChecksum(VerifyChecksumDialog {
+                    report,
+                    only_errors: false,
+                    copied_notice: false,
+                }));
+            }
+            JobDone::ChecksumVerified(Err(ChecksumError::Cancelled { done_files, .. })) => {
+                if done_files > 0 {
+                    self.set_status(tr!(
+                        "{} cancelled ({} file(s) verified)",
+                        kind.title(),
+                        done_files
+                    ));
+                } else {
+                    self.set_status(tr!("{} cancelled", kind.title()));
+                }
+            }
+            JobDone::ChecksumVerified(Err(ChecksumError::Message(message))) => {
                 self.fail(tr!("{} failed", kind.title()), message);
             }
         }
@@ -2678,7 +2934,7 @@ impl App {
                     modifiers,
                     ..
                 } => {
-                    self.handle_key(key, modifiers, wants_kb);
+                    self.handle_key(ctx, key, modifiers, wants_kb);
                 }
                 _ => {}
             }
@@ -2711,13 +2967,13 @@ impl App {
         }
     }
 
-    fn handle_key(&mut self, key: Key, m: egui::Modifiers, wants_kb: bool) {
+    fn handle_key(&mut self, ctx: &egui::Context, key: Key, m: egui::Modifiers, wants_kb: bool) {
         let shortcut = Shortcut::from_event(key, m);
         // 文字框有焦點時只處理功能鍵與「設定」（Cmd+, 等），其餘按鍵交給文字框。
         if let Some(command) = self.keymap.lookup(shortcut)
             && (!wants_kb || shortcut.is_function_key() || command == Command::Settings)
         {
-            self.run_command(command);
+            self.run_command(ctx, command);
             return;
         }
         if wants_kb || shortcut.is_function_key() {
@@ -2799,7 +3055,7 @@ impl App {
     }
 
     /// 執行快速鍵對應的指令。
-    fn run_command(&mut self, command: Command) {
+    fn run_command(&mut self, ctx: &egui::Context, command: Command) {
         let active = self.active;
         match command {
             Command::DrivesLeft => self.start_drive_picker(LEFT),
@@ -2865,6 +3121,8 @@ impl App {
             Command::FindFiles => self.start_finder(),
             Command::Compare => self.start_compare(),
             Command::SyncDirs => self.start_sync_dirs(),
+            Command::CreateChecksum => self.start_create_checksum(),
+            Command::VerifyChecksum => self.start_verify_checksum(ctx),
             Command::CommandHistory => self.show_command_history(),
         }
     }
@@ -3151,6 +3409,14 @@ impl App {
             ContextMenuAction::SyncDirs { panel } => {
                 self.active = panel;
                 self.start_sync_dirs();
+            }
+            ContextMenuAction::CreateChecksum { panel } => {
+                self.active = panel;
+                self.start_create_checksum();
+            }
+            ContextMenuAction::VerifyChecksum { panel } => {
+                self.active = panel;
+                self.start_verify_checksum(ctx);
             }
             ContextMenuAction::CalculateSpace { panel } => {
                 self.active = panel;
@@ -3463,6 +3729,11 @@ impl App {
                         tr!("Hide Same"),
                         keymap.hint(Command::HideSame),
                     ),
+                    (
+                        Icon::Checksum,
+                        tr!("Checksum"),
+                        tr!("Create or verify SHA-256 / MD5 checksums").to_string(),
+                    ),
                 ];
                 for (idx, (icon, label, tip)) in items.into_iter().enumerate() {
                     if idx == 5 || idx == 7 {
@@ -3503,6 +3774,7 @@ impl App {
             Some(Icon::Sync) => self.start_sync_dirs(),
             Some(Icon::CompareLists) => self.start_compare_lists(false),
             Some(Icon::HideSame) => self.start_compare_lists(true),
+            Some(Icon::Checksum) => self.start_checksum_smart(ui.ctx()),
             _ => {}
         }
     }
@@ -3966,6 +4238,9 @@ impl App {
                                                 is_zip: !in_archive
                                                     && !entry.is_dir_like()
                                                     && is_zip_file(&entry.path),
+                                                is_checksum: !in_archive
+                                                    && !entry.is_dir_like()
+                                                    && is_checksum_file(&entry.path),
                                                 in_archive,
                                                 in_search_feed,
                                                 target_count,
@@ -4414,6 +4689,15 @@ impl App {
                 compress,
             } => {
                 self.spawn_compress_job(ctx, panel, zip_path, sources, compress);
+            }
+            Outcome::CreateChecksum {
+                panel,
+                sources,
+                base_dir,
+                algo,
+                output,
+            } => {
+                self.spawn_create_checksum_job(ctx, panel, sources, base_dir, algo, output);
             }
             Outcome::SearchGoTo {
                 panel,
@@ -4936,6 +5220,24 @@ struct PackDialog {
     error: Option<String>,
 }
 
+/// 建立校驗檔（SHA-256 / MD5）對話框狀態。
+struct CreateChecksumDialog {
+    panel: usize,
+    sources: Vec<PathBuf>,
+    base_dir: PathBuf,
+    algo: ChecksumAlgo,
+    output_path: String,
+    separate_per_file: bool,
+    error: Option<String>,
+}
+
+/// 驗證校驗檔結果視窗狀態。
+struct VerifyChecksumDialog {
+    report: ChecksumVerifyReport,
+    only_errors: bool,
+    copied_notice: bool,
+}
+
 struct MultiRenameDialog {
     panel: usize,
     sources: Vec<PathBuf>,
@@ -5158,6 +5460,8 @@ enum Modal {
     CommandHistory(CommandHistoryDialog),
     Extract(ExtractDialog),
     Pack(PackDialog),
+    CreateChecksum(CreateChecksumDialog),
+    VerifyChecksum(VerifyChecksumDialog),
     Finder(FinderDialog),
     Compare(CompareDialog),
     Sync(SyncDialog),
@@ -5236,6 +5540,13 @@ enum Outcome {
         zip_path: PathBuf,
         sources: Vec<PathBuf>,
         compress: bool,
+    },
+    CreateChecksum {
+        panel: usize,
+        sources: Vec<PathBuf>,
+        base_dir: PathBuf,
+        algo: ChecksumAlgo,
+        output: ChecksumOutput,
     },
     SearchGoTo {
         panel: usize,
@@ -5651,6 +5962,7 @@ fn format_job_success(kind: JobKind, report: &OpReport) -> String {
             report.removed,
             skipped
         ),
+        JobKind::CreateChecksum | JobKind::VerifyChecksum => String::new(),
     }
 }
 
@@ -5698,6 +6010,8 @@ fn render_modal(
         Modal::CommandHistory(dialog) => render_command_history_dialog(ctx, dialog),
         Modal::Extract(dialog) => render_extract_dialog(ctx, dialog),
         Modal::Pack(dialog) => render_pack_dialog(ctx, dialog),
+        Modal::CreateChecksum(dialog) => render_create_checksum_dialog(ctx, dialog),
+        Modal::VerifyChecksum(dialog) => render_verify_checksum_dialog(ctx, dialog),
         Modal::Finder(dialog) => render_finder_dialog(ctx, dialog),
         Modal::Compare(dialog) => render_compare_dialog(ctx, dialog),
         Modal::Sync(dialog) => render_sync_dialog(ctx, dialog),
@@ -6957,6 +7271,308 @@ fn render_pack_dialog(ctx: &egui::Context, dialog: &mut PackDialog) -> Outcome {
                 .small()
                 .color(text_gray()),
             );
+        });
+    outcome
+}
+
+/// 繪製「建立校驗檔（SHA-256 / MD5）」對話框。
+fn render_create_checksum_dialog(
+    ctx: &egui::Context,
+    dialog: &mut CreateChecksumDialog,
+) -> Outcome {
+    let mut outcome = Outcome::Keep;
+    egui::Window::new(tr!("Create Checksum File"))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(540.0)
+        .show(ctx, |ui| {
+            ui.label(tr!(
+                "Calculate checksums for {} item(s) (folders are scanned recursively):",
+                dialog.sources.len()
+            ));
+            for source in dialog.sources.iter().take(4) {
+                let name = source
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| display_path(source));
+                ui.label(format!("  - {name}"));
+            }
+            if dialog.sources.len() > 4 {
+                ui.label(tr!("  ... and {} more", dialog.sources.len() - 4));
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(tr!("Algorithm:"));
+                for algo in ChecksumAlgo::ALL {
+                    let selected = dialog.algo == algo;
+                    let tone = if selected { Tone::Blue } else { Tone::Silver };
+                    if skin::button_tone(ui, algo.label(), tone).clicked() && !selected {
+                        dialog.algo = algo;
+                        dialog.output_path = replace_checksum_ext(&dialog.output_path, algo);
+                        dialog.error = None;
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            if skin::checkbox(
+                ui,
+                &mut dialog.separate_per_file,
+                tr!("Create separate checksum file for each file"),
+            )
+            .changed()
+            {
+                dialog.error = None;
+            }
+            ui.add_enabled_ui(!dialog.separate_per_file, |ui| {
+                ui.horizontal(|ui| {
+                    let lbl = ui.label(tr!("Checksum file:"));
+                    if skin::field(
+                        ui,
+                        egui::TextEdit::singleline(&mut dialog.output_path)
+                            .desired_width(390.0)
+                            .font(TextStyle::Monospace),
+                    )
+                    .labelled_by(lbl.id)
+                    .changed()
+                    {
+                        dialog.error = None;
+                    }
+                });
+            });
+            if !dialog.separate_per_file {
+                let target_preview = resolve_typed_path(&dialog.base_dir, &dialog.output_path);
+                if target_preview.exists() {
+                    ui.colored_label(
+                        Color32::from_rgb(180, 100, 0),
+                        tr!("Target exists and will be overwritten when hashing succeeds."),
+                    );
+                }
+            } else {
+                ui.colored_label(
+                    Color32::from_rgb(180, 100, 0),
+                    tr!("Existing checksum files next to each file will be overwritten; .sha256 / .md5 files are skipped."),
+                );
+            }
+            if let Some(err) = &dialog.error {
+                ui.colored_label(error_red(), err);
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if skin::button_tone(ui, tr!("Create"), Tone::Blue).clicked() {
+                    if dialog.separate_per_file {
+                        outcome = Outcome::CreateChecksum {
+                            panel: dialog.panel,
+                            sources: dialog.sources.clone(),
+                            base_dir: dialog.base_dir.clone(),
+                            algo: dialog.algo,
+                            output: ChecksumOutput::SeparatePerFile,
+                        };
+                    } else {
+                        let text = dialog.output_path.trim().trim_matches('"');
+                        if text.is_empty() {
+                            dialog.error = Some(tr!("Enter a checksum file path.").to_string());
+                        } else {
+                            let target = resolve_typed_path(&dialog.base_dir, text);
+                            if let Err(err) = validate_checksum_output(&target) {
+                                dialog.error = Some(err.to_string());
+                            } else if let Some(source) = dialog
+                                .sources
+                                .iter()
+                                .find(|source| same_path(source, &target))
+                            {
+                                dialog.error = Some(tr!(
+                                    "Output checksum file cannot overwrite a source file: {}",
+                                    display_path(source)
+                                ));
+                            } else {
+                                outcome = Outcome::CreateChecksum {
+                                    panel: dialog.panel,
+                                    sources: dialog.sources.clone(),
+                                    base_dir: dialog.base_dir.clone(),
+                                    algo: dialog.algo,
+                                    output: ChecksumOutput::SingleFile(target),
+                                };
+                            }
+                        }
+                    }
+                }
+                if skin::button(ui, tr!("Cancel")).clicked() {
+                    outcome = Outcome::Close;
+                }
+            });
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(tr!(
+                    "Checksum calculation runs in the background with progress and Cancel."
+                ))
+                .small()
+                .color(text_gray()),
+            );
+        });
+    outcome
+}
+
+/// 組合純文字驗證報告，供使用者複製到剪貼簿。
+fn format_verify_report_text(report: &ChecksumVerifyReport) -> String {
+    let mut out = format!(
+        "Checksum file: {}\nSummary: {} total, {} OK, {} mismatch, {} missing, {} error(s)\n\n",
+        display_path(&report.checksum_file),
+        report.items.len(),
+        report.ok_count,
+        report.mismatch_count,
+        report.missing_count,
+        report.error_count,
+    );
+    for item in &report.items {
+        match &item.status {
+            VerifyStatus::Ok => {
+                out.push_str(&format!("[OK]       {}\n", item.rel_path));
+            }
+            VerifyStatus::Mismatch { actual } => {
+                out.push_str(&format!(
+                    "[MISMATCH] {}\n           expected: {}\n           actual:   {}\n",
+                    item.rel_path, item.expected, actual
+                ));
+            }
+            VerifyStatus::Missing => {
+                out.push_str(&format!("[MISSING]  {}\n", item.rel_path));
+            }
+            VerifyStatus::Error(err) => {
+                out.push_str(&format!("[ERROR]    {} ({err})\n", item.rel_path));
+            }
+        }
+    }
+    out
+}
+
+/// 繪製「驗證校驗檔結果」對話框。
+fn render_verify_checksum_dialog(
+    ctx: &egui::Context,
+    dialog: &mut VerifyChecksumDialog,
+) -> Outcome {
+    let mut outcome = Outcome::Keep;
+    let report = &dialog.report;
+
+    egui::Window::new(tr!("Verify Checksums"))
+        .collapsible(false)
+        .resizable(true)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(680.0)
+        .default_height(440.0)
+        .show(ctx, |ui| {
+            let ok_color = if ui.visuals().dark_mode {
+                Color32::from_rgb(112, 224, 140)
+            } else {
+                Color32::from_rgb(20, 128, 52)
+            };
+            let warn_color = if ui.visuals().dark_mode {
+                Color32::from_rgb(245, 190, 90)
+            } else {
+                Color32::from_rgb(180, 100, 0)
+            };
+            ui.label(
+                RichText::new(display_path(&report.checksum_file))
+                    .monospace()
+                    .small()
+                    .color(text_gray()),
+            );
+            ui.add_space(4.0);
+            let summary_color = if report.has_failures() {
+                error_red()
+            } else {
+                ok_color
+            };
+            ui.colored_label(
+                summary_color,
+                tr!(
+                    "Total: {} | OK: {} | Mismatch: {} | Missing: {} | Errors: {}",
+                    report.items.len(),
+                    report.ok_count,
+                    report.mismatch_count,
+                    report.missing_count,
+                    report.error_count
+                ),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                skin::checkbox(ui, &mut dialog.only_errors, tr!("Only show errors"));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if skin::button(ui, tr!("Copy report")).clicked() {
+                        ctx.copy_text(format_verify_report_text(report));
+                        dialog.copied_notice = true;
+                    }
+                    if dialog.copied_notice {
+                        ui.label(
+                            RichText::new(tr!("Copied to clipboard"))
+                                .small()
+                                .color(ok_color),
+                        );
+                    }
+                });
+            });
+            ui.separator();
+
+            egui::ScrollArea::vertical()
+                .max_height(280.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let mut shown = 0usize;
+                    for item in &report.items {
+                        if dialog.only_errors && matches!(item.status, VerifyStatus::Ok) {
+                            continue;
+                        }
+                        shown += 1;
+                        let (badge, color) = match &item.status {
+                            VerifyStatus::Ok => ("[OK]", ok_color),
+                            VerifyStatus::Mismatch { .. } => ("[MISMATCH]", error_red()),
+                            VerifyStatus::Missing => ("[MISSING]", warn_color),
+                            VerifyStatus::Error(_) => ("[ERROR]", error_red()),
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(badge).monospace().strong().color(color));
+                            ui.label(RichText::new(&item.rel_path).monospace());
+                        });
+                        match &item.status {
+                            VerifyStatus::Mismatch { actual } => {
+                                ui.label(
+                                    RichText::new(format!("    expected: {}", item.expected))
+                                        .monospace()
+                                        .small()
+                                        .color(text_gray()),
+                                );
+                                ui.label(
+                                    RichText::new(format!("    actual:   {actual}"))
+                                        .monospace()
+                                        .small()
+                                        .color(error_red()),
+                                );
+                            }
+                            VerifyStatus::Error(err) => {
+                                ui.label(
+                                    RichText::new(format!("    {err}"))
+                                        .small()
+                                        .color(error_red()),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                    if shown == 0 {
+                        ui.label(
+                            RichText::new(tr!("No errors to display."))
+                                .small()
+                                .color(text_gray()),
+                        );
+                    }
+                });
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if skin::button_tone(ui, tr!("Close"), Tone::Blue).clicked() {
+                    outcome = Outcome::Close;
+                }
+            });
         });
     outcome
 }
@@ -10475,6 +11091,193 @@ mod tests {
         assert!(ini.contains("show_toolbar=0"), "{ini}");
         assert!(ini.contains("delete_to_trash=0"), "{ini}");
         assert!(ini.contains("external_editor=code -g \"%1\""), "{ini}");
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn checksum_create_and_verify_from_ui_reports_ok_and_mismatch() {
+        let root = temp_root("checksum_ui");
+        let left = root.join("left");
+        let right = root.join("right");
+        let sub = left.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("hello.txt"), b"hello world").unwrap();
+        std::fs::write(sub.join("nested.txt"), b"nested data").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        for _ in 0..3 {
+            harness.step();
+        }
+
+        // 全選後點擊工具列 Checksum 開啟建立校驗檔對話框。
+        harness.state_mut().panels[LEFT]
+            .active_tab_mut()
+            .select_all();
+        harness.step();
+        harness
+            .get_by_role_and_label(
+                egui::Role::Button,
+                "Create or verify SHA-256 / MD5 checksums",
+            )
+            .click();
+        harness.run();
+
+        // 確認對話框開啟，預設為 SHA-256；切換 MD5 應自動把副檔名改為 .md5，再切回 SHA-256。
+        assert!(matches!(
+            harness.state().modal,
+            Some(Modal::CreateChecksum(_))
+        ));
+        harness
+            .get_by_role_and_label(egui::Role::Button, "MD5")
+            .click();
+        harness.run();
+        if let Some(Modal::CreateChecksum(dialog)) = &harness.state().modal {
+            assert_eq!(dialog.algo, ChecksumAlgo::Md5);
+            assert!(
+                dialog.output_path.ends_with(".md5"),
+                "{}",
+                dialog.output_path
+            );
+        } else {
+            panic!("expected CreateChecksum dialog");
+        }
+        harness
+            .get_by_role_and_label(egui::Role::Button, "SHA-256")
+            .click();
+        harness.run();
+        if let Some(Modal::CreateChecksum(dialog)) = &harness.state().modal {
+            assert_eq!(dialog.algo, ChecksumAlgo::Sha256);
+            assert!(
+                dialog.output_path.ends_with(".sha256"),
+                "{}",
+                dialog.output_path
+            );
+        } else {
+            panic!("expected CreateChecksum dialog");
+        }
+
+        // 按下 Create 執行背景計算。
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Create")
+            .click();
+        harness.step();
+        wait_for_job(&mut harness);
+
+        let checksum_file = left.join("left.sha256");
+        assert!(
+            checksum_file.is_file(),
+            "expected left.sha256 to be created"
+        );
+        let content = std::fs::read_to_string(&checksum_file).unwrap();
+        assert!(content.contains("*hello.txt\n"), "{content}");
+        assert!(content.contains("*sub/nested.txt\n"), "{content}");
+
+        // 將游標移到 left.sha256（清除選取）並點擊 Checksum（智慧驗證）。
+        {
+            let tab = harness.state_mut().panels[LEFT].active_tab_mut();
+            tab.deselect_all();
+            let idx = tab
+                .entries
+                .iter()
+                .position(|e| e.name == "left.sha256")
+                .expect("left.sha256 in panel");
+            tab.set_cursor(idx);
+        }
+        harness.step();
+        harness
+            .get_by_role_and_label(
+                egui::Role::Button,
+                "Create or verify SHA-256 / MD5 checksums",
+            )
+            .click();
+        harness.step();
+        wait_for_job(&mut harness);
+        harness.run();
+
+        if let Some(Modal::VerifyChecksum(dialog)) = &harness.state().modal {
+            assert_eq!(dialog.report.ok_count, 2);
+            assert!(!dialog.report.has_failures());
+        } else {
+            panic!("expected VerifyChecksum dialog after verification");
+        }
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Close")
+            .click();
+        harness.run();
+        assert!(harness.state().modal.is_none());
+
+        // 竄改 hello.txt 後再次驗證，確認回報 1 筆不符。
+        std::fs::write(left.join("hello.txt"), b"modified").unwrap();
+        harness
+            .get_by_role_and_label(
+                egui::Role::Button,
+                "Create or verify SHA-256 / MD5 checksums",
+            )
+            .click();
+        harness.step();
+        wait_for_job(&mut harness);
+
+        if let Some(Modal::VerifyChecksum(dialog)) = &harness.state().modal {
+            assert_eq!(dialog.report.ok_count, 1);
+            assert_eq!(dialog.report.mismatch_count, 1);
+            assert!(dialog.report.has_failures());
+        } else {
+            panic!("expected VerifyChecksum dialog on mismatch");
+        }
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn checksum_separate_per_file_creates_md5_sidecars() {
+        let root = temp_root("checksum_sep");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("a.txt"), b"aaa").unwrap();
+        std::fs::write(left.join("b.txt"), b"bbb").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        for _ in 0..3 {
+            harness.step();
+        }
+
+        harness.state_mut().panels[LEFT]
+            .active_tab_mut()
+            .select_all();
+        harness.step();
+        harness
+            .get_by_role_and_label(
+                egui::Role::Button,
+                "Create or verify SHA-256 / MD5 checksums",
+            )
+            .click();
+        harness.run();
+
+        harness
+            .get_by_role_and_label(egui::Role::Button, "MD5")
+            .click();
+        harness.run();
+        harness
+            .get_by_role_and_label(
+                egui::Role::CheckBox,
+                "Create separate checksum file for each file",
+            )
+            .click();
+        harness.run();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Create")
+            .click();
+        harness.step();
+        wait_for_job(&mut harness);
+
+        assert!(left.join("a.txt.md5").is_file());
+        assert!(left.join("b.txt.md5").is_file());
 
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);

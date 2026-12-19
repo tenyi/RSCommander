@@ -212,7 +212,6 @@
 ## 4. 後續待辦（建議順序）
 
 1. **檔案工具擴充**：
-   - **計算與驗證雜湊值（SHA256 / MD5）**：可從右鍵選單與工具列啟動，支援產生 `.sha256` / `.md5` 校驗檔與驗證。
    - **分割／合併檔案（Split / Combine files）**：依指定大小分割大檔並重新合併。
    - **慢點兩下就地編輯檔名（Inline Rename）**：點選已選取項目的檔名直接就地編輯；需於**設定視窗**內提供開關選項（預設或可自由切換），配合不同使用者的操作習慣。
 2. **Phase 3 其他剩餘**：Quick View 獨立視窗、7z / zstd（Rust 套件）與 RAR（外部程式加密，無外部程式時 open source 解密）、自訂欄位。
@@ -241,7 +240,8 @@ src/
     format.rs       大小 / 日期 / 屬性格式化
     ops.rs          copy / move / delete / recycle / mkdir / new file（含 controlled、validate_copy_to / collect_conflicts_to / execute_copy_to_controlled）
     rename.rs       多重改名規則、兩階段執行
-    archive.rs      ZIP 瀏覽 / entry 讀取 / 解壓 / 壓縮（含 zip-slip 防護）
+    archive.rs      ZIP 瀏覽 / entry 讀取 / 解壓 / 壓縮（含 zip-slip 防護與跨平台編碼偵測）
+    checksum.rs     SHA-256 / MD5 雜湊計算、校驗檔建立（單一／每檔獨立）與驗證（相容 GNU / BSD 格式）
     search.rs       遞迴檔名 / 內容搜尋
     compare.rs      Compare by content（compare_files、pick_compare_pair 選取配對）+ Compare file lists（compare_file_lists）
     sync.rs         Synchronize directories（MTIME_TOLERANCE 2 秒容忍已 pub 供 compare 共用）

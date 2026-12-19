@@ -48,6 +48,8 @@ pub enum ContextMenuAction {
     CompareByContent { panel: usize },
     FindInFolder { panel: usize },
     SyncDirs { panel: usize },
+    CreateChecksum { panel: usize },
+    VerifyChecksum { panel: usize },
     CalculateSpace { panel: usize },
     Properties { panel: usize },
 
@@ -91,6 +93,7 @@ pub struct EntryMenuContext {
     pub panel: usize,
     pub is_dir: bool,
     pub is_zip: bool,
+    pub is_checksum: bool,
     pub in_archive: bool,
     pub in_search_feed: bool,
     pub target_count: usize,
@@ -559,6 +562,32 @@ pub fn render_entry_menu(
         false,
     ) {
         picked = Some(ContextMenuAction::SyncDirs { panel });
+    }
+    if menu_item(
+        ui,
+        icons,
+        Some(Icon::Checksum),
+        tr!("Create checksum file..."),
+        &keymap.label(Command::CreateChecksum),
+        writable,
+        false,
+    ) {
+        picked = Some(ContextMenuAction::CreateChecksum { panel });
+    }
+    if writable
+        && ctx.is_checksum
+        && single
+        && menu_item(
+            ui,
+            icons,
+            Some(Icon::Checksum),
+            tr!("Verify checksums"),
+            &keymap.label(Command::VerifyChecksum),
+            true,
+            false,
+        )
+    {
+        picked = Some(ContextMenuAction::VerifyChecksum { panel });
     }
     if menu_item(
         ui,

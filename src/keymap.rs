@@ -127,6 +127,8 @@ pub enum Command {
     FindFiles,
     Compare,
     SyncDirs,
+    CreateChecksum,
+    VerifyChecksum,
     CommandHistory,
 }
 
@@ -159,7 +161,7 @@ impl Category {
 
 impl Command {
     /// 所有指令（說明畫面依此順序列出）。
-    pub const ALL: [Command; 54] = [
+    pub const ALL: [Command; 56] = [
         Command::DrivesLeft,
         Command::DrivesRight,
         Command::Back,
@@ -213,6 +215,8 @@ impl Command {
         Command::FindFiles,
         Command::Compare,
         Command::SyncDirs,
+        Command::CreateChecksum,
+        Command::VerifyChecksum,
         Command::CommandHistory,
     ];
 
@@ -272,6 +276,8 @@ impl Command {
             Command::FindFiles => tr!("Find Files"),
             Command::Compare => tr!("Compare"),
             Command::SyncDirs => tr!("Sync Dirs"),
+            Command::CreateChecksum => tr!("Create Checksum File"),
+            Command::VerifyChecksum => tr!("Verify Checksums"),
             Command::CommandHistory => tr!("Command history"),
         }
     }
@@ -326,7 +332,8 @@ impl Command {
             | CutFiles
             | PasteFiles
             | Properties => Category::Files,
-            Help | Settings | FindFiles | Compare | SyncDirs | CommandHistory => Category::Tools,
+            Help | Settings | FindFiles | Compare | SyncDirs | CreateChecksum | VerifyChecksum
+            | CommandHistory => Category::Tools,
         }
     }
 }
@@ -607,6 +614,8 @@ impl Keymap {
             (k(Key::F7).alt(), FindFiles),
             (k(Key::C).alt(), Compare),
             (k(Key::S).alt(), SyncDirs),
+            (k(Key::H).ctrl().shift(), CreateChecksum),
+            (k(Key::H).alt().shift(), VerifyChecksum),
             (k(Key::F8).alt(), CommandHistory),
         ]
     }
@@ -750,6 +759,10 @@ impl Keymap {
             (k(Key::C).alt(), Compare),
             (k(Key::S).cmd().alt(), SyncDirs),
             (k(Key::S).alt(), SyncDirs),
+            (k(Key::H).cmd().shift(), CreateChecksum),
+            (k(Key::H).ctrl().shift(), CreateChecksum),
+            (k(Key::V).cmd().alt(), VerifyChecksum),
+            (k(Key::H).alt().shift(), VerifyChecksum),
             (k(Key::L).cmd().alt(), CommandHistory),
             (k(Key::F8).alt(), CommandHistory),
         ]

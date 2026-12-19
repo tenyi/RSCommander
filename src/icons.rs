@@ -53,10 +53,11 @@ pub enum Icon {
     Paste,
     Run,
     History,
+    Checksum,
 }
 
 impl Icon {
-    pub const ALL: [Icon; 41] = [
+    pub const ALL: [Icon; 42] = [
         Icon::Parent,
         Icon::Folder,
         Icon::File,
@@ -98,13 +99,15 @@ impl Icon {
         Icon::Paste,
         Icon::Run,
         Icon::History,
+        Icon::Checksum,
     ];
 }
 
 /// 依副檔名（不含點、不分大小寫）挑選檔案圖示。
 pub fn icon_for_extension(ext: &str) -> Icon {
     match ext.to_ascii_lowercase().as_str() {
-        "txt" | "md" | "log" | "ini" | "cfg" | "conf" | "csv" | "nfo" | "rtf" => Icon::Text,
+        "txt" | "md" | "log" | "ini" | "cfg" | "conf" | "csv" | "nfo" | "rtf" | "sha256"
+        | "md5" => Icon::Text,
         "rs" | "c" | "h" | "cpp" | "hpp" | "cc" | "cs" | "java" | "kt" | "py" | "js" | "ts"
         | "tsx" | "jsx" | "go" | "rb" | "php" | "swift" | "m" | "sh" | "zsh" | "bat" | "ps1"
         | "html" | "htm" | "css" | "json" | "toml" | "yaml" | "yml" | "xml" | "sql" | "lua" => {
@@ -631,7 +634,8 @@ pub fn render_icon(icon: Icon, size: usize) -> Canvas {
         | Icon::CopyClip
         | Icon::Paste
         | Icon::Run
-        | Icon::History => draw_tool_icon(&mut c, icon),
+        | Icon::History
+        | Icon::Checksum => draw_tool_icon(&mut c, icon),
         _ => {
             draw_page(&mut c);
             draw_page_decoration(&mut c, icon);
@@ -1664,6 +1668,41 @@ fn draw_tool_icon(c: &mut Canvas, icon: Icon) {
             c.fill(|x, y| circle(x, y, 32.0, 32.0, 2.2), |_, _| hex(0xD9262A));
             gloss(c, face, 6.0, 28.0, 0.3);
             c.stroke(face, 1.0, alpha(hex(0x3E454D), 0.9));
+        }
+        Icon::Checksum => {
+            // 3D 擬物化翡翠綠盾牌＋白色打勾，象徵雜湊與完整性驗證。
+            let shield = |x: f32, y: f32| {
+                polygon(
+                    x,
+                    y,
+                    &[
+                        (32.0, 7.0),
+                        (53.0, 14.0),
+                        (51.0, 35.0),
+                        (32.0, 56.0),
+                        (13.0, 35.0),
+                        (11.0, 14.0),
+                    ],
+                ) - 2.0
+            };
+            c.fill_soft(|x, y| shield(x, y - 2.5), |_, _| alpha(BLACK, 0.42), 2.5);
+            c.fill(shield, |_, y| {
+                vgrad(y, 6.0, 58.0, hex(0x52D88A), hex(0x167844))
+            });
+            c.stroke(shield, 1.4, alpha(hex(0x0B4A28), 0.92));
+            gloss(c, shield, 6.0, 30.0, 0.38);
+            // 白色打勾（附微弱陰影增加立體感）
+            let check = |x: f32, y: f32| {
+                segment(x, y, (21.5, 32.5), (29.0, 40.5), 3.1).min(segment(
+                    x,
+                    y,
+                    (29.0, 40.5),
+                    (43.5, 23.0),
+                    3.1,
+                ))
+            };
+            c.fill_soft(|x, y| check(x, y - 1.5), |_, _| alpha(BLACK, 0.35), 1.5);
+            c.fill(check, |_, _| WHITE);
         }
         _ => {}
     }

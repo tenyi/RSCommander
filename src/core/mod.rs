@@ -1,4 +1,5 @@
 pub mod archive;
+pub mod checksum;
 pub mod compare;
 pub mod config;
 pub mod entry;
