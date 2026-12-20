@@ -41,6 +41,124 @@ impl Default for TabConfig {
     }
 }
 
+/// 檔案面板檢視模式（每側面板可獨立切換）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ViewMode {
+    /// 完整詳細模式：顯示檔名與所有啟用中的自訂欄位。
+    #[default]
+    Full,
+    /// 精簡模式：僅顯示圖示與檔名，最大化清單寬度。
+    Brief,
+    /// 縮圖網格模式：以卡片與圖片縮圖呈現檔案。
+    Thumbnails,
+}
+
+impl ViewMode {
+    pub const ALL: [ViewMode; 3] = [ViewMode::Full, ViewMode::Brief, ViewMode::Thumbnails];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            ViewMode::Full => "full",
+            ViewMode::Brief => "brief",
+            ViewMode::Thumbnails => "thumbnails",
+        }
+    }
+
+    pub fn from_code(code: &str) -> ViewMode {
+        ViewMode::ALL
+            .into_iter()
+            .find(|m| m.code().eq_ignore_ascii_case(code.trim()))
+            .unwrap_or_default()
+    }
+
+    /// 路徑列精簡徽章字元（F / B / T）。
+    pub fn short_badge(self) -> &'static str {
+        match self {
+            ViewMode::Full => "F",
+            ViewMode::Brief => "B",
+            ViewMode::Thumbnails => "T",
+        }
+    }
+
+    /// 循環至下一個檢視模式。
+    pub fn next(self) -> ViewMode {
+        match self {
+            ViewMode::Full => ViewMode::Brief,
+            ViewMode::Brief => ViewMode::Thumbnails,
+            ViewMode::Thumbnails => ViewMode::Full,
+        }
+    }
+}
+
+/// 可自訂順序與寬度的附加欄位種類（`Name` 永遠固定在第一欄）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ColumnKind {
+    Ext,
+    Size,
+    Date,
+    Attr,
+}
+
+impl ColumnKind {
+    /// 預設欄位順序。
+    pub const DEFAULT_ORDER: [ColumnKind; 4] = [
+        ColumnKind::Ext,
+        ColumnKind::Size,
+        ColumnKind::Date,
+        ColumnKind::Attr,
+    ];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            ColumnKind::Ext => "ext",
+            ColumnKind::Size => "size",
+            ColumnKind::Date => "date",
+            ColumnKind::Attr => "attr",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<ColumnKind> {
+        match code.trim().to_ascii_lowercase().as_str() {
+            "ext" => Some(ColumnKind::Ext),
+            "size" => Some(ColumnKind::Size),
+            "date" => Some(ColumnKind::Date),
+            "attr" => Some(ColumnKind::Attr),
+            _ => None,
+        }
+    }
+
+    /// 解析以逗號分隔的欄位順序字串，自動去重並補齊漏列欄位。
+    pub fn parse_order(text: &str) -> Vec<ColumnKind> {
+        let mut out = Vec::with_capacity(4);
+        for part in text.split(',') {
+            if let Some(col) = Self::from_code(part)
+                && !out.contains(&col)
+            {
+                out.push(col);
+            }
+        }
+        for col in Self::DEFAULT_ORDER {
+            if !out.contains(&col) {
+                out.push(col);
+            }
+        }
+        out
+    }
+
+    /// 序列化為以逗號分隔的穩定代碼字串。
+    pub fn format_order(order: &[ColumnKind]) -> String {
+        order.iter().map(|c| c.code()).collect::<Vec<_>>().join(",")
+    }
+}
+
+/// 欄位寬度上下限與預設值（邏輯像素）。
+pub const MIN_COL_WIDTH: f32 = 32.0;
+pub const MAX_COL_WIDTH: f32 = 320.0;
+pub const DEFAULT_COL_WIDTH_EXT: f32 = 54.0;
+pub const DEFAULT_COL_WIDTH_SIZE: f32 = 88.0;
+pub const DEFAULT_COL_WIDTH_DATE: f32 = 126.0;
+pub const DEFAULT_COL_WIDTH_ATTR: f32 = 52.0;
+
 /// 介面外觀：跟隨系統、固定淺色或固定深色。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ThemeMode {
@@ -378,6 +496,16 @@ pub struct Config {
     pub show_col_date: bool,
     /// 顯示屬性欄位。
     pub show_col_attr: bool,
+    /// 自訂欄位顯示順序（預設 Ext, Size, Date, Attr）。
+    pub column_order: Vec<ColumnKind>,
+    /// 各附加欄位的自訂寬度（邏輯像素）。
+    pub col_width_ext: f32,
+    pub col_width_size: f32,
+    pub col_width_date: f32,
+    pub col_width_attr: f32,
+    /// 左／右面板各自的檢視模式（Full / Brief / Thumbnails）。
+    pub left_view_mode: ViewMode,
+    pub right_view_mode: ViewMode,
     /// 檔案清單列高密度。
     pub row_density: RowDensity,
     /// 使用者選擇的字型家族名稱；空字串代表使用內建字型。
@@ -507,6 +635,13 @@ impl Default for Config {
             show_col_size: true,
             show_col_date: true,
             show_col_attr: true,
+            column_order: ColumnKind::DEFAULT_ORDER.to_vec(),
+            col_width_ext: DEFAULT_COL_WIDTH_EXT,
+            col_width_size: DEFAULT_COL_WIDTH_SIZE,
+            col_width_date: DEFAULT_COL_WIDTH_DATE,
+            col_width_attr: DEFAULT_COL_WIDTH_ATTR,
+            left_view_mode: ViewMode::default(),
+            right_view_mode: ViewMode::default(),
             row_density: RowDensity::default(),
             font_family: String::new(),
             font_size: DEFAULT_FONT_SIZE,
@@ -736,6 +871,29 @@ impl Config {
                 "show_col_size" => cfg.show_col_size = flag,
                 "show_col_date" => cfg.show_col_date = flag,
                 "show_col_attr" => cfg.show_col_attr = flag,
+                "column_order" => cfg.column_order = ColumnKind::parse_order(&value),
+                "col_width_ext" => {
+                    if let Some(v) = number {
+                        cfg.col_width_ext = v.clamp(MIN_COL_WIDTH, MAX_COL_WIDTH);
+                    }
+                }
+                "col_width_size" => {
+                    if let Some(v) = number {
+                        cfg.col_width_size = v.clamp(MIN_COL_WIDTH, MAX_COL_WIDTH);
+                    }
+                }
+                "col_width_date" => {
+                    if let Some(v) = number {
+                        cfg.col_width_date = v.clamp(MIN_COL_WIDTH, MAX_COL_WIDTH);
+                    }
+                }
+                "col_width_attr" => {
+                    if let Some(v) = number {
+                        cfg.col_width_attr = v.clamp(MIN_COL_WIDTH, MAX_COL_WIDTH);
+                    }
+                }
+                "left_view_mode" => cfg.left_view_mode = ViewMode::from_code(&value),
+                "right_view_mode" => cfg.right_view_mode = ViewMode::from_code(&value),
                 "row_density" => cfg.row_density = RowDensity::from_code(&value),
                 "window_width" => {
                     if let Some(v) = number {
@@ -950,6 +1108,31 @@ impl Config {
         bool_line(&mut out, "show_col_size", self.show_col_size);
         bool_line(&mut out, "show_col_date", self.show_col_date);
         bool_line(&mut out, "show_col_attr", self.show_col_attr);
+        out.push_str(&format!(
+            "column_order={}\n",
+            ColumnKind::format_order(&self.column_order)
+        ));
+        out.push_str(&format!(
+            "col_width_ext={:.0}\n",
+            self.col_width_ext.clamp(MIN_COL_WIDTH, MAX_COL_WIDTH)
+        ));
+        out.push_str(&format!(
+            "col_width_size={:.0}\n",
+            self.col_width_size.clamp(MIN_COL_WIDTH, MAX_COL_WIDTH)
+        ));
+        out.push_str(&format!(
+            "col_width_date={:.0}\n",
+            self.col_width_date.clamp(MIN_COL_WIDTH, MAX_COL_WIDTH)
+        ));
+        out.push_str(&format!(
+            "col_width_attr={:.0}\n",
+            self.col_width_attr.clamp(MIN_COL_WIDTH, MAX_COL_WIDTH)
+        ));
+        out.push_str(&format!("left_view_mode={}\n", self.left_view_mode.code()));
+        out.push_str(&format!(
+            "right_view_mode={}\n",
+            self.right_view_mode.code()
+        ));
         out.push_str(&format!("row_density={}\n", self.row_density.code()));
         out.push_str(&format!("window_width={:.1}\n", self.window_width));
         out.push_str(&format!("window_height={:.1}\n", self.window_height));
@@ -1187,6 +1370,18 @@ mod tests {
             show_col_size: false,
             show_col_date: false,
             show_col_attr: false,
+            column_order: vec![
+                ColumnKind::Size,
+                ColumnKind::Date,
+                ColumnKind::Ext,
+                ColumnKind::Attr,
+            ],
+            col_width_ext: 72.0,
+            col_width_size: 110.0,
+            col_width_date: 150.0,
+            col_width_attr: 64.0,
+            left_view_mode: ViewMode::Brief,
+            right_view_mode: ViewMode::Thumbnails,
             row_density: RowDensity::Comfortable,
             marked_color: "cc2200".to_string(),
             dark_marked_color: "ff8877".to_string(),
@@ -1247,6 +1442,21 @@ mod tests {
         assert!(!parsed.show_col_size);
         assert!(!parsed.show_col_date);
         assert!(!parsed.show_col_attr);
+        assert_eq!(
+            parsed.column_order,
+            vec![
+                ColumnKind::Size,
+                ColumnKind::Date,
+                ColumnKind::Ext,
+                ColumnKind::Attr,
+            ]
+        );
+        assert_eq!(parsed.col_width_ext, 72.0);
+        assert_eq!(parsed.col_width_size, 110.0);
+        assert_eq!(parsed.col_width_date, 150.0);
+        assert_eq!(parsed.col_width_attr, 64.0);
+        assert_eq!(parsed.left_view_mode, ViewMode::Brief);
+        assert_eq!(parsed.right_view_mode, ViewMode::Thumbnails);
         assert_eq!(parsed.row_density, RowDensity::Comfortable);
         assert_eq!(parsed.marked_color, "cc2200");
         assert_eq!(parsed.dark_marked_color, "ff8877");
