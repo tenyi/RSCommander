@@ -859,7 +859,7 @@ impl App {
         } else {
             crate::menu_macos::install(env!("CARGO_PKG_VERSION")).map(|(menu, actions)| {
                 native_menu_actions.extend(actions);
-                Some(menu)
+                menu
             })
         };
         #[cfg(any(target_os = "macos", target_os = "linux"))]
