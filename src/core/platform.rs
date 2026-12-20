@@ -742,7 +742,9 @@ mod unix_impl {
     use std::io;
     use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
+    use std::process::Command;
+    #[cfg(target_os = "macos")]
+    use std::process::Stdio;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     // macOS：透過 JXA（osascript -l JavaScript）讀寫 NSPasteboard 的檔案 URL，
