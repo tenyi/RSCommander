@@ -794,17 +794,28 @@ function run(argv) {
 
     #[cfg(target_os = "macos")]
     pub fn clipboard_clear() -> io::Result<()> {
+        // 單元測試不動使用者真實的系統剪貼簿。
+        if cfg!(test) {
+            return Ok(());
+        }
         run_jxa(PB_WRITE, &[]).map(|_| ())
     }
 
     #[cfg(target_os = "macos")]
     pub fn clipboard_write_paths(paths: &[PathBuf], _cut: bool) -> io::Result<()> {
+        if cfg!(test) {
+            return Ok(());
+        }
         let args: Vec<&std::ffi::OsStr> = paths.iter().map(|p| p.as_os_str()).collect();
         run_jxa(PB_WRITE, &args).map(|_| ())
     }
 
     #[cfg(target_os = "macos")]
     pub fn clipboard_read_paths() -> io::Result<(Vec<PathBuf>, Option<bool>)> {
+        // 單元測試不讀使用者真實的系統剪貼簿，否則結果會隨本機剪貼簿內容而變。
+        if cfg!(test) {
+            return Ok((Vec::new(), None));
+        }
         let text = run_jxa(PB_READ, &[])?;
         // 以 NUL 分隔：檔名本身可能含換行。
         let paths = text
