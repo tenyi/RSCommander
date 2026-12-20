@@ -18,6 +18,7 @@ use crate::core::archive::{
 };
 use crate::core::format::format_size;
 use crate::core::ops::{self, ConflictPolicy, JobProgress, OpError, OpReport};
+use crate::core::remote::{self, RemoteConnectionSpec, RemoteItem, format_remote_url};
 
 /// 背景佇列歷史紀錄保留筆數上限。
 const MAX_HISTORY: usize = 50;
@@ -93,6 +94,8 @@ pub enum TransferJobKind {
     Move,
     Extract,
     Compress,
+    Download,
+    Upload,
 }
 
 impl TransferJobKind {
@@ -103,6 +106,8 @@ impl TransferJobKind {
             TransferJobKind::Move => tr!("Move"),
             TransferJobKind::Extract => tr!("Extract"),
             TransferJobKind::Compress => tr!("Pack"),
+            TransferJobKind::Download => tr!("Download"),
+            TransferJobKind::Upload => tr!("Upload"),
         }
     }
 }
@@ -139,6 +144,17 @@ pub enum TransferSpec {
         sources: Vec<PathBuf>,
         options: PackOptions,
     },
+    RemoteDownload {
+        spec: RemoteConnectionSpec,
+        items: Vec<RemoteItem>,
+        dest_dir: PathBuf,
+        policy: ConflictPolicy,
+    },
+    RemoteUpload {
+        spec: RemoteConnectionSpec,
+        sources: Vec<PathBuf>,
+        remote_dir: String,
+    },
 }
 
 impl TransferSpec {
@@ -151,6 +167,8 @@ impl TransferSpec {
             }
             TransferSpec::Extract { .. } => TransferJobKind::Extract,
             TransferSpec::Compress { .. } => TransferJobKind::Compress,
+            TransferSpec::RemoteDownload { .. } => TransferJobKind::Download,
+            TransferSpec::RemoteUpload { .. } => TransferJobKind::Upload,
         }
     }
 
@@ -224,6 +242,28 @@ impl TransferSpec {
                 "{} -> {}",
                 summarize_paths(sources),
                 short_name(archive_path)
+            ),
+            TransferSpec::RemoteDownload {
+                spec,
+                items,
+                dest_dir,
+                ..
+            } => {
+                let src_label = if items.len() == 1 {
+                    format!("{}:{}", spec.profile.display_name(), items[0].name)
+                } else {
+                    format!("{} ({})", spec.profile.display_name(), items.len())
+                };
+                format!("{} -> {}", src_label, short_dest_path(dest_dir))
+            }
+            TransferSpec::RemoteUpload {
+                spec,
+                sources,
+                remote_dir,
+            } => format!(
+                "{} -> {}",
+                summarize_paths(sources),
+                format_remote_url(&spec.profile, remote_dir)
             ),
         }
     }
@@ -766,6 +806,19 @@ fn run_transfer_spec(
             options,
         } => create_archive_controlled(archive_path, sources, options, cancel, callback)
             .map_err(TransferFailure::from_op_error),
+        TransferSpec::RemoteDownload {
+            spec,
+            items,
+            dest_dir,
+            policy,
+        } => remote::download_controlled(spec, items, dest_dir, policy, cancel, callback)
+            .map_err(TransferFailure::from_op_error),
+        TransferSpec::RemoteUpload {
+            spec,
+            sources,
+            remote_dir,
+        } => remote::upload_controlled(spec, sources, remote_dir, cancel, callback)
+            .map_err(TransferFailure::from_op_error),
     }
 }
 
@@ -799,6 +852,18 @@ pub fn format_transfer_success(kind: TransferJobKind, report: &OpReport) -> Stri
         ),
         TransferJobKind::Compress => tr!(
             "Packed {} file(s), {} bytes{}",
+            report.copied_files,
+            format_size(report.copied_bytes),
+            skipped
+        ),
+        TransferJobKind::Download => tr!(
+            "Downloaded {} file(s), {} bytes{}",
+            report.copied_files,
+            format_size(report.copied_bytes),
+            skipped
+        ),
+        TransferJobKind::Upload => tr!(
+            "Uploaded {} file(s), {} bytes{}",
             report.copied_files,
             format_size(report.copied_bytes),
             skipped
@@ -1093,6 +1158,67 @@ mod tests {
         assert_eq!(queue.history[0].status, FinishedStatus::Succeeded);
         assert_eq!(fs::read(dst.join("next.txt")).unwrap(), b"after-cancel");
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn queue_runs_remote_download_and_upload_fifo() {
+        use crate::core::remote::{RemoteItem, mock_ftp::MockFtpServer};
+
+        let root = temp_dir("remote_fifo");
+        let srv_root = root.join("srv");
+        let local_root = root.join("local");
+        fs::create_dir_all(&srv_root).unwrap();
+        fs::create_dir_all(&local_root).unwrap();
+        fs::write(srv_root.join("from_srv.txt"), b"server payload").unwrap();
+        let up_src = local_root.join("to_srv.txt");
+        fs::write(&up_src, b"client payload").unwrap();
+
+        let server = MockFtpServer::start(srv_root.clone());
+        let spec = server.spec();
+
+        let mut queue = TransferQueue::new();
+        let id_dl = queue.enqueue(TransferSpec::RemoteDownload {
+            spec: spec.clone(),
+            items: vec![RemoteItem {
+                remote_path: "/from_srv.txt".to_string(),
+                name: "from_srv.txt".to_string(),
+                is_dir: false,
+                size: 14,
+            }],
+            dest_dir: local_root.clone(),
+            policy: ConflictPolicy::Overwrite,
+        });
+        let id_up = queue.enqueue(TransferSpec::RemoteUpload {
+            spec,
+            sources: vec![up_src],
+            remote_dir: "/".to_string(),
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while queue.has_unfinished() && Instant::now() < deadline {
+            let _ = queue.poll(|| {});
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(!queue.has_unfinished());
+        assert_eq!(queue.history.len(), 2);
+        assert_eq!(queue.history[1].id, id_dl);
+        assert_eq!(queue.history[1].kind, TransferJobKind::Download);
+        assert_eq!(queue.history[1].status, FinishedStatus::Succeeded);
+        assert_eq!(queue.history[0].id, id_up);
+        assert_eq!(queue.history[0].kind, TransferJobKind::Upload);
+        assert_eq!(queue.history[0].status, FinishedStatus::Succeeded);
+        assert_eq!(
+            fs::read(local_root.join("from_srv.txt")).unwrap(),
+            b"server payload"
+        );
+        assert_eq!(
+            fs::read(srv_root.join("to_srv.txt")).unwrap(),
+            b"client payload"
+        );
+
+        drop(server);
         let _ = fs::remove_dir_all(&root);
     }
 }
