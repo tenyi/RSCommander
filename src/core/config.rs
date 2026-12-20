@@ -168,10 +168,11 @@ pub enum ToolbarButton {
     HideSame,
     Checksum,
     Split,
+    Queue,
 }
 
 impl ToolbarButton {
-    pub const ALL: [ToolbarButton; 14] = [
+    pub const ALL: [ToolbarButton; 15] = [
         ToolbarButton::Help,
         ToolbarButton::Settings,
         ToolbarButton::Filter,
@@ -186,6 +187,7 @@ impl ToolbarButton {
         ToolbarButton::HideSame,
         ToolbarButton::Checksum,
         ToolbarButton::Split,
+        ToolbarButton::Queue,
     ];
 
     pub fn code(self) -> &'static str {
@@ -204,6 +206,7 @@ impl ToolbarButton {
             Self::HideSame => "hide_same",
             Self::Checksum => "checksum",
             Self::Split => "split",
+            Self::Queue => "queue",
         }
     }
 
