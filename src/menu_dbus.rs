@@ -14,7 +14,7 @@ use std::sync::mpsc::Sender;
 
 use zbus::zvariant::{OwnedValue, Value};
 
-use crate::menu::{MenuEntry, TOP_MENUS};
+use crate::menu::{MenuEntry, TOP_MENUS, visit_entries};
 
 /// dbusmenu 的屬性表。
 type PropMap = HashMap<String, OwnedValue>;
@@ -25,10 +25,33 @@ type LayoutReply = (u32, LayoutNode);
 /// org.gtk.Menus `Start` 的回傳：(group, menu id, 項目屬性列表)。
 type GtkMenuGroup = (u32, u32, Vec<PropMap>);
 
+/// 把選單事件送回主迴圈，並喚醒閒置中的 UI（否則要等下一次輸入才會處理）。
+#[derive(Clone)]
+pub struct EventSink {
+    tx: Sender<MenuEntry>,
+    wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl EventSink {
+    /// `wake` 於每次送出事件後呼叫（通常是 `ctx.request_repaint()`）。
+    pub fn new(tx: Sender<MenuEntry>, wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) -> Self {
+        Self { tx, wake }
+    }
+
+    fn send(&self, entry: MenuEntry) {
+        let _ = self.tx.send(entry);
+        if let Some(wake) = &self.wake {
+            wake();
+        }
+    }
+}
+
 /// dbusmenu 選單的物件路徑（與 libdbusmenu 慣例相同）。
 pub const MENU_PATH: &str = "/MenuBar";
 /// GTK 風格 GMenuModel 的物件路徑。
 pub const GMENU_PATH: &str = "/org/rscommander/MenuBar";
+/// GTK 風格動作（`org.gtk.Actions`）的物件路徑，即 GApplication 的應用程式路徑。
+pub const APP_PATH: &str = "/org/rscommander";
 /// 應用程式在 session bus 上的名稱。
 pub const BUS_NAME: &str = "org.rscommander.RSCommander";
 
@@ -119,17 +142,10 @@ fn bool_value(flag: bool) -> OwnedValue {
         .unwrap_or_else(|_| Value::new(false).try_to_owned().unwrap())
 }
 
-/// 產生整數陣列屬性值（子項編號）。
-fn ids_value(ids: &[i32]) -> OwnedValue {
-    Value::new(ids.to_vec())
-        .try_to_owned()
-        .unwrap_or_else(|_| Value::new(Vec::<i32>::new()).try_to_owned().unwrap())
-}
-
 /// `com.canonical.dbusmenu` 介面實作。
 pub struct DbusMenu {
     items: Vec<Item>,
-    tx: Sender<MenuEntry>,
+    sink: EventSink,
 }
 
 impl DbusMenu {
@@ -252,7 +268,7 @@ impl DbusMenu {
         if let Some(item) = self.find(id)
             && let Some(entry) = item.entry
         {
-            let _ = self.tx.send(entry);
+            self.sink.send(entry);
         }
         Ok(())
     }
@@ -264,54 +280,116 @@ impl DbusMenu {
     }
 }
 
+/// GMenuModel 中的一個項目。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GItem {
+    /// 子選單：連結到 (群組 0, 選單編號)。
+    Submenu { label: &'static str, menu: u32 },
+    /// 區段：連結到另一個選單；GTK 以「區段」表示以分隔線隔開的一組項目。
+    Section { menu: u32 },
+    /// 一般項目，`action` 為 `app.` 開頭的動作名稱。
+    Leaf { label: &'static str, action: String },
+}
+
+/// 動作名稱（不含 `app.` 前綴）。
+fn action_name(entry: MenuEntry) -> Option<String> {
+    match entry {
+        MenuEntry::Command(cmd) => Some(format!("cmd-{}", cmd.id())),
+        MenuEntry::Action(action) => Some(format!("action-{action:?}").to_lowercase()),
+        MenuEntry::Separator => None,
+    }
+}
+
+/// 依 `crate::menu` 建立 GMenuModel：`menus[0]` 是選單列根節點，
+/// 其下依序是六個頂層選單（編號 1..=6），再往後是各頂層選單的區段。
+fn build_gmenu() -> Vec<Vec<GItem>> {
+    let mut menus: Vec<Vec<GItem>> = vec![Vec::new()];
+    for top in TOP_MENUS {
+        let top_index = menus.len() as u32;
+        menus.push(Vec::new());
+        menus[0].push(GItem::Submenu {
+            label: top.label(),
+            menu: top_index,
+        });
+    }
+    for (offset, top) in TOP_MENUS.iter().enumerate() {
+        let top_index = offset + 1;
+        for run in top.entries.split(|entry| entry.is_separator()) {
+            if run.is_empty() {
+                continue;
+            }
+            let leaves: Vec<GItem> = run
+                .iter()
+                .filter_map(|entry| {
+                    Some(GItem::Leaf {
+                        label: entry.label()?,
+                        action: format!("app.{}", action_name(*entry)?),
+                    })
+                })
+                .collect();
+            let section = menus.len() as u32;
+            menus.push(leaves);
+            menus[top_index].push(GItem::Section { menu: section });
+        }
+    }
+    menus
+}
+
+/// 取得 `(u, u)` 形式的選單連結值。
+fn link_value(menu: u32) -> OwnedValue {
+    Value::new((0u32, menu))
+        .try_to_owned()
+        .unwrap_or_else(|_| bool_value(false))
+}
+
+/// 轉成 GMenuModel 的項目字典（`a{sv}`）。
+fn gmenu_item_props(item: &GItem) -> PropMap {
+    match item {
+        GItem::Submenu { label, menu } => props(vec![
+            ("label", str_value(label)),
+            (":submenu", link_value(*menu)),
+        ]),
+        GItem::Section { menu } => props(vec![(":section", link_value(*menu))]),
+        GItem::Leaf { label, action } => props(vec![
+            ("label", str_value(label)),
+            ("action", str_value(action)),
+        ]),
+    }
+}
+
 /// `org.gtk.Menus` 介面實作（GMenuModel over D-Bus）。
 pub struct GtkMenu {
-    items: Vec<Item>,
+    menus: Vec<Vec<GItem>>,
 }
 
 impl GtkMenu {
-    /// 產生 GTK 風格的項目字典：一般屬性 + 以 `:` 開頭的連結（`:submenu`）。
-    fn gmenu_item(&self, item: &Item, group: u32, menu_id: u32) -> HashMap<String, OwnedValue> {
-        let mut entries: Vec<(&str, OwnedValue)> = vec![("label", str_value(item.label))];
-        match item.kind {
-            ItemKind::Separator => {
-                entries.push(("type", str_value("separator")));
-            }
-            ItemKind::Submenu => {
-                entries.push((":submenu", ids_value(&[group as i32, menu_id as i32])));
-            }
-            ItemKind::Leaf => {
-                entries.push(("action", str_value("rscommander.menu")));
-                entries.push(("target", ids_value(&[item.id])));
-            }
+    fn new() -> Self {
+        Self {
+            menus: build_gmenu(),
         }
-        props(entries)
+    }
+
+    /// 群組 0 內的所有選單；其他群組不存在，回傳空。
+    fn groups(&self, requested: &[u32]) -> Vec<GtkMenuGroup> {
+        if !requested.contains(&0) {
+            return Vec::new();
+        }
+        self.menus
+            .iter()
+            .enumerate()
+            .map(|(index, items)| {
+                (0, index as u32, items.iter().map(gmenu_item_props).collect())
+            })
+            .collect()
     }
 }
 
 #[zbus::interface(name = "org.gtk.Menus")]
 impl GtkMenu {
-    /// 訂閱選單群組並回傳選單內容。
+    /// 訂閱選單群組：回傳群組內每個選單的全部項目。
     #[zbus(name = "Start")]
-    fn start(
-        &self,
-        groups: Vec<u32>,
-    ) -> zbus::fdo::Result<Vec<GtkMenuGroup>> {
-        let group = groups.first().copied().unwrap_or(0);
-        let mut out = Vec::new();
-        for (index, _menu) in TOP_MENUS.iter().enumerate() {
-            let menu_id = index as u32 + 1;
-            let mut children = Vec::new();
-            for item in self
-                .items
-                .iter()
-                .filter(|i| i.parent == menu_id as i32 && i.kind != ItemKind::Separator)
-            {
-                children.push(self.gmenu_item(item, group, menu_id));
-            }
-            out.push((group, menu_id, children));
-        }
-        Ok(out)
+    fn start(&self, groups: Vec<u32>) -> zbus::fdo::Result<Vec<GtkMenuGroup>> {
+        Ok(self.groups(&groups))
     }
 
     /// 取消訂閱選單群組。
@@ -321,10 +399,89 @@ impl GtkMenu {
     }
 }
 
+/// `org.gtk.Actions` 的動作描述：(啟用, 參數簽章, 狀態)。
+type ActionDescription = (bool, zbus::zvariant::Signature, Vec<OwnedValue>);
+
+/// `org.gtk.Actions` 介面實作：選單項目被點選時由這裡把指令送回主迴圈。
+pub struct GtkActions {
+    actions: Vec<(String, MenuEntry)>,
+    sink: EventSink,
+}
+
+impl GtkActions {
+    fn new(sink: EventSink) -> Self {
+        let mut actions = Vec::new();
+        visit_entries(|entry| {
+            if let Some(name) = action_name(entry) {
+                actions.push((name, entry));
+            }
+        });
+        Self { actions, sink }
+    }
+
+    fn find(&self, name: &str) -> Option<MenuEntry> {
+        self.actions
+            .iter()
+            .find(|(candidate, _)| candidate == name)
+            .map(|(_, entry)| *entry)
+    }
+}
+
+fn describe() -> ActionDescription {
+    (true, zbus::zvariant::Signature::Unit, Vec::new())
+}
+
+#[zbus::interface(name = "org.gtk.Actions")]
+impl GtkActions {
+    /// 列出所有動作名稱。
+    #[zbus(name = "List")]
+    fn list(&self) -> Vec<String> {
+        self.actions.iter().map(|(name, _)| name.clone()).collect()
+    }
+
+    /// 描述單一動作。
+    #[zbus(name = "Describe")]
+    fn describe(&self, name: String) -> zbus::fdo::Result<ActionDescription> {
+        self.find(&name)
+            .map(|_| describe())
+            .ok_or_else(|| zbus::fdo::Error::InvalidArgs(format!("未知的動作：{name}")))
+    }
+
+    /// 描述全部動作。
+    #[zbus(name = "DescribeAll")]
+    fn describe_all(&self) -> HashMap<String, ActionDescription> {
+        self.actions
+            .iter()
+            .map(|(name, _)| (name.clone(), describe()))
+            .collect()
+    }
+
+    /// 觸發動作；這些動作都沒有參數與狀態。
+    #[zbus(name = "Activate")]
+    fn activate(
+        &self,
+        name: String,
+        _parameter: Vec<OwnedValue>,
+        _platform_data: PropMap,
+    ) -> zbus::fdo::Result<()> {
+        match self.find(&name) {
+            Some(entry) => {
+                self.sink.send(entry);
+                Ok(())
+            }
+            None => Err(zbus::fdo::Error::InvalidArgs(format!("未知的動作：{name}"))),
+        }
+    }
+
+    /// 設定狀態：本選單沒有有狀態的動作，忽略。
+    #[zbus(name = "SetState")]
+    fn set_state(&self, _name: String, _value: OwnedValue, _platform_data: PropMap) {}
+}
+
 /// 啟動 D-Bus 匯出服務（在背景執行緒的 tokio runtime 中執行）。
 ///
 /// 回傳的 `JoinHandle` 結束時表示服務已停止；錯誤以 `Result` 回報。
-pub fn start(tx: Sender<MenuEntry>) -> std::thread::JoinHandle<Result<(), String>> {
+pub fn start(sink: EventSink) -> std::thread::JoinHandle<Result<(), String>> {
     std::thread::Builder::new()
         .name("rscommander-dbus-menu".to_string())
         .spawn(move || {
@@ -341,16 +498,13 @@ pub fn start(tx: Sender<MenuEntry>) -> std::thread::JoinHandle<Result<(), String
                         MENU_PATH,
                         DbusMenu {
                             items: build_items(),
-                            tx: tx.clone(),
+                            sink: sink.clone(),
                         },
                     )
                     .map_err(|err| err.to_string())?
-                    .serve_at(
-                        GMENU_PATH,
-                        GtkMenu {
-                            items: build_items(),
-                        },
-                    )
+                    .serve_at(GMENU_PATH, GtkMenu::new())
+                    .map_err(|err| err.to_string())?
+                    .serve_at(APP_PATH, GtkActions::new(sink.clone()))
                     .map_err(|err| err.to_string())?
                     .build()
                     .await
@@ -371,7 +525,7 @@ mod tests {
     fn menu() -> DbusMenu {
         DbusMenu {
             items: build_items(),
-            tx: std::sync::mpsc::channel().0,
+            sink: EventSink::new(std::sync::mpsc::channel().0, None),
         }
     }
 
@@ -409,7 +563,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let menu = DbusMenu {
             items: build_items(),
-            tx,
+            sink: EventSink::new(tx, None),
         };
         let leaf = menu
             .items
@@ -438,5 +592,149 @@ mod tests {
         // 規格為 GetGroupProperties(ai, as)。
         let reply = menu().get_group_properties(vec![1, 2, 9999], vec![]).unwrap();
         assert_eq!(reply.len(), 2, "不存在的編號應被略過");
+    }
+
+    // ---- org.gtk.Menus / org.gtk.Actions ----
+
+    #[test]
+    fn gmenu_root_links_to_every_top_menu() {
+        let menus = build_gmenu();
+        let root = &menus[0];
+        assert_eq!(root.len(), TOP_MENUS.len());
+        for (i, item) in root.iter().enumerate() {
+            match item {
+                GItem::Submenu { menu, .. } => assert_eq!(*menu as usize, i + 1),
+                other => panic!("根選單只能有子選單：{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn gmenu_links_point_to_existing_menus_exactly_once() {
+        let menus = build_gmenu();
+        let mut referenced = vec![0usize; menus.len()];
+        for items in &menus {
+            for item in items {
+                if let GItem::Submenu { menu, .. } | GItem::Section { menu } = item {
+                    assert!((*menu as usize) < menus.len(), "連結指向不存在的選單 {menu}");
+                    referenced[*menu as usize] += 1;
+                }
+            }
+        }
+        assert_eq!(referenced[0], 0, "根選單不應被連結");
+        assert!(referenced[1..].iter().all(|n| *n == 1), "每個選單必須剛好被連結一次");
+    }
+
+    #[test]
+    fn gmenu_leaves_match_menu_tree_and_have_matching_actions() {
+        let menus = build_gmenu();
+        let leaves: Vec<&String> = menus
+            .iter()
+            .flatten()
+            .filter_map(|item| match item {
+                GItem::Leaf { action, .. } => Some(action),
+                _ => None,
+            })
+            .collect();
+        let mut expected = 0;
+        visit_entries(|entry| {
+            if !entry.is_separator() {
+                expected += 1;
+            }
+        });
+        assert_eq!(leaves.len(), expected);
+
+        let actions = GtkActions::new(EventSink::new(std::sync::mpsc::channel().0, None)).list();
+        for action in leaves {
+            let bare = action.strip_prefix("app.").expect("動作需以 app. 開頭");
+            assert!(actions.iter().any(|name| name == bare), "{action} 沒有對應動作");
+        }
+    }
+
+    #[test]
+    fn action_names_are_unique() {
+        let mut names = GtkActions::new(EventSink::new(std::sync::mpsc::channel().0, None)).list();
+        let total = names.len();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), total);
+    }
+
+    #[test]
+    fn separators_become_sections() {
+        let menus = build_gmenu();
+        // 檔案選單有 5 組（以 4 條分隔線隔開）。
+        let sections = menus[1]
+            .iter()
+            .filter(|i| matches!(i, GItem::Section { .. }))
+            .count();
+        let separators = TOP_MENUS[0].entries.iter().filter(|e| e.is_separator()).count();
+        assert_eq!(sections, separators + 1);
+    }
+
+    #[test]
+    fn menu_links_use_uu_signature() {
+        assert_eq!(link_value(3).value_signature().to_string(), "(uu)");
+    }
+
+    #[test]
+    fn start_returns_every_menu_for_group_zero_only() {
+        let gtk = GtkMenu::new();
+        assert_eq!(gtk.groups(&[0]).len(), gtk.menus.len());
+        assert!(gtk.groups(&[1]).is_empty());
+        assert!(gtk.groups(&[]).is_empty());
+    }
+
+    #[test]
+    fn start_reply_matches_gtk_menus_signature() {
+        // org.gtk.Menus.Start 回傳 a(uuaa{sv})。
+        assert_eq!(
+            <Vec<GtkMenuGroup> as Type>::SIGNATURE.to_string(),
+            "a(uuaa{sv})"
+        );
+    }
+
+    #[test]
+    fn activating_an_action_sends_its_entry() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let actions = GtkActions::new(EventSink::new(tx, None));
+        let name = action_name(MenuEntry::Command(crate::keymap::Command::Refresh)).unwrap();
+        actions.activate(name, vec![], PropMap::new()).unwrap();
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            MenuEntry::Command(crate::keymap::Command::Refresh)
+        );
+        assert!(actions.activate("nope".into(), vec![], PropMap::new()).is_err());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn describe_reports_enabled_parameterless_actions() {
+        let actions = GtkActions::new(EventSink::new(std::sync::mpsc::channel().0, None));
+        let name = actions.list().remove(0);
+        let (enabled, signature, state) = actions.describe(name).unwrap();
+        assert!(enabled);
+        assert_eq!(signature.to_string(), "");
+        assert!(state.is_empty());
+        assert!(actions.describe("nope".into()).is_err());
+        assert_eq!(actions.describe_all().len(), actions.list().len());
+    }
+
+    #[test]
+    fn sending_an_event_wakes_the_ui() {
+        let woken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = woken.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink = EventSink::new(
+            tx,
+            Some(std::sync::Arc::new(move || {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })),
+        );
+        let actions = GtkActions::new(sink);
+        let name = actions.list().remove(0);
+        actions.activate(name, vec![], PropMap::new()).unwrap();
+        assert!(rx.try_recv().is_ok());
+        assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
