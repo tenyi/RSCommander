@@ -66,7 +66,7 @@ pub fn install(version: &str) -> Option<(NativeMenu, HashMap<String, MenuEntry>)
         settings_id,
         "Settings\u{2026}",
         true,
-        Some(Accelerator::new(Modifiers::SUPER, Code::Comma)),
+        Some(Accelerator::new(Modifiers::META, Code::Comma)),
     );
     actions.insert(
         settings_id.to_string(),
@@ -79,7 +79,7 @@ pub fn install(version: &str) -> Option<(NativeMenu, HashMap<String, MenuEntry>)
         quit_id,
         "Quit RSCommander",
         true,
-        Some(Accelerator::new(Modifiers::SUPER, Code::KeyQ)),
+        Some(Accelerator::new(Modifiers::META, Code::KeyQ)),
     );
     actions.insert(quit_id.to_string(), MenuEntry::Action(AppAction::Quit));
     let _ = app_menu.append(&quit);
