@@ -6,6 +6,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use super::archive::PackFormat;
 use super::listing::{SortColumn, SortOrder};
 use crate::i18n::Language;
 use crate::keymap::KeymapPreset;
@@ -430,12 +431,18 @@ pub struct Config {
     pub quick_view_markdown: bool,
     /// 檢視器文字預覽檔案大小上限（MB，1..=64）。
     pub viewer_max_mb: usize,
-    /// 封存（Pack）對話框預設是否啟用壓縮（Deflate）；false 為僅儲存（Store）。
+    /// 封存（Pack）對話框預設封存格式。
+    pub default_pack_format: PackFormat,
+    /// 封存（Pack）對話框預設是否啟用壓縮；false 為僅儲存（Store）或最低等級。
     pub zip_compress_default: bool,
     /// 雙擊／Enter 開啟壓縮檔的行為。
     pub archive_open_action: ArchiveOpenAction,
     /// 解壓縮預設是否建立與壓縮檔同名的子資料夾。
     pub extract_to_subfolder: bool,
+    /// 外部 `rar` 執行檔路徑（壓縮／加密用，留空則自動偵測）。
+    pub rar_path: String,
+    /// 外部 `unrar` 執行檔路徑（瀏覽／解壓用，留空則自動偵測，無外部程式時退回開源工具）。
+    pub unrar_path: String,
     /// 快速鍵預設配置方案（Total Commander 或 macOS）。
     pub keymap_preset: KeymapPreset,
     /// 自訂快速鍵：(指令識別字, 以空白分隔的按鍵)，只含與目前方案預設不同的指令。
@@ -519,9 +526,12 @@ impl Default for Config {
             viewer_tab_width: 4,
             quick_view_markdown: true,
             viewer_max_mb: DEFAULT_VIEWER_MAX_MB,
+            default_pack_format: PackFormat::default(),
             zip_compress_default: true,
             archive_open_action: ArchiveOpenAction::default(),
             extract_to_subfolder: false,
+            rar_path: String::new(),
+            unrar_path: String::new(),
             keymap_preset: KeymapPreset::default(),
             shortcuts: Vec::new(),
         }
@@ -781,11 +791,18 @@ impl Config {
                         cfg.viewer_max_mb = v.clamp(MIN_VIEWER_MAX_MB, MAX_VIEWER_MAX_MB);
                     }
                 }
+                "default_pack_format" => {
+                    if let Some(fmt) = PackFormat::from_code(&value) {
+                        cfg.default_pack_format = fmt;
+                    }
+                }
                 "zip_compress_default" => cfg.zip_compress_default = flag,
                 "archive_open_action" => {
                     cfg.archive_open_action = ArchiveOpenAction::from_code(&value)
                 }
                 "extract_to_subfolder" => cfg.extract_to_subfolder = flag,
+                "rar_path" => cfg.rar_path = value,
+                "unrar_path" => cfg.unrar_path = value,
                 "keymap_preset" => cfg.keymap_preset = KeymapPreset::from_code(&value),
                 "right_active" => {
                     if let Some(v) = index {
@@ -956,12 +973,18 @@ impl Config {
             self.viewer_max_mb
                 .clamp(MIN_VIEWER_MAX_MB, MAX_VIEWER_MAX_MB)
         ));
+        out.push_str(&format!(
+            "default_pack_format={}\n",
+            self.default_pack_format.code()
+        ));
         bool_line(&mut out, "zip_compress_default", self.zip_compress_default);
         out.push_str(&format!(
             "archive_open_action={}\n",
             self.archive_open_action.code()
         ));
         bool_line(&mut out, "extract_to_subfolder", self.extract_to_subfolder);
+        out.push_str(&format!("rar_path={}\n", encode_value(&self.rar_path)));
+        out.push_str(&format!("unrar_path={}\n", encode_value(&self.unrar_path)));
         out.push_str(&format!("keymap_preset={}\n", self.keymap_preset.code()));
         for (id, keys) in &self.shortcuts {
             out.push_str(&format!("shortcut.{id}={}\n", encode_value(keys)));
@@ -1137,9 +1160,12 @@ mod tests {
             viewer_tab_width: 2,
             quick_view_markdown: false,
             viewer_max_mb: 16,
+            default_pack_format: PackFormat::SevenZ,
             zip_compress_default: false,
             archive_open_action: ArchiveOpenAction::Extract,
             extract_to_subfolder: true,
+            rar_path: "/opt/homebrew/bin/rar".to_string(),
+            unrar_path: "/opt/homebrew/bin/unrar".to_string(),
             ..Config::default()
         };
 
@@ -1185,9 +1211,12 @@ mod tests {
         assert_eq!(parsed.viewer_tab_width, 2);
         assert!(!parsed.quick_view_markdown);
         assert_eq!(parsed.viewer_max_mb, 16);
+        assert_eq!(parsed.default_pack_format, PackFormat::SevenZ);
         assert!(!parsed.zip_compress_default);
         assert_eq!(parsed.archive_open_action, ArchiveOpenAction::Extract);
         assert!(parsed.extract_to_subfolder);
+        assert_eq!(parsed.rar_path, "/opt/homebrew/bin/rar");
+        assert_eq!(parsed.unrar_path, "/opt/homebrew/bin/unrar");
     }
 
     #[test]

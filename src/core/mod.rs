@@ -1,4 +1,5 @@
 pub mod archive;
+mod archive_ext;
 pub mod checksum;
 pub mod compare;
 pub mod config;

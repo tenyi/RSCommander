@@ -16,7 +16,8 @@ use eframe::egui::{
 };
 
 use crate::core::archive::{
-    inner_path_from_entry, is_zip_file, list_archive_directory, read_archive_entry,
+    ArchiveFormat, detect_archive_format, inner_path_from_entry, list_archive_directory,
+    read_archive_entry,
 };
 use crate::core::entry::FileEntry;
 use crate::core::format::{display_path, format_size};
@@ -1250,12 +1251,21 @@ fn load_from_tab_entry(
             ListerMode::Text,
         );
     }
-    if !tab.is_archive() && is_zip_file(&entry.path) {
+    if !tab.is_archive()
+        && let Some(format) = detect_archive_format(&entry.path)
+    {
+        let format_title = match format {
+            ArchiveFormat::Zip => tr!("ZIP archive"),
+            ArchiveFormat::SevenZ => tr!("7z archive"),
+            ArchiveFormat::TarZst => tr!("tar.zst archive"),
+            ArchiveFormat::Zst => tr!("zstd archive"),
+            ArchiveFormat::Rar => tr!("RAR archive"),
+        };
         let summary = match list_archive_directory(&entry.path, "") {
             Ok(entries) => {
                 let count = entries.iter().filter(|e| e.is_selectable()).count();
                 let mut lines = vec![
-                    tr!("ZIP archive").to_string(),
+                    format_title.to_string(),
                     display_path(&entry.path),
                     tr!("{} item(s) at archive root", count),
                     String::new(),
