@@ -53,9 +53,17 @@
 - **macOS 原生選單列**：`muda` 建立 `NSMenu` 掛到 `NSApp`，螢幕最上方即出現系統選單列
   （含 Apple 應用程式選單、⌘, 設定、⌘Q 結束）；其餘快捷鍵仍由 egui 處理，
   避免 AppKit 吃掉按鍵後文字框無法複製貼上。
-- **Linux 全域選單（D-Bus）**：在 session bus 上匯出 `com.canonical.dbusmenu` 與
-  `org.gtk.Menus`（GMenuModel over D-Bus），GNOME／KDE 風格的全域選單列可讀取；
-  選單點擊會回到主迴圈執行既有指令。
+- **Linux 全域選單（D-Bus，實驗性）**：在 session bus 上以 `org.rscommander.RSCommander` 匯出
+  `com.canonical.dbusmenu`（`/MenuBar`）、`org.gtk.Menus`（`/org/rscommander/MenuBar`）與
+  `org.gtk.Actions`（`/org/rscommander`）；選單點擊會回到主迴圈執行既有指令。
+  - **X11（含 XWayland）**：啟動後自動向桌面環境註冊——寫入視窗屬性
+    （KDE 的 `_KDE_NET_WM_APPMENU_*`、GNOME 全域選單擴充套件讀取的 `_GTK_*`），
+    並呼叫 `com.canonical.AppMenu.Registrar.RegisterWindow`。桌面端需有支援全域選單的元件
+    （如 KDE 的「全域選單」小工具，或 GNOME 的 AppMenu 擴充套件）。
+  - **純 Wayland**：沒有通用的註冊方式，桌面環境不會自動顯示全域選單
+    （KDE 的 Wayland 使用自有協定，尚未支援）；此時請使用視窗內選單列。
+  - 尚未在 GNOME / KDE 實機驗證；沒有全域選單的桌面（如 Hyprland）不受影響，
+    仍使用視窗內選單列與系統匣圖示。
 - **系統匣圖示**：macOS 為選單列圖示（`NSStatusItem`），Linux 為 StatusNotifierItem
   （KSNI，不需要 GTK），選單含顯示視窗 / 熱清單 / 搜尋 / 設定 / 結束。
   可於「設定 → 一般 → 介面配置」切換「顯示選單列」與「顯示系統匣圖示」。
@@ -156,7 +164,8 @@ src/
   menu.rs           統一選單樹（六個頂層選單、涵蓋全部 65 個指令）與系統匣精簡選單
   menubar.rs        視窗內選單列（egui MenuBar；Linux / Windows）
   menu_macos.rs     macOS 原生選單列（muda NSMenu，含 ⌘Q 結束與 ⌘, 設定）
-  menu_dbus.rs      Linux 全域選單匯出（com.canonical.dbusmenu + org.gtk.Menus）
+  menu_dbus.rs      Linux 全域選單匯出（dbusmenu + org.gtk.Menus / org.gtk.Actions）與 AppMenu 註冊
+  menu_x11.rs       X11 視窗 ID 與全域選單視窗屬性（KDE / GTK）
   tray.rs           系統匣圖示（macOS NSStatusItem / Linux KSNI）
   icons.rs          高解析內嵌 PNG 圖示主題、App Icon 與 CPU SDF 光柵器
   skin.rs           iOS 5 擬物化外觀（漸層工具列、光澤按鈕、對話框標題條、深淺色配色）
