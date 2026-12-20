@@ -704,6 +704,9 @@ pub struct App {
     /// Linux D-Bus 全域選單送回的選單事件。
     #[cfg(target_os = "linux")]
     dbus_menu_rx: Option<Receiver<MenuEntry>>,
+    /// Linux D-Bus 全域選單服務；取得 X11 視窗 ID 後用它向桌面環境註冊。
+    #[cfg(target_os = "linux")]
+    dbus_menu: Option<crate::menu_dbus::DbusMenuHandle>,
 }
 
 impl App {
@@ -869,16 +872,16 @@ impl App {
             })
         };
         #[cfg(target_os = "linux")]
-        let dbus_menu_rx = if isolated_config {
-            None
+        let (dbus_menu_rx, dbus_menu) = if isolated_config {
+            (None, None)
         } else {
             let (tx, rx) = mpsc::channel::<MenuEntry>();
             let repaint = ctx.clone();
-            crate::menu_dbus::start(crate::menu_dbus::EventSink::new(
+            let handle = crate::menu_dbus::start(crate::menu_dbus::EventSink::new(
                 tx,
                 Some(std::sync::Arc::new(move || repaint.request_repaint())),
             ));
-            Some(rx)
+            (Some(rx), Some(handle))
         };
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if !isolated_config {
@@ -963,6 +966,8 @@ impl App {
             native_menu,
             #[cfg(target_os = "linux")]
             dbus_menu_rx,
+            #[cfg(target_os = "linux")]
+            dbus_menu,
         };
         // 字型套用失敗（例如字型已被移除）時在狀態列說明，並沿用內建字型。
         if let Some(err) = font_error {
@@ -5934,6 +5939,26 @@ impl App {
         }
     }
 
+    /// 取得 X11 視窗 ID 後向桌面環境註冊全域選單；Wayland 沒有通用做法，直接放棄。
+    #[cfg(target_os = "linux")]
+    fn register_global_menu(&mut self, frame: &eframe::Frame) {
+        use raw_window_handle::HasWindowHandle;
+        let Some(handle) = self.dbus_menu.as_mut() else {
+            return;
+        };
+        if !handle.pending() {
+            return;
+        }
+        // 視窗剛建立的最初幾個畫格可能還取不到控制代碼，下一格再試。
+        let Ok(window) = frame.window_handle() else {
+            return;
+        };
+        match crate::menu_x11::window_id(window.as_raw()) {
+            Some(id) => handle.register_window(id),
+            None => handle.give_up(),
+        }
+    }
+
     /// 執行選單項目：既有指令走 run_command，應用程式層級動作另外處理。
     fn run_menu_entry(&mut self, ctx: &egui::Context, entry: MenuEntry) {
         match entry {
@@ -7785,7 +7810,11 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        #[cfg(target_os = "linux")]
+        self.register_global_menu(frame);
+        #[cfg(not(target_os = "linux"))]
+        let _ = frame;
         self.repaint_ctx = Some(ui.ctx().clone());
         self.last_window_size = ui.max_rect().size();
         self.follow_system_theme(ui.ctx());
