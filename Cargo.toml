@@ -39,6 +39,11 @@ chardetng = "1.0.0"
 unicode-normalization = "0.1.26"
 sha2 = "0.11.3"
 md-5 = "0.11.0"
+suppaftp = { version = "13.1.0", features = ["rustls-aws-lc-rs"] }
+webpki-roots = "1"
+russh = "0.66.2"
+russh-sftp = "4.0.0"
+tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "time", "sync"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
