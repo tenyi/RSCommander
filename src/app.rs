@@ -22,9 +22,10 @@ use crate::context_menu::{
     render_background_menu, render_entry_menu, render_path_menu, render_tab_menu,
 };
 use crate::core::archive::{
-    archive_selection_stats, collect_archive_conflicts, create_zip_controlled,
-    extract_archive_selection_controlled, inner_path_from_entry, is_zip_file,
-    list_archive_directory, read_archive_entry,
+    ArchiveFormat, ExternalArchiveTools, PackFormat, PackOptions, archive_selection_stats,
+    collect_archive_conflicts, create_archive_controlled, detect_archive_format,
+    extract_archive_selection_controlled, inner_path_from_entry, is_archive_file,
+    list_archive_directory, read_archive_entry, set_external_archive_tools,
 };
 use crate::core::checksum::{
     ChecksumAlgo, ChecksumCreateReport, ChecksumError, ChecksumOutput, ChecksumVerifyReport,
@@ -505,6 +506,12 @@ impl App {
             tabs
         };
 
+        // 套用外部封存工具路徑（供 RAR 壓縮／解壓使用）。
+        set_external_archive_tools(ExternalArchiveTools {
+            rar_path: prefs.rar_path.clone(),
+            unrar_path: prefs.unrar_path.clone(),
+        });
+
         let left_tabs = make_tabs(&cfg.left_tabs, &startup.left, &prefs.default_left_path);
         let right_tabs = make_tabs(&cfg.right_tabs, &startup.right, &prefs.default_right_path);
         let left_active = if startup.left.is_some() || !prefs.restore_tabs_on_startup {
@@ -646,9 +653,12 @@ impl App {
             viewer_tab_width: self.prefs.viewer_tab_width,
             quick_view_markdown: self.prefs.quick_view_markdown,
             viewer_max_mb: self.prefs.viewer_max_mb,
+            default_pack_format: self.prefs.default_pack_format,
             zip_compress_default: self.prefs.zip_compress_default,
             archive_open_action: self.prefs.archive_open_action,
             extract_to_subfolder: self.prefs.extract_to_subfolder,
+            rar_path: self.prefs.rar_path.clone(),
+            unrar_path: self.prefs.unrar_path.clone(),
             keymap_preset: self.keymap.preset(),
             shortcuts: self.keymap.overrides(),
         }
@@ -1111,7 +1121,7 @@ impl App {
             }
         } else if let Some(arch) = archive {
             self.view_archive_entry(&arch.zip_path, &entry);
-        } else if is_zip_file(&entry.path) && !via_shell {
+        } else if is_archive_file(&entry.path) && !via_shell {
             match self.prefs.archive_open_action {
                 ArchiveOpenAction::Browse => {
                     if new_tab {
@@ -1156,7 +1166,7 @@ impl App {
             }
         } else if let Some(arch) = archive {
             self.view_archive_entry(&arch.zip_path, &entry);
-        } else if is_zip_file(&entry.path) {
+        } else if is_archive_file(&entry.path) {
             match self.prefs.archive_open_action {
                 ArchiveOpenAction::Browse => self.open_archive_panel(panel, &entry.path, ""),
                 ArchiveOpenAction::Extract => {
@@ -1361,11 +1371,7 @@ impl App {
             let base_dir = self.panels[active].active_tab().path.clone();
             let mut dest = self.panels[1 - active].active_tab().path.clone();
             if self.prefs.extract_to_subfolder
-                && let Some(stem) = arch
-                    .zip_path
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .filter(|s| !s.is_empty())
+                && let Some(stem) = archive_folder_stem(&arch.zip_path)
             {
                 dest = dest.join(stem);
             }
@@ -1485,9 +1491,17 @@ impl App {
         }
         let base_dir = self.panels[active].active_tab().path.clone();
         let sources: Vec<PathBuf> = targets.iter().map(|e| e.path.clone()).collect();
+        let format = self.prefs.default_pack_format;
+        let ext = format.extension();
         let default_name = if targets.len() == 1 {
             let source = &targets[0].path;
-            let stem = if source.is_dir() {
+            let stem = if format == PackFormat::Zst && !source.is_dir() {
+                // 單檔 .zst 慣例保留原副檔名（例如 notes.txt -> notes.txt.zst）。
+                source
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "archive".to_string())
+            } else if source.is_dir() {
                 source
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())
@@ -1498,17 +1512,17 @@ impl App {
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "archive".to_string())
             };
-            let mut candidate = format!("{}.zip", stem);
+            let mut candidate = format!("{stem}.{ext}");
             if same_path(source, &base_dir.join(&candidate)) {
                 let full = source
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "archive".to_string());
-                candidate = format!("{}.zip", full);
+                candidate = format!("{full}.{ext}");
             }
             candidate
         } else {
-            "archive.zip".to_string()
+            format!("archive.{ext}")
         };
         let zip_path = base_dir.join(default_name);
         self.modal = Some(Modal::Pack(PackDialog {
@@ -1516,7 +1530,9 @@ impl App {
             sources,
             base_dir,
             zip_path: display_path(&zip_path),
+            format,
             compress: self.prefs.zip_compress_default,
+            password: String::new(),
             error: None,
         }));
     }
@@ -2669,7 +2685,7 @@ impl App {
         panel: usize,
         zip_path: PathBuf,
         sources: Vec<PathBuf>,
-        compress: bool,
+        options: PackOptions,
     ) {
         if !self.ensure_not_busy() {
             return;
@@ -2690,7 +2706,7 @@ impl App {
                 }
             };
             let result =
-                create_zip_controlled(&zip_path, &sources, compress, &cancel, &mut callback)
+                create_archive_controlled(&zip_path, &sources, &options, &cancel, &mut callback)
                     .map_err(map_op_error);
             let _ = tx.send(JobEvent::Finished(result));
             ctx.request_repaint();
@@ -4217,7 +4233,7 @@ impl App {
             } else {
                 self.navigate_panel(other, &entry.path);
             }
-        } else if archive.is_none() && is_zip_file(&entry.path) {
+        } else if archive.is_none() && is_archive_file(&entry.path) {
             self.open_archive_panel(other, &entry.path, "");
         }
     }
@@ -4230,7 +4246,7 @@ impl App {
         let Some(entry) = self.panels[active].active_tab().cursor_entry().cloned() else {
             return;
         };
-        if !is_zip_file(&entry.path) {
+        if !is_archive_file(&entry.path) {
             return;
         }
         let entries = match list_archive_directory(&entry.path, "") {
@@ -4257,12 +4273,7 @@ impl App {
         }
         let base_dir = self.panels[active].active_tab().path.clone();
         let dest = if into_subfolder {
-            let stem = entry
-                .path
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "extracted".to_string());
+            let stem = archive_folder_stem(&entry.path).unwrap_or_else(|| "extracted".to_string());
             base_dir.join(stem)
         } else {
             self.panels[1 - active].active_tab().path.clone()
@@ -4947,7 +4958,7 @@ impl App {
                                                 is_dir: entry.is_dir_like(),
                                                 is_zip: !in_archive
                                                     && !entry.is_dir_like()
-                                                    && is_zip_file(&entry.path),
+                                                    && is_archive_file(&entry.path),
                                                 is_checksum: !in_archive
                                                     && !entry.is_dir_like()
                                                     && is_checksum_file(&entry.path),
@@ -5425,9 +5436,17 @@ impl App {
                 panel,
                 zip_path,
                 sources,
+                format,
                 compress,
+                password,
             } => {
-                self.spawn_compress_job(ctx, panel, zip_path, sources, compress);
+                let options = PackOptions {
+                    format,
+                    compress,
+                    password,
+                    rar_path: self.prefs.rar_path.clone(),
+                };
+                self.spawn_compress_job(ctx, panel, zip_path, sources, options);
             }
             Outcome::CreateChecksum {
                 panel,
@@ -5511,6 +5530,10 @@ impl App {
                 self.show_hidden = settings.show_hidden;
                 self.dirs_first = settings.dirs_first;
                 self.prefs = settings.prefs;
+                set_external_archive_tools(ExternalArchiveTools {
+                    rar_path: self.prefs.rar_path.clone(),
+                    unrar_path: self.prefs.unrar_path.clone(),
+                });
                 if clear_history {
                     self.cmd_history.clear();
                 } else {
@@ -6005,7 +6028,9 @@ struct PackDialog {
     sources: Vec<PathBuf>,
     base_dir: PathBuf,
     zip_path: String,
+    format: PackFormat,
     compress: bool,
+    password: String,
     error: Option<String>,
 }
 
@@ -6354,7 +6379,9 @@ enum Outcome {
         panel: usize,
         zip_path: PathBuf,
         sources: Vec<PathBuf>,
+        format: PackFormat,
         compress: bool,
+        password: String,
     },
     CreateChecksum {
         panel: usize,
@@ -6434,12 +6461,21 @@ fn build_quick_preview(
         };
         return (key, QuickPreview::Folder(text));
     }
-    if !tab.is_archive() && is_zip_file(&entry.path) {
+    if !tab.is_archive()
+        && let Some(format) = detect_archive_format(&entry.path)
+    {
+        let format_title = match format {
+            ArchiveFormat::Zip => tr!("ZIP archive"),
+            ArchiveFormat::SevenZ => tr!("7z archive"),
+            ArchiveFormat::TarZst => tr!("tar.zst archive"),
+            ArchiveFormat::Zst => tr!("zstd archive"),
+            ArchiveFormat::Rar => tr!("RAR archive"),
+        };
         let summary = match crate::core::archive::list_archive_directory(&entry.path, "") {
             Ok(entries) => {
                 let count = entries.iter().filter(|e| e.is_selectable()).count();
                 let mut lines = vec![
-                    tr!("ZIP archive").to_string(),
+                    format_title.to_string(),
                     display_path(&entry.path),
                     tr!("{} item(s) at archive root", count),
                     String::new(),
@@ -7841,16 +7877,41 @@ fn render_extract_dialog(ctx: &egui::Context, dialog: &mut ExtractDialog) -> Out
     outcome
 }
 
+/// 取得封存檔對應的解壓子資料夾主檔名（正確移除 `.tar.zst` 等複合副檔名）。
+fn archive_folder_stem(path: &Path) -> Option<String> {
+    let fname = path.file_name()?.to_string_lossy().into_owned();
+    let lower = fname.to_ascii_lowercase();
+    let stem = if lower.ends_with(".tar.zst") && fname.len() > 8 {
+        fname[..fname.len() - 8].to_string()
+    } else {
+        path.file_stem()?.to_string_lossy().into_owned()
+    };
+    (!stem.is_empty()).then_some(stem)
+}
+
+/// 切換 Pack 格式時替換目標路徑的封存副檔名。
+fn replace_pack_extension(path_text: &str, new_format: PackFormat) -> String {
+    let trimmed = path_text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let known = [".tar.zst", ".tzst", ".zip", ".7z", ".zst", ".rar"];
+    let base = known
+        .iter()
+        .find(|ext| lower.ends_with(**ext))
+        .map(|ext| &trimmed[..trimmed.len() - ext.len()])
+        .unwrap_or(trimmed);
+    format!("{base}.{}", new_format.extension())
+}
+
 fn render_pack_dialog(ctx: &egui::Context, dialog: &mut PackDialog) -> Outcome {
     let mut outcome = Outcome::Keep;
-    egui::Window::new(tr!("Pack to ZIP"))
+    egui::Window::new(tr!("Pack Archive"))
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .default_width(520.0)
+        .default_width(540.0)
         .show(ctx, |ui| {
             ui.label(tr!(
-                "Pack {} item(s) into a ZIP archive:",
+                "Pack {} item(s) into an archive:",
                 dialog.sources.len()
             ));
             for source in dialog.sources.iter().take(4) {
@@ -7864,8 +7925,25 @@ fn render_pack_dialog(ctx: &egui::Context, dialog: &mut PackDialog) -> Outcome {
                 ui.label(tr!("  ... and {} more", dialog.sources.len() - 4));
             }
             ui.add_space(6.0);
+            let prev_format = dialog.format;
             ui.horizontal(|ui| {
-                ui.label(tr!("ZIP file:"));
+                ui.label(tr!("Format:"));
+                egui::ComboBox::from_id_salt("pack_format_combo")
+                    .width(240.0)
+                    .selected_text(dialog.format.label())
+                    .show_ui(ui, |ui| {
+                        for fmt in PackFormat::ALL {
+                            ui.selectable_value(&mut dialog.format, fmt, fmt.label());
+                        }
+                    });
+            });
+            if dialog.format != prev_format {
+                dialog.zip_path = replace_pack_extension(&dialog.zip_path, dialog.format);
+                dialog.error = None;
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(tr!("Archive file:"));
                 skin::field(
                     ui,
                     egui::TextEdit::singleline(&mut dialog.zip_path)
@@ -7876,8 +7954,21 @@ fn render_pack_dialog(ctx: &egui::Context, dialog: &mut PackDialog) -> Outcome {
             skin::checkbox(
                 ui,
                 &mut dialog.compress,
-                tr!("Compress contents (Deflate; unchecked = store only)"),
+                tr!("Compress contents (unchecked = store / fastest)"),
             );
+            if dialog.format.supports_password() {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(tr!("Password (optional):"));
+                    skin::field(
+                        ui,
+                        egui::TextEdit::singleline(&mut dialog.password)
+                            .password(true)
+                            .desired_width(260.0)
+                            .hint_text(tr!("Leave empty for no encryption")),
+                    );
+                });
+            }
             let target_preview = resolve_typed_path(&dialog.base_dir, &dialog.zip_path);
             if target_preview.exists() {
                 ui.colored_label(
@@ -7893,7 +7984,14 @@ fn render_pack_dialog(ctx: &egui::Context, dialog: &mut PackDialog) -> Outcome {
                 if skin::button_tone(ui, tr!("Pack"), Tone::Blue).clicked() {
                     let text = dialog.zip_path.trim().trim_matches('"');
                     if text.is_empty() {
-                        dialog.error = Some(tr!("Enter a ZIP file path.").to_string());
+                        dialog.error = Some(tr!("Enter an archive file path.").to_string());
+                    } else if dialog.format == PackFormat::Zst
+                        && (dialog.sources.len() != 1 || dialog.sources[0].is_dir())
+                    {
+                        dialog.error = Some(
+                            tr!("Single-file .zst only supports one regular file. Use .tar.zst for folders or multiple items.")
+                                .to_string(),
+                        );
                     } else {
                         let target = resolve_typed_path(&dialog.base_dir, text);
                         if target.is_dir() {
@@ -7924,7 +8022,13 @@ fn render_pack_dialog(ctx: &egui::Context, dialog: &mut PackDialog) -> Outcome {
                                 panel: dialog.panel,
                                 zip_path: target,
                                 sources: dialog.sources.clone(),
+                                format: dialog.format,
                                 compress: dialog.compress,
+                                password: if dialog.format.supports_password() {
+                                    dialog.password.clone()
+                                } else {
+                                    String::new()
+                                },
                             };
                         }
                     }
@@ -7936,7 +8040,7 @@ fn render_pack_dialog(ctx: &egui::Context, dialog: &mut PackDialog) -> Outcome {
             ui.add_space(2.0);
             ui.label(
                 RichText::new(tr!(
-                    "ZIP creation runs in the background with progress and Cancel."
+                    "Archive creation runs in the background with progress and Cancel."
                 ))
                 .small()
                 .color(text_gray()),
@@ -13080,6 +13184,77 @@ mod tests {
         assert!(harness.state().inline_rename.is_none());
         assert!(left.join(" spaced.txt").exists());
         assert!(!left.join("spaced.txt").exists());
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sevenz_archive_can_be_browsed_and_viewed_in_ui() {
+        use crate::core::archive::{PackFormat, PackOptions, create_archive};
+
+        let root = temp_root("ui_7z");
+        let left = root.join("left");
+        let right = root.join("right");
+        let stage = root.join("stage");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::create_dir_all(stage.join("notes")).unwrap();
+        std::fs::write(stage.join("notes/hello.txt"), "hello from 7z").unwrap();
+
+        let archive_path = left.join("pack.7z");
+        let opts = PackOptions {
+            format: PackFormat::SevenZ,
+            compress: true,
+            ..Default::default()
+        };
+        create_archive(&archive_path, &[stage.join("notes")], &opts).unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        for _ in 0..3 {
+            harness.step();
+        }
+        // 進入 pack.7z -> notes -> 以 F3 開啟 hello.txt
+        let idx = harness.state().panels[LEFT]
+            .active_tab()
+            .entries
+            .iter()
+            .position(|e| e.name == "pack.7z")
+            .expect("pack.7z present");
+        harness.state_mut().activate_row(LEFT, idx);
+        assert!(harness.state().panels[LEFT].active_tab().is_archive());
+        let dir_idx = harness.state().panels[LEFT]
+            .active_tab()
+            .entries
+            .iter()
+            .position(|e| e.name == "notes")
+            .expect("notes dir inside 7z");
+        harness.state_mut().activate_row(LEFT, dir_idx);
+        let file_idx = harness.state().panels[LEFT]
+            .active_tab()
+            .entries
+            .iter()
+            .position(|e| e.name == "hello.txt")
+            .expect("hello.txt inside 7z");
+        harness.state_mut().panels[LEFT]
+            .active_tab_mut()
+            .set_cursor(file_idx);
+        harness.state_mut().view_cursor();
+        assert_eq!(harness.state().lister_windows.len(), 1);
+
+        // 切換 Pack 格式時副檔名正確替換
+        assert_eq!(
+            replace_pack_extension("/tmp/demo.zip", PackFormat::TarZst),
+            "/tmp/demo.tar.zst"
+        );
+        assert_eq!(
+            replace_pack_extension("/tmp/demo.tar.zst", PackFormat::SevenZ),
+            "/tmp/demo.7z"
+        );
+        assert_eq!(
+            archive_folder_stem(Path::new("/tmp/backup.tar.zst")).as_deref(),
+            Some("backup")
+        );
 
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);

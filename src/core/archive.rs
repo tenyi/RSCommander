@@ -1,6 +1,5 @@
-//! Built-in ZIP archive support (browse, extract, pack) implemented with the
-//! pure-Rust `zip` crate (stored + deflate). Encrypted archives and formats
-//! other than ZIP are not handled here.
+//! 內建封存支援：純 Rust 實作 ZIP（`zip`）、7z（`sevenz-rust2`）、`tar.zst` / `.zst`（`zstd` + `tar`），
+//! 以及遵循 Total Commander 策略的 RAR（壓縮／加密透過外部 `rar`，瀏覽／解壓無外部程式時退回開源工具）。
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -16,36 +15,193 @@ use zip::read::ZipArchive;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
+use super::archive_ext;
+pub use super::archive_ext::{
+    ExternalArchiveTools, RarExtractorKind, detect_rar_extractor, detect_rar_packer,
+    external_archive_tools, rar_tool_status_summary, set_external_archive_tools,
+};
 use super::entry::{EntryKind, FILE_ATTRIBUTE_DIRECTORY, FileEntry};
 use super::listing::{ListOptions, extension_of, sort_entries};
 use super::ops::{ConflictPolicy, JobProgress, OpError, OpReport, ProgressFn, scan_paths};
 use super::platform::{is_same_or_inside, local_datetime_to_system_time, same_path};
 use super::wildcard::matches_mask;
 
-const COPY_BUFFER_BYTES: usize = 64 * 1024;
+pub(super) const COPY_BUFFER_BYTES: usize = 64 * 1024;
+
+/// 支援瀏覽／讀取／解壓的封存格式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ArchiveFormat {
+    Zip,
+    SevenZ,
+    TarZst,
+    Zst,
+    Rar,
+}
+
+/// 支援封存建立（Pack）的格式選項。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PackFormat {
+    #[default]
+    Zip,
+    SevenZ,
+    TarZst,
+    Zst,
+    Rar,
+}
+
+impl PackFormat {
+    /// 設定與對話框列舉用的全部打包格式順序。
+    pub const ALL: [PackFormat; 5] = [
+        PackFormat::Zip,
+        PackFormat::SevenZ,
+        PackFormat::TarZst,
+        PackFormat::Zst,
+        PackFormat::Rar,
+    ];
+
+    /// 寫入設定檔用的穩定代碼。
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Zip => "zip",
+            Self::SevenZ => "7z",
+            Self::TarZst => "tar.zst",
+            Self::Zst => "zst",
+            Self::Rar => "rar",
+        }
+    }
+
+    /// 由設定檔代碼解析打包格式。
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code.trim().to_ascii_lowercase().as_str() {
+            "zip" => Some(Self::Zip),
+            "7z" | "sevenz" => Some(Self::SevenZ),
+            "tar.zst" | "tzst" => Some(Self::TarZst),
+            "zst" | "zstd" => Some(Self::Zst),
+            "rar" => Some(Self::Rar),
+            _ => None,
+        }
+    }
+
+    /// 對應的標準副檔名（不含開頭點）。
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Zip => "zip",
+            Self::SevenZ => "7z",
+            Self::TarZst => "tar.zst",
+            Self::Zst => "zst",
+            Self::Rar => "rar",
+        }
+    }
+
+    /// UI 顯示名稱（純 ASCII）。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Zip => "ZIP (.zip)",
+            Self::SevenZ => "7z (.7z)",
+            Self::TarZst => "tar.zst (.tar.zst)",
+            Self::Zst => "zstd single file (.zst)",
+            Self::Rar => "RAR (.rar, external rar)",
+        }
+    }
+
+    /// 是否支援密碼加密。
+    pub fn supports_password(self) -> bool {
+        matches!(self, Self::SevenZ | Self::Rar)
+    }
+}
+
+/// 統一打包選項。
+#[derive(Clone, Debug)]
+pub struct PackOptions {
+    /// 目標封存格式。
+    pub format: PackFormat,
+    /// 是否壓縮（false 則採純儲存或最低壓縮等級）。
+    pub compress: bool,
+    /// 可選加密密碼（用於 RAR 與 7z；空白代表不加密）。
+    pub password: String,
+    /// 可選覆寫外部 `rar` 路徑（留空沿用全域設定與自動偵測）。
+    pub rar_path: String,
+}
+
+impl Default for PackOptions {
+    fn default() -> Self {
+        Self {
+            format: PackFormat::Zip,
+            compress: true,
+            password: String::new(),
+            rar_path: String::new(),
+        }
+    }
+}
+
+/// 各封存後端統一產出的原始項目描述。
+#[derive(Clone, Debug)]
+pub(super) struct RawArchiveEntry {
+    pub inner: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+}
 
 fn zip_err(err: zip::result::ZipError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, err.to_string())
 }
 
+/// 依副檔名與檔頭魔術位元組偵測檔案的封存格式（僅限一般檔案）。
+pub fn detect_archive_format(path: &Path) -> Option<ArchiveFormat> {
+    if !path.is_file() {
+        return None;
+    }
+    let name_lower = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if name_lower.ends_with(".tar.zst") || name_lower.ends_with(".tzst") {
+        return Some(ArchiveFormat::TarZst);
+    }
+    if name_lower.ends_with(".zip") {
+        return Some(ArchiveFormat::Zip);
+    }
+    if name_lower.ends_with(".7z") {
+        return Some(ArchiveFormat::SevenZ);
+    }
+    if name_lower.ends_with(".zst") {
+        return Some(ArchiveFormat::Zst);
+    }
+    if name_lower.ends_with(".rar") {
+        return Some(ArchiveFormat::Rar);
+    }
+    let mut magic = [0u8; 8];
+    let n = File::open(path)
+        .and_then(|mut f| f.read(&mut magic))
+        .unwrap_or(0);
+    if n >= 4 && &magic[..4] == b"PK\x03\x04" {
+        return Some(ArchiveFormat::Zip);
+    }
+    if n >= 6 && &magic[..6] == b"7z\xBC\xAF\x27\x1C" {
+        return Some(ArchiveFormat::SevenZ);
+    }
+    if n >= 7 && &magic[..7] == b"Rar!\x1A\x07\x00" {
+        return Some(ArchiveFormat::Rar);
+    }
+    if n >= 8 && &magic[..8] == b"Rar!\x1A\x07\x01\x00" {
+        return Some(ArchiveFormat::Rar);
+    }
+    if n >= 4 && magic[..4] == [0x28, 0xB5, 0x2F, 0xFD] {
+        return Some(ArchiveFormat::Zst);
+    }
+    None
+}
+
+/// 檔案是否為任何支援的封存格式（ZIP / 7z / tar.zst / zst / RAR）。
+pub fn is_archive_file(path: &Path) -> bool {
+    detect_archive_format(path).is_some()
+}
+
 /// True when `path` should be treated as a ZIP archive (`.zip` extension or
 /// ZIP local-file magic). Only regular files are considered.
 pub fn is_zip_file(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
-    if path
-        .extension()
-        .map(|ext| ext.to_string_lossy().eq_ignore_ascii_case("zip"))
-        .unwrap_or(false)
-    {
-        return true;
-    }
-    let mut magic = [0u8; 4];
-    File::open(path)
-        .and_then(|mut f| f.read_exact(&mut magic))
-        .map(|_| &magic == b"PK\x03\x04")
-        .unwrap_or(false)
+    matches!(detect_archive_format(path), Some(ArchiveFormat::Zip))
 }
 
 /// Normalise an internal directory prefix: "" or "sub/dir/" (forward slashes,
@@ -84,7 +240,7 @@ pub fn safe_relative_path(name: &str) -> Option<PathBuf> {
     }
 }
 
-fn normalized_archive_name(name: &str) -> String {
+pub(super) fn normalized_archive_name(name: &str) -> String {
     let slash = name.replace('\\', "/");
     match safe_relative_path(&slash) {
         Some(path) => path
@@ -97,7 +253,7 @@ fn normalized_archive_name(name: &str) -> String {
 }
 
 /// 若字串含有非 ASCII 字元，進行 Unicode NFC 正規化（統一 macOS 的 NFD 分解形式）。
-fn normalize_nfc(text: &str) -> String {
+pub(super) fn normalize_nfc(text: &str) -> String {
     if text.is_ascii() {
         text.to_string()
     } else {
@@ -106,7 +262,7 @@ fn normalize_nfc(text: &str) -> String {
 }
 
 /// 判斷是否為 macOS 壓縮工具產生的 `__MACOSX/` 資源分叉雜訊目錄或其底下項目。
-fn is_macos_metadata_entry(normalized_inner: &str) -> bool {
+pub(super) fn is_macos_metadata_entry(normalized_inner: &str) -> bool {
     normalized_inner == "__MACOSX" || normalized_inner.starts_with("__MACOSX/")
 }
 
@@ -249,31 +405,54 @@ pub fn inner_path_from_entry(zip_path: &Path, entry_path: &Path) -> Option<Strin
     Some(parts.join("/"))
 }
 
+/// 依偵測到的封存格式，將內部所有項目轉成統一的 `RawArchiveEntry` 清單。
+fn list_raw_archive_entries(archive_path: &Path) -> io::Result<Vec<RawArchiveEntry>> {
+    match detect_archive_format(archive_path).unwrap_or(ArchiveFormat::Zip) {
+        ArchiveFormat::Zip => {
+            let file = File::open(archive_path)?;
+            let mut archive = ZipArchive::new(file).map_err(zip_err)?;
+            let legacy_enc = detect_archive_encoding(&mut archive);
+            let mut out = Vec::new();
+            for idx in 0..archive.len() {
+                let Ok(zf) = archive.by_index(idx) else {
+                    continue;
+                };
+                let raw_name = entry_name(&zf, legacy_enc);
+                let is_dir = zf.is_dir() || raw_name.ends_with('/') || raw_name.ends_with('\\');
+                let inner = normalized_archive_name(&raw_name);
+                if inner.is_empty() || is_macos_metadata_entry(&inner) {
+                    continue;
+                }
+                out.push(RawArchiveEntry {
+                    inner,
+                    is_dir,
+                    size: if is_dir { 0 } else { zf.size() },
+                    modified: entry_modified(&zf),
+                });
+            }
+            Ok(out)
+        }
+        ArchiveFormat::SevenZ => archive_ext::list_7z_entries(archive_path),
+        ArchiveFormat::TarZst => archive_ext::list_tar_zst_entries(archive_path),
+        ArchiveFormat::Zst => archive_ext::list_zst_entries(archive_path),
+        ArchiveFormat::Rar => archive_ext::list_rar_entries(archive_path),
+    }
+}
+
 /// List the immediate children of `inner_dir` inside the archive.
 ///
 /// The returned list starts with a synthetic `..` entry and is sorted with
 /// default name sorting (callers usually re-sort with their own options).
 pub fn list_archive_directory(zip_path: &Path, inner_dir: &str) -> io::Result<Vec<FileEntry>> {
     let inner = normalize_nfc(&normalize_inner_dir(inner_dir));
-    let file = File::open(zip_path)?;
-    let mut archive = ZipArchive::new(file).map_err(zip_err)?;
-    let legacy_enc = detect_archive_encoding(&mut archive);
+    let raw_entries = list_raw_archive_entries(zip_path)?;
 
     let mut dirs: BTreeMap<String, FileEntry> = BTreeMap::new();
     let mut files: BTreeMap<String, FileEntry> = BTreeMap::new();
 
-    for idx in 0..archive.len() {
-        let zf = match archive.by_index(idx) {
-            Ok(zf) => zf,
-            Err(_) => continue,
-        };
-        let raw_name = entry_name(&zf, legacy_enc);
-        let is_dir = zf.is_dir() || raw_name.ends_with('/') || raw_name.ends_with('\\');
-        let full_name = normalized_archive_name(&raw_name);
-        if full_name.is_empty()
-            || is_macos_metadata_entry(&full_name)
-            || !full_name.starts_with(&inner)
-        {
+    for raw in raw_entries {
+        let full_name = raw.inner;
+        if !full_name.starts_with(&inner) {
             continue;
         }
         let remainder = &full_name[inner.len()..];
@@ -287,14 +466,14 @@ pub fn list_archive_directory(zip_path: &Path, inner_dir: &str) -> io::Result<Ve
         };
         let has_more = parts.next().is_some();
         let key = first.to_lowercase();
-        if has_more || is_dir {
+        if has_more || raw.is_dir {
             let full = format!("{inner}{first}");
             dirs.entry(key).or_insert_with(|| FileEntry {
                 name: first.to_string(),
                 path: virtual_path(zip_path, &full),
                 kind: EntryKind::Directory,
                 size: 0,
-                modified: entry_modified(&zf),
+                modified: raw.modified,
                 attributes: FILE_ATTRIBUTE_DIRECTORY,
                 extension: String::new(),
             });
@@ -304,8 +483,8 @@ pub fn list_archive_directory(zip_path: &Path, inner_dir: &str) -> io::Result<Ve
                 name: first.to_string(),
                 path: virtual_path(zip_path, &full),
                 kind: EntryKind::File,
-                size: zf.size(),
-                modified: entry_modified(&zf),
+                size: raw.size,
+                modified: raw.modified,
                 attributes: 0,
                 extension: extension_of(first),
             });
@@ -366,6 +545,20 @@ pub fn read_archive_entry(
     name: &str,
     max_bytes: Option<u64>,
 ) -> io::Result<ArchiveEntryData> {
+    match detect_archive_format(zip_path).unwrap_or(ArchiveFormat::Zip) {
+        ArchiveFormat::Zip => read_zip_entry(zip_path, name, max_bytes),
+        ArchiveFormat::SevenZ => archive_ext::read_7z_entry(zip_path, name, max_bytes),
+        ArchiveFormat::TarZst => archive_ext::read_tar_zst_entry(zip_path, name, max_bytes),
+        ArchiveFormat::Zst => archive_ext::read_zst_entry(zip_path, name, max_bytes),
+        ArchiveFormat::Rar => archive_ext::read_rar_entry(zip_path, name, max_bytes),
+    }
+}
+
+fn read_zip_entry(
+    zip_path: &Path,
+    name: &str,
+    max_bytes: Option<u64>,
+) -> io::Result<ArchiveEntryData> {
     let target = normalize_nfc(&normalized_archive_name(name));
     let file = File::open(zip_path)?;
     let mut archive = ZipArchive::new(file).map_err(zip_err)?;
@@ -376,30 +569,7 @@ pub fn read_archive_entry(
             continue;
         }
         let size = zf.size();
-        let limit = max_bytes.unwrap_or(u64::MAX - 1);
-        let mut bytes = Vec::new();
-        // Read one byte past the limit: the header size may be forged, so
-        // truncation is judged by the data actually present.
-        let mut remaining = limit.saturating_add(1);
-        let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
-        while remaining > 0 {
-            let want = remaining.min(buffer.len() as u64) as usize;
-            let read = zf.read(&mut buffer[..want])?;
-            if read == 0 {
-                break;
-            }
-            bytes.extend_from_slice(&buffer[..read]);
-            remaining -= read as u64;
-        }
-        let truncated = bytes.len() as u64 > limit;
-        if truncated {
-            bytes.truncate(limit as usize);
-        }
-        return Ok(ArchiveEntryData {
-            bytes,
-            size,
-            truncated,
-        });
+        return archive_ext::read_limited(&mut zf, size, max_bytes);
     }
     Err(io::Error::new(
         io::ErrorKind::NotFound,
@@ -407,7 +577,7 @@ pub fn read_archive_entry(
     ))
 }
 
-fn selection_matches(selections: &[String], entry_inner: &str, is_dir: bool) -> bool {
+pub(super) fn selection_matches(selections: &[String], entry_inner: &str, is_dir: bool) -> bool {
     let name_key = if is_dir {
         format!("{entry_inner}/")
     } else {
@@ -436,10 +606,23 @@ pub fn expand_archive_selection(
     zip_path: &Path,
     selections: &[String],
 ) -> io::Result<Vec<ArchiveMatch>> {
-    let file = File::open(zip_path)?;
-    let mut archive = ZipArchive::new(file).map_err(zip_err)?;
-    let legacy_enc = detect_archive_encoding(&mut archive);
-    Ok(expand_selection_in(&mut archive, legacy_enc, selections))
+    let raw_entries = list_raw_archive_entries(zip_path)?;
+    let mut matches = Vec::new();
+    let mut seen: BTreeMap<String, ()> = BTreeMap::new();
+    for item in raw_entries {
+        if !selection_matches(selections, &item.inner, item.is_dir) {
+            continue;
+        }
+        if seen.insert(item.inner.clone(), ()).is_some() {
+            continue;
+        }
+        matches.push(ArchiveMatch {
+            inner: item.inner,
+            is_dir: item.is_dir,
+            size: item.size,
+        });
+    }
+    Ok(matches)
 }
 
 /// 在已開啟的壓縮檔上展開選取；同名項目（如 NFD/NFC 兩種寫法）只保留第一個。
@@ -517,7 +700,7 @@ pub fn archive_selection_stats(zip_path: &Path, selections: &[String]) -> io::Re
     Ok((entries, bytes))
 }
 
-fn emit(progress: &mut dyn FnMut(&JobProgress), state: &JobProgress, current: &str) {
+pub(super) fn emit(progress: &mut dyn FnMut(&JobProgress), state: &JobProgress, current: &str) {
     let mut snap = state.clone();
     snap.current = current.to_string();
     progress(&snap);
@@ -545,6 +728,60 @@ pub fn extract_archive_selection_controlled(
             tr!("The target is not a folder."),
         )));
     }
+    // Resolve the target once so links inside it can be detected below.
+    let canonical_dest = fs::canonicalize(dest_dir).map_err(OpError::Io)?;
+    match detect_archive_format(zip_path).unwrap_or(ArchiveFormat::Zip) {
+        ArchiveFormat::Zip => extract_zip_selection_controlled(
+            zip_path,
+            selections,
+            &canonical_dest,
+            policy,
+            cancel,
+            progress,
+        ),
+        ArchiveFormat::SevenZ => archive_ext::extract_7z_controlled(
+            zip_path,
+            selections,
+            &canonical_dest,
+            policy,
+            cancel,
+            progress,
+        ),
+        ArchiveFormat::TarZst => archive_ext::extract_tar_zst_controlled(
+            zip_path,
+            selections,
+            &canonical_dest,
+            policy,
+            cancel,
+            progress,
+        ),
+        ArchiveFormat::Zst => archive_ext::extract_zst_controlled(
+            zip_path,
+            selections,
+            &canonical_dest,
+            policy,
+            cancel,
+            progress,
+        ),
+        ArchiveFormat::Rar => archive_ext::extract_rar_controlled(
+            zip_path,
+            selections,
+            &canonical_dest,
+            policy,
+            cancel,
+            progress,
+        ),
+    }
+}
+
+fn extract_zip_selection_controlled(
+    zip_path: &Path,
+    selections: &[String],
+    dest_dir: &Path,
+    policy: ConflictPolicy,
+    cancel: &AtomicBool,
+    progress: ProgressFn,
+) -> Result<OpReport, OpError> {
     let file = File::open(zip_path).map_err(OpError::Io)?;
     let mut archive = ZipArchive::new(file).map_err(|e| OpError::Io(zip_err(e)))?;
     let legacy_enc = detect_archive_encoding(&mut archive);
@@ -572,8 +809,6 @@ pub fn extract_archive_selection_controlled(
     // NFD and NFC spellings of one file) is not extracted twice.
     let mut selected_names: std::collections::HashSet<String> =
         matches.iter().map(|m| m.inner.clone()).collect();
-    // Resolve the target once so links inside it can be detected below.
-    let dest_dir = &fs::canonicalize(dest_dir).map_err(OpError::Io)?;
 
     for idx in 0..archive.len() {
         if cancel.load(Ordering::Relaxed) {
@@ -688,7 +923,7 @@ pub fn extract_archive_selection_controlled(
 
 /// Refuse to extract through a symlink that already exists below `base`
 /// (it could point outside the target folder).
-fn ensure_no_symlink_ancestor(base: &Path, rel: &Path) -> io::Result<()> {
+pub(super) fn ensure_no_symlink_ancestor(base: &Path, rel: &Path) -> io::Result<()> {
     let mut current = base.to_path_buf();
     for part in rel.parent().into_iter().flat_map(|p| p.components()) {
         current.push(part);
@@ -722,12 +957,12 @@ pub fn extract_archive_selection(
 }
 
 #[derive(Clone, Debug)]
-struct PackItem {
-    path: PathBuf,
-    zip_name: String,
-    is_dir: bool,
-    is_symlink: bool,
-    size: u64,
+pub(super) struct PackItem {
+    pub path: PathBuf,
+    pub zip_name: String,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub size: u64,
 }
 
 fn collect_pack_items(path: &Path, zip_name: &str, out: &mut Vec<PackItem>) -> io::Result<()> {
@@ -777,12 +1012,12 @@ fn collect_pack_items(path: &Path, zip_name: &str, out: &mut Vec<PackItem>) -> i
     Ok(())
 }
 
-/// Create a ZIP archive at `zip_path` from `sources` (files and/or folders).
-/// Existing target files are overwritten. `compress` chooses Deflate vs Store.
-pub fn create_zip_controlled(
-    zip_path: &Path,
+/// 依 `options.format` 建立封存檔（支援 ZIP / 7z / tar.zst / zst / RAR），
+/// 先寫入同層暫存檔成功後原子替換目標檔，取消或失敗不會毀損既有檔案。
+pub fn create_archive_controlled(
+    archive_path: &Path,
     sources: &[PathBuf],
-    compress: bool,
+    options: &PackOptions,
     cancel: &AtomicBool,
     progress: ProgressFn,
 ) -> Result<OpReport, OpError> {
@@ -792,7 +1027,7 @@ pub fn create_zip_controlled(
             tr!("No files or folders selected to pack."),
         )));
     }
-    let Some(parent) = zip_path.parent() else {
+    let Some(parent) = archive_path.parent() else {
         return Err(OpError::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
             tr!("The archive path has no parent folder."),
@@ -811,13 +1046,13 @@ pub fn create_zip_controlled(
                 tr!("Source not found: {}", source.display()),
             )));
         }
-        if same_path(source, zip_path) {
+        if same_path(source, archive_path) {
             return Err(OpError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 tr!("The archive cannot be one of the packed files."),
             )));
         }
-        if source.is_dir() && is_same_or_inside(source, zip_path) {
+        if source.is_dir() && is_same_or_inside(source, archive_path) {
             return Err(OpError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 tr!("Cannot create an archive inside a folder being packed."),
@@ -837,36 +1072,82 @@ pub fn create_zip_controlled(
     emit(progress, &state, tr!("Preparing..."));
 
     let mut items: Vec<PackItem> = Vec::new();
-    for source in sources {
-        let Some(name) = source.file_name() else {
-            continue;
-        };
-        let name = name.to_string_lossy().into_owned();
-        collect_pack_items(source, &name, &mut items).map_err(OpError::Io)?;
+    if matches!(
+        options.format,
+        PackFormat::Zip | PackFormat::SevenZ | PackFormat::TarZst
+    ) {
+        for source in sources {
+            let Some(name) = source.file_name() else {
+                continue;
+            };
+            let name = name.to_string_lossy().into_owned();
+            collect_pack_items(source, &name, &mut items).map_err(OpError::Io)?;
+        }
     }
 
-    // Write to a temporary sibling and replace the target only on success:
-    // a failure or cancel never destroys an existing archive of that name.
-    let file_name = zip_path
+    // 寫入同目錄暫存檔，全部成功才原子替換目標檔；RAR 需維持 `.rar` 副檔名以免外部 rar 自行補尾碼。
+    let file_name = archive_path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let temp_path = zip_path.with_file_name(format!(
-        ".{}.rscommander-{}.tmp",
-        file_name,
-        std::process::id()
-    ));
+    let temp_name = if options.format == PackFormat::Rar {
+        format!(".{}.rscommander-{}.rar", file_name, std::process::id())
+    } else {
+        format!(".{}.rscommander-{}.tmp", file_name, std::process::id())
+    };
+    let temp_path = archive_path.with_file_name(temp_name);
     let mut report = OpReport::default();
-    let result = write_zip_items(
-        &temp_path,
-        &items,
-        compress,
-        cancel,
-        progress,
-        &mut state,
-        &mut report,
-    )
-    .and_then(|()| fs::rename(&temp_path, zip_path).map_err(OpError::Io));
+    let write_res = match options.format {
+        PackFormat::Zip => write_zip_items(
+            &temp_path,
+            &items,
+            options.compress,
+            cancel,
+            progress,
+            &mut state,
+            &mut report,
+        ),
+        PackFormat::SevenZ => archive_ext::write_7z_items(
+            &temp_path,
+            &items,
+            options.compress,
+            &options.password,
+            cancel,
+            progress,
+            &mut state,
+            &mut report,
+        ),
+        PackFormat::TarZst => archive_ext::write_tar_zst_items(
+            &temp_path,
+            &items,
+            options.compress,
+            cancel,
+            progress,
+            &mut state,
+            &mut report,
+        ),
+        PackFormat::Zst => archive_ext::write_zst_single(
+            &temp_path,
+            sources,
+            options.compress,
+            cancel,
+            progress,
+            &mut state,
+            &mut report,
+        ),
+        PackFormat::Rar => archive_ext::pack_rar_controlled(
+            &temp_path,
+            sources,
+            options.compress,
+            &options.password,
+            &options.rar_path,
+            cancel,
+            progress,
+            &mut state,
+            &mut report,
+        ),
+    };
+    let result = write_res.and_then(|()| fs::rename(&temp_path, archive_path).map_err(OpError::Io));
     if let Err(err) = result {
         let _ = fs::remove_file(&temp_path);
         return Err(match err {
@@ -876,6 +1157,35 @@ pub fn create_zip_controlled(
     }
     emit(progress, &state, "");
     Ok(report)
+}
+
+/// 同步建立封存檔的便利封裝。
+pub fn create_archive(
+    archive_path: &Path,
+    sources: &[PathBuf],
+    options: &PackOptions,
+) -> io::Result<OpReport> {
+    let cancel = AtomicBool::new(false);
+    let mut noop: Box<dyn FnMut(&JobProgress)> = Box::new(|_| {});
+    create_archive_controlled(archive_path, sources, options, &cancel, &mut *noop)
+        .map_err(OpError::into_io)
+}
+
+/// Create a ZIP archive at `zip_path` from `sources` (files and/or folders).
+/// Existing target files are overwritten. `compress` chooses Deflate vs Store.
+pub fn create_zip_controlled(
+    zip_path: &Path,
+    sources: &[PathBuf],
+    compress: bool,
+    cancel: &AtomicBool,
+    progress: ProgressFn,
+) -> Result<OpReport, OpError> {
+    let options = PackOptions {
+        format: PackFormat::Zip,
+        compress,
+        ..Default::default()
+    };
+    create_archive_controlled(zip_path, sources, &options, cancel, progress)
 }
 
 fn write_zip_items(
@@ -1570,6 +1880,179 @@ mod tests {
         assert_eq!(report.copied_files, 1);
         assert_eq!(report.skipped, 0);
         assert_eq!(fs::read_to_string(dest.join(&nfc)).unwrap(), "first");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sevenz_pack_list_read_and_extract_roundtrip() {
+        let root = temp_dir("7z_roundtrip");
+        let src_dir = root.join("project");
+        fs::create_dir_all(src_dir.join("sub")).unwrap();
+        fs::write(src_dir.join("readme.txt"), "hello 7z world").unwrap();
+        fs::write(src_dir.join("sub/data.bin"), vec![42u8; 4096]).unwrap();
+
+        let archive = root.join("bundle.7z");
+        let opts = PackOptions {
+            format: PackFormat::SevenZ,
+            compress: true,
+            ..Default::default()
+        };
+        let pack_report = create_archive(&archive, std::slice::from_ref(&src_dir), &opts).unwrap();
+        assert_eq!(pack_report.copied_files, 2);
+        assert_eq!(detect_archive_format(&archive), Some(ArchiveFormat::SevenZ));
+        assert!(is_archive_file(&archive));
+
+        let top = list_archive_directory(&archive, "").unwrap();
+        assert!(top.iter().any(|e| e.name == "project" && e.is_dir()));
+        let inside = list_archive_directory(&archive, "project").unwrap();
+        assert!(inside.iter().any(|e| e.name == "readme.txt" && !e.is_dir()));
+        assert!(inside.iter().any(|e| e.name == "sub" && e.is_dir()));
+
+        let partial = read_archive_entry(&archive, "project/readme.txt", Some(5)).unwrap();
+        assert_eq!(&partial.bytes, b"hello");
+        assert!(partial.truncated);
+
+        let full = read_archive_entry(&archive, "project/sub/data.bin", None).unwrap();
+        assert_eq!(full.bytes.len(), 4096);
+        assert!(!full.truncated);
+
+        let out = root.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let ext_report = extract_archive_selection(
+            &archive,
+            &["project/".to_string()],
+            &out,
+            ConflictPolicy::Overwrite,
+        )
+        .unwrap();
+        assert_eq!(ext_report.copied_files, 2);
+        assert_eq!(
+            fs::read_to_string(out.join("project/readme.txt")).unwrap(),
+            "hello 7z world"
+        );
+        assert_eq!(
+            fs::read(out.join("project/sub/data.bin")).unwrap().len(),
+            4096
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tar_zst_pack_list_read_and_extract_roundtrip() {
+        let root = temp_dir("tar_zst_roundtrip");
+        let src_dir = root.join("docs");
+        fs::create_dir_all(src_dir.join("nested")).unwrap();
+        fs::write(src_dir.join("a.txt"), "alpha content").unwrap();
+        fs::write(src_dir.join("nested/b.txt"), "beta content").unwrap();
+
+        let archive = root.join("docs.tar.zst");
+        let opts = PackOptions {
+            format: PackFormat::TarZst,
+            compress: true,
+            ..Default::default()
+        };
+        let pack_report = create_archive(&archive, std::slice::from_ref(&src_dir), &opts).unwrap();
+        assert_eq!(pack_report.copied_files, 2);
+        assert_eq!(detect_archive_format(&archive), Some(ArchiveFormat::TarZst));
+
+        let listing = list_archive_directory(&archive, "docs").unwrap();
+        assert!(listing.iter().any(|e| e.name == "a.txt"));
+        assert!(listing.iter().any(|e| e.name == "nested" && e.is_dir()));
+
+        let data = read_archive_entry(&archive, "docs/nested/b.txt", None).unwrap();
+        assert_eq!(data.bytes, b"beta content");
+        assert!(!data.truncated);
+
+        let out = root.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let report = extract_archive_selection(
+            &archive,
+            &["docs/nested/".to_string()],
+            &out,
+            ConflictPolicy::Overwrite,
+        )
+        .unwrap();
+        assert_eq!(report.copied_files, 1);
+        assert_eq!(
+            fs::read_to_string(out.join("docs/nested/b.txt")).unwrap(),
+            "beta content"
+        );
+        assert!(!out.join("docs/a.txt").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn single_zst_pack_list_read_and_extract_roundtrip() {
+        let root = temp_dir("single_zst");
+        let src = root.join("notes.txt");
+        fs::write(&src, "zstd single file payload").unwrap();
+
+        let archive = root.join("notes.txt.zst");
+        let opts = PackOptions {
+            format: PackFormat::Zst,
+            compress: true,
+            ..Default::default()
+        };
+        create_archive(&archive, std::slice::from_ref(&src), &opts).unwrap();
+        assert_eq!(detect_archive_format(&archive), Some(ArchiveFormat::Zst));
+
+        let entries = list_archive_directory(&archive, "").unwrap();
+        assert!(entries.iter().any(|e| e.name == "notes.txt" && !e.is_dir()));
+
+        let read = read_archive_entry(&archive, "notes.txt", Some(4)).unwrap();
+        assert_eq!(&read.bytes, b"zstd");
+        assert!(read.truncated);
+
+        let out = root.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let report = extract_archive_selection(
+            &archive,
+            &["notes.txt".to_string()],
+            &out,
+            ConflictPolicy::Overwrite,
+        )
+        .unwrap();
+        assert_eq!(report.copied_files, 1);
+        assert_eq!(
+            fs::read_to_string(out.join("notes.txt")).unwrap(),
+            "zstd single file payload"
+        );
+
+        // 單檔 .zst 拒絕多檔或資料夾打包。
+        let dir_err = create_archive(&root.join("bad.zst"), std::slice::from_ref(&out), &opts);
+        assert!(dir_err.is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_rar_pack_passes_encryption_flag_and_creates_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("fake_rar");
+        let args_log = root.join("args.log");
+        let fake_rar = root.join("fake_rar.sh");
+        // 模擬外部 rar：記錄參數並在目標位置寫入 RAR5 檔頭。
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nwhile [ \"$1\" != \"--\" ] && [ $# -gt 0 ]; do shift; done\nshift\nout=\"$1\"\nprintf 'Rar!\\032\\007\\001\\000' > \"$out\"\n",
+            args_log.display()
+        );
+        fs::write(&fake_rar, script).unwrap();
+        fs::set_permissions(&fake_rar, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let src = root.join("secret.txt");
+        fs::write(&src, "top secret").unwrap();
+        let rar_out = root.join("secret.rar");
+        let opts = PackOptions {
+            format: PackFormat::Rar,
+            compress: true,
+            password: "my-secret-pw".to_string(),
+            rar_path: fake_rar.to_string_lossy().into_owned(),
+        };
+        create_archive(&rar_out, std::slice::from_ref(&src), &opts).unwrap();
+        assert_eq!(detect_archive_format(&rar_out), Some(ArchiveFormat::Rar));
+        let recorded = fs::read_to_string(&args_log).unwrap();
+        assert!(recorded.lines().any(|l| l == "-hpmy-secret-pw"));
         let _ = fs::remove_dir_all(&root);
     }
 }

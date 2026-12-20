@@ -1,0 +1,1947 @@
+//! 延伸封存格式後端：純 Rust 的 7z（`sevenz-rust2`）、`tar.zst` / `.zst`（`zstd` + `tar`），
+//! 以及遵循 Total Commander 策略的 RAR（壓縮／加密使用外部 `rar` 程式，瀏覽與解壓於系統無
+//! 外部 `unrar`/`rar` 時退回 open source 程式如 `unar`、`7z`/`7zz`、`bsdtar`）。
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use sevenz_rust2::encoder_options::AesEncoderOptions;
+use sevenz_rust2::{
+    ArchiveEntry as SevenZEntry, ArchiveReader as SevenZReader, ArchiveWriter as SevenZWriter,
+    EncoderConfiguration, EncoderMethod, EntryDecision, NtTime, Password,
+};
+
+use super::archive::{
+    ArchiveEntryData, COPY_BUFFER_BYTES, PackItem, RawArchiveEntry, emit,
+    ensure_no_symlink_ancestor, is_macos_metadata_entry, normalize_nfc, normalized_archive_name,
+    safe_relative_path, selection_matches,
+};
+use super::ops::{ConflictPolicy, JobProgress, OpError, OpReport, ProgressFn};
+use super::platform::local_datetime_to_system_time;
+
+/// 使用者可於設定中覆寫的外部封存工具路徑（空白代表自動從系統偵測）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExternalArchiveTools {
+    /// 外部 `rar` 執行檔路徑（用於 RAR 壓縮與加密，亦可用於解壓）。
+    pub rar_path: String,
+    /// 外部 `unrar` 執行檔路徑（用於 RAR 瀏覽與解壓）。
+    pub unrar_path: String,
+}
+
+/// 偵測到的 RAR 瀏覽／解壓後端種類。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RarExtractorKind {
+    /// 官方外部 `unrar`。
+    Unrar,
+    /// 官方外部 `rar`。
+    Rar,
+    /// 開源 `unar`（搭配 `lsar` 列清單）。
+    Unar,
+    /// 開源 `7z` / `7zz`。
+    SevenZip,
+    /// 開源 `bsdtar`（libarchive）。
+    Bsdtar,
+}
+
+impl RarExtractorKind {
+    /// 工具顯示名稱（ASCII）。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unrar => "unrar",
+            Self::Rar => "rar",
+            Self::Unar => "unar (open source)",
+            Self::SevenZip => "7z (open source)",
+            Self::Bsdtar => "bsdtar (open source)",
+        }
+    }
+}
+
+/// 全域目前的外部封存工具路徑設定（由 `App` 套用設定時更新）。
+static EXTERNAL_TOOLS: RwLock<ExternalArchiveTools> = RwLock::new(ExternalArchiveTools {
+    rar_path: String::new(),
+    unrar_path: String::new(),
+});
+
+/// 更新全域外部封存工具路徑設定。
+pub fn set_external_archive_tools(tools: ExternalArchiveTools) {
+    if let Ok(mut guard) = EXTERNAL_TOOLS.write() {
+        *guard = tools;
+    }
+}
+
+/// 取得目前的全域外部封存工具路徑設定。
+pub fn external_archive_tools() -> ExternalArchiveTools {
+    EXTERNAL_TOOLS.read().map(|g| g.clone()).unwrap_or_default()
+}
+
+// =========================================================================
+// 共用串流工具（EINTR 重試、上限截斷、取消與 zip-bomb 防護）
+// =========================================================================
+
+/// 帶 `ErrorKind::Interrupted` 重試的單次讀取。
+fn read_retry(reader: &mut dyn Read, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match reader.read(buf) {
+            Ok(n) => return Ok(n),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// 從串流讀取最多 `max_bytes`（多讀 1 byte 以偵測是否截斷）。
+pub(super) fn read_limited(
+    reader: &mut dyn Read,
+    declared_size: u64,
+    max_bytes: Option<u64>,
+) -> io::Result<ArchiveEntryData> {
+    let limit = max_bytes.unwrap_or(u64::MAX - 1);
+    let mut bytes = Vec::new();
+    let mut remaining = limit.saturating_add(1);
+    let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
+    while remaining > 0 {
+        let want = remaining.min(buffer.len() as u64) as usize;
+        let read = read_retry(reader, &mut buffer[..want])?;
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buffer[..read]);
+        remaining -= read as u64;
+    }
+    let truncated = bytes.len() as u64 > limit;
+    if truncated {
+        bytes.truncate(limit as usize);
+    }
+    let size = if declared_size > 0 {
+        declared_size
+    } else {
+        bytes.len() as u64
+    };
+    Ok(ArchiveEntryData {
+        bytes,
+        size,
+        truncated,
+    })
+}
+
+/// 將封存項目串流寫入目標檔案，支援取消、`EINTR` 重試與可選宣告大小上限檢查。
+#[allow(clippy::too_many_arguments)]
+fn stream_extract_file(
+    reader: &mut dyn Read,
+    dest: &Path,
+    declared_size: Option<u64>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&JobProgress),
+    state: &mut JobProgress,
+    report: &OpReport,
+    display_name: &str,
+) -> Result<u64, OpError> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(OpError::Io)?;
+    }
+    let mut out = File::create(dest).map_err(OpError::Io)?;
+    let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
+    let mut written = 0u64;
+    let result = loop {
+        if cancel.load(Ordering::Relaxed) {
+            break Err(OpError::Cancelled(report.clone()));
+        }
+        let read = match read_retry(reader, &mut buffer) {
+            Ok(n) => n,
+            Err(err) => break Err(OpError::Io(err)),
+        };
+        if read == 0 {
+            break Ok(written);
+        }
+        written = written.saturating_add(read as u64);
+        if let Some(max_size) = declared_size
+            && written > max_size
+        {
+            break Err(OpError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                tr!("Archive entry is larger than declared: {}", display_name),
+            )));
+        }
+        if let Err(err) = out.write_all(&buffer[..read]) {
+            break Err(OpError::Io(err));
+        }
+        state.bytes_done = state.bytes_done.saturating_add(read as u64);
+        emit(progress, state, display_name);
+    };
+    drop(out);
+    if result.is_err() {
+        let _ = fs::remove_file(dest);
+    }
+    result
+}
+
+/// 支援取消檢查與即時進度回報的檔案讀取包裝器（用於 7z / tar 寫入）。
+struct ProgressReader<'a> {
+    inner: File,
+    cancel: &'a AtomicBool,
+    progress: &'a mut dyn FnMut(&JobProgress),
+    state: &'a mut JobProgress,
+    display: String,
+    cancelled: &'a mut bool,
+}
+
+impl Read for ProgressReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.load(Ordering::Relaxed) {
+            *self.cancelled = true;
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        let n = read_retry(&mut self.inner, buf)?;
+        if n > 0 {
+            self.state.bytes_done = self.state.bytes_done.saturating_add(n as u64);
+            emit(self.progress, self.state, &self.display);
+        }
+        Ok(n)
+    }
+}
+
+// =========================================================================
+// 7z（純 Rust `sevenz-rust2`）
+// =========================================================================
+
+fn sevenz_err(err: sevenz_rust2::Error) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, err.to_string())
+}
+
+fn sevenz_modified(entry: &SevenZEntry) -> Option<SystemTime> {
+    if entry.has_last_modified_date {
+        Some(SystemTime::from(entry.last_modified_date()))
+    } else {
+        None
+    }
+}
+
+/// 列出 7z 封存檔內的所有有效項目。
+pub(super) fn list_7z_entries(path: &Path) -> io::Result<Vec<RawArchiveEntry>> {
+    let reader = SevenZReader::open(path, Password::empty()).map_err(sevenz_err)?;
+    let mut out = Vec::new();
+    for entry in &reader.archive().files {
+        if entry.is_anti_item() {
+            continue;
+        }
+        let raw_name = normalize_nfc(entry.name());
+        let is_dir = entry.is_directory() || raw_name.ends_with('/') || raw_name.ends_with('\\');
+        let inner = normalized_archive_name(&raw_name);
+        if inner.is_empty() || is_macos_metadata_entry(&inner) {
+            continue;
+        }
+        out.push(RawArchiveEntry {
+            inner,
+            is_dir,
+            size: if is_dir { 0 } else { entry.size() },
+            modified: sevenz_modified(entry),
+        });
+    }
+    Ok(out)
+}
+
+/// 讀取 7z 封存檔內的單一項目位元組（最多 `max_bytes`）。
+pub(super) fn read_7z_entry(
+    path: &Path,
+    name: &str,
+    max_bytes: Option<u64>,
+) -> io::Result<ArchiveEntryData> {
+    let target = normalize_nfc(&normalized_archive_name(name));
+    let mut reader = SevenZReader::open(path, Password::empty()).map_err(sevenz_err)?;
+    let mut found: Option<io::Result<ArchiveEntryData>> = None;
+    let iter_res = reader.for_each_entries_with_decision(|entry, stream| {
+        if entry.is_anti_item() || entry.is_directory() {
+            return Ok(EntryDecision::Continue);
+        }
+        let inner = normalized_archive_name(&normalize_nfc(entry.name()));
+        if inner != target {
+            return Ok(EntryDecision::Continue);
+        }
+        found = Some(read_limited(stream, entry.size(), max_bytes));
+        Ok(EntryDecision::Stop)
+    });
+    if let Some(res) = found {
+        return res;
+    }
+    iter_res.map_err(sevenz_err)?;
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        tr!("Entry not found in archive: {}", name),
+    ))
+}
+
+/// 解壓 7z 封存檔內被選取的項目至 `dest_dir`（含 zip-slip / symlink / 取消防護）。
+pub(super) fn extract_7z_controlled(
+    archive_path: &Path,
+    selections: &[String],
+    dest_dir: &Path,
+    policy: ConflictPolicy,
+    cancel: &AtomicBool,
+    progress: ProgressFn,
+) -> Result<OpReport, OpError> {
+    let raw_entries = list_7z_entries(archive_path).map_err(OpError::Io)?;
+    let mut selected_names: HashSet<String> = HashSet::new();
+    let mut total_entries = 0u64;
+    let mut total_bytes = 0u64;
+    for item in &raw_entries {
+        if selection_matches(selections, &item.inner, item.is_dir)
+            && selected_names.insert(item.inner.clone())
+        {
+            total_entries += 1;
+            total_bytes = total_bytes.saturating_add(item.size);
+        }
+    }
+
+    let mut state = JobProgress {
+        phase: tr!("Extracting").to_string(),
+        current: String::new(),
+        items_done: 0,
+        items_total: total_entries,
+        bytes_done: 0,
+        bytes_total: total_bytes,
+    };
+    emit(progress, &state, tr!("Preparing..."));
+
+    let mut report = OpReport::default();
+    let mut op_error: Option<OpError> = None;
+    let mut reader = SevenZReader::open(archive_path, Password::empty())
+        .map_err(|e| OpError::Io(sevenz_err(e)))?;
+
+    let iter_res = reader.for_each_entries_with_decision(|entry, stream| {
+        if cancel.load(Ordering::Relaxed) {
+            op_error = Some(OpError::Cancelled(report.clone()));
+            return Ok(EntryDecision::Stop);
+        }
+        if entry.is_anti_item() {
+            return Ok(EntryDecision::Continue);
+        }
+        let raw_name = normalize_nfc(entry.name());
+        let is_dir = entry.is_directory() || raw_name.ends_with('/') || raw_name.ends_with('\\');
+        let inner = normalized_archive_name(&raw_name);
+        if inner.is_empty() || is_macos_metadata_entry(&inner) || !selected_names.remove(&inner) {
+            return Ok(EntryDecision::Continue);
+        }
+        let Some(rel) = safe_relative_path(&inner) else {
+            return Ok(EntryDecision::Continue);
+        };
+        let dest = dest_dir.join(&rel);
+        let display_name = rel.to_string_lossy().into_owned();
+        if let Err(err) = ensure_no_symlink_ancestor(dest_dir, &rel) {
+            op_error = Some(OpError::Io(err));
+            return Ok(EntryDecision::Stop);
+        }
+
+        if is_dir {
+            if let Ok(meta) = fs::symlink_metadata(&dest)
+                && !meta.is_dir()
+            {
+                if policy.should_overwrite(&dest) {
+                    if let Err(err) = super::ops::remove_path(&dest) {
+                        op_error = Some(OpError::Io(err));
+                        return Ok(EntryDecision::Stop);
+                    }
+                } else {
+                    report.skipped += 1;
+                    state.items_done += 1;
+                    emit(progress, &state, &display_name);
+                    return Ok(EntryDecision::Continue);
+                }
+            }
+            if let Err(err) = fs::create_dir_all(&dest) {
+                op_error = Some(OpError::Io(err));
+                return Ok(EntryDecision::Stop);
+            }
+            state.items_done += 1;
+            emit(progress, &state, &display_name);
+            return Ok(if selected_names.is_empty() {
+                EntryDecision::Stop
+            } else {
+                EntryDecision::Continue
+            });
+        }
+
+        if fs::symlink_metadata(&dest).is_ok() {
+            if policy.should_overwrite(&dest) {
+                if let Err(err) = super::ops::remove_path(&dest) {
+                    op_error = Some(OpError::Io(err));
+                    return Ok(EntryDecision::Stop);
+                }
+            } else {
+                report.skipped += 1;
+                state.items_done += 1;
+                state.bytes_done = state.bytes_done.saturating_add(entry.size());
+                emit(progress, &state, &display_name);
+                return Ok(EntryDecision::Continue);
+            }
+        }
+
+        match stream_extract_file(
+            stream,
+            &dest,
+            Some(entry.size()),
+            cancel,
+            progress,
+            &mut state,
+            &report,
+            &display_name,
+        ) {
+            Ok(written) => {
+                report.copied_files += 1;
+                report.copied_bytes = report.copied_bytes.saturating_add(written);
+                state.items_done += 1;
+                emit(progress, &state, &display_name);
+                if selected_names.is_empty() {
+                    Ok(EntryDecision::Stop)
+                } else {
+                    Ok(EntryDecision::Continue)
+                }
+            }
+            Err(err) => {
+                op_error = Some(err);
+                Ok(EntryDecision::Stop)
+            }
+        }
+    });
+
+    if let Some(err) = op_error {
+        return Err(err);
+    }
+    iter_res.map_err(|e| OpError::Io(sevenz_err(e)))?;
+    emit(progress, &state, "");
+    Ok(report)
+}
+
+/// 將 `items` 打包成 7z 封存檔（支援 LZMA2 / COPY 與可選 AES-256 密碼加密）。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn write_7z_items(
+    temp_path: &Path,
+    items: &[PackItem],
+    compress: bool,
+    password: &str,
+    cancel: &AtomicBool,
+    progress: ProgressFn,
+    state: &mut JobProgress,
+    report: &mut OpReport,
+) -> Result<(), OpError> {
+    let mut writer = SevenZWriter::create(temp_path).map_err(|e| OpError::Io(sevenz_err(e)))?;
+    let mut methods = Vec::new();
+    if compress {
+        methods.push(EncoderConfiguration::new(EncoderMethod::LZMA2));
+    } else {
+        methods.push(EncoderConfiguration::new(EncoderMethod::COPY));
+    }
+    if !password.is_empty() {
+        methods.push(AesEncoderOptions::new(Password::from(password)).into());
+        writer.set_encrypt_header(true);
+    }
+    writer.set_content_methods(methods);
+
+    for item in items {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(OpError::Cancelled(report.clone()));
+        }
+        let entry_name = item.zip_name.trim_end_matches('/');
+        if item.is_dir {
+            let mut dir_entry = SevenZEntry::new_directory(entry_name);
+            if let Ok(meta) = fs::metadata(&item.path)
+                && let Ok(mtime) = meta.modified()
+                && let Ok(nt) = NtTime::try_from(mtime)
+            {
+                dir_entry.has_last_modified_date = true;
+                dir_entry.last_modified_date = nt;
+            }
+            writer
+                .push_archive_entry::<&[u8]>(dir_entry, None)
+                .map_err(|e| OpError::Io(sevenz_err(e)))?;
+            state.items_done += 1;
+            emit(progress, state, entry_name);
+            continue;
+        }
+        if item.is_symlink {
+            // 跳過符號連結以避免追蹤外部路徑；計數仍推進保持進度一致。
+            state.items_done += 1;
+            state.bytes_done = state.bytes_done.saturating_add(item.size);
+            emit(progress, state, entry_name);
+            continue;
+        }
+        let mut file_entry = SevenZEntry::new_file(entry_name);
+        file_entry.size = item.size;
+        if let Ok(meta) = fs::metadata(&item.path)
+            && let Ok(mtime) = meta.modified()
+            && let Ok(nt) = NtTime::try_from(mtime)
+        {
+            file_entry.has_last_modified_date = true;
+            file_entry.last_modified_date = nt;
+        }
+        let src = File::open(&item.path).map_err(OpError::Io)?;
+        let mut cancelled = false;
+        let reader = ProgressReader {
+            inner: src,
+            cancel,
+            progress,
+            state,
+            display: entry_name.to_string(),
+            cancelled: &mut cancelled,
+        };
+        let push_res = writer.push_archive_entry(file_entry, Some(reader));
+        if cancelled {
+            return Err(OpError::Cancelled(report.clone()));
+        }
+        push_res.map_err(|e| OpError::Io(sevenz_err(e)))?;
+        report.copied_files += 1;
+        report.copied_bytes = report.copied_bytes.saturating_add(item.size);
+        state.items_done += 1;
+        emit(progress, state, entry_name);
+    }
+
+    writer.finish().map_err(OpError::Io)?;
+    Ok(())
+}
+
+// =========================================================================
+// tar.zst（純 Rust `zstd` + `tar`）
+// =========================================================================
+
+fn tar_entry_modified(header: &tar::Header) -> Option<SystemTime> {
+    let secs = header.mtime().ok()?;
+    Some(UNIX_EPOCH + Duration::from_secs(secs))
+}
+
+/// 列出 `.tar.zst` / `.tzst` 封存檔內的所有有效項目。
+pub(super) fn list_tar_zst_entries(path: &Path) -> io::Result<Vec<RawArchiveEntry>> {
+    let file = File::open(path)?;
+    let decoder = zstd::stream::read::Decoder::new(file)?;
+    let mut archive = tar::Archive::new(decoder);
+    let mut out = Vec::new();
+    for entry in archive.entries()? {
+        let entry = entry?;
+        let kind = entry.header().entry_type();
+        let is_dir = kind.is_dir();
+        if !is_dir && !kind.is_file() {
+            // 略過 symlink、hardlink、FIFO 與裝置節點，避免安全風險。
+            continue;
+        }
+        let raw_path = entry.path()?.to_string_lossy().into_owned();
+        let raw_name = normalize_nfc(&raw_path);
+        let inner = normalized_archive_name(&raw_name);
+        if inner.is_empty() || is_macos_metadata_entry(&inner) {
+            continue;
+        }
+        out.push(RawArchiveEntry {
+            inner,
+            is_dir,
+            size: if is_dir { 0 } else { entry.size() },
+            modified: tar_entry_modified(entry.header()),
+        });
+    }
+    Ok(out)
+}
+
+/// 讀取 `.tar.zst` / `.tzst` 封存檔內的單一項目（最多 `max_bytes`）。
+pub(super) fn read_tar_zst_entry(
+    path: &Path,
+    name: &str,
+    max_bytes: Option<u64>,
+) -> io::Result<ArchiveEntryData> {
+    let target = normalize_nfc(&normalized_archive_name(name));
+    let file = File::open(path)?;
+    let decoder = zstd::stream::read::Decoder::new(file)?;
+    let mut archive = tar::Archive::new(decoder);
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let raw_path = entry.path()?.to_string_lossy().into_owned();
+        let inner = normalized_archive_name(&normalize_nfc(&raw_path));
+        if inner != target {
+            continue;
+        }
+        let size = entry.size();
+        return read_limited(&mut entry, size, max_bytes);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        tr!("Entry not found in archive: {}", name),
+    ))
+}
+
+/// 解壓 `.tar.zst` / `.tzst` 封存檔內被選取的項目至 `dest_dir`。
+pub(super) fn extract_tar_zst_controlled(
+    archive_path: &Path,
+    selections: &[String],
+    dest_dir: &Path,
+    policy: ConflictPolicy,
+    cancel: &AtomicBool,
+    progress: ProgressFn,
+) -> Result<OpReport, OpError> {
+    let raw_entries = list_tar_zst_entries(archive_path).map_err(OpError::Io)?;
+    let mut selected_names: HashSet<String> = HashSet::new();
+    let mut total_entries = 0u64;
+    let mut total_bytes = 0u64;
+    for item in &raw_entries {
+        if selection_matches(selections, &item.inner, item.is_dir)
+            && selected_names.insert(item.inner.clone())
+        {
+            total_entries += 1;
+            total_bytes = total_bytes.saturating_add(item.size);
+        }
+    }
+
+    let mut state = JobProgress {
+        phase: tr!("Extracting").to_string(),
+        current: String::new(),
+        items_done: 0,
+        items_total: total_entries,
+        bytes_done: 0,
+        bytes_total: total_bytes,
+    };
+    emit(progress, &state, tr!("Preparing..."));
+
+    let mut report = OpReport::default();
+    let file = File::open(archive_path).map_err(OpError::Io)?;
+    let decoder = zstd::stream::read::Decoder::new(file).map_err(OpError::Io)?;
+    let mut archive = tar::Archive::new(decoder);
+
+    for entry in archive.entries().map_err(OpError::Io)? {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(OpError::Cancelled(report));
+        }
+        let mut entry = entry.map_err(OpError::Io)?;
+        let kind = entry.header().entry_type();
+        let is_dir = kind.is_dir();
+        if !is_dir && !kind.is_file() {
+            continue;
+        }
+        let raw_path = entry
+            .path()
+            .map_err(OpError::Io)?
+            .to_string_lossy()
+            .into_owned();
+        let inner = normalized_archive_name(&normalize_nfc(&raw_path));
+        if inner.is_empty() || is_macos_metadata_entry(&inner) || !selected_names.remove(&inner) {
+            continue;
+        }
+        let Some(rel) = safe_relative_path(&inner) else {
+            continue;
+        };
+        let dest = dest_dir.join(&rel);
+        let display_name = rel.to_string_lossy().into_owned();
+        ensure_no_symlink_ancestor(dest_dir, &rel).map_err(OpError::Io)?;
+
+        if is_dir {
+            if let Ok(meta) = fs::symlink_metadata(&dest)
+                && !meta.is_dir()
+            {
+                if policy.should_overwrite(&dest) {
+                    super::ops::remove_path(&dest).map_err(OpError::Io)?;
+                } else {
+                    report.skipped += 1;
+                    state.items_done += 1;
+                    emit(progress, &state, &display_name);
+                    continue;
+                }
+            }
+            fs::create_dir_all(&dest).map_err(OpError::Io)?;
+            state.items_done += 1;
+            emit(progress, &state, &display_name);
+            continue;
+        }
+
+        let size = entry.size();
+        if fs::symlink_metadata(&dest).is_ok() {
+            if policy.should_overwrite(&dest) {
+                super::ops::remove_path(&dest).map_err(OpError::Io)?;
+            } else {
+                report.skipped += 1;
+                state.items_done += 1;
+                state.bytes_done = state.bytes_done.saturating_add(size);
+                emit(progress, &state, &display_name);
+                continue;
+            }
+        }
+
+        #[cfg(unix)]
+        let mode = entry.header().mode().ok();
+        let written = stream_extract_file(
+            &mut entry,
+            &dest,
+            Some(size),
+            cancel,
+            progress,
+            &mut state,
+            &report,
+            &display_name,
+        )?;
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(mode & 0o755));
+        }
+        report.copied_files += 1;
+        report.copied_bytes = report.copied_bytes.saturating_add(written);
+        state.items_done += 1;
+        emit(progress, &state, &display_name);
+        if selected_names.is_empty() {
+            break;
+        }
+    }
+
+    emit(progress, &state, "");
+    Ok(report)
+}
+
+/// 將 `items` 打包成 `.tar.zst` 封存檔。
+pub(super) fn write_tar_zst_items(
+    temp_path: &Path,
+    items: &[PackItem],
+    compress: bool,
+    cancel: &AtomicBool,
+    progress: ProgressFn,
+    state: &mut JobProgress,
+    report: &mut OpReport,
+) -> Result<(), OpError> {
+    let out_file = File::create(temp_path).map_err(OpError::Io)?;
+    // compress=true 使用標準壓縮等級 3；false 使用快速負等級 -1（接近不壓縮且仍符合 zstd 規格）。
+    let level = if compress { 3 } else { -1 };
+    let encoder = zstd::stream::write::Encoder::new(out_file, level).map_err(OpError::Io)?;
+    let mut builder = tar::Builder::new(encoder);
+
+    for item in items {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(OpError::Cancelled(report.clone()));
+        }
+        let display = item.zip_name.trim_end_matches('/').to_string();
+        if item.is_dir {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_size(0);
+            header.set_mode(0o755);
+            if let Ok(meta) = fs::metadata(&item.path)
+                && let Ok(mtime) = meta.modified()
+                && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
+            {
+                header.set_mtime(dur.as_secs());
+            }
+            header.set_cksum();
+            builder
+                .append_data(&mut header, item.zip_name.as_str(), io::empty())
+                .map_err(OpError::Io)?;
+            state.items_done += 1;
+            emit(progress, state, &display);
+            continue;
+        }
+        if item.is_symlink {
+            let target = fs::read_link(&item.path).map_err(OpError::Io)?;
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            header.set_mode(0o777);
+            builder
+                .append_link(&mut header, item.zip_name.as_str(), &target)
+                .map_err(OpError::Io)?;
+            report.copied_files += 1;
+            state.items_done += 1;
+            state.bytes_done = state.bytes_done.saturating_add(item.size);
+            emit(progress, state, &display);
+            continue;
+        }
+
+        let meta = fs::metadata(&item.path).map_err(OpError::Io)?;
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(item.size);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            header.set_mode(meta.permissions().mode() & 0o777);
+        }
+        #[cfg(not(unix))]
+        {
+            header.set_mode(0o644);
+        }
+        if let Ok(mtime) = meta.modified()
+            && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
+        {
+            header.set_mtime(dur.as_secs());
+        }
+        header.set_cksum();
+
+        let src = File::open(&item.path).map_err(OpError::Io)?;
+        let mut cancelled = false;
+        let reader = ProgressReader {
+            inner: src,
+            cancel,
+            progress,
+            state,
+            display: display.clone(),
+            cancelled: &mut cancelled,
+        };
+        let append_res = builder.append_data(&mut header, item.zip_name.as_str(), reader);
+        if cancelled {
+            return Err(OpError::Cancelled(report.clone()));
+        }
+        append_res.map_err(OpError::Io)?;
+        report.copied_files += 1;
+        report.copied_bytes = report.copied_bytes.saturating_add(item.size);
+        state.items_done += 1;
+        emit(progress, state, &display);
+    }
+
+    let encoder = builder.into_inner().map_err(OpError::Io)?;
+    encoder.finish().map_err(OpError::Io)?;
+    Ok(())
+}
+
+// =========================================================================
+// 單檔 `.zst`（純 Rust `zstd`）
+// =========================================================================
+
+/// 推導單檔 `.zst` 內部的虛擬檔名（移除尾端 `.zst` 副檔名）。
+pub(super) fn zst_inner_name(path: &Path) -> String {
+    let fname = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let lower = fname.to_ascii_lowercase();
+    let stripped = if lower.ends_with(".zst") {
+        &fname[..fname.len() - 4]
+    } else {
+        fname.as_str()
+    };
+    let clean = normalized_archive_name(&normalize_nfc(stripped));
+    if clean.is_empty() {
+        "content".to_string()
+    } else {
+        clean
+    }
+}
+
+/// 列出單檔 `.zst` 內的虛擬項目（固定 1 筆）。
+pub(super) fn list_zst_entries(path: &Path) -> io::Result<Vec<RawArchiveEntry>> {
+    // 先嘗試開啟並驗證為合法的 zstd 串流。
+    let file = File::open(path)?;
+    let _decoder = zstd::stream::read::Decoder::new(file)?;
+    let meta = fs::metadata(path)?;
+    let modified = meta.modified().ok();
+    Ok(vec![RawArchiveEntry {
+        inner: zst_inner_name(path),
+        is_dir: false,
+        size: meta.len(),
+        modified,
+    }])
+}
+
+/// 讀取單檔 `.zst` 解壓後的位元組（最多 `max_bytes`）。
+pub(super) fn read_zst_entry(
+    path: &Path,
+    name: &str,
+    max_bytes: Option<u64>,
+) -> io::Result<ArchiveEntryData> {
+    let expected = zst_inner_name(path);
+    let target = normalize_nfc(&normalized_archive_name(name));
+    if !target.is_empty() && target != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            tr!("Entry not found in archive: {}", name),
+        ));
+    }
+    let file = File::open(path)?;
+    let mut decoder = zstd::stream::read::Decoder::new(file)?;
+    read_limited(&mut decoder, 0, max_bytes)
+}
+
+/// 解壓單檔 `.zst` 至 `dest_dir`。
+pub(super) fn extract_zst_controlled(
+    archive_path: &Path,
+    selections: &[String],
+    dest_dir: &Path,
+    policy: ConflictPolicy,
+    cancel: &AtomicBool,
+    progress: ProgressFn,
+) -> Result<OpReport, OpError> {
+    let inner = zst_inner_name(archive_path);
+    if !selection_matches(selections, &inner, false) {
+        return Ok(OpReport::default());
+    }
+    let Some(rel) = safe_relative_path(&inner) else {
+        return Err(OpError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            tr!("Invalid entry name in zstd archive."),
+        )));
+    };
+    let dest = dest_dir.join(&rel);
+    let display_name = rel.to_string_lossy().into_owned();
+    ensure_no_symlink_ancestor(dest_dir, &rel).map_err(OpError::Io)?;
+
+    let compressed_size = fs::metadata(archive_path).map(|m| m.len()).unwrap_or(0);
+    let mut state = JobProgress {
+        phase: tr!("Extracting").to_string(),
+        current: display_name.clone(),
+        items_done: 0,
+        items_total: 1,
+        bytes_done: 0,
+        bytes_total: compressed_size,
+    };
+    emit(progress, &state, &display_name);
+
+    let mut report = OpReport::default();
+    if fs::symlink_metadata(&dest).is_ok() {
+        if policy.should_overwrite(&dest) {
+            super::ops::remove_path(&dest).map_err(OpError::Io)?;
+        } else {
+            report.skipped += 1;
+            state.items_done = 1;
+            emit(progress, &state, &display_name);
+            return Ok(report);
+        }
+    }
+
+    let file = File::open(archive_path).map_err(OpError::Io)?;
+    let mut decoder = zstd::stream::read::Decoder::new(file).map_err(OpError::Io)?;
+    let written = stream_extract_file(
+        &mut decoder,
+        &dest,
+        None,
+        cancel,
+        progress,
+        &mut state,
+        &report,
+        &display_name,
+    )?;
+    report.copied_files = 1;
+    report.copied_bytes = written;
+    state.items_done = 1;
+    emit(progress, &state, "");
+    Ok(report)
+}
+
+/// 壓縮單一一般檔案為 `.zst`。
+pub(super) fn write_zst_single(
+    temp_path: &Path,
+    sources: &[PathBuf],
+    compress: bool,
+    cancel: &AtomicBool,
+    progress: ProgressFn,
+    state: &mut JobProgress,
+    report: &mut OpReport,
+) -> Result<(), OpError> {
+    if sources.len() != 1 || sources[0].is_dir() {
+        return Err(OpError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            tr!(
+                "Single-file .zst only supports one regular file. Use .tar.zst for folders or multiple items."
+            ),
+        )));
+    }
+    let src_path = &sources[0];
+    let display = src_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut src = File::open(src_path).map_err(OpError::Io)?;
+    let out_file = File::create(temp_path).map_err(OpError::Io)?;
+    let level = if compress { 3 } else { -1 };
+    let mut encoder = zstd::stream::write::Encoder::new(out_file, level).map_err(OpError::Io)?;
+    let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
+    let mut total_written = 0u64;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(OpError::Cancelled(report.clone()));
+        }
+        let read = read_retry(&mut src, &mut buffer).map_err(OpError::Io)?;
+        if read == 0 {
+            break;
+        }
+        encoder.write_all(&buffer[..read]).map_err(OpError::Io)?;
+        total_written = total_written.saturating_add(read as u64);
+        state.bytes_done = state.bytes_done.saturating_add(read as u64);
+        emit(progress, state, &display);
+    }
+    encoder.finish().map_err(OpError::Io)?;
+    report.copied_files = 1;
+    report.copied_bytes = total_written;
+    state.items_done = 1;
+    emit(progress, state, &display);
+    Ok(())
+}
+
+// =========================================================================
+// RAR 外部工具偵測、列表解析、讀取、解壓與壓縮
+// =========================================================================
+
+/// 檢查指定命令或路徑是否指向實際存在的可執行檔案。
+fn resolve_executable(spec: &str) -> Option<PathBuf> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    if path.components().count() > 1 || path.is_absolute() {
+        return path.is_file().then_some(path);
+    }
+    // 搜尋系統 PATH。
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join(trimmed);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+            #[cfg(windows)]
+            {
+                let exe = dir.join(format!("{trimmed}.exe"));
+                if exe.is_file() {
+                    return Some(exe);
+                }
+            }
+        }
+    }
+    // 常見本機安裝路徑備援（GUI 啟動時 PATH 常不含 Homebrew / Program Files）。
+    #[cfg(unix)]
+    let extra_dirs: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"];
+    #[cfg(windows)]
+    let extra_dirs: &[&str] = &[
+        r"C:\Program Files\WinRAR",
+        r"C:\Program Files (x86)\WinRAR",
+        r"C:\Program Files\7-Zip",
+    ];
+    for dir in extra_dirs {
+        let candidate = Path::new(dir).join(trimmed);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            let exe = Path::new(dir).join(format!("{trimmed}.exe"));
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
+    }
+    None
+}
+
+/// 偵測用於 RAR 壓縮與加密的外部 `rar` 程式（嚴格只使用外部官方 `rar`）。
+pub fn detect_rar_packer(tools: &ExternalArchiveTools) -> Option<PathBuf> {
+    if !tools.rar_path.trim().is_empty() {
+        return resolve_executable(&tools.rar_path);
+    }
+    resolve_executable("rar")
+}
+
+/// 偵測用於 RAR 瀏覽與解壓的程式：優先外部 `unrar`/`rar`，系統無外部程式時退回 open source 工具。
+pub fn detect_rar_extractor(tools: &ExternalArchiveTools) -> Option<(RarExtractorKind, PathBuf)> {
+    if !tools.unrar_path.trim().is_empty()
+        && let Some(p) = resolve_executable(&tools.unrar_path)
+    {
+        return Some((RarExtractorKind::Unrar, p));
+    }
+    if !tools.rar_path.trim().is_empty()
+        && let Some(p) = resolve_executable(&tools.rar_path)
+    {
+        return Some((RarExtractorKind::Rar, p));
+    }
+    if let Some(p) = resolve_executable("unrar") {
+        return Some((RarExtractorKind::Unrar, p));
+    }
+    if let Some(p) = resolve_executable("rar") {
+        return Some((RarExtractorKind::Rar, p));
+    }
+    // 系統無外部 rar / unrar 時，依序退回開源解壓程式。
+    if let Some(p) = resolve_executable("unar") {
+        return Some((RarExtractorKind::Unar, p));
+    }
+    if let Some(p) = resolve_executable("7zz").or_else(|| resolve_executable("7z")) {
+        return Some((RarExtractorKind::SevenZip, p));
+    }
+    if let Some(p) = resolve_executable("bsdtar") {
+        return Some((RarExtractorKind::Bsdtar, p));
+    }
+    None
+}
+
+/// 產生給設定介面顯示的外部 RAR 工具偵測摘要（純 ASCII 原文）。
+pub fn rar_tool_status_summary(tools: &ExternalArchiveTools) -> String {
+    let packer = match detect_rar_packer(tools) {
+        Some(p) => p.display().to_string(),
+        None => tr!("not found (pack/encrypt unavailable)").to_string(),
+    };
+    let extractor = match detect_rar_extractor(tools) {
+        Some((kind, p)) => format!("{} ({})", kind.label(), p.display()),
+        None => tr!("not found").to_string(),
+    };
+    tr!("Pack: {} | Extract: {}", packer, extractor)
+}
+
+/// 避免相對檔名以 `-` 開頭被外部程式誤認為參數旗標。
+fn safe_cli_arg(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if s.starts_with('-') {
+        format!("./{s}")
+    } else {
+        s.into_owned()
+    }
+}
+
+/// 驗證密碼字串不含會破壞命令列引數的控制字元。
+fn validate_password(password: &str) -> io::Result<()> {
+    if password.contains('\0') || password.contains('\n') || password.contains('\r') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            tr!("Password cannot contain line breaks or NUL characters."),
+        ));
+    }
+    Ok(())
+}
+
+/// 解析 `YYYY-MM-DD HH:MM:SS` 格式的本地時間字串。
+fn parse_iso_datetime(text: &str) -> Option<SystemTime> {
+    let trimmed = text.trim();
+    if trimmed.len() < 16 {
+        return None;
+    }
+    let (date_part, time_part) = trimmed.split_once(' ')?;
+    let mut d = date_part.split('-');
+    let year: u16 = d.next()?.parse().ok()?;
+    let month: u16 = d.next()?.parse().ok()?;
+    let day: u16 = d.next()?.parse().ok()?;
+    let mut t = time_part.split(':');
+    let hour: u16 = t.next()?.parse().ok()?;
+    let minute: u16 = t.next()?.parse().ok()?;
+    let sec_str = t.next().unwrap_or("0");
+    let second: u16 = sec_str.split('.').next().unwrap_or("0").parse().ok()?;
+    local_datetime_to_system_time(year, month, day, hour, minute, second)
+}
+
+/// 解析 `unrar lt` / `rar lt` 的技術列表輸出。
+pub(super) fn parse_rar_lt_output(stdout: &str) -> Vec<RawArchiveEntry> {
+    let mut entries = Vec::new();
+    let mut cur_name: Option<String> = None;
+    let mut cur_is_dir = false;
+    let mut cur_size = 0u64;
+    let mut cur_mtime: Option<SystemTime> = None;
+
+    let flush = |entries: &mut Vec<RawArchiveEntry>,
+                 cur_name: &mut Option<String>,
+                 cur_is_dir: &mut bool,
+                 cur_size: &mut u64,
+                 cur_mtime: &mut Option<SystemTime>| {
+        if let Some(raw_name) = cur_name.take() {
+            let inner = normalized_archive_name(&normalize_nfc(&raw_name));
+            if !inner.is_empty() && !is_macos_metadata_entry(&inner) {
+                entries.push(RawArchiveEntry {
+                    inner,
+                    is_dir: *cur_is_dir,
+                    size: if *cur_is_dir { 0 } else { *cur_size },
+                    modified: *cur_mtime,
+                });
+            }
+        }
+        *cur_is_dir = false;
+        *cur_size = 0;
+        *cur_mtime = None;
+    };
+
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            flush(
+                &mut entries,
+                &mut cur_name,
+                &mut cur_is_dir,
+                &mut cur_size,
+                &mut cur_mtime,
+            );
+            continue;
+        }
+        if let Some((key, val)) = trimmed.split_once(':') {
+            let key = key.trim();
+            let val = val.trim();
+            match key {
+                "Name" => {
+                    flush(
+                        &mut entries,
+                        &mut cur_name,
+                        &mut cur_is_dir,
+                        &mut cur_size,
+                        &mut cur_mtime,
+                    );
+                    cur_name = Some(val.to_string());
+                }
+                "Type" => {
+                    cur_is_dir = val.eq_ignore_ascii_case("Directory");
+                }
+                "Size" => {
+                    if let Ok(sz) = val.parse::<u64>() {
+                        cur_size = sz;
+                    }
+                }
+                "mtime" => {
+                    cur_mtime = parse_iso_datetime(val);
+                }
+                _ => {}
+            }
+        }
+    }
+    flush(
+        &mut entries,
+        &mut cur_name,
+        &mut cur_is_dir,
+        &mut cur_size,
+        &mut cur_mtime,
+    );
+    entries
+}
+
+/// 解析 `7z l -slt` / `7zz l -slt` 的鍵值列表輸出。
+pub(super) fn parse_7z_slt_output(stdout: &str) -> Vec<RawArchiveEntry> {
+    let mut entries = Vec::new();
+    let mut in_body = false;
+    let mut cur_name: Option<String> = None;
+    let mut cur_is_dir = false;
+    let mut cur_size = 0u64;
+    let mut cur_mtime: Option<SystemTime> = None;
+
+    let flush = |entries: &mut Vec<RawArchiveEntry>,
+                 cur_name: &mut Option<String>,
+                 cur_is_dir: &mut bool,
+                 cur_size: &mut u64,
+                 cur_mtime: &mut Option<SystemTime>| {
+        if let Some(raw_name) = cur_name.take() {
+            let inner = normalized_archive_name(&normalize_nfc(&raw_name));
+            if !inner.is_empty() && !is_macos_metadata_entry(&inner) {
+                entries.push(RawArchiveEntry {
+                    inner,
+                    is_dir: *cur_is_dir,
+                    size: if *cur_is_dir { 0 } else { *cur_size },
+                    modified: *cur_mtime,
+                });
+            }
+        }
+        *cur_is_dir = false;
+        *cur_size = 0;
+        *cur_mtime = None;
+    };
+
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed == "----------" {
+            in_body = true;
+            continue;
+        }
+        if !in_body {
+            continue;
+        }
+        if trimmed.is_empty() {
+            flush(
+                &mut entries,
+                &mut cur_name,
+                &mut cur_is_dir,
+                &mut cur_size,
+                &mut cur_mtime,
+            );
+            continue;
+        }
+        if let Some((key, val)) = trimmed.split_once('=') {
+            let key = key.trim();
+            let val = val.trim();
+            match key {
+                "Path" => {
+                    flush(
+                        &mut entries,
+                        &mut cur_name,
+                        &mut cur_is_dir,
+                        &mut cur_size,
+                        &mut cur_mtime,
+                    );
+                    cur_name = Some(val.to_string());
+                }
+                "Folder" => {
+                    cur_is_dir = val == "+";
+                }
+                "Attributes" if val.starts_with('D') => {
+                    cur_is_dir = true;
+                }
+                "Size" => {
+                    if let Ok(sz) = val.parse::<u64>() {
+                        cur_size = sz;
+                    }
+                }
+                "Modified" => {
+                    cur_mtime = parse_iso_datetime(val);
+                }
+                _ => {}
+            }
+        }
+    }
+    flush(
+        &mut entries,
+        &mut cur_name,
+        &mut cur_is_dir,
+        &mut cur_size,
+        &mut cur_mtime,
+    );
+    entries
+}
+
+/// 解析 `bsdtar tf` 或 `lsar` 每行一筆路徑的簡易列表輸出。
+pub(super) fn parse_plain_list_output(stdout: &str) -> Vec<RawArchiveEntry> {
+    let mut entries = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_dir = trimmed.ends_with('/') || trimmed.ends_with('\\');
+        let inner = normalized_archive_name(&normalize_nfc(trimmed));
+        if inner.is_empty() || is_macos_metadata_entry(&inner) {
+            continue;
+        }
+        entries.push(RawArchiveEntry {
+            inner,
+            is_dir,
+            size: 0,
+            modified: None,
+        });
+    }
+    entries
+}
+
+/// 列出 RAR 封存檔內的所有項目。
+pub(super) fn list_rar_entries(path: &Path) -> io::Result<Vec<RawArchiveEntry>> {
+    let tools = external_archive_tools();
+    let Some((kind, bin)) = detect_rar_extractor(&tools) else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            tr!(
+                "No RAR extractor found. Install unrar/rar or an open source tool (unar, 7z, bsdtar), or configure its path in Settings > Archives."
+            ),
+        ));
+    };
+    let archive_arg = safe_cli_arg(path);
+    let output = match kind {
+        RarExtractorKind::Unrar | RarExtractorKind::Rar => Command::new(&bin)
+            .args(["lt", "-p-", "--", &archive_arg])
+            .stdin(Stdio::null())
+            .output()?,
+        RarExtractorKind::SevenZip => Command::new(&bin)
+            .args(["l", "-slt", "-p", "--", &archive_arg])
+            .stdin(Stdio::null())
+            .output()?,
+        RarExtractorKind::Bsdtar => Command::new(&bin)
+            .args(["tf", &archive_arg])
+            .stdin(Stdio::null())
+            .output()?,
+        RarExtractorKind::Unar => {
+            let lsar = bin
+                .parent()
+                .map(|d| d.join("lsar"))
+                .filter(|p| p.is_file())
+                .or_else(|| resolve_executable("lsar"))
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        tr!("Found unar, but lsar is missing to list RAR contents."),
+                    )
+                })?;
+            Command::new(lsar)
+                .args(["--", &archive_arg])
+                .stdin(Stdio::null())
+                .output()?
+        }
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let detail = if stderr.is_empty() {
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        } else {
+            stderr
+        };
+        return Err(io::Error::other(tr!(
+            "Failed to list RAR archive via {}: {}",
+            kind.label(),
+            detail
+        )));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let entries = match kind {
+        RarExtractorKind::Unrar | RarExtractorKind::Rar => parse_rar_lt_output(&stdout),
+        RarExtractorKind::SevenZip => parse_7z_slt_output(&stdout),
+        RarExtractorKind::Bsdtar => parse_plain_list_output(&stdout),
+        RarExtractorKind::Unar => {
+            // lsar 第一行常是 "<archive>: RAR" 標題，跳過它。
+            let body = stdout
+                .lines()
+                .skip_while(|l| l.ends_with(": RAR") || l.ends_with(": RAR 5"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            parse_plain_list_output(&body)
+        }
+    };
+    Ok(entries)
+}
+
+/// 從外部解壓工具的 stdout 串流讀取最多 `max_bytes`；未達上限時驗證結束碼，避免靜默回傳空檔。
+fn read_child_stdout_limited(
+    mut child: std::process::Child,
+    tool_label: &str,
+    max_bytes: Option<u64>,
+) -> io::Result<ArchiveEntryData> {
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("stdout pipe unavailable"))?;
+    let data = read_limited(&mut stdout, 0, max_bytes)?;
+    drop(stdout);
+    if data.truncated {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(data);
+    }
+    let mut stderr_buf = Vec::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = stderr.read_to_end(&mut stderr_buf);
+    }
+    let status = child.wait()?;
+    if !status.success() {
+        let detail = String::from_utf8_lossy(&stderr_buf).trim().to_string();
+        return Err(io::Error::other(tr!(
+            "Failed to read RAR entry via {}: {}",
+            tool_label,
+            detail
+        )));
+    }
+    Ok(data)
+}
+
+/// 讀取 RAR 封存檔內的單一項目位元組（最多 `max_bytes`）。
+pub(super) fn read_rar_entry(
+    path: &Path,
+    name: &str,
+    max_bytes: Option<u64>,
+) -> io::Result<ArchiveEntryData> {
+    let target = normalize_nfc(&normalized_archive_name(name));
+    let Some(rel) = safe_relative_path(&target) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            tr!("Invalid archive entry path: {}", name),
+        ));
+    };
+    let tools = external_archive_tools();
+    let Some((kind, bin)) = detect_rar_extractor(&tools) else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            tr!(
+                "No RAR extractor found. Install unrar/rar or an open source tool (unar, 7z, bsdtar)."
+            ),
+        ));
+    };
+    let archive_arg = safe_cli_arg(path);
+    match kind {
+        RarExtractorKind::Unrar | RarExtractorKind::Rar => {
+            let child = Command::new(&bin)
+                .args(["p", "-inul", "-p-", "--", &archive_arg, &target])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            read_child_stdout_limited(child, kind.label(), max_bytes)
+        }
+        RarExtractorKind::SevenZip => {
+            let child = Command::new(&bin)
+                .args(["x", "-so", "-p", "--", &archive_arg, &target])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            read_child_stdout_limited(child, kind.label(), max_bytes)
+        }
+        RarExtractorKind::Bsdtar => {
+            let child = Command::new(&bin)
+                .args(["xOf", &archive_arg, &target])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            read_child_stdout_limited(child, kind.label(), max_bytes)
+        }
+        RarExtractorKind::Unar => {
+            // unar 不支援輸出至 stdout，改解壓到隔離暫存目錄後讀取並立即清除。
+            let stage = make_staging_dir("rar_view")?;
+            let status = Command::new(&bin)
+                .args([
+                    "-quiet",
+                    "-no-directory",
+                    "-o",
+                    &stage.to_string_lossy(),
+                    "--",
+                    &archive_arg,
+                    &target,
+                ])
+                .stdin(Stdio::null())
+                .status();
+            let res = match status {
+                Ok(st) if st.success() => {
+                    let file_path = stage.join(rel);
+                    let mut f = File::open(&file_path)?;
+                    let sz = f.metadata().map(|m| m.len()).unwrap_or(0);
+                    read_limited(&mut f, sz, max_bytes)
+                }
+                Ok(_) => Err(io::Error::other(tr!("Failed to read RAR entry via unar."))),
+                Err(e) => Err(e),
+            };
+            let _ = fs::remove_dir_all(&stage);
+            res
+        }
+    }
+}
+
+/// 建立獨立的暫存目錄（用於外部 RAR 工具安全隔離解壓）。
+fn make_staging_dir(tag: &str) -> io::Result<PathBuf> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "rscommander_{}_{}_{}",
+        tag,
+        std::process::id(),
+        nanos
+    ));
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// 等待外部子行程結束，期間每 50ms 檢查取消旗標並在取消時終止行程。
+fn wait_child_cancellable(
+    mut child: std::process::Child,
+    cancel: &AtomicBool,
+    report: &OpReport,
+) -> Result<std::process::Output, OpError> {
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(OpError::Cancelled(report.clone()));
+        }
+        match child.try_wait().map_err(OpError::Io)? {
+            Some(_) => return child.wait_with_output().map_err(OpError::Io),
+            None => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+/// 遞迴收集暫存解壓目錄中的所有檔案與空資料夾（嚴格略過符號連結）。
+fn collect_staged_files(
+    stage_root: &Path,
+    current: &Path,
+    out: &mut Vec<(PathBuf, PathBuf, bool)>,
+) -> io::Result<()> {
+    let mut children: Vec<fs::DirEntry> = Vec::new();
+    for entry in fs::read_dir(current)? {
+        children.push(entry?);
+    }
+    children.sort_by_key(|e| e.file_name().to_string_lossy().to_lowercase());
+    for entry in children {
+        let p = entry.path();
+        let meta = fs::symlink_metadata(&p)?;
+        if meta.file_type().is_symlink() {
+            // 絕不將外部工具解出的符號連結搬進目標資料夾。
+            continue;
+        }
+        let rel = p
+            .strip_prefix(stage_root)
+            .map_err(|_| io::Error::other("strip_prefix failed"))?
+            .to_path_buf();
+        if meta.is_dir() {
+            out.push((p.clone(), rel, true));
+            collect_staged_files(stage_root, &p, out)?;
+        } else {
+            out.push((p, rel, false));
+        }
+    }
+    Ok(())
+}
+
+/// 透過外部 `unrar`/`rar` 或開源退回工具安全解壓 RAR 封存檔中選取的項目。
+pub(super) fn extract_rar_controlled(
+    archive_path: &Path,
+    selections: &[String],
+    dest_dir: &Path,
+    policy: ConflictPolicy,
+    cancel: &AtomicBool,
+    progress: ProgressFn,
+) -> Result<OpReport, OpError> {
+    let tools = external_archive_tools();
+    let Some((kind, bin)) = detect_rar_extractor(&tools) else {
+        return Err(OpError::Io(io::Error::new(
+            io::ErrorKind::NotFound,
+            tr!(
+                "No RAR extractor found. Install unrar/rar or an open source tool (unar, 7z, bsdtar)."
+            ),
+        )));
+    };
+
+    let running_msg = tr!("Running {}...", kind.label());
+    let mut state = JobProgress {
+        phase: tr!("Extracting").to_string(),
+        current: running_msg.clone(),
+        items_done: 0,
+        items_total: 1,
+        bytes_done: 0,
+        bytes_total: 0,
+    };
+    emit(progress, &state, &running_msg);
+
+    let stage = make_staging_dir("rar_extract").map_err(OpError::Io)?;
+    let report = OpReport::default();
+    let archive_arg = safe_cli_arg(archive_path);
+    let stage_str = stage.to_string_lossy().into_owned();
+
+    let mut cmd = Command::new(&bin);
+    match kind {
+        RarExtractorKind::Unrar | RarExtractorKind::Rar => {
+            let mut dest_with_sep = stage_str.clone();
+            if !dest_with_sep.ends_with(std::path::MAIN_SEPARATOR) {
+                dest_with_sep.push(std::path::MAIN_SEPARATOR);
+            }
+            cmd.args(["x", "-y", "-p-", "--", &archive_arg, &dest_with_sep]);
+        }
+        RarExtractorKind::SevenZip => {
+            cmd.args([
+                "x",
+                "-y",
+                "-p",
+                &format!("-o{stage_str}"),
+                "--",
+                &archive_arg,
+            ]);
+        }
+        RarExtractorKind::Unar => {
+            cmd.args([
+                "-quiet",
+                "-no-directory",
+                "-o",
+                &stage_str,
+                "--",
+                &archive_arg,
+            ]);
+        }
+        RarExtractorKind::Bsdtar => {
+            cmd.args(["xf", &archive_arg, "-C", &stage_str]);
+        }
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(OpError::Io(err));
+        }
+    };
+    let output = match wait_child_cancellable(child, cancel, &report) {
+        Ok(o) => o,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(err);
+        }
+    };
+    if !output.status.success() {
+        let _ = fs::remove_dir_all(&stage);
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(OpError::Io(io::Error::other(tr!(
+            "Failed to extract RAR via {}: {}",
+            kind.label(),
+            stderr
+        ))));
+    }
+
+    let mut staged = Vec::new();
+    if let Err(err) = collect_staged_files(&stage, &stage, &mut staged) {
+        let _ = fs::remove_dir_all(&stage);
+        return Err(OpError::Io(err));
+    }
+
+    let mut filtered = Vec::new();
+    let mut total_bytes = 0u64;
+    for (src, rel, is_dir) in staged {
+        let inner = normalized_archive_name(&normalize_nfc(&rel.to_string_lossy()));
+        if inner.is_empty() || is_macos_metadata_entry(&inner) {
+            continue;
+        }
+        if !selection_matches(selections, &inner, is_dir) {
+            continue;
+        }
+        let sz = if is_dir {
+            0
+        } else {
+            fs::metadata(&src).map(|m| m.len()).unwrap_or(0)
+        };
+        total_bytes = total_bytes.saturating_add(sz);
+        filtered.push((src, inner, is_dir, sz));
+    }
+
+    state.items_total = filtered.len() as u64;
+    state.bytes_total = total_bytes;
+    let mut report = OpReport::default();
+
+    for (src, inner, is_dir, size) in filtered {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(OpError::Cancelled(report));
+        }
+        let Some(rel) = safe_relative_path(&inner) else {
+            continue;
+        };
+        let dest = dest_dir.join(&rel);
+        let display_name = rel.to_string_lossy().into_owned();
+        if let Err(err) = ensure_no_symlink_ancestor(dest_dir, &rel) {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(OpError::Io(err));
+        }
+        if is_dir {
+            if let Ok(meta) = fs::symlink_metadata(&dest)
+                && !meta.is_dir()
+            {
+                if policy.should_overwrite(&dest) {
+                    if let Err(err) = super::ops::remove_path(&dest) {
+                        let _ = fs::remove_dir_all(&stage);
+                        return Err(OpError::Io(err));
+                    }
+                } else {
+                    report.skipped += 1;
+                    state.items_done += 1;
+                    emit(progress, &state, &display_name);
+                    continue;
+                }
+            }
+            if let Err(err) = fs::create_dir_all(&dest) {
+                let _ = fs::remove_dir_all(&stage);
+                return Err(OpError::Io(err));
+            }
+            state.items_done += 1;
+            emit(progress, &state, &display_name);
+            continue;
+        }
+        if fs::symlink_metadata(&dest).is_ok() {
+            if policy.should_overwrite(&dest) {
+                if let Err(err) = super::ops::remove_path(&dest) {
+                    let _ = fs::remove_dir_all(&stage);
+                    return Err(OpError::Io(err));
+                }
+            } else {
+                report.skipped += 1;
+                state.items_done += 1;
+                state.bytes_done = state.bytes_done.saturating_add(size);
+                emit(progress, &state, &display_name);
+                continue;
+            }
+        }
+        if let Some(parent) = dest.parent()
+            && let Err(err) = fs::create_dir_all(parent)
+        {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(OpError::Io(err));
+        }
+        // 同磁碟區直接 rename，跨磁碟區退回 copy。
+        if fs::rename(&src, &dest).is_err()
+            && let Err(err) = fs::copy(&src, &dest)
+        {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(OpError::Io(err));
+        }
+        report.copied_files += 1;
+        report.copied_bytes = report.copied_bytes.saturating_add(size);
+        state.items_done += 1;
+        state.bytes_done = state.bytes_done.saturating_add(size);
+        emit(progress, &state, &display_name);
+    }
+
+    let _ = fs::remove_dir_all(&stage);
+    emit(progress, &state, "");
+    Ok(report)
+}
+
+/// 透過外部 `rar` 程式壓縮並（可選）加密建立 RAR 封存檔。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn pack_rar_controlled(
+    temp_path: &Path,
+    sources: &[PathBuf],
+    compress: bool,
+    password: &str,
+    rar_override: &str,
+    cancel: &AtomicBool,
+    progress: ProgressFn,
+    state: &mut JobProgress,
+    report: &mut OpReport,
+) -> Result<(), OpError> {
+    validate_password(password).map_err(OpError::Io)?;
+    let mut tools = external_archive_tools();
+    if !rar_override.trim().is_empty() {
+        tools.rar_path = rar_override.trim().to_string();
+    }
+    let Some(rar_bin) = detect_rar_packer(&tools) else {
+        return Err(OpError::Io(io::Error::new(
+            io::ErrorKind::NotFound,
+            tr!(
+                "External rar program not found. Install RAR or configure its path in Settings > Archives."
+            ),
+        )));
+    };
+
+    emit(progress, state, tr!("Running external rar..."));
+    let mut cmd = Command::new(&rar_bin);
+    // 不加 -r：RAR 對資料夾參數會自動遞迴，加 -r 反而在單檔時誤搜子目錄同名檔。
+    cmd.args(["a", "-ep1", "-y"]);
+    if !compress {
+        cmd.arg("-m0");
+    }
+    if !password.is_empty() {
+        // -hp 同時加密檔案資料與檔頭清單。
+        cmd.arg(format!("-hp{password}"));
+    }
+    cmd.arg("--");
+    cmd.arg(safe_cli_arg(temp_path));
+    for src in sources {
+        let abs = fs::canonicalize(src).unwrap_or_else(|_| src.clone());
+        cmd.arg(safe_cli_arg(&abs));
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let child = cmd.spawn().map_err(OpError::Io)?;
+    let output = wait_child_cancellable(child, cancel, report)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let detail = if stderr.is_empty() {
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        } else {
+            stderr
+        };
+        return Err(OpError::Io(io::Error::other(tr!(
+            "External rar failed: {}",
+            detail
+        ))));
+    }
+    report.copied_files = state.items_total;
+    report.copied_bytes = state.bytes_total;
+    state.items_done = state.items_total;
+    state.bytes_done = state.bytes_total;
+    emit(progress, state, "");
+    Ok(())
+}
+
+/// 確保同一 `RawArchiveEntry` 清單依正規化路徑去重（供各格式共用）。
+#[allow(dead_code)]
+pub(super) fn dedup_raw_entries(raw: Vec<RawArchiveEntry>) -> Vec<RawArchiveEntry> {
+    let mut seen: BTreeMap<String, ()> = BTreeMap::new();
+    let mut out = Vec::new();
+    for item in raw {
+        if seen.insert(item.inner.clone(), ()).is_none() {
+            out.push(item);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_rar_lt_output_files_and_dirs() {
+        let sample = "\
+RAR 7.00
+
+Archive: demo.rar
+Details: RAR 5
+
+        Name: folder
+        Type: Directory
+       mtime: 2026-01-15 10:20:30
+
+        Name: folder/hello.txt
+        Type: File
+        Size: 1234
+       mtime: 2026-01-15 10:21:00
+
+        Name: ../evil.txt
+        Type: File
+        Size: 10
+";
+        let entries = parse_rar_lt_output(sample);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].inner, "folder");
+        assert!(entries[0].is_dir);
+        assert_eq!(entries[1].inner, "folder/hello.txt");
+        assert!(!entries[1].is_dir);
+        assert_eq!(entries[1].size, 1234);
+        assert!(entries[1].modified.is_some());
+    }
+
+    #[test]
+    fn parses_7z_slt_output_and_skips_unsafe_paths() {
+        let sample = "\
+7-Zip 24.08
+
+Scanning the drive for archives:
+1 file, 512 bytes
+
+Listing archive: test.rar
+--
+Path = test.rar
+Type = Rar5
+
+----------
+Path = docs
+Folder = +
+Size = 0
+Modified = 2026-03-04 08:09:10
+
+Path = docs/readme.md
+Folder = -
+Size = 42
+Modified = 2026-03-04 08:10:00
+
+Path = /etc/passwd
+Folder = -
+Size = 99
+";
+        let entries = parse_7z_slt_output(sample);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].inner, "docs");
+        assert!(entries[0].is_dir);
+        assert_eq!(entries[1].inner, "docs/readme.md");
+        assert!(!entries[1].is_dir);
+        assert_eq!(entries[1].size, 42);
+        assert!(entries[1].modified.is_some());
+    }
+
+    #[test]
+    fn parses_plain_list_and_strips_unsafe_entries() {
+        let sample = "sub/\nsub/a.txt\n../escape.txt\n__MACOSX/._a.txt\n";
+        let entries = parse_plain_list_output(sample);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].inner, "sub");
+        assert!(entries[0].is_dir);
+        assert_eq!(entries[1].inner, "sub/a.txt");
+        assert!(!entries[1].is_dir);
+    }
+
+    #[test]
+    fn zst_inner_name_strips_extension_safely() {
+        assert_eq!(zst_inner_name(Path::new("/tmp/notes.txt.zst")), "notes.txt");
+        assert_eq!(zst_inner_name(Path::new("/tmp/DATA.ZST")), "DATA");
+        assert_eq!(zst_inner_name(Path::new("/tmp/.zst")), "content");
+    }
+}
