@@ -200,6 +200,18 @@ fn embedded_toolbar_png(theme: IconTheme, icon: Icon) -> Option<&'static [u8]> {
 /// 依應用程式圖示樣式回傳內嵌的 512×512 去背 PNG 位元組。
 fn embedded_app_icon_png(style: AppIconStyle) -> &'static [u8] {
     match style {
+        AppIconStyle::SplitSlate => include_bytes!("../assets/icons/app/split_slate.png"),
+        AppIconStyle::FolioRust => include_bytes!("../assets/icons/app/folio_rust.png"),
+        AppIconStyle::GlassRust => include_bytes!("../assets/icons/app/glass_rust.png"),
+        AppIconStyle::RibbonRust => include_bytes!("../assets/icons/app/ribbon_rust.png"),
+        AppIconStyle::TabsRust => include_bytes!("../assets/icons/app/tabs_rust.png"),
+        AppIconStyle::StarRust => include_bytes!("../assets/icons/app/star_rust.png"),
+        AppIconStyle::SplitBlue => include_bytes!("../assets/icons/app/split_blue.png"),
+        AppIconStyle::FolioBlue => include_bytes!("../assets/icons/app/folio_blue.png"),
+        AppIconStyle::GlassBlue => include_bytes!("../assets/icons/app/glass_blue.png"),
+        AppIconStyle::RibbonBlue => include_bytes!("../assets/icons/app/ribbon_blue.png"),
+        AppIconStyle::TabsBlue => include_bytes!("../assets/icons/app/tabs_blue.png"),
+        AppIconStyle::StarBlue => include_bytes!("../assets/icons/app/star_blue.png"),
         AppIconStyle::RustCopper => include_bytes!("../assets/icons/app/rust_copper.png"),
         AppIconStyle::DualPane => include_bytes!("../assets/icons/app/dual_pane.png"),
         AppIconStyle::ClassicCompass => include_bytes!("../assets/icons/app/classic_compass.png"),
