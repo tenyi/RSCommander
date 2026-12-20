@@ -1310,8 +1310,12 @@ mod tests {
         assert_eq!(report.copied_files, 1);
         assert_eq!(fs::read_to_string(&dest).unwrap(), "new");
 
-        // 同名（不分大小寫）與非法字元都要拒絕。
-        assert!(validate_copy_to(&src, &root.join("A.TXT")).is_err());
+        // 同名與非法字元都要拒絕；大小寫不同只在不分大小寫的檔案系統上視為同名。
+        assert_eq!(
+            validate_copy_to(&src, &root.join("A.TXT")).is_err(),
+            crate::core::platform::CASE_INSENSITIVE_FS
+        );
+        assert!(validate_copy_to(&src, &src).is_err());
         assert!(validate_copy_to(&src, &root.join("bad:name.txt")).is_err());
         // 目標資料夾不存在也要拒絕。
         let missing = root.join("missing").join("c.txt");

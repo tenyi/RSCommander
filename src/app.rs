@@ -13704,9 +13704,14 @@ mod tests {
         harness.step();
         harness.step();
 
-        // 與來源同名（不分大小寫）要拒絕，且不能進入衝突清單。
+        // 與來源同名要拒絕，且不能進入衝突清單（不分大小寫的檔案系統上大小寫不同也算同名）。
+        let same_name = if crate::core::platform::CASE_INSENSITIVE_FS {
+            "A.txt"
+        } else {
+            "a.txt"
+        };
         if let Some(Modal::Transfer(dialog)) = harness.state_mut().modal.as_mut() {
-            dialog.rename_to = Some("A.txt".to_string());
+            dialog.rename_to = Some(same_name.to_string());
         }
         harness.step();
         harness
@@ -15106,7 +15111,13 @@ mod tests {
             .unwrap();
         };
         write(&left, "same.txt", b"same", base);
-        write(&right, "SAME.txt", b"same", base);
+        // 不分大小寫的檔案系統上，大小寫不同也算同一個檔。
+        let right_same = if crate::core::platform::CASE_INSENSITIVE_FS {
+            "SAME.txt"
+        } else {
+            "same.txt"
+        };
+        write(&right, right_same, b"same", base);
         write(&left, "newer.txt", b"new left", base + 10);
         write(&right, "newer.txt", b"old right", base);
         write(&right, "right_only.txt", b"r", base);
@@ -15146,7 +15157,7 @@ mod tests {
             assert!(!app.panels[LEFT].active_tab().in_comparison());
             assert!(!app.panels[RIGHT].active_tab().in_comparison());
             assert!(names(app.panels[LEFT].active_tab()).contains(&"same.txt".to_string()));
-            assert!(names(app.panels[RIGHT].active_tab()).contains(&"SAME.txt".to_string()));
+            assert!(names(app.panels[RIGHT].active_tab()).contains(&right_same.to_string()));
         }
 
         // 再進入比較檢視後切換目錄，也會結束該面板的比較檢視。
@@ -17417,15 +17428,11 @@ mod tests {
         harness.step();
         harness.step();
 
-        let file_top = harness
-            .get_by_label("a.txt")
-            .rect()
-            .top();
+        let file_top = harness.get_by_label("a.txt").rect().top();
         assert!(
             file_top < height * 0.4,
             "檔案列從 y={file_top} 才開始，工具列佔用過多高度"
         );
         std::fs::remove_dir_all(&root).ok();
     }
-
 }

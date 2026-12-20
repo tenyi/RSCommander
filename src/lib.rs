@@ -18,10 +18,10 @@ pub mod mdview;
 pub mod menu;
 #[cfg(target_os = "linux")]
 pub mod menu_dbus;
-#[cfg(target_os = "linux")]
-pub mod menu_x11;
 #[cfg(target_os = "macos")]
 pub mod menu_macos;
+#[cfg(target_os = "linux")]
+pub mod menu_x11;
 pub mod menubar;
 pub mod panel;
 pub(crate) mod settings_ui;
