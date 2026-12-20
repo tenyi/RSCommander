@@ -1,7 +1,7 @@
 # RSCommander Handoff
 
-> 更新時間：2026-12-20，在 **0.13.0** 基礎上已完成 **遠端連線（FTP / FTPS / SFTP）**（`suppaftp` + `russh` + `russh-sftp`，含連線管理員、記憶體憑證不落盤、虛擬遠端面板瀏覽、背景佇列上傳下載、遠端建資料夾／改名／就地改名／遞迴刪除與 F3 遠端檔案預覽）以及 **Background Transfer Manager（背景作業佇列）**（含 `Queue (F2)` 非阻斷入列、前景進度視窗 `Pause`/`Resume` 與一鍵轉 `Background`、FIFO 循序排隊／調序／移除／取消／失敗重試、狀態列動態徽章與關閉確認）；加上既有之多格式封存（7z / `tar.zst` / `.zst` / 外部 RAR）、目錄熱清單、自訂欄位與三種面板檢視模式、七大分頁設定、獨立 Lister 視窗、繁體中文 i18n、TC / macOS 雙快速鍵方案、SHA-256 / MD5 校驗、檔案分割合併與慢點兩下就地編輯檔名。下一個任務建議見第 4 節。
-> 專案根目錄：目前在 macOS `/Users/tenyi/Projects/RSCommander`（git repo，main 分支）；早期 session 在 Windows `D:\Git\RSCommander` 開發。
+> 更新時間：2026-12-20，在 **0.13.0** 基礎上已完成 **遠端連線（FTP / FTPS / SFTP）**（`suppaftp` + `russh` + `russh-sftp`，含連線管理員、記憶體憑證不落盤、虛擬遠端面板瀏覽、背景佇列上傳下載、遠端建資料夾／改名／就地改名／遞迴刪除與 F3 遠端檔案預覽）以及 **Background Transfer Manager（背景作業佇列）**（含 `Queue (F2)` 非阻斷入列、前景進度視窗 `Pause`/`Resume` 與一鍵轉 `Background`、FIFO 循序排隊／調序／移除／取消／失敗重試、狀態列動態徽章與關閉確認）；加上既有之多格式封存（7z / `tar.zst` / `.zst` / 外部 RAR）、目錄熱清單、自訂欄位與三種面板檢視模式、七大分頁設定、獨立 Lister 視窗、繁體中文 i18n、TC / macOS 雙快速鍵方案、SHA-256 / MD5 校驗、檔案分割合併與慢點兩下就地編輯檔名。加上 **系統選單列 / 系統匣 / Linux 全域選單**（見第 3 節首段）。下一個任務建議見第 4 節。
+> 專案根目錄：macOS `/Users/tenyi/Projects/RSCommander`；最近一個 session 在 Linux（Omarchy / Hyprland）`/home/tenyi/Projects/RSCommander`（git repo，main 分支）；早期 session 在 Windows `D:\Git\RSCommander` 開發。
 > 使用者語言：繁體中文；文件與回覆用繁中，UI 原始字串用英文（同時是翻譯 key）且避免非 ASCII 裝飾字元；繁中譯文在 `src/i18n/zh_tw.rs`。
 
 ## 1. 專案目標與限制
@@ -18,40 +18,72 @@
 ## 2. 目前狀態
 
 - 版本：`Cargo.toml` = **0.13.0**（edition 2024）；UI 狀態列顯示 `RSCommander 0.13`。
-- 測試：**215 passed, 0 failed**（macOS：`cargo test --offline`）。`cargo fmt --check` 與 `cargo clippy --all-targets --offline -- -D warnings` 零警告通過；`cargo build --release --offline` 通過；`./scripts/package_macos.sh` 與 `./scripts/install_macos.sh` 可建置並安裝 `RSCommander.app`。
-- Git：最新分支 `feat/remote-ftp-sftp` 已完成並通過全部驗證（先前已合併 `feat/background-transfer-manager`、0.13.0 四大主題分支與 `chore/release-0.13.0`）。
+- 測試：**258 passed, 0 failed**（Linux：`cargo test --lib`，約 50 秒；`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告）。macOS 上次實測為 215 passed（選單功能加入之前）；`./scripts/package_macos.sh` 與 `./scripts/install_macos.sh` 可建置並安裝 `RSCommander.app`。**選單 / 系統匣 / 大小寫相關測試修改尚未在 macOS / Windows 上重跑**。
+- Git：工作都在 `main` 上，且已全部 push 到 `origin/main`（最新 `90c8946`）。先前已合併 `feat/remote-ftp-sftp`、`feat/background-transfer-manager`、0.13.0 四大主題分支與 `chore/release-0.13.0`。
 - 未 commit（刻意）：`.gitignore` 排除的 `.projectmem/` 與 `.codegraph/` 資料夾。新工作請先開分支再改。
 
 ## 3. 近期已完成
 
 ### 系統 menubar：原生選單列 / 視窗內選單列 / 系統匣 / Linux 全域選單
 
-- **共用選單樹（新增 `src/menu.rs`）**：六個頂層選單（檔案 / 編輯 / 檢視 / 選取 / 工具 / 選項）
-  涵蓋全部 65 個 `Command`，每個指令只出現一次（單元測試 `every_command_appears_exactly_once` 驗證）。
-  選單與工具列、快速鍵共用同一個 `App::run_command` 入口與 i18n 文案。
-- **視窗內選單列（新增 `src/menubar.rs`）**：egui `MenuBar` 繪製，Linux / Windows 顯示、macOS 隱藏；
-  項目右側顯示快捷鍵、需要選取的指令在沒有選取時停用、目前的檢視模式打勾。
-- **macOS 原生選單列（新增 `src/menu_macos.rs`）**：`muda` 建立 `NSMenu` 並 `init_for_nsapp()`，
-  螢幕最上方出現系統選單列（Apple 應用程式選單 + 六個頂層選單 + ⌘, 設定 + ⌘Q 結束）；
-  只有 App 層級項目綁 ⌘ 等價鍵，其餘快捷鍵仍由 egui 處理，避免 AppKit 吃掉按鍵。
-- **Linux 全域選單（新增 `src/menu_dbus.rs`）**：session bus 上以 `org.rscommander.RSCommander`
-  匯出 `com.canonical.dbusmenu`（`/MenuBar`）與 `org.gtk.Menus`（`/org/rscommander/MenuBar`），
-  供 GNOME／KDE 風格的全域選單列讀取；點擊事件經 channel 回到主迴圈執行指令。
-- **系統匣圖示（新增 `src/tray.rs`）**：macOS 用 `NSStatusItem`，Linux 用 KSNI（StatusNotifierItem，
-  不需要 GTK）；圖示沿用 App Icon，ID 固定為 `rscommander`（方便桌面環境記住釘選狀態），
-  選單含顯示視窗 / 目錄熱清單 / 搜尋檔案 / 命令歷史 / 設定 / 說明 / 結束。
-- **設定項**：`Config::show_menubar`（視窗內選單列）與 `Config::show_tray_icon`（系統匣圖示），
-  兩者皆預設開啟，可在「設定 → 一般 → 介面配置」切換；macOS 不顯示選單列開關（使用原生選單列）。
-- **實機驗證（Omarchy / Hyprland）**：視窗內選單列已出現在視窗頂端；
-  `org.kde.StatusNotifierItem-<pid>-1` 已註冊到 StatusNotifierWatcher（quickshell 系統匣），
-  `gdbus` 呼叫 `/MenuBar` 的 `GetLayout` 與 `/org/rscommander/MenuBar` 的 `Start` 皆正確回應。
+- **共用選單樹（`src/menu.rs`）**：六個頂層選單（檔案 / 編輯 / 檢視 / 選取 / 工具 / 選項）
+  涵蓋全部 65 個 `Command`，每個指令只出現一次（`every_command_appears_exactly_once` 驗證）。
+  選單與工具列、快速鍵共用同一個 `App::run_command` 入口（經 `App::run_menu_entry`）與 i18n 文案。
+  另有 `TRAY_MENU` 系統匣精簡選單；測試也檢查分隔線不在頭尾、不連續。
+- **視窗內選單列（`src/menubar.rs`）**：egui `MenuBar`，Linux / Windows 顯示、macOS 隱藏；
+  需要選取的指令在沒有選取時停用，目前的檢視模式以**選取樣式**表示。
+  - 快捷鍵用 `Button::shortcut_text` 在同一列右側繪製；不要另外用 `with_layout` 放，
+    否則在垂直選單中會獨佔一列，項目高度變兩倍（有測試 `menu_items_stack_without_extra_rows_for_shortcuts`）。
+  - 不要手畫 `✓` 等字元：內建字型沒有該字形，缺字時 egui 會 panic。
+  - 套用 `shortcut_text` 後無障礙 label 變成 `名稱 快捷鍵`（例如 `Open folder Ctrl+Down`），
+    測試用 `item_label(cmd)` 組出完整 label 再查詢。
+- **macOS 原生選單列（`src/menu_macos.rs`）**：`muda` 建立 `NSMenu` 並 `init_for_nsapp()`
+  （Apple 應用程式選單 + 六個頂層選單 + ⌘, 設定 + ⌘Q 結束）；只有 App 層級項目綁 ⌘ 等價鍵，
+  其餘快捷鍵仍由 egui 處理，避免 AppKit 吃掉按鍵。**尚未在 macOS 編譯與實測**。
+- **系統匣圖示（`src/tray.rs`）**：macOS 用 `NSStatusItem`，Linux 用 KSNI（不需要 GTK）；
+  ID 固定為 `rscommander`（桌面環境靠 ID 記住釘選狀態）。
+- **Linux 全域選單（`src/menu_dbus.rs`）**：session bus 上以 `org.rscommander.RSCommander` 匯出
+  - `com.canonical.dbusmenu`（`/MenuBar`）：`GetLayout` 回傳 `(u(ia{sv}av))` 含遞迴子節點，
+    `GetGroupProperties` 參數為 `ai`，`children-display` 為 `submenu`；
+  - `org.gtk.Menus`（`/org/rscommander/MenuBar`）：標準 GMenuModel，選單 `(0,0)` 為根、
+    `:submenu` / `:section` 皆為 `(uu)`，分隔線以區段表示；
+  - `org.gtk.Actions`（`/org/rscommander`）：`List` / `Describe` / `DescribeAll` / `Activate`，
+    沒有它選單項目點了不會有動作。
+  - 事件經 `EventSink` 送回主迴圈，並同時 `request_repaint()`；少了這一步，畫面閒置時
+    D-Bus 點擊要等下一次輸入才會被處理。
 - **全域選單註冊（`src/menu_x11.rs`）**：X11 視窗（含 XWayland）從 eframe 視窗控制代碼取得視窗 ID 後，
-  寫入 `_KDE_NET_WM_APPMENU_*` 與 `_GTK_*` 視窗屬性，並在選單所在的同一條 D-Bus 連線上呼叫
-  `com.canonical.AppMenu.Registrar.RegisterWindow`（registrar 以訊息發送者認 bus 名稱，不能換連線）。
-  純 Wayland 視窗沒有通用註冊方式，會直接略過；沒有 registrar 的桌面呼叫失敗屬正常。
-  GMenuModel 另提供 `org.gtk.Actions`（`/org/rscommander`），D-Bus 事件送回主迴圈時會喚醒 UI 重繪。
-  **未在 GNOME / KDE 實機驗證**（開發機 Omarchy 沒有全域選單列），只有單元測試與 GLib `GDBusMenuModel` 讀取驗證。
-- **待驗證**：macOS 部分（`menu_macos.rs` / `tray.rs` 的 NSMenu、NSStatusItem）需在 macOS 主機編譯與實測。
+  寫入 `_KDE_NET_WM_APPMENU_*` 與 `_GTK_*` 視窗屬性，並在選單所在的**同一條** D-Bus 連線上呼叫
+  `com.canonical.AppMenu.Registrar.RegisterWindow`（registrar 以訊息發送者認 bus 名稱，不能換連線，
+  所以經 channel 交給 D-Bus 執行緒送出）。純 Wayland 沒有通用註冊方式，直接略過；
+  沒有 registrar 的桌面呼叫失敗屬正常。新增直接依賴 `raw-window-handle`、`x11rb`（原本由 winit 間接引入）。
+- **設定項**：`Config::show_menubar`（視窗內選單列）與 `Config::show_tray_icon`（系統匣圖示），
+  兩者預設開啟，可在「設定 → 一般 → 介面配置」切換；macOS 不顯示選單列開關。
+- **驗證狀況（誠實版）**：
+  - Omarchy / Hyprland 上確認過：視窗內選單列出現、系統匣圖示註冊到 StatusNotifierWatcher、
+    GLib 的 `GDBusMenuModel` / `GDBusActionGroup` 能解析選單（6 個頂層選單、各區段與項目數正確）並列出 65 個動作。
+  - 早期記載的「gdbus 呼叫 `GetLayout` 正確回應」**不代表協定正確**：當時簽章缺子節點陣列，
+    真正的桌面環境讀不了；已修正並以簽章單元測試保護。
+  - **只有單元測試、沒有實機驗證**：`EventSink` 喚醒重繪、X11 視窗屬性與 Registrar 註冊。
+  - **完全沒驗證**：GNOME / KDE 上全域選單實際出現（Omarchy 沒有全域選單列）、macOS 的 NSMenu / NSStatusItem。
+- **已知限制**：純 Wayland 不會有全域選單（KDE 的 Wayland 走自有的 `org_kde_kwin_appmenu` 協定，尚未支援）。
+
+### 半寬視窗工具列版面修正（`6057beb`）
+
+- 症狀：視窗只有半寬時工具列被圖示撐滿整個視窗。原因是換行 layout 的交叉軸用 `Align::Center`，
+  又在裡面放巢狀 `right_to_left` layout；兩者都會吃掉整塊可用高度。
+- 修正：`top_summary_ui` 的換行 layout 改 `Align::Min`，「剩餘空間」文字併入同一個換行流程。
+- 回歸測試 `toolbar_does_not_swallow_window_at_half_width`（604 寬下檔案列必須在視窗上 40% 內）。
+  **規則**：換行 layout 內不要再放會取得剩餘空間的巢狀 layout。
+
+### 檔名大小寫與測試的平台差異
+
+- 檔名是否不分大小寫由 `core::platform::CASE_INSENSITIVE_FS` 決定（Windows / macOS 是，其他 Unix 否），
+  `path_key` 與 `compare.rs` 共用。程式依平台處理本身是對的。
+- 先前 4 個在 Linux 失敗的測試（`copies_to_new_name_in_same_folder`、
+  `compare_file_lists_classifies_missing_newer_and_size_mismatch`、
+  `mark_newer_hide_same_hides_identical_until_f2`、`shift_f5_validates_new_name_and_handles_conflict`）
+  原因是把「不分大小寫」當成全平台行為；已改為依平台決定檔名與預期，並新增只在區分大小寫系統跑的比較測試。
+  **新寫測試時別假設大小寫不同的檔名一定同名。**
 
 ### 遠端連線（FTP / FTPS / SFTP，`feat/remote-ftp-sftp`）
 
@@ -308,6 +340,7 @@
 1. **Compare / Sync 進階與外掛擴充**：Compare 忽略空白／封存內比較、Compare file lists 遞迴、Sync 空資料夾與安全回收筒刪除、`wincmd.ini` 匯入或外掛介面。
 2. **封存與系統整合補強**：加密 ZIP 解壓、原生 Shell icon。
 3. **遠端連線進階補強**：SFTP 互動式 `known_hosts` 主機指紋驗證、書籤拖曳排序與斷點續傳（`REST`）。
+4. **選單 / 系統匣驗證與補強**：在 macOS 編譯並實測 `menu_macos.rs` / `tray.rs`（並重跑完整測試確認大小寫修改）；在 GNOME（AppMenu 擴充套件）與 KDE（X11）實測全域選單註冊；KDE Wayland 的 `org_kde_kwin_appmenu` 協定尚未支援。
 
 ## 5. 重要程式位置 / 架構速查
 
@@ -407,6 +440,9 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 
 ## 7. 已知測試注意事項（egui_kittest）
 
+- 選單列測試：`Button::shortcut_text` 會讓無障礙 label 變成 `名稱 快捷鍵`；選取狀態用 `accesskit_node().toggled()` 讀取（需 `use egui_kittest::kittest::NodeT`）；停用狀態用 `accesskit_node().is_disabled()`。
+- 測試要避免依賴檔名大小寫行為，改用 `CASE_INSENSITIVE_FS` 分平台。
+
 - `harness.get_by_role_and_label(egui::Role::Button, "...").click()` 一般可用。
 - 新建立的 `egui::Window` 常需要多 `harness.step()` 一次，AccessKit tree 才會有該視窗節點；若 query 找不到剛出現的 modal，先加一步 `step()`。
 - Window 內不要用首幀未定的 `ui.available_height()` 直接算大表格高度（曾把視窗撐到畫面外、AccessKit 節點消失）；用固定高度 + `ui.set_min_height(...)`。
@@ -419,7 +455,9 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 - （Windows）桌面自動化（Computer Use）注意：`computer_app_state` 的視窗截圖與實際畫面有約 17–20 px 的垂直偏移（視窗含標題列），用視窗截圖座標點擊會偏高而點不到按鈕；改用 `computer_desktop_state` 的整個桌面截圖（1920x1080，與實際螢幕 1:1）以 `scope: "desktop"` 點擊才準確。
 - （Windows）同一點：`SendInput` 送出的按鍵會遺失 Alt/Ctrl 修飾鍵（Alt+O 變成純字元 o，觸發 quick search）；要驗證快捷鍵得改用程式內狀態或改由按鈕點擊驗證。
 
-## 8. 目前測試分佈（208）
+## 8. 目前測試分佈（258）
+
+- 選單功能新增約 43 個：選單樹結構（`menu`，含分隔線與系統匣）、視窗內選單列（`menubar`，kittest 實際開選單）、D-Bus 選單（`menu_dbus`：dbusmenu / GMenuModel / Actions 簽章與內容、事件與喚醒）、X11 註冊（`menu_x11`：視窗 ID 與屬性）、半寬視窗工具列回歸測試與大小寫平台測試。
 
 - Background Transfer Manager 新增 8 個：暫停閘門阻塞／喚醒、FIFO 排隊／上下調序／移除、失敗重試、取消自動推進下一筆（`transfer_queue` 4 個），以及多筆非阻斷入列、前景暫停與轉背景移交、佇列未完成關閉確認、狀態列徽章可視範圍與修飾鍵／長檔名回歸（`app` 4 個）。
 - 0.13.0 新增 13 個：7z / tar.zst / zst / 假外部 RAR 打包與各外部 RAR 清單 parser（`archive` / `archive_ext`）、目錄熱清單跳轉與持久化、三種檢視模式與自訂欄位持久化、字型斜體與工具列／面板分割比例設定 UI、擬物化對話框漸層標題條（`skin`）。
@@ -427,7 +465,7 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 
 ## 9. 其他已知限制 / 下一階段可選
 
-- 尚未做：FTP / SFTP、原生 Shell icon、WLX/WCX/WFX/WDX 外掛 ABI、`wincmd.ini` 匯入、加密 ZIP 解壓、Compare file lists 遞迴／差異對話框、Sync 空資料夾／symlink／安全回收筒刪除。
+- 尚未做：原生 Shell icon、WLX/WCX/WFX/WDX 外掛 ABI、`wincmd.ini` 匯入、加密 ZIP 解壓、Compare file lists 遞迴／差異對話框、Sync 空資料夾／symlink／安全回收筒刪除。
 - Compare by content 現況：原版四條選取規則均已支援（`pick_compare_pair`）；一次只顯示一組配對；同名比對沿用 `eq_ignore_ascii_case`。
 - Shift+F5 限制：單選才可改名（多選沿用目標資料夾模式）；不支援封存內使用。
 - 設定畫面限制：已完整提供七大分頁（含斜體、工具列自訂、自訂欄位與各面板檢視／分割比例）；只影響比例字型（等寬字型維持內建）；粗體／斜體依賴同家族有安裝對應字型檔，找不到時優雅退回並提示。
@@ -436,6 +474,6 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 ## 10. 建議給下一個 session 的開場
 
 > 請接手 `/Users/tenyi/Projects/RSCommander`（Rust 乾淨室重製 Total Commander 風格檔案管理器，git repo，macOS；回覆、思考與文件一律用繁體中文，UI 字串只用 ASCII）。
-> 目前版本 0.13.0（edition 2024）、`cargo test --offline` 208 passed；新工作請先開分支。先讀 `Handoff.md`（第 4 節待辦、第 7 節 egui_kittest 注意事項）與 `src/icons.rs`。
+> 目前版本 0.13.0（edition 2024）、`cargo test --lib` 258 passed（Linux）；新工作請先開分支。先讀 `Handoff.md`（第 4 節待辦、第 7 節 egui_kittest 注意事項）與 `src/icons.rs`。
 > 使用者偏好 3D 寫實 / iOS 5 擬物化風格；背景作業佇列（Background Transfer Manager）、多格式封存（ZIP/7z/tar.zst/zst/RAR）、目錄熱清單、自訂欄位與檢視模式、獨立 Lister 視窗與七大分頁設定均已完成。
 > 完成後更新 README、`Handoff.md` 與版本號；驗證 `cargo fmt --check`、`cargo test --offline`、`cargo clippy --all-targets --offline -- -D warnings`、`cargo build --release --offline`。
