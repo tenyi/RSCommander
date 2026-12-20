@@ -3666,6 +3666,12 @@ impl App {
                 self.active = panel;
                 self.sort_active(column);
             }
+            Action::RowToggled { panel, idx } => {
+                self.active = panel;
+                let tab = self.panels[panel].active_tab_mut();
+                tab.set_cursor(idx);
+                tab.toggle_select(idx);
+            }
             Action::RowClicked {
                 panel,
                 idx,
@@ -4782,18 +4788,29 @@ impl App {
 
                                 let response = row.response();
                                 if !is_editing_this_row {
+                                    // Ctrl／Cmd 按住點擊：切換該列選取（非連續多選）。
+                                    let toggle_click = response
+                                        .ctx
+                                        .input(|i| i.modifiers.command || i.modifiers.ctrl);
                                     if response.clicked() {
-                                        let on_name_col = response
-                                            .ctx
-                                            .pointer_interact_pos()
-                                            .is_some_and(|p| name_col_rect.contains(p));
-                                        let no_modifiers =
-                                            !response.ctx.input(|i| i.modifiers.any());
-                                        actions.push(Action::RowClicked {
-                                            panel: panel_idx,
-                                            idx,
-                                            on_name_col: on_name_col && no_modifiers,
-                                        });
+                                        if toggle_click {
+                                            actions.push(Action::RowToggled {
+                                                panel: panel_idx,
+                                                idx,
+                                            });
+                                        } else {
+                                            let on_name_col = response
+                                                .ctx
+                                                .pointer_interact_pos()
+                                                .is_some_and(|p| name_col_rect.contains(p));
+                                            let no_modifiers =
+                                                !response.ctx.input(|i| i.modifiers.any());
+                                            actions.push(Action::RowClicked {
+                                                panel: panel_idx,
+                                                idx,
+                                                on_name_col: on_name_col && no_modifiers,
+                                            });
+                                        }
                                     }
                                     if response.secondary_clicked() {
                                         if entry.is_parent() {
@@ -4805,7 +4822,10 @@ impl App {
                                             });
                                         }
                                     }
-                                    if response.double_clicked() && !prefs.single_click_open {
+                                    if response.double_clicked()
+                                        && !prefs.single_click_open
+                                        && !toggle_click
+                                    {
                                         actions.push(Action::RowActivated {
                                             panel: panel_idx,
                                             idx,
@@ -4858,9 +4878,13 @@ impl App {
                     latest_scroll_y = scroll_out.state.clamped_offset().y;
                     // 列表資料列下方的空白區域支援右鍵背景選單，不遮擋任何檔案列。
                     let table_rect = ui.max_rect();
-                    let content_bottom =
-                        table_rect.min.y + 20.0 + (entries.len() as f32 * row_height)
-                            - latest_scroll_y;
+                    // TableBuilder 在表頭與每列之間都會加上 item_spacing.y。
+                    let spacing = ui.spacing().item_spacing.y;
+                    let content_bottom = table_rect.min.y
+                        + 20.0
+                        + spacing
+                        + (entries.len() as f32 * (row_height + spacing))
+                        - latest_scroll_y;
                     if content_bottom < table_rect.max.y - 2.0 {
                         let bg_rect = egui::Rect::from_min_max(
                             egui::Pos2::new(
@@ -5834,6 +5858,10 @@ enum Action {
         panel: usize,
         idx: usize,
         on_name_col: bool,
+    },
+    RowToggled {
+        panel: usize,
+        idx: usize,
     },
     RowContextClicked {
         panel: usize,
@@ -10134,6 +10162,68 @@ mod tests {
         harness.step();
         let tab = harness.state().panels[LEFT].active_tab();
         assert_eq!(tab.entries[tab.cursor].name, "b.txt");
+    }
+
+    #[test]
+    fn command_click_toggles_non_contiguous_selection() {
+        let root = temp_root("cmd_click");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(left.join(name), b"x").unwrap();
+        }
+        let selected_names = |tab: &Tab| {
+            let mut names: Vec<String> = tab
+                .selected
+                .iter()
+                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .collect();
+            names.sort();
+            names
+        };
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        harness.step();
+        // 最後一列也要點得到（空白區背景感應範圍不可蓋住檔案列）。
+        for name in ["a.txt", "c.txt"] {
+            harness
+                .get_by_label(name)
+                .click_modifiers(egui::Modifiers::COMMAND);
+            harness.run();
+        }
+        let tab = harness.state().panels[LEFT].active_tab();
+        assert_eq!(selected_names(tab), ["a.txt", "c.txt"]);
+        assert_eq!(tab.entries[tab.cursor].name, "c.txt");
+
+        // 再次 Ctrl／Cmd 點擊取消選取。
+        harness
+            .get_by_label("a.txt")
+            .click_modifiers(egui::Modifiers::COMMAND);
+        harness.run();
+        assert_eq!(
+            selected_names(harness.state().panels[LEFT].active_tab()),
+            ["c.txt"]
+        );
+
+        // 此時游標停在 a.txt，單擊 a.txt 觸發慢點預約後，Ctrl／Cmd 點擊必須立即取消預約。
+        harness.get_by_label("a.txt").click();
+        harness.step();
+        assert!(harness.state().pending_inline_rename.is_some());
+        harness
+            .get_by_label("b.txt")
+            .click_modifiers(egui::Modifiers::COMMAND);
+        harness.run();
+        assert!(harness.state().pending_inline_rename.is_none());
+        assert_eq!(
+            selected_names(harness.state().panels[LEFT].active_tab()),
+            ["b.txt", "c.txt"]
+        );
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
