@@ -274,4 +274,66 @@ mod tests {
         assert!(!TRAY_MENU.first().unwrap().is_separator());
         assert!(!TRAY_MENU.last().unwrap().is_separator());
     }
+
+    #[test]
+    fn top_menus_have_no_leading_trailing_or_doubled_separators() {
+        for menu in TOP_MENUS {
+            assert!(!menu.entries.first().unwrap().is_separator(), "{}", menu.title);
+            assert!(!menu.entries.last().unwrap().is_separator(), "{}", menu.title);
+            for pair in menu.entries.windows(2) {
+                assert!(
+                    !(pair[0].is_separator() && pair[1].is_separator()),
+                    "{} 內有連續的分隔線",
+                    menu.title
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn top_menu_titles_are_unique() {
+        let mut titles: Vec<_> = TOP_MENUS.iter().map(|m| m.title).collect();
+        titles.sort();
+        titles.dedup();
+        assert_eq!(titles.len(), TOP_MENUS.len());
+    }
+
+    #[test]
+    fn entry_labels_are_present_except_separators() {
+        visit_entries(|entry| match entry.label() {
+            Some(label) => assert!(!label.is_empty(), "{entry:?} 沒有名稱"),
+            None => assert!(entry.is_separator()),
+        });
+    }
+
+    #[test]
+    fn tray_menu_has_show_window_and_quit_once() {
+        let count = |wanted: AppAction| {
+            TRAY_MENU
+                .iter()
+                .filter(|e| **e == MenuEntry::Action(wanted))
+                .count()
+        };
+        assert_eq!(count(AppAction::ShowWindow), 1);
+        assert_eq!(count(AppAction::Quit), 1);
+    }
+
+    #[test]
+    fn tray_menu_has_no_doubled_separators_or_repeated_commands() {
+        for pair in TRAY_MENU.windows(2) {
+            assert!(!(pair[0].is_separator() && pair[1].is_separator()));
+        }
+        let cmds: Vec<_> = TRAY_MENU.iter().filter_map(|e| e.command()).collect();
+        for (i, cmd) in cmds.iter().enumerate() {
+            assert!(!cmds[i + 1..].contains(cmd), "{cmd:?} 在系統匣選單重複");
+        }
+    }
+
+    #[test]
+    fn command_and_action_accessors() {
+        assert_eq!(MenuEntry::Command(Command::Help).command(), Some(Command::Help));
+        assert_eq!(MenuEntry::Action(AppAction::Quit).command(), None);
+        assert_eq!(MenuEntry::Separator.command(), None);
+        assert_eq!(MenuEntry::Separator.label(), None);
+    }
 }

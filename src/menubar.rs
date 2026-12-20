@@ -3,7 +3,7 @@
 //! macOS 由原生 NSMenu 取代（見 menu_macos 模組），此模組只負責其他平台的
 //! 視窗內選單列。項目定義與原生選單、D-Bus 全域選單共用 crate::menu。
 
-use eframe::egui::{self, Align, Layout, RichText};
+use eframe::egui::{self, RichText};
 
 use crate::core::config::ViewMode;
 use crate::keymap::{Command, Keymap};
@@ -78,7 +78,11 @@ pub fn draw(ui: &mut egui::Ui, state: &MenubarState<'_>) -> Option<MenuEntry> {
     picked
 }
 
-/// 選單列中的一個項目：左側名稱、右側快捷鍵。
+/// 選單列中的一個項目：左側名稱、右側快捷鍵、目前狀態以選取樣式表示。
+///
+/// 快捷鍵交給 `Button::shortcut_text` 在同一列右側繪製；若另外用 layout 放，
+/// 會在垂直選單中獨佔一列，把每個項目的高度撐成兩倍。
+/// 打勾狀態也不手畫「✓」字元：內建字型沒有該字形，缺字時 egui 會 panic。
 fn item_row(
     ui: &mut egui::Ui,
     label: &str,
@@ -86,31 +90,16 @@ fn item_row(
     enabled: bool,
     active: bool,
 ) -> egui::Response {
-    let text = if active {
-        RichText::new(format!("\u{2713} {label}")).strong()
-    } else {
-        RichText::new(label)
-    };
-    let response = ui
-        .add_enabled(
-            enabled,
-            egui::Button::new(text).min_size(egui::vec2(160.0, 0.0)),
-        )
-        .on_hover_text(if enabled {
-            String::new()
-        } else {
-            crate::i18n::tr("This command needs a selection.").to_string()
-        });
+    let mut button = egui::Button::selectable(active, label).min_size(egui::vec2(160.0, 0.0));
     if !shortcut.is_empty() {
-        // 快捷鍵靠右顯示，用弱化顏色避免與項目名稱搶視覺。
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.add_enabled(
-                enabled,
-                egui::Label::new(RichText::new(shortcut).weak().small()),
-            );
-        });
+        button = button.shortcut_text(RichText::new(shortcut).weak().small());
     }
-    response
+    let response = ui.add_enabled(enabled, button);
+    if enabled {
+        response
+    } else {
+        response.on_disabled_hover_text(crate::i18n::tr("This command needs a selection."))
+    }
 }
 
 #[cfg(test)]
@@ -118,26 +107,156 @@ mod tests {
     use super::*;
     use crate::keymap::Keymap;
     use egui_kittest::Harness;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
-    #[test]
-    fn menu_bar_opens_top_menu_with_command_items() {
-        let mut harness = Harness::new_ui(|ui| {
+    type Picked = Rc<RefCell<Option<MenuEntry>>>;
+
+    fn harness(mode: ViewMode, has_selection: bool) -> (Harness<'static>, Picked) {
+        let picked: Picked = Rc::new(RefCell::new(None));
+        let sink = picked.clone();
+        let harness = Harness::new_ui(move |ui| {
             let state = MenubarState {
                 keymap: &Keymap::default(),
-                active_view_mode: ViewMode::Full,
-                has_selection: false,
+                active_view_mode: mode,
+                has_selection,
             };
-            draw(ui, &state);
+            if let Some(entry) = draw(ui, &state) {
+                *sink.borrow_mut() = Some(entry);
+            }
         });
+        (harness, picked)
+    }
+
+    /// 項目的無障礙標籤：名稱後面接快捷鍵（沒有快捷鍵時只有名稱）。
+    fn item_label(cmd: Command) -> String {
+        let shortcut = Keymap::default().label(cmd);
+        if shortcut.is_empty() {
+            cmd.name().to_string()
+        } else {
+            format!("{} {}", cmd.name(), shortcut)
+        }
+    }
+
+    fn open_menu(harness: &mut Harness<'static>, index: usize) {
         harness.run();
-        // 點開第一個頂層選單，確認選單列真的能展開並列出指令項目。
-        let title = crate::menu::TOP_MENUS[0].label();
+        let title = TOP_MENUS[index].label();
         harness
             .get_by_role_and_label(egui::Role::Button, title)
             .click();
         harness.run();
-        let first_item = Command::OpenCursor.name();
-        harness.get_by_role_and_label(egui::Role::Button, first_item);
+    }
+
+    #[test]
+    fn menu_bar_opens_top_menu_with_command_items() {
+        let (mut harness, _) = harness(ViewMode::Full, false);
+        open_menu(&mut harness, 0);
+        harness.get_by_role_and_label(egui::Role::Button, &item_label(Command::OpenCursor));
+    }
+
+    #[test]
+    fn every_top_menu_is_on_the_bar() {
+        let (mut harness, _) = harness(ViewMode::Full, false);
+        harness.run();
+        for menu in TOP_MENUS {
+            harness.get_by_role_and_label(egui::Role::Button, menu.label());
+        }
+    }
+
+    #[test]
+    fn clicking_enabled_command_reports_it() {
+        let (mut harness, picked) = harness(ViewMode::Full, false);
+        open_menu(&mut harness, 0);
+        harness
+            .get_by_role_and_label(egui::Role::Button, &item_label(Command::NewFolder))
+            .click();
+        harness.run();
+        assert_eq!(
+            *picked.borrow(),
+            Some(MenuEntry::Command(Command::NewFolder))
+        );
+    }
+
+    #[test]
+    fn selection_commands_are_disabled_without_selection() {
+        let (mut harness, picked) = harness(ViewMode::Full, false);
+        open_menu(&mut harness, 0);
+        let label = item_label(Command::Delete);
+        let delete = harness.get_by_role_and_label(egui::Role::Button, &label);
+        assert!(delete.accesskit_node().is_disabled());
+        delete.click();
+        harness.run();
+        assert_eq!(*picked.borrow(), None, "停用的項目不應送出指令");
+    }
+
+    #[test]
+    fn selection_commands_are_enabled_with_selection() {
+        let (mut harness, picked) = harness(ViewMode::Full, true);
+        open_menu(&mut harness, 0);
+        let label = item_label(Command::Delete);
+        let delete = harness.get_by_role_and_label(egui::Role::Button, &label);
+        assert!(!delete.accesskit_node().is_disabled());
+        delete.click();
+        harness.run();
+        assert_eq!(*picked.borrow(), Some(MenuEntry::Command(Command::Delete)));
+    }
+
+    #[test]
+    fn current_view_mode_is_selected() {
+        let (mut harness, _) = harness(ViewMode::Brief, false);
+        open_menu(&mut harness, 2);
+        let selected = |harness: &Harness<'static>, cmd: Command| {
+            harness
+                .get_by_role_and_label(egui::Role::Button, &item_label(cmd))
+                .accesskit_node()
+                .toggled()
+        };
+        assert_eq!(selected(&harness, Command::ViewModeBrief), Some(egui::accesskit::Toggled::True));
+        assert_ne!(selected(&harness, Command::ViewModeFull), Some(egui::accesskit::Toggled::True));
+    }
+
+    #[test]
+    fn menu_items_stack_without_extra_rows_for_shortcuts() {
+        // 快捷鍵必須與項目同列；若獨佔一列，相鄰項目的間距會被撐大。
+        let (mut harness, _) = harness(ViewMode::Full, true);
+        open_menu(&mut harness, 0);
+        let a = harness
+            .get_by_role_and_label(egui::Role::Button, &item_label(Command::Copy))
+            .rect();
+        let b = harness
+            .get_by_role_and_label(egui::Role::Button, &item_label(Command::CopyInPlace))
+            .rect();
+        let pitch = b.top() - a.top();
+        assert!(
+            pitch < a.height() * 1.8,
+            "相鄰項目間距 {pitch} 過大（項目高 {}），快捷鍵疑似另起一列",
+            a.height()
+        );
+    }
+
+    #[test]
+    fn requires_selection_commands_exist_in_menu() {
+        let listed = crate::menu::commands();
+        for cmd in [
+            Command::Delete,
+            Command::DeletePermanently,
+            Command::Properties,
+            Command::MultiRename,
+            Command::CopyFiles,
+            Command::CutFiles,
+        ] {
+            assert!(requires_selection(cmd));
+            assert!(listed.contains(&cmd), "{cmd:?} 不在選單中");
+        }
+        assert!(!requires_selection(Command::Refresh));
+    }
+
+    #[test]
+    fn is_active_only_matches_current_view_mode() {
+        assert!(is_active(Command::ViewModeFull, ViewMode::Full));
+        assert!(!is_active(Command::ViewModeFull, ViewMode::Brief));
+        assert!(is_active(Command::ViewModeThumbnails, ViewMode::Thumbnails));
+        assert!(!is_active(Command::Refresh, ViewMode::Full));
     }
 }
