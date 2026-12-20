@@ -1,6 +1,6 @@
 # RSCommander Handoff
 
-> 更新時間：2026-12-20，已完成繁體中文 i18n、Rust 2024、macOS 風格設定畫面（General / Display / Appearance / Operation / Tools & Viewer / Archives / Shortcuts 分頁）、Quick View Markdown / Mermaid 預覽與獨立 Lister 視窗（支援 F3 多開、文字／Hex／圖片／Markdown 切換、即時搜尋、跟隨游標與 Quick View 彈出）、Total Commander / macOS 雙快速鍵配置方案、右鍵選單、關閉視窗背景作業確認、捲動位置記憶、Find Files Feed to listbox 與進階篩選條件、高解析去背圖示主題包與 macOS `.app` 打包／安裝腳本、回收筒細部進度與取消、SHA-256 / MD5 校驗檔建立與驗證、檔案分割與合併（`.001`/`.crc` + CRC-32）、Ctrl/Cmd 非連續多選，以及慢點兩下就地編輯檔名（0.12.0）。下一個任務建議見第 4 節。
+> 更新時間：2026-12-20，已完成 **0.13.0**：多格式封存支援（純 Rust 7z / `tar.zst` / `.zst` 與外部 `rar` 壓縮加密／開源退回解壓）、目錄熱清單（Directory Hotlist）、自訂欄位（顯示／順序／寬度）與三種面板檢視模式（Full / Brief / Thumbnails 非同步縮圖網格）、設定畫面擴充（字型斜體、工具列按鈕自訂、每面板檢視與分割比例）與擬物化對話框漸層標題條；加上既有之獨立 Lister 視窗、繁體中文 i18n、Total Commander / macOS 雙快速鍵配置方案、SHA-256 / MD5 校驗、檔案分割合併與慢點兩下就地編輯檔名。下一個任務建議見第 4 節。
 > 專案根目錄：目前在 macOS `/Users/tenyi/Projects/RSCommander`（git repo，main 分支）；早期 session 在 Windows `D:\Git\RSCommander` 開發。
 > 使用者語言：繁體中文；文件與回覆用繁中，UI 原始字串用英文（同時是翻譯 key）且避免非 ASCII 裝飾字元；繁中譯文在 `src/i18n/zh_tw.rs`。
 
@@ -17,12 +17,27 @@
 
 ## 2. 目前狀態
 
-- 版本：`Cargo.toml` = **0.12.0**（edition 2024）；UI 狀態列顯示 `RSCommander 0.12`。
-- 測試：**187 passed, 0 failed**（macOS：`cargo test --offline`）。`cargo fmt --check` 與 `cargo clippy --all-targets --offline -- -D warnings` 零警告通過；`cargo build --release --offline` 通過；`./scripts/package_macos.sh` 與 `./scripts/install_macos.sh` 可建置並安裝 `RSCommander.app`。
-- Git：最新 `main` 已合併 `feat/lister-window`（及 `feat/checksum`、`feat/split-combine`、`feat/inline-rename`）並推送至 `origin/main`。
+- 版本：`Cargo.toml` = **0.13.0**（edition 2024）；UI 狀態列顯示 `RSCommander 0.13`。
+- 測試：**200 passed, 0 failed**（macOS：`cargo test --offline`）。`cargo fmt --check` 與 `cargo clippy --all-targets --offline -- -D warnings` 零警告通過；`cargo build --release --offline` 通過；`./scripts/package_macos.sh` 與 `./scripts/install_macos.sh` 可建置並安裝 `RSCommander.app`。
+- Git：最新 `main` 已合併 `feat/archive-formats`、`feat/directory-hotlist`、`feat/view-modes-columns`、`feat/settings-skeuo-polish` 與 `chore/release-0.13.0`。
 - 未 commit（刻意）：`.gitignore` 排除的 `.projectmem/` 與 `.codegraph/` 資料夾。新工作請先開分支再改。
 
 ## 3. 近期已完成
+
+### 0.13.0 四大主題實作（全數自我審查後合併至 `main`）
+
+- **多格式封存（`src/core/archive.rs`、`src/core/archive_ext.rs`、`src/settings_ui.rs`、`src/app.rs`、`src/lister.rs`）**：
+  - 純 Rust 支援 **7z**（`sevenz-rust2`，含 LZMA2/COPY 與選填 AES-256 密碼加密）、**tar.zst** / **zst**（`zstd` + `tar`）之瀏覽、單檔讀取、解壓與壓縮，維持 zip-slip / symlink / 取消防護與原子寫入。
+  - 遵循 Total Commander 策略實作 **RAR**：壓縮與加密（`-hp`）透過外部 `rar` 執行，瀏覽與解壓優先外部 `unrar`/`rar`，缺外部程式時自動退回開源工具（`unar`、`7z`/`7zz`、`bsdtar`）；外部行程均設 `stdin(null)`、隔離暫存解壓並驗證結束碼。
+  - `Pack Archive` 對話框支援格式下拉切換（自動替換副檔名）與選填密碼；`Settings > Archives` 新增預設打包格式、外部 `rar`/`unrar` 路徑與即時偵測摘要。
+- **目錄熱清單（`src/core/config.rs`、`src/keymap.rs`、`src/icons.rs`、`src/app.rs`）**：
+  - 新增 `HotlistItem`（支援單一路徑與選填對面面板路徑）並持久化至 `rscommander.ini`；新增 `Command::DirectoryHotlist`（TC `Ctrl+D`，macOS `Cmd+B` + `Ctrl+D`）、3D 金色星星 `Icon::Bookmark` 工具列按鈕與路徑列 `*` 快速鈕。
+  - 熱清單對話框支援即時篩選、鍵盤上下／Enter 跳轉、單／雙面板一鍵加入、管理模式編輯／上下排序／移除，並快取遺失路徑狀態避免每幀 stat。
+- **自訂欄位與檢視模式（`src/core/config.rs`、`src/settings_ui.rs`、`src/context_menu.rs`、`src/app.rs`）**：
+  - 新增 `ViewMode`（`Full` / `Brief` / `Thumbnails`）供左右面板獨立切換與持久化（路徑列 `F`/`B`/`T` 鈕、空白右鍵選單與 `Ctrl+F1`/`Ctrl+F2`/`Ctrl+Shift+F1` 快速鍵）；`Thumbnails` 採虛擬化卡片網格與懶啟動單一背景執行緒非同步縮圖快取（96×96 LRU 上限 128 張）。
+  - 新增 `ColumnKind` 自訂欄位順序與各欄寬度（`Settings > Display` 勾選顯示、px 寬度與左右調序，搭配表頭拖曳調整寬度）。
+- **設定畫面擴充與擬物化收尾（`src/core/fonts.rs`、`src/core/config.rs`、`src/settings_ui.rs`、`src/skin.rs`、`src/app.rs`）**：
+  - `fonts.rs` 新增 `find_style_variant` 支援斜體／粗斜體字型匹配；`Settings > General` 新增工具列按鈕顯示自訂；`Settings > Display` 新增左右面板檢視模式與分割比例（20%–80%，即時預覽）；`skin::dialog_header_strip` 提供 iOS 5 金屬漸層對話框標題條，並修正 `Settings` 視窗 `ScrollArea` 缺 `min_scrolled_height` 造成的垂直震盪。
 
 ### Quick View 獨立視窗與 F3 獨立 Lister 視窗（已合併至 `main`）
 
@@ -236,9 +251,9 @@
 
 ## 4. 後續待辦（建議順序）
 
-1. **Phase 3 其他剩餘**：7z / zstd（Rust 套件）與 RAR（外部程式加密，無外部程式時 open source 解密）、自訂欄位。
-2. **設定畫面擴充**（Display / Appearance / Colors / Operation / Shortcuts 已完成）：剩螢幕模式、按鈕列、字型集、斜體、每面板分別設定。
-3. **擬物化細節延伸**（視需要）：自訂對話框漸層標題列；新增圖示沿用 `icons.rs` 的 `Canvas`。
+1. **遠端連線（FTP / SFTP）**：虛擬遠端面板瀏覽、上傳／下載背景作業與連線管理員。
+2. **背景作業佇列（Background Transfer Manager）**：允許同時排隊多筆複製／移動／解壓工作並暫停／調整順序。
+3. **Compare / Sync 進階與外掛擴充**：Compare 忽略空白／封存內比較、Compare file lists 遞迴、Sync 空資料夾與安全回收筒刪除、`wincmd.ini` 匯入或外掛介面。
 
 ## 5. 重要程式位置 / 架構速查
 
@@ -265,7 +280,8 @@ src/
     format.rs       大小 / 日期 / 屬性格式化
     ops.rs          copy / move / delete / recycle / mkdir / new file（含 controlled、validate_copy_to / collect_conflicts_to / execute_copy_to_controlled）
     rename.rs       多重改名規則、兩階段執行
-    archive.rs      ZIP 瀏覽 / entry 讀取 / 解壓 / 壓縮（含 zip-slip 防護與跨平台編碼偵測）
+    archive.rs      統一封存入口與 ZIP 瀏覽 / entry 讀取 / 解壓 / 壓縮（含 zip-slip 防護與跨平台編碼偵測）
+    archive_ext.rs  7z（sevenz-rust2）、tar.zst / zst（zstd + tar）與外部 RAR 工具後端
     checksum.rs     SHA-256 / MD5 雜湊計算、校驗檔建立（單一／每檔獨立）與驗證（相容 GNU / BSD 格式）
     split.rs        檔案分割與合併（Total Commander `.001`/`.002`... + `.crc` 格式，支援依大小／預設／份數與 CRC-32 校驗）
     search.rs       遞迴檔名 / 內容搜尋
@@ -273,21 +289,19 @@ src/
     sync.rs         Synchronize directories（MTIME_TOLERANCE 2 秒容忍已 pub 供 compare 共用）
     platform.rs     Win32 FFI 與 unix_impl（磁碟 / 磁碟區、開啟 / 編輯、回收筒 / ~/.Trash、剪貼簿 / JXA、時間、path_key）
     config.rs       rscommander.ini（含 font_family / font_size / font_bold / panel_bg / text_color / selection_color）
-    fonts.rs        系統字型列舉（Windows / macOS / Linux 目錄）+ TrueType/OpenType `name` 表解析（家族 / 子家族與 find_bold_variant）
+    fonts.rs        系統字型列舉（Windows / macOS / Linux 目錄）+ TrueType/OpenType `name` 表解析（家族 / 子家族與 find_style_variant / find_bold_variant）
 docs/
   reverse-engineering.md
   architecture.md   （5G Shift+F5；5H 設定畫面；5I Compare 多選取；5J Mark newer hide same；5K 圖示；5L macOS 平台層；5M 擬物化工具列；5N 擬物化對話框）
   features.md
 ```
 
-- 快捷鍵：`Alt+C` start_compare；`Alt+S` start_sync_dirs；`Alt+O` start_settings；`Shift+F2` start_compare_lists；`Shift+F5` start_copy_in_place；`Alt+F7` Finder；`Alt+F5` Pack ZIP；`Ctrl+Q` Quick View。
+- 快捷鍵：`Alt+C` start_compare；`Alt+S` start_sync_dirs；`Alt+O` start_settings；`Ctrl+D`/`Cmd+B` start_hotlist；`Ctrl+F1`/`F2`/`Shift+F1` 檢視模式；`Shift+F2` start_compare_lists；`Shift+F5` start_copy_in_place；`Alt+F7` Finder；`Alt+F5` Pack Archive；`Ctrl+Q` Quick View。
 - Compare by content 選取配對：`core/compare.rs::pick_compare_pair(left: &CompareSide, right: &CompareSide, active_is_left: bool) -> Result<ComparePair, ComparePickError>`；`CompareSide { selected, cursor: CursorTarget, files }`、`CompareFile { name, path }`、`CursorTarget::{Empty, NotAFile, File}`；`panel.rs::Tab::compare_side()` 從面板 entries 建構（`selected` / `files` 依顯示順序、只含一般檔案）；`start_compare` 直接呼叫並將 `ComparePickError` 轉為狀態列錯誤。
-- 設定畫面：`Modal::Settings(SettingsDialog)`（`SettingsTab::{Display, Colors}`）；`Outcome::Settings { settings: DisplaySettings }` → `App::save_config` 立即寫檔；`DisplaySettings { family, size, bold, theme: ThemeSettings }`；套用函式 `apply_display_settings` / `apply_font_settings` / `apply_theme` / `install_user_font` / `install_builtin_font` / `set_text_styles`（使用者字型插到 Proportional 家族最前面；粗體以 `fonts::find_bold_variant` 選粗體字型檔，找不到退回一般字型檔並在對話框提示）；`App::theme`、`hex_to_color` / `color_to_hex`。
-- `App::handle_key` 的 `Key::F5` 分支：`m.alt && !m.ctrl` → pack；`m.ctrl` → sort Date；`m.shift` → `start_copy_in_place()`；其餘 → `start_copy()`。
-- `App::handle_key` 的 `Key::F2` 分支：`m.alt && !m.ctrl` → 右側磁碟選擇；`else if m.shift && !m.alt` → `start_compare_lists(m.ctrl)`（Ctrl+Shift+F2 = hide same）；`else if !m.alt` → `refresh_active_panel()`（比較檢視中會先 `clear_comparison_view()`）。
-- 對話框元件一律用 `skin::button` / `button_tone` / `enabled_button` / `checkbox` / `field` / `field_sized`，不要再用 `ui.button` / `ui.checkbox` / `ui.add(TextEdit)`。
-- 擬物化外觀（`src/skin.rs`）：`Tone::{Silver, Blue, Red, Green}`；`bar_button(ui, icons, Option<Icon>, text, tone, a11y)`（text 空字串 = 只有圖示）、`tool_item(ui, icons, icon, label, a11y)`、`separator`、`with_toolbar_background`、`header_shape`、`selection_shape`。自訂按鈕都設 `WidgetInfo::labeled(Role::Button, a11y)`，測試以 a11y 字串（例如 `Compare (Alt+C)`）查詢，改按鈕時保持字串不變。
-- 圖示（`src/icons.rs`）：`Icon`（41 種，`Icon::ALL`）、`icon_for_extension`、`IconSet::paint(painter, rect, icon, dimmed, link)` / `image(icon, size)`、`Canvas`（SDF fill / fill_soft / stroke / transformed）、`app_icon_rgba(size)`；新增圖示要在 `draw_tool_icon` 或 `draw_page_decoration` 加分支並加進 `Icon::ALL`（測試會檢查每個圖示有可見像素）。
+- 設定畫面：`Modal::Settings(Box<SettingsDialog>)`（七大分頁：`General / Display / Appearance / Operation / Tools / Archives / Shortcuts`）；`Outcome::Settings(Box<SettingsSave>)` → `App::save_config` 立即寫檔；`DisplaySettings` 含 `family / size / bold / italic / theme / dark_theme / theme_mode / icon_theme / app_icon / language / show_hidden / dirs_first / prefs`；字型以 `fonts::find_style_variant` 匹配粗體／斜體字型檔，找不到時優雅退回並提示。
+- 對話框元件一律用 `skin::button` / `button_tone` / `enabled_button` / `checkbox` / `field` / `field_sized` / `dialog_header_strip`，不要再用 `ui.button` / `ui.checkbox` / `ui.add(TextEdit)`。
+- 擬物化外觀（`src/skin.rs`）：`Tone::{Silver, Blue, Red, Green}`；`bar_button(ui, icons, Option<Icon>, text, tone, a11y)`、`tool_item(ui, icons, icon, label, a11y)`、`separator`、`with_toolbar_background`、`header_shape`、`selection_shape`、`dialog_header_strip`。自訂按鈕都設 `WidgetInfo::labeled(Role::Button, a11y)`，測試以 a11y 字串（例如 `Compare (Alt+C)`）查詢，改按鈕時保持字串不變。
+- 圖示（`src/icons.rs`）：`Icon`（45 種，`Icon::ALL`）、`icon_for_extension`、`IconSet::paint(painter, rect, icon, dimmed, link)` / `image(icon, size)`、`Canvas`（SDF fill / fill_soft / stroke / transformed）、`app_icon_rgba(size)`；新增圖示要在 `draw_tool_icon` 或 `draw_page_decoration` 加分支並加進 `Icon::ALL`（測試會檢查每個圖示有可見像素）。
 - `TransferDialog.rename_to: Option<String>`：Some = 同目錄複製改名模式（視窗標題 `Copy (same folder)`、欄位 `New name:`、`Folder: ...`）；None = 一般複製 / 移動到 `dest_dir`。
 - `Outcome::Transfer { kind, panel, sources, dest_dir, policy, cut_after_success, rename_to }`；`spawn_copy_job(..., rename_to)` 在 `(Some(name), [src])` 時走 `ops::execute_copy_to_controlled`，否則走 `ops::execute_copy_controlled`。
 - `validate_transfer_target(dialog) -> Result<(PathBuf, Option<String>), String>`：改名模式回 `(base_dir, Some(trimmed))`；一般模式回 `(dest, None)`。
@@ -349,30 +363,22 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 - （Windows）桌面自動化（Computer Use）注意：`computer_app_state` 的視窗截圖與實際畫面有約 17–20 px 的垂直偏移（視窗含標題列），用視窗截圖座標點擊會偏高而點不到按鈕；改用 `computer_desktop_state` 的整個桌面截圖（1920x1080，與實際螢幕 1:1）以 `scope: "desktop"` 點擊才準確。
 - （Windows）同一點：`SendInput` 送出的按鍵會遺失 Alt/Ctrl 修飾鍵（Alt+O 變成純字元 o，觸發 quick search）；要驗證快捷鍵得改用程式內狀態或改由按鈕點擊驗證。
 
-## 8. 目前測試分佈（113）
+## 8. 目前測試分佈（200）
 
-- 0.12.0 新增 1 個：ops `recycle_reports_progress_and_stops_on_cancel`（回收筒逐項進度與取消，使用假回收函式）。
-- 近期新增 32 個：i18n 譯表完整度、keymap 對照表與覆寫（含 macOS Cmd 預設對應）、Shortcuts 設定 UI、深淺色外觀設定、Quick View Markdown / Mermaid 預覽、捲動位置記憶、背景作業關閉確認、Find Files Feed to listbox 與進階篩選條件（大小 / 日期 / 屬性）、擬物化小按鈕/清單列、macOS `.app` 設定路徑偵測、內嵌高解析圖示主題與 App Icon 解碼等。
-- MVP 0.11 新增 1 個：skin `checkbox_toggles_and_reports_state`。
-- MVP 0.10 新增 9 個：listing 1（Unix 屬性）、platform 3、icons 2、skin 2、app UI 1（Mark newer hide same）。以下為 0.9 時的 70 個分佈：
-
-- core 43：archive 5、compare 8、config 3、fonts 3、format 1、listing 1、ops 8、rename 4、search 3、sync 4、wildcard 3。
-- panel 6、viewer 1、app 非 UI 2、app UI 18（F5 copy、Shift+F5 改名 / 驗證與衝突 / 多選資料夾模式共 3 個、F6 multi move、paste cut、multi rename、conflict skip、ZIP browse/extract/pack、Quick View、Find Files、Compare by content（原有 diff 導覽 + 同側多選取前兩個 + 單選對目標第一個選取檔）、Sync Dirs、Compare file lists、Settings 設定畫面（字型大小粗體 + Colors 配色各 1 個））。
+- 0.13.0 新增 13 個：7z / tar.zst / zst / 假外部 RAR 打包與各外部 RAR 清單 parser（`archive` / `archive_ext`）、目錄熱清單跳轉與持久化、三種檢視模式與自訂欄位持久化、字型斜體與工具列／面板分割比例設定 UI、擬物化對話框漸層標題條（`skin`）。
+- 0.12.0 時期（187 個）：獨立 Lister 視窗（7 個）、慢點兩下就地改名與非連續多選（5 個）、分割合併（18 個）、SHA-256/MD5 校驗（20 個）、回收筒逐項進度與取消（1 個）、i18n / keymap / 設定與進階搜尋等（32 個）及早期 core / panel / UI 測試。
 
 ## 9. 其他已知限制 / 下一階段可選
 
-- 尚未做：7z / zstd（Rust 套件）與 RAR（外部程式加密、無外部程式時 open source 解密）、FTP、Quick View 獨立 Lister 視窗、Shell icon / 縮圖、自訂欄位 / View Modes、WLX/WCX/WFX/WDX 外掛 ABI、`wincmd.ini` 匯入、Compare file lists 的遞迴 / 差異對話框 / 與 panel filter 的完整互動、Sync 空資料夾 / symlink / 非 UTF-8 名稱、Sync 永久刪除無 undo。
-- Compare by content 現況：原版四條選取規則均已支援（`pick_compare_pair`，見 `docs/architecture.md` 5I）；一次只顯示一組配對（同側多選取只比較前兩個）；「前兩個 / 第一個被選取」以面板顯示順序決定；同名比對沿用 `eq_ignore_ascii_case`。
-- Compare file lists 限制：只比較目前層級一般檔案（非遞迴、資料夾 / symlink / 非 UTF-8 檔名略過）；被 panel filter 隱藏的檔案不在 `entries` 不會被選取；2 秒容忍；`size_diff_same_time` 以左側檔名儲存（不分大小寫選取）。
-- Shift+F5 限制：單選才可改名（多選沿用目標資料夾模式）；不支援封存內使用；不提供 `Rename each file separately` 或萬用字元目標名稱；改名目的已存在時走一般衝突清單（逐項 / Overwrite all / Skip all）。
-- 設定畫面限制：提供 Display（語言 / 字型名稱 / 大小 / 粗體）、Appearance（自動 / 淺色 / 深色）、Colors（淺色與深色各自三組色票）與 Shortcuts（快速鍵自訂）四分頁；只影響比例字型（等寬字型維持內建）；不支援斜體 / 字型集 / 每面板分別設定；字型清單只掃描系統與使用者字型目錄（Windows / macOS / Linux 各自路徑）（非 UTF-8 或缺 `name` 表的字型檔會被略過）；粗體依賴同家族有安裝粗體字型檔，找不到時退回一般字重。
-- 回收筒：取消只在頂層項目之間生效；單一項目內的進度 / 取消需 `IFileOperation`（Windows）。
-- macOS 限制：部分 F 鍵仍需按 fn（常用動作已加 Cmd 預設對應，其餘可在 Shortcuts 自訂）；移到垃圾桶跨磁碟區（EXDEV）會回報錯誤而非複製；檔案剪貼簿依賴 `osascript`。
-- 擬物化延伸（視需要）：自訂對話框漸層標題列。
+- 尚未做：FTP / SFTP、背景作業多工佇列、原生 Shell icon、WLX/WCX/WFX/WDX 外掛 ABI、`wincmd.ini` 匯入、加密 ZIP 解壓、Compare file lists 遞迴／差異對話框、Sync 空資料夾／symlink／安全回收筒刪除。
+- Compare by content 現況：原版四條選取規則均已支援（`pick_compare_pair`）；一次只顯示一組配對；同名比對沿用 `eq_ignore_ascii_case`。
+- Shift+F5 限制：單選才可改名（多選沿用目標資料夾模式）；不支援封存內使用。
+- 設定畫面限制：已完整提供七大分頁（含斜體、工具列自訂、自訂欄位與各面板檢視／分割比例）；只影響比例字型（等寬字型維持內建）；粗體／斜體依賴同家族有安裝對應字型檔，找不到時優雅退回並提示。
+- 回收筒：取消只在頂層項目之間生效；macOS 跨磁碟區移至垃圾桶（EXDEV）會回報錯誤而非複製；檔案剪貼簿依賴 `osascript`。
 
 ## 10. 建議給下一個 session 的開場
 
 > 請接手 `/Users/tenyi/Projects/RSCommander`（Rust 乾淨室重製 Total Commander 風格檔案管理器，git repo，macOS；回覆、思考與文件一律用繁體中文，UI 字串只用 ASCII）。
-> 目前版本 0.12.0（edition 2024）、`cargo test --offline` 113 passed；新工作請先開分支。先讀 `Handoff.md`（第 4 節待辦、第 7 節 egui_kittest 注意事項）與 `src/icons.rs`。
-> 使用者偏好 3D 寫實 / iOS 5 擬物化風格；工具列 / 功能鍵列 / 面板 / 對話框與深淺色外觀已完成（`src/skin.rs`），高解析圖示主題與 macOS `.app` 打包已完成。
-> 完成後更新 README、`Handoff.md` 與版本號；驗證 `cargo fmt --check`、`cargo test --offline`、`cargo build --release --offline`。
+> 目前版本 0.13.0（edition 2024）、`cargo test --offline` 200 passed；新工作請先開分支。先讀 `Handoff.md`（第 4 節待辦、第 7 節 egui_kittest 注意事項）與 `src/icons.rs`。
+> 使用者偏好 3D 寫實 / iOS 5 擬物化風格；多格式封存（ZIP/7z/tar.zst/zst/RAR）、目錄熱清單、自訂欄位與檢視模式、獨立 Lister 視窗與七大分頁設定均已完成。
+> 完成後更新 README、`Handoff.md` 與版本號；驗證 `cargo fmt --check`、`cargo test --offline`、`cargo clippy --all-targets --offline -- -D warnings`、`cargo build --release --offline`。
