@@ -1,11 +1,28 @@
-//! Simple built-in text / hex viewer used by F3.
+//! 內建文字／十六進位檢視器核心（供 F3 獨立 Lister 視窗與 Quick View 共用）。
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
+use std::ops::Range;
 use std::path::Path;
 
 pub const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_HEX_BYTES: usize = 64 * 1024;
+
+/// 讀取檔案前綴位元組的結果（附帶原始檔案完整大小，供判斷是否截斷）。
+#[derive(Clone, Debug)]
+pub struct LoadedPrefix {
+    pub bytes: Vec<u8>,
+    pub file_size: u64,
+}
+
+/// 位元組解碼後的文字內容。
+#[derive(Clone, Debug)]
+pub struct DecodedText {
+    pub text: String,
+    pub encoding: &'static str,
+    pub truncated: bool,
+    pub bytes_read: usize,
+}
 
 #[derive(Clone, Debug)]
 pub enum ViewerContent {
@@ -28,25 +45,19 @@ pub fn load_viewer(path: &Path) -> ViewerContent {
     load_viewer_with_limit(path, MAX_TEXT_BYTES)
 }
 
-/// 依指定位元組上限讀取檔案供 F3 檢視器／Quick View 顯示。
-pub fn load_viewer_with_limit(path: &Path, max_bytes: usize) -> ViewerContent {
-    let limit = max_bytes.max(64 * 1024);
-    let meta = match std::fs::metadata(path) {
-        Ok(m) => m,
-        Err(err) => return ViewerContent::Message(tr!("Cannot open file: {}", err)),
-    };
+/// 安全讀取一般檔案的前 `max_bytes` 位元組（拒絕資料夾、FIFO 與裝置檔，遇到 `EINTR` 自動重試）。
+pub fn load_file_prefix(path: &Path, max_bytes: usize) -> Result<LoadedPrefix, String> {
+    let limit = max_bytes.max(MAX_HEX_BYTES);
+    let meta = std::fs::metadata(path).map_err(|err| tr!("Cannot open file: {}", err))?;
     if meta.is_dir() {
-        return ViewerContent::Message(tr!("This is a folder.").to_string());
+        return Err(tr!("This is a folder.").to_string());
     }
     if !meta.is_file() {
         // FIFO、裝置檔等特殊檔案開啟或讀取時可能永遠阻塞。
-        return ViewerContent::Message(tr!("This is not a regular file.").to_string());
+        return Err(tr!("This is not a regular file.").to_string());
     }
     let file_size = meta.len();
-    let mut file = match File::open(path) {
-        Ok(f) => f,
-        Err(err) => return ViewerContent::Message(tr!("Cannot open file: {}", err)),
-    };
+    let mut file = File::open(path).map_err(|err| tr!("Cannot open file: {}", err))?;
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 64 * 1024];
     loop {
@@ -59,10 +70,64 @@ pub fn load_viewer_with_limit(path: &Path, max_bytes: usize) -> ViewerContent {
                     break;
                 }
             }
-            Err(err) => return ViewerContent::Message(tr!("Read error: {}", err)),
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(tr!("Read error: {}", err)),
         }
     }
-    content_from_bytes(buffer, file_size)
+    Ok(LoadedPrefix {
+        bytes: buffer,
+        file_size,
+    })
+}
+
+/// 依指定位元組上限讀取檔案供 F3 檢視器／Quick View 顯示。
+pub fn load_viewer_with_limit(path: &Path, max_bytes: usize) -> ViewerContent {
+    match load_file_prefix(path, max_bytes) {
+        Ok(loaded) => content_from_bytes(loaded.bytes, loaded.file_size),
+        Err(msg) => ViewerContent::Message(msg),
+    }
+}
+
+/// 偵測位元組序列是否較可能是二進位檔（非 UTF-16 BOM 且前 8 KiB 含 NUL 位元組）。
+pub fn is_binary_bytes(buffer: &[u8]) -> bool {
+    if buffer.starts_with(&[0xFF, 0xFE]) || buffer.starts_with(&[0xFE, 0xFF]) {
+        return false;
+    }
+    let body = buffer.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(buffer);
+    let probe_len = body.len().min(8192);
+    body[..probe_len].contains(&0)
+}
+
+/// 將位元組強制解碼為可檢視文字（支援 UTF-16 LE/BE、UTF-8 BOM 與 UTF-8 lossy）。
+pub fn decode_text_bytes(buffer: &[u8], file_size: u64) -> DecodedText {
+    let truncated = file_size > buffer.len() as u64;
+    if let Some(rest) = buffer.strip_prefix(&[0xFF, 0xFE]) {
+        return DecodedText {
+            text: decode_utf16(rest, true),
+            encoding: "UTF-16 LE",
+            truncated,
+            bytes_read: buffer.len(),
+        };
+    }
+    if let Some(rest) = buffer.strip_prefix(&[0xFE, 0xFF]) {
+        return DecodedText {
+            text: decode_utf16(rest, false),
+            encoding: "UTF-16 BE",
+            truncated,
+            bytes_read: buffer.len(),
+        };
+    }
+    let (body, encoding) = if let Some(rest) = buffer.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        (rest, "UTF-8 (BOM)")
+    } else {
+        (buffer, tr!("UTF-8 / ANSI (lossy)"))
+    };
+    DecodedText {
+        text: String::from_utf8_lossy(body).into_owned(),
+        encoding,
+        truncated,
+        bytes_read: buffer.len(),
+    }
 }
 
 /// Build viewer content from a prefix of a file's bytes. `file_size` is the
@@ -73,35 +138,8 @@ pub fn content_from_bytes(buffer: Vec<u8>, file_size: u64) -> ViewerContent {
     }
     let truncated = file_size > buffer.len() as u64;
 
-    // BOM based UTF-16 decoding.
-    if buffer.starts_with(&[0xFF, 0xFE]) {
-        let text = decode_utf16(&buffer[2..], true);
-        return ViewerContent::Text {
-            text,
-            encoding: "UTF-16 LE",
-            truncated,
-            bytes_read: buffer.len(),
-        };
-    }
-    if buffer.starts_with(&[0xFE, 0xFF]) {
-        let text = decode_utf16(&buffer[2..], false);
-        return ViewerContent::Text {
-            text,
-            encoding: "UTF-16 BE",
-            truncated,
-            bytes_read: buffer.len(),
-        };
-    }
-    let (body, encoding) = if buffer.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        (&buffer[3..], "UTF-8 (BOM)")
-    } else {
-        (&buffer[..], tr!("UTF-8 / ANSI (lossy)"))
-    };
-
-    // Binary detection: NUL byte in the first 8 KiB (after BOM).
-    let probe_len = body.len().min(8192);
-    let binary = body[..probe_len].contains(&0);
-    if binary {
+    if is_binary_bytes(&buffer) {
+        let body = buffer.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&buffer);
         let hex_limit = body.len().min(MAX_HEX_BYTES);
         let lines = hex_dump(&body[..hex_limit]);
         return ViewerContent::Hex {
@@ -111,11 +149,77 @@ pub fn content_from_bytes(buffer: Vec<u8>, file_size: u64) -> ViewerContent {
         };
     }
 
+    let decoded = decode_text_bytes(&buffer, file_size);
     ViewerContent::Text {
-        text: String::from_utf8_lossy(body).into_owned(),
-        encoding,
-        truncated,
-        bytes_read: buffer.len(),
+        text: decoded.text,
+        encoding: decoded.encoding,
+        truncated: decoded.truncated,
+        bytes_read: decoded.bytes_read,
+    }
+}
+
+/// 一次掃描建立每行在 `text` 中的位元組區間（去除結尾 `\r\n` 或 `\n`），
+/// 供虛擬化捲動以 O(1) 隨機存取任意行。
+pub fn line_ranges(text: &str) -> Vec<Range<usize>> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let bytes = text.as_bytes();
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            let end = if idx > start && bytes[idx - 1] == b'\r' {
+                idx - 1
+            } else {
+                idx
+            };
+            ranges.push(start..end);
+            start = idx + 1;
+        }
+    }
+    if start < bytes.len() {
+        let end = if bytes[bytes.len() - 1] == b'\r' {
+            bytes.len() - 1
+        } else {
+            bytes.len()
+        };
+        ranges.push(start..end);
+    }
+    ranges
+}
+
+/// 搜尋符合關鍵字的行索引（0-based）。
+///
+/// 不區分大小寫時改在每行小寫複本上比對，不回推原始字串的位元組索引，
+/// 避免 Unicode 大小寫轉換改變位元組長度造成切字 panic。
+pub fn find_matching_lines(
+    text: &str,
+    ranges: &[Range<usize>],
+    query: &str,
+    case_sensitive: bool,
+) -> Vec<usize> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    if case_sensitive {
+        ranges
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, range)| text[range.clone()].contains(query).then_some(idx))
+            .collect()
+    } else {
+        let needle = query.to_lowercase();
+        ranges
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, range)| {
+                text[range.clone()]
+                    .to_lowercase()
+                    .contains(&needle)
+                    .then_some(idx)
+            })
+            .collect()
     }
 }
 
@@ -135,7 +239,8 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
     String::from_utf16_lossy(&units)
 }
 
-fn hex_dump(bytes: &[u8]) -> Vec<String> {
+/// 將位元組轉換為每列 16 位元組的十六進位＋ASCII 檢視行。
+pub fn hex_dump(bytes: &[u8]) -> Vec<String> {
     let mut lines = Vec::with_capacity(bytes.len().div_ceil(16));
     for (row, chunk) in bytes.chunks(16).enumerate() {
         let mut hex = String::with_capacity(48);
@@ -194,5 +299,36 @@ mod tests {
         }
         let _ = std::fs::remove_file(text_path);
         let _ = std::fs::remove_file(bin_path);
+    }
+
+    #[test]
+    fn line_ranges_and_find_matches_handle_crlf_and_unicode() {
+        assert!(line_ranges("").is_empty());
+
+        let text = "Alpha\r\nBeta 台北\nİstanbul gamma\nALPHA";
+        let ranges = line_ranges(text);
+        let lines: Vec<&str> = ranges.iter().map(|r| &text[r.clone()]).collect();
+        assert_eq!(lines, ["Alpha", "Beta 台北", "İstanbul gamma", "ALPHA"]);
+
+        // 區分大小寫。
+        assert_eq!(find_matching_lines(text, &ranges, "Alpha", true), vec![0]);
+        // 不區分大小寫（含 Unicode 變長字元 İ，不得 panic）。
+        assert_eq!(
+            find_matching_lines(text, &ranges, "alpha", false),
+            vec![0, 3]
+        );
+        assert_eq!(find_matching_lines(text, &ranges, "GAMMA", false), vec![2]);
+        assert_eq!(find_matching_lines(text, &ranges, "台北", false), vec![1]);
+        assert!(find_matching_lines(text, &ranges, "", false).is_empty());
+    }
+
+    #[test]
+    fn is_binary_bytes_skips_utf16_bom_and_detects_nul() {
+        // UTF-16 LE BOM 含 NUL 位元組，不應誤判為二進位。
+        assert!(!is_binary_bytes(&[0xFF, 0xFE, b'A', 0x00, b'B', 0x00]));
+        assert!(!is_binary_bytes(&[0xFE, 0xFF, 0x00, b'A', 0x00, b'B']));
+        // 一般 NUL 位元組應判為二進位。
+        assert!(is_binary_bytes(b"abc\0def"));
+        assert!(!is_binary_bytes(b"\xEF\xBB\xBFhello utf8"));
     }
 }

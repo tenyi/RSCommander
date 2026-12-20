@@ -13,6 +13,7 @@ pub mod context_menu;
 pub mod core;
 pub mod icons;
 pub mod keymap;
+pub(crate) mod lister;
 pub mod mdview;
 pub mod panel;
 pub(crate) mod settings_ui;

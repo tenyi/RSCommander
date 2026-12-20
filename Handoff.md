@@ -1,6 +1,6 @@
 # RSCommander Handoff
 
-> 更新時間：2026-12-20，已完成繁體中文 i18n、Rust 2024、macOS 風格設定畫面（General / Display / Appearance / Operation / Tools & Viewer / Archives / Shortcuts 分頁）、Quick View Markdown / Mermaid 預覽、Total Commander / macOS 雙快速鍵配置方案、右鍵選單、關閉視窗背景作業確認、捲動位置記憶、Find Files Feed to listbox 與進階篩選條件、高解析去背圖示主題包與 macOS `.app` 打包／安裝腳本、回收筒細部進度與取消、SHA-256 / MD5 校驗檔建立與驗證、檔案分割與合併（`.001`/`.crc` + CRC-32），以及慢點兩下就地編輯檔名（0.12.0）。下一個任務建議見第 4 節。
+> 更新時間：2026-12-20，已完成繁體中文 i18n、Rust 2024、macOS 風格設定畫面（General / Display / Appearance / Operation / Tools & Viewer / Archives / Shortcuts 分頁）、Quick View Markdown / Mermaid 預覽與獨立 Lister 視窗（支援 F3 多開、文字／Hex／圖片／Markdown 切換、即時搜尋、跟隨游標與 Quick View 彈出）、Total Commander / macOS 雙快速鍵配置方案、右鍵選單、關閉視窗背景作業確認、捲動位置記憶、Find Files Feed to listbox 與進階篩選條件、高解析去背圖示主題包與 macOS `.app` 打包／安裝腳本、回收筒細部進度與取消、SHA-256 / MD5 校驗檔建立與驗證、檔案分割與合併（`.001`/`.crc` + CRC-32）、Ctrl/Cmd 非連續多選，以及慢點兩下就地編輯檔名（0.12.0）。下一個任務建議見第 4 節。
 > 專案根目錄：目前在 macOS `/Users/tenyi/Projects/RSCommander`（git repo，main 分支）；早期 session 在 Windows `D:\Git\RSCommander` 開發。
 > 使用者語言：繁體中文；文件與回覆用繁中，UI 原始字串用英文（同時是翻譯 key）且避免非 ASCII 裝飾字元；繁中譯文在 `src/i18n/zh_tw.rs`。
 
@@ -18,11 +18,21 @@
 ## 2. 目前狀態
 
 - 版本：`Cargo.toml` = **0.12.0**（edition 2024）；UI 狀態列顯示 `RSCommander 0.12`。
-- 測試：**176 passed, 0 failed**（macOS：`cargo test --offline`）。`cargo fmt --check` 與 `cargo clippy --all-targets --offline -- -D warnings` 零警告通過；`./scripts/package_macos.sh` 與 `./scripts/install_macos.sh` 可建置並安裝 `RSCommander.app`。
-- Git：最新 `main` commit 為 `4db34d9 feat(rename): 新增慢點兩下就地編輯檔名與設定開關`（已合併 `feat/checksum`、`feat/split-combine`、`feat/inline-rename`）；本機 `main` 領先 `origin/main`，尚未 push。
+- 測試：**184 passed, 0 failed**（macOS：`cargo test --offline`）。`cargo fmt --check` 與 `cargo clippy --all-targets --offline -- -D warnings` 零警告通過；`cargo build --release --offline` 通過；`./scripts/package_macos.sh` 與 `./scripts/install_macos.sh` 可建置並安裝 `RSCommander.app`。
+- Git：功能分支 `feat/lister-window`（基於 `main` `f3951fc feat(select): 支援 Ctrl／Cmd 點擊非連續多選並修正列表底端空白感應區`）；本機尚未 push。
 - 未 commit（刻意）：`.gitignore` 排除的 `.projectmem/` 與 `.codegraph/` 資料夾。新工作請先開分支再改。
 
 ## 3. 近期已完成
+
+### Quick View 獨立視窗與 F3 獨立 Lister 視窗（分支 `feat/lister-window`）
+
+- **核心（`src/viewer.rs`、`src/lister.rs`）**：
+  - `viewer.rs` 新增 `load_file_prefix`（`meta.is_file()` 防 FIFO／裝置檔阻塞與 `EINTR` 重試）、`decode_text_bytes`、`is_binary_bytes`、`line_ranges`（O(N) 一次建立行索引供 O(1) 隨機存取）與 Unicode 安全的 `find_matching_lines`（避免大小寫轉換變長切字 panic）。
+  - 新增 `src/lister.rs`（零新增相依）：以 `egui::Context::show_viewport_immediate` 在原生環境開啟獨立作業系統視窗（最多 16 個，同檔案重按 F3 聚焦重載），在 `egui_kittest` 自動退回內嵌視窗；支援 `Preview`（圖片／Markdown＋Mermaid，深淺色自動同步）／`Text`（自動換行、即時搜尋 `Find`/`Aa`/`Prev`/`Next` 與高亮捲動）／`Hex`（前 64 KiB）即時切換、`Reload` 與「跟隨游標（Follow cursor）」鎖定切換；原生視窗支援 `Esc`/`Cmd+W`/`Ctrl+F`/`F3`/`Shift+F3`/`1`/`2`/`3`/`W`/`F5`/`Ctrl+R`。
+  - 統一圖片安全載入（`read_image_file_bytes`、`load_image_texture`）：檢查 `meta.is_file()`、以 `MAX_IMAGE_BYTES + 1` 偵測超限、超過 GPU `max_texture_side` 時等比縮圖上傳避免 debug_assert panic，並同時修補內嵌 Quick View 的相同風險。
+- **整合（`src/app.rs`、`src/i18n/zh_tw.rs`）**：
+  - `F3`、ZIP 封存檢視與 Find Files `View` 全面改開非阻斷式獨立 Lister 視窗（移除舊阻斷式 `Modal::Viewer`），Find Files 開啟檢視時保留搜尋結果視窗；內嵌 Quick View 頂部新增 `Pop out` 按鈕一鍵彈出為獨立跟隨視窗。
+  - 補齊繁體中文譯文與 7 個單元／端對端測試（總計 184 passed）。
 
 ### 慢點兩下就地編輯檔名（`4db34d9`，已合併至 `main`）
 
@@ -226,7 +236,7 @@
 
 ## 4. 後續待辦（建議順序）
 
-1. **Phase 3 其他剩餘**：Quick View 獨立視窗、7z / zstd（Rust 套件）與 RAR（外部程式加密，無外部程式時 open source 解密）、自訂欄位。
+1. **Phase 3 其他剩餘**：7z / zstd（Rust 套件）與 RAR（外部程式加密，無外部程式時 open source 解密）、自訂欄位。
 2. **設定畫面擴充**（Display / Appearance / Colors / Operation / Shortcuts 已完成）：剩螢幕模式、按鈕列、字型集、斜體、每面板分別設定。
 3. **擬物化細節延伸**（視需要）：自訂對話框漸層標題列；新增圖示沿用 `icons.rs` 的 `Canvas`。
 
@@ -238,7 +248,8 @@ src/
   settings_ui.rs    macOS 風格設定畫面（General / Display / Appearance / Operation / Tools & Viewer / Archives / Shortcuts 分頁與 AppPrefs）
   context_menu.rs   檔案列、路徑列、分頁列與空白區域右鍵選單
   panel.rs          Tab / Panel 狀態、ZIP 封存瀏覽、歷史、每目錄游標 / 選取記憶（含 select_files_by_names、compare_side）
-  viewer.rs         F3 / Quick View 文字與 hex 載入
+  lister.rs         獨立 Lister／Quick View 視窗（多視窗 Viewport、文字搜尋、Hex、圖片縮圖與 Markdown 預覽、跟隨游標）
+  viewer.rs         F3 / Quick View 文字、行索引、安全搜尋與 hex 載入
   mdview.rs         Quick View Markdown 預覽與 Mermaid SVG 點陣化（egui_commonmark + fermaid + resvg）
   keymap.rs         Command 列舉與 Keymap 快速鍵對照表、序列化 / 覆寫
   icons.rs          高解析內嵌 PNG 圖示主題（IconTheme）與 App Icon（AppIconStyle）＋ CPU SDF 備援光柵器、IconSet 貼圖管理
