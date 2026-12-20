@@ -20,6 +20,7 @@ use crate::core::archive::{
 };
 use crate::core::entry::FileEntry;
 use crate::core::format::{display_path, format_size};
+use crate::core::platform::same_path;
 use crate::mdview::{MarkdownView, is_markdown_extension};
 use crate::panel::Tab;
 use crate::settings_ui::AppPrefs;
@@ -120,19 +121,41 @@ pub(crate) fn decode_preview_image(bytes: &[u8]) -> image::ImageResult<image::Dy
     reader.decode()
 }
 
+/// 圖片讀取失敗分類：區分「超過預覽大小上限（可退回前綴 bytes 檢視）」與一般 I/O 錯誤。
+enum ImageReadError {
+    TooLarge(String),
+    Io(String),
+}
+
+impl ImageReadError {
+    fn into_message(self) -> String {
+        match self {
+            ImageReadError::TooLarge(msg) | ImageReadError::Io(msg) => msg,
+        }
+    }
+}
+
 /// 安全讀取磁碟上的圖片位元組（先檢查 `meta.is_file()` 避免 FIFO 阻塞，並嚴格檢查上限）。
 pub(crate) fn read_image_file_bytes(path: &Path) -> Result<(Vec<u8>, u64), String> {
-    let meta = std::fs::metadata(path).map_err(|err| tr!("Cannot read image: {}", err))?;
+    read_image_file_bytes_checked(path).map_err(ImageReadError::into_message)
+}
+
+fn read_image_file_bytes_checked(path: &Path) -> Result<(Vec<u8>, u64), ImageReadError> {
+    let meta = std::fs::metadata(path)
+        .map_err(|err| ImageReadError::Io(tr!("Cannot read image: {}", err)))?;
     if !meta.is_file() {
-        return Err(tr!("This is not a regular file.").to_string());
-    }
-    if meta.len() > MAX_IMAGE_BYTES {
-        return Err(tr!(
-            "Image too large for preview ({} bytes)",
-            format_size(meta.len())
+        return Err(ImageReadError::Io(
+            tr!("This is not a regular file.").to_string(),
         ));
     }
-    let mut file = std::fs::File::open(path).map_err(|err| tr!("Cannot read image: {}", err))?;
+    if meta.len() > MAX_IMAGE_BYTES {
+        return Err(ImageReadError::TooLarge(tr!(
+            "Image too large for preview ({} bytes)",
+            format_size(meta.len())
+        )));
+    }
+    let mut file = std::fs::File::open(path)
+        .map_err(|err| ImageReadError::Io(tr!("Cannot read image: {}", err)))?;
     // 多讀 1 位元組判斷檔案是否於 metadata 之後長大而超過上限。
     let cap = MAX_IMAGE_BYTES + 1;
     let mut bytes = Vec::new();
@@ -147,14 +170,14 @@ pub(crate) fn read_image_file_bytes(path: &Path) -> Result<(Vec<u8>, u64), Strin
             Ok(0) => break,
             Ok(n) => bytes.extend_from_slice(&chunk[..n]),
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(err) => return Err(tr!("Cannot read image: {}", err)),
+            Err(err) => return Err(ImageReadError::Io(tr!("Cannot read image: {}", err))),
         }
     }
     if bytes.len() as u64 > MAX_IMAGE_BYTES {
-        return Err(tr!(
+        return Err(ImageReadError::TooLarge(tr!(
             "Image too large for preview ({} bytes)",
             format_size(bytes.len() as u64)
-        ));
+        )));
     }
     Ok((bytes, meta.len()))
 }
@@ -418,7 +441,7 @@ impl ListerWindow {
 
     /// 判斷此視窗是否正鎖定檢視指定的磁碟檔案。
     pub(crate) fn matches_file(&self, path: &Path) -> bool {
-        !self.follow_cursor && matches!(&self.source, ListerSource::File(p) if p == path)
+        !self.follow_cursor && matches!(&self.source, ListerSource::File(p) if same_path(p, path))
     }
 
     /// 判斷此視窗是否正鎖定檢視指定的封存檔項目。
@@ -430,7 +453,7 @@ impl ListerWindow {
                     zip_path: z,
                     inner_path: i,
                     ..
-                } if z == zip_path && i == inner_path
+                } if same_path(z, zip_path) && i == inner_path
             )
     }
 
@@ -798,6 +821,9 @@ impl ListerWindow {
                                 self.find_open = !self.find_open;
                                 if self.find_open {
                                     self.find_focus_next = true;
+                                    if !self.find_query.is_empty() {
+                                        self.sync_search(false);
+                                    }
                                 }
                             }
                         } else if self.mode == ListerMode::Preview
@@ -859,7 +885,9 @@ impl ListerWindow {
                             ui,
                             egui::TextEdit::singleline(&mut self.find_query)
                                 .desired_width(220.0)
-                                .hint_text(tr!("Search text...")),
+                                .hint_text(tr!("Search text..."))
+                                // 停用預設 Enter 交出焦點，讓 Enter 與 Shift+Enter 都能穩定保留焦點並跳轉。
+                                .return_key(None),
                         );
                         if self.find_focus_next {
                             self.find_focus_next = false;
@@ -868,11 +896,9 @@ impl ListerWindow {
                         if resp.changed() {
                             self.sync_search(true);
                         }
-                        // 單行 TextEdit 按 Enter 會先交出焦點，故以 lost_focus 判斷並重新取回焦點。
-                        if resp.lost_focus() && ui.ctx().input(|i| i.key_pressed(Key::Enter)) {
+                        if resp.has_focus() && ui.ctx().input(|i| i.key_pressed(Key::Enter)) {
                             let backward = ui.ctx().input(|i| i.modifiers.shift);
                             self.step_search(!backward);
-                            resp.request_focus();
                         }
                         let case_tone = if self.find_case_sensitive {
                             Tone::Blue
@@ -949,7 +975,11 @@ impl ListerWindow {
                         if let ListerDoc::Loaded(loaded) = &self.doc
                             && let Some(notice) = &loaded.notice
                         {
-                            ui.colored_label(error_red(), RichText::new(notice).small());
+                            ui.add(
+                                egui::Label::new(RichText::new(notice).small().color(error_red()))
+                                    .truncate(),
+                            )
+                            .on_hover_text(notice);
                         }
                     });
                 });
@@ -1287,11 +1317,20 @@ fn load_disk_file(
     cfg: ListerRenderConfig,
 ) -> (ListerDoc, ListerMode) {
     let image_err = if is_image_extension(name) {
-        match read_image_file_bytes(path)
-            .and_then(|(bytes, file_size)| build_image_doc(ctx, bytes, file_size))
-        {
-            Ok(doc) => return doc,
-            Err(err) => Some(err),
+        match read_image_file_bytes_checked(path) {
+            Ok((bytes, file_size)) => match build_image_doc(ctx, bytes, file_size) {
+                Ok(doc) => return doc,
+                // 解碼失敗時直接重用已讀入的位元組，不再重開檔案讀第二次。
+                Err((mut bytes, err)) => {
+                    let limit = cfg.max_text_bytes.max(MAX_HEX_BYTES);
+                    bytes.truncate(limit);
+                    bytes.shrink_to_fit();
+                    let doc = build_bytes_doc(ctx, bytes, file_size, name, cfg);
+                    return with_notice(doc, Some(err));
+                }
+            },
+            Err(ImageReadError::TooLarge(err)) => Some(err),
+            Err(ImageReadError::Io(err)) => return (ListerDoc::Message(err), ListerMode::Text),
         }
     } else {
         None
@@ -1311,28 +1350,38 @@ fn load_archive_file(
     name: &str,
     cfg: ListerRenderConfig,
 ) -> (ListerDoc, ListerMode) {
+    let limit = cfg.max_text_bytes.max(MAX_HEX_BYTES);
     let image_err = if is_image_extension(name) {
-        let result = match read_archive_entry(zip_path, inner_path, Some(MAX_IMAGE_BYTES + 1)) {
+        match read_archive_entry(zip_path, inner_path, Some(MAX_IMAGE_BYTES + 1)) {
             Ok(data)
                 if data.size > MAX_IMAGE_BYTES || data.bytes.len() as u64 > MAX_IMAGE_BYTES =>
             {
-                Err(tr!(
+                Some(tr!(
                     "Image too large for preview ({} bytes)",
                     format_size(data.size)
                 ))
             }
-            Ok(data) => build_image_doc(ctx, data.bytes, data.size),
-            Err(err) => Err(tr!("Cannot read archive entry: {}", err)),
-        };
-        match result {
-            Ok(doc) => return doc,
-            Err(err) => Some(err),
+            Ok(data) => match build_image_doc(ctx, data.bytes, data.size) {
+                Ok(doc) => return doc,
+                // 解碼失敗時直接重用已解壓的位元組，避免重解 ZIP 第二次。
+                Err((mut bytes, err)) => {
+                    bytes.truncate(limit);
+                    bytes.shrink_to_fit();
+                    let doc = build_bytes_doc(ctx, bytes, data.size, name, cfg);
+                    return with_notice(doc, Some(err));
+                }
+            },
+            Err(err) => {
+                return (
+                    ListerDoc::Message(tr!("Cannot read archive entry: {}", err)),
+                    ListerMode::Text,
+                );
+            }
         }
     } else {
         None
     };
-    let limit = cfg.max_text_bytes.max(MAX_HEX_BYTES) as u64;
-    let doc = match read_archive_entry(zip_path, inner_path, Some(limit)) {
+    let doc = match read_archive_entry(zip_path, inner_path, Some(limit as u64)) {
         Ok(data) => build_bytes_doc(ctx, data.bytes, data.size, name, cfg),
         Err(err) => (
             ListerDoc::Message(tr!("Cannot read archive entry: {}", err)),
@@ -1353,13 +1402,16 @@ fn with_notice(
     (doc, mode)
 }
 
-/// 從圖片位元組建立圖片 `ListerDoc`（解碼後只留前 64 KiB 供切換 Hex）。
+/// 從圖片位元組建立圖片 `ListerDoc`（解碼後只留前 64 KiB 供切換 Hex；失敗時歸還原始位元組）。
 fn build_image_doc(
     ctx: &egui::Context,
     mut bytes: Vec<u8>,
     file_size: u64,
-) -> Result<(ListerDoc, ListerMode), String> {
-    let (texture, width, height) = load_image_texture(ctx, &bytes, "lister_img")?;
+) -> Result<(ListerDoc, ListerMode), (Vec<u8>, String)> {
+    let (texture, width, height) = match load_image_texture(ctx, &bytes, "lister_img") {
+        Ok(ok) => ok,
+        Err(err) => return Err((bytes, err)),
+    };
     bytes.truncate(MAX_HEX_BYTES);
     bytes.shrink_to_fit();
     Ok((
@@ -1499,9 +1551,12 @@ fn render_text_body(
         Color32::from_rgb(0xc8, 0x82, 0x10)
     };
 
-    let row_height = (ui.fonts_mut(|f| f.row_height(&egui::FontId::monospace(font_size)))
-        + ui.spacing().item_spacing.y)
-        .max(font_size + 4.0);
+    // `show_rows` 接受不含 `item_spacing.y` 的列高（內部會自動加上間距），
+    // 計算捲動偏移時須乘上實際列距 `row_pitch`。
+    let row_height = ui
+        .fonts_mut(|f| f.row_height(&egui::FontId::monospace(font_size)))
+        .max(font_size + 1.0);
+    let row_pitch = row_height + ui.spacing().item_spacing.y;
     if word_wrap {
         // 先依字元寬度切成視覺列，再只繪製可見列，避免每幀排版整份大檔。
         let wrap_width =
@@ -1523,9 +1578,11 @@ fn render_text_body(
             .max_height(max_height);
         if let Some(target_line) = scroll_to_line.take() {
             let row = wrap.rows.partition_point(|(line, _)| *line < target_line);
-            scroll = scroll.vertical_scroll_offset(row.saturating_sub(3) as f32 * row_height);
+            scroll = scroll.vertical_scroll_offset(row.saturating_sub(3) as f32 * row_pitch);
         }
         scroll.show_rows(ui, row_height, wrap.rows.len().max(1), |ui, rows| {
+            // 連續視覺列屬於同一邏輯行時重用已展開的 Tab 字串，避免超長單行每列重配。
+            let mut last_expanded: Option<(usize, std::borrow::Cow<'_, str>)> = None;
             for row_idx in rows {
                 let Some((line_idx, range)) = wrap.rows.get(row_idx) else {
                     continue;
@@ -1533,7 +1590,16 @@ fn render_text_body(
                 let Some(line_range) = cache.lines.get(*line_idx) else {
                     continue;
                 };
-                let expanded = opts.expand_tabs(&cache.text[line_range.clone()]);
+                if last_expanded
+                    .as_ref()
+                    .is_none_or(|(idx, _)| *idx != *line_idx)
+                {
+                    let expanded = opts.expand_tabs(&cache.text[line_range.clone()]);
+                    last_expanded = Some((*line_idx, expanded));
+                }
+                let Some((_, expanded)) = last_expanded.as_ref() else {
+                    continue;
+                };
                 let is_current = active_match_line == Some(*line_idx);
                 let is_match = is_current || find_matches.binary_search(line_idx).is_ok();
                 paint_text_line(
@@ -1554,7 +1620,7 @@ fn render_text_body(
             .auto_shrink([false, false])
             .max_height(max_height);
         if let Some(target_line) = scroll_to_line.take() {
-            let offset_y = target_line.saturating_sub(3) as f32 * row_height;
+            let offset_y = target_line.saturating_sub(3) as f32 * row_pitch;
             scroll = scroll.vertical_scroll_offset(offset_y);
         }
         scroll.show_rows(ui, row_height, total_rows, |ui, rows| {
@@ -1642,9 +1708,9 @@ fn paint_text_line(
 }
 
 fn render_hex_body(ui: &mut egui::Ui, cache: &HexCache, max_height: f32, font_size: f32) {
-    let row_height = (ui.fonts_mut(|f| f.row_height(&egui::FontId::monospace(font_size)))
-        + ui.spacing().item_spacing.y)
-        .max(font_size + 4.0);
+    let row_height = ui
+        .fonts_mut(|f| f.row_height(&egui::FontId::monospace(font_size)))
+        .max(font_size + 1.0);
     egui::ScrollArea::both()
         .auto_shrink([false, false])
         .max_height(max_height)
@@ -1760,5 +1826,27 @@ mod tests {
         let dir = std::env::temp_dir();
         let err = read_image_file_bytes(&dir).unwrap_err();
         assert!(!err.is_empty());
+    }
+
+    #[test]
+    fn missing_image_returns_message_without_bytes_fallback() {
+        let missing = std::env::temp_dir().join(format!(
+            "rscommander_lister_missing_{}.png",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&missing);
+        let ctx = egui::Context::default();
+        let cfg = ListerRenderConfig {
+            viewer: ViewerRenderOpts {
+                word_wrap: false,
+                font_size: 12.0,
+                tab_width: 4,
+            },
+            render_markdown: false,
+            max_text_bytes: 1024,
+        };
+        let (doc, mode) = load_disk_file(&ctx, &missing, "missing.png", cfg);
+        assert_eq!(mode, ListerMode::Text);
+        assert!(matches!(doc, ListerDoc::Message(_)));
     }
 }

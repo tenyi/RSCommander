@@ -10925,13 +10925,16 @@ mod tests {
         assert_eq!(harness.state().lister_windows[0].find_matches, vec![1, 2]);
         assert_eq!(harness.state().lister_windows[0].find_current, Some(1));
 
-        // 搜尋欄按 Enter 應循環跳到下一個符合行，且保留焦點可連續按 Enter。
+        // 搜尋欄按 Enter 往前跳、Shift+Enter 往回跳，且皆保留焦點可連續操作。
         harness.key_press(Key::Enter);
         harness.step();
         assert_eq!(harness.state().lister_windows[0].find_current, Some(0));
         harness.key_press(Key::Enter);
         harness.step();
         assert_eq!(harness.state().lister_windows[0].find_current, Some(1));
+        harness.key_press_modifiers(egui::Modifiers::SHIFT, Key::Enter);
+        harness.step();
+        assert_eq!(harness.state().lister_windows[0].find_current, Some(0));
 
         // 點擊 Aa 切換為區分大小寫，只剩第 2 行（"third hello"）符合。
         harness
@@ -10949,6 +10952,25 @@ mod tests {
         harness.step();
         harness.step();
         assert_eq!(harness.state().lister_windows[0].find_matches, vec![0, 1]);
+
+        // 關閉搜尋列後重新載入檔案，再點 Find 按鈕開啟時必須立即同步搜尋結果。
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Find")
+            .click();
+        harness.step();
+        assert!(!harness.state().lister_windows[0].find_open);
+        std::fs::write(&alpha_path, "one\nhello again\nhello last\n").unwrap();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Reload")
+            .click();
+        harness.step();
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Find")
+            .click();
+        harness.step();
+        assert!(harness.state().lister_windows[0].find_open);
+        assert_eq!(harness.state().lister_windows[0].find_matches, vec![1, 2]);
 
         // 主視窗未被阻斷，可繼續開第二個二進位檔案的獨立 Lister 視窗（自動選 Hex）。
         {
