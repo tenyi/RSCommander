@@ -16,9 +16,10 @@ use eframe::egui::{
 use crate::core::archive::{ExternalArchiveTools, PackFormat, rar_tool_status_summary};
 use crate::core::config::{
     AppIconStyle, ArchiveOpenAction, ColumnKind, Config, DEFAULT_FONT_SIZE, DEFAULT_HISTORY_LIMIT,
-    DEFAULT_VIEWER_MAX_MB, DateFormat, DefaultConflictPolicy, IconTheme, MAX_COL_WIDTH,
-    MAX_FONT_SIZE, MAX_HISTORY_LIMIT, MAX_VIEWER_MAX_MB, MIN_COL_WIDTH, MIN_FONT_SIZE,
-    MIN_HISTORY_LIMIT, MIN_VIEWER_MAX_MB, RowDensity, SizeFormat, ThemeMode,
+    DEFAULT_PANEL_SPLIT_RATIO, DEFAULT_VIEWER_MAX_MB, DateFormat, DefaultConflictPolicy, IconTheme,
+    MAX_COL_WIDTH, MAX_FONT_SIZE, MAX_HISTORY_LIMIT, MAX_PANEL_SPLIT_RATIO, MAX_VIEWER_MAX_MB,
+    MIN_COL_WIDTH, MIN_FONT_SIZE, MIN_HISTORY_LIMIT, MIN_PANEL_SPLIT_RATIO, MIN_VIEWER_MAX_MB,
+    RowDensity, SizeFormat, ThemeMode, ToolbarButton, ViewMode,
 };
 use crate::core::fonts::{self, FontEntry};
 use crate::i18n::Language;
@@ -115,6 +116,7 @@ pub(crate) struct AppPrefs {
     pub(crate) show_command_line: bool,
     pub(crate) show_function_bar: bool,
     pub(crate) hide_single_tab: bool,
+    pub(crate) hidden_toolbar_buttons: Vec<ToolbarButton>,
     // --- Display ---
     pub(crate) dirs_sort_by_name: bool,
     pub(crate) natural_sort: bool,
@@ -129,6 +131,9 @@ pub(crate) struct AppPrefs {
     pub(crate) col_width_size: f32,
     pub(crate) col_width_date: f32,
     pub(crate) col_width_attr: f32,
+    pub(crate) left_view_mode: ViewMode,
+    pub(crate) right_view_mode: ViewMode,
+    pub(crate) panel_split_ratio: f32,
     pub(crate) row_density: RowDensity,
     // --- Appearance ---
     pub(crate) striped_rows: bool,
@@ -180,6 +185,7 @@ impl AppPrefs {
             show_command_line: cfg.show_command_line,
             show_function_bar: cfg.show_function_bar,
             hide_single_tab: cfg.hide_single_tab,
+            hidden_toolbar_buttons: cfg.hidden_toolbar_buttons.clone(),
             dirs_sort_by_name: cfg.dirs_sort_by_name,
             natural_sort: cfg.natural_sort,
             size_format: cfg.size_format,
@@ -193,6 +199,11 @@ impl AppPrefs {
             col_width_size: cfg.col_width_size.clamp(MIN_COL_WIDTH, MAX_COL_WIDTH),
             col_width_date: cfg.col_width_date.clamp(MIN_COL_WIDTH, MAX_COL_WIDTH),
             col_width_attr: cfg.col_width_attr.clamp(MIN_COL_WIDTH, MAX_COL_WIDTH),
+            left_view_mode: cfg.left_view_mode,
+            right_view_mode: cfg.right_view_mode,
+            panel_split_ratio: cfg
+                .panel_split_ratio
+                .clamp(MIN_PANEL_SPLIT_RATIO, MAX_PANEL_SPLIT_RATIO),
             row_density: cfg.row_density,
             striped_rows: cfg.striped_rows,
             show_file_icons: cfg.show_file_icons,
@@ -260,6 +271,8 @@ pub(crate) struct DisplaySettings {
     pub(crate) size: f32,
     /// 是否使用粗體字重。
     pub(crate) bold: bool,
+    /// 是否使用斜體字型。
+    pub(crate) italic: bool,
     /// 淺色外觀的配色。
     pub(crate) theme: ThemeSettings,
     /// 深色外觀的配色。
@@ -454,6 +467,7 @@ pub(crate) fn render_settings_dialog(
                             let max_height = (ctx.content_rect().height() - 210.0).max(200.0);
                             egui::ScrollArea::vertical()
                                 .id_salt(("settings_scroll", dialog.tab))
+                                .min_scrolled_height(max_height)
                                 .max_height(max_height)
                                 .show(ui, |ui| {
                                     ui.set_width(SETTINGS_CONTENT_WIDTH);
@@ -570,12 +584,14 @@ fn restore_tab_defaults(dialog: &mut SettingsDialog) {
             dialog.settings.prefs.show_command_line = def.show_command_line;
             dialog.settings.prefs.show_function_bar = def.show_function_bar;
             dialog.settings.prefs.hide_single_tab = def.hide_single_tab;
+            dialog.settings.prefs.hidden_toolbar_buttons = def.hidden_toolbar_buttons;
             dialog.clear_history = false;
         }
         SettingsTab::Display => {
             dialog.settings.family.clear();
             dialog.settings.size = DEFAULT_FONT_SIZE;
             dialog.settings.bold = false;
+            dialog.settings.italic = false;
             dialog.settings.show_hidden = true;
             dialog.settings.dirs_first = true;
             dialog.settings.prefs.dirs_sort_by_name = def.dirs_sort_by_name;
@@ -591,6 +607,9 @@ fn restore_tab_defaults(dialog: &mut SettingsDialog) {
             dialog.settings.prefs.col_width_size = def.col_width_size;
             dialog.settings.prefs.col_width_date = def.col_width_date;
             dialog.settings.prefs.col_width_attr = def.col_width_attr;
+            dialog.settings.prefs.left_view_mode = def.left_view_mode;
+            dialog.settings.prefs.right_view_mode = def.right_view_mode;
+            dialog.settings.prefs.panel_split_ratio = def.panel_split_ratio;
             dialog.settings.prefs.row_density = def.row_density;
         }
         SettingsTab::Appearance => {
@@ -1006,6 +1025,54 @@ fn render_settings_general_tab(
             tr!("Hide tab bar when only one tab is open"),
         );
     });
+
+    if prefs.show_toolbar {
+        settings_section_title(ui, palette, tr!("Toolbar Buttons"));
+        settings_card(ui, palette, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(12.0, 6.0);
+                for btn in ToolbarButton::ALL {
+                    let mut visible = !prefs.hidden_toolbar_buttons.contains(&btn);
+                    if skin::checkbox(ui, &mut visible, toolbar_button_label(btn)).changed() {
+                        if visible {
+                            prefs.hidden_toolbar_buttons.retain(|b| *b != btn);
+                        } else if !prefs.hidden_toolbar_buttons.contains(&btn) {
+                            prefs.hidden_toolbar_buttons.push(btn);
+                        }
+                    }
+                }
+            });
+            ui.add_space(6.0);
+        });
+    }
+}
+
+fn toolbar_button_label(btn: ToolbarButton) -> &'static str {
+    match btn {
+        ToolbarButton::Help => tr!("Help"),
+        ToolbarButton::Settings => tr!("Settings"),
+        ToolbarButton::Filter => tr!("Filter"),
+        ToolbarButton::SelectMask => tr!("Select"),
+        ToolbarButton::Drive => tr!("Drives"),
+        ToolbarButton::Hotlist => tr!("Hotlist"),
+        ToolbarButton::QuickView => tr!("Quick View"),
+        ToolbarButton::Find => tr!("Find"),
+        ToolbarButton::Compare => tr!("Compare"),
+        ToolbarButton::Sync => tr!("Sync"),
+        ToolbarButton::CompareLists => tr!("Compare Lists"),
+        ToolbarButton::HideSame => tr!("Hide Same"),
+        ToolbarButton::Checksum => tr!("Checksum"),
+        ToolbarButton::Split => tr!("Split"),
+    }
+}
+
+fn view_mode_label(mode: ViewMode) -> &'static str {
+    match mode {
+        ViewMode::Full => tr!("Full (Details)"),
+        ViewMode::Brief => tr!("Brief (Names only)"),
+        ViewMode::Thumbnails => tr!("Thumbnails"),
+    }
 }
 
 // =========================================================================
@@ -1122,6 +1189,12 @@ fn render_settings_display_tab(
             ui,
             &mut dialog.settings.bold,
             tr!("Bold (use the bold face of this family)"),
+        );
+        settings_row_separator(ui, palette);
+        settings_checkbox_row(
+            ui,
+            &mut dialog.settings.italic,
+            tr!("Italic (use the italic face of this family)"),
         );
     });
 
@@ -1262,6 +1335,55 @@ fn render_settings_display_tab(
             prefs.column_order.swap(a, b);
         }
         ui.add_space(6.0);
+    });
+
+    settings_section_title(ui, palette, tr!("Per-Panel View & Split"));
+    settings_card(ui, palette, |ui| {
+        let prefs = &mut dialog.settings.prefs;
+        settings_row(ui, tr!("Left panel view mode:"), |ui| {
+            egui::ComboBox::from_id_salt("settings_left_view_mode")
+                .width(190.0)
+                .selected_text(view_mode_label(prefs.left_view_mode))
+                .show_ui(ui, |ui| {
+                    for mode in ViewMode::ALL {
+                        ui.selectable_value(&mut prefs.left_view_mode, mode, view_mode_label(mode));
+                    }
+                });
+        });
+        settings_row_separator(ui, palette);
+        settings_row(ui, tr!("Right panel view mode:"), |ui| {
+            egui::ComboBox::from_id_salt("settings_right_view_mode")
+                .width(190.0)
+                .selected_text(view_mode_label(prefs.right_view_mode))
+                .show_ui(ui, |ui| {
+                    for mode in ViewMode::ALL {
+                        ui.selectable_value(
+                            &mut prefs.right_view_mode,
+                            mode,
+                            view_mode_label(mode),
+                        );
+                    }
+                });
+        });
+        settings_row_separator(ui, palette);
+        settings_row(ui, tr!("Left panel width (%):"), |ui| {
+            if skin::button(ui, "50%").clicked() {
+                prefs.panel_split_ratio = DEFAULT_PANEL_SPLIT_RATIO;
+            }
+            let mut pct = (prefs.panel_split_ratio * 100.0).round();
+            if ui
+                .add(
+                    egui::DragValue::new(&mut pct)
+                        .range((MIN_PANEL_SPLIT_RATIO * 100.0)..=(MAX_PANEL_SPLIT_RATIO * 100.0))
+                        .speed(1.0)
+                        .suffix("%"),
+                )
+                .changed()
+            {
+                prefs.panel_split_ratio =
+                    (pct / 100.0).clamp(MIN_PANEL_SPLIT_RATIO, MAX_PANEL_SPLIT_RATIO);
+            }
+        });
     });
 }
 
