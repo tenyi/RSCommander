@@ -66,8 +66,9 @@ use crate::i18n::{self, Language};
 use crate::icons::{self, Icon, IconSet, icon_for_extension};
 use crate::keymap::{Command, Keymap, Shortcut};
 use crate::lister::{
-    ListerRenderConfig, ListerWindow, MAX_IMAGE_BYTES, MAX_LISTER_WINDOWS, ViewerRenderOpts,
-    is_image_extension, load_image_texture, quick_view_identity, read_image_file_bytes,
+    ListerRenderConfig, ListerSource, ListerWindow, MAX_IMAGE_BYTES, MAX_LISTER_WINDOWS,
+    ViewerRenderOpts, is_image_extension, load_image_texture, quick_view_identity,
+    read_image_file_bytes,
 };
 use crate::panel::{ArchiveLocation, Panel, Tab, fallback_dir};
 use crate::settings_ui::{
@@ -948,28 +949,16 @@ impl App {
 
     /// 開啟或聚焦檢視磁碟檔案的獨立 Lister 視窗。
     fn open_lister_file(&mut self, path: PathBuf) {
+        let display = display_path(&path);
         if let Some(existing) = self
             .lister_windows
             .iter_mut()
             .find(|w| w.matches_file(&path))
         {
             existing.request_reload_and_focus();
-            self.set_status(tr!("Viewing: {}", display_path(&path)));
+        } else if !self.push_lister_window(ListerSource::File(path), false) {
             return;
         }
-        if self.lister_windows.len() >= MAX_LISTER_WINDOWS {
-            self.set_error(tr!(
-                "Too many viewer windows open (limit: {}). Close one first.",
-                MAX_LISTER_WINDOWS
-            ));
-            return;
-        }
-        let id = self.next_lister_id;
-        self.next_lister_id = self.next_lister_id.saturating_add(1);
-        let word_wrap = self.effective_prefs().viewer_word_wrap;
-        let display = display_path(&path);
-        self.lister_windows
-            .push(ListerWindow::new_file(id, path, word_wrap));
         self.set_status(tr!("Viewing: {}", display));
     }
 
@@ -980,56 +969,59 @@ impl App {
         inner_path: String,
         display_name: String,
     ) {
+        let status = tr!("Viewing: {}", display_name);
         if let Some(existing) = self
             .lister_windows
             .iter_mut()
             .find(|w| w.matches_archive_entry(&zip_path, &inner_path))
         {
             existing.request_reload_and_focus();
-            self.set_status(tr!("Viewing: {}", display_name));
+        } else if !self.push_lister_window(
+            ListerSource::ArchiveEntry {
+                zip_path,
+                inner_path,
+                display_name,
+            },
+            false,
+        ) {
             return;
         }
-        if self.lister_windows.len() >= MAX_LISTER_WINDOWS {
-            self.set_error(tr!(
-                "Too many viewer windows open (limit: {}). Close one first.",
-                MAX_LISTER_WINDOWS
-            ));
-            return;
-        }
-        let id = self.next_lister_id;
-        self.next_lister_id = self.next_lister_id.saturating_add(1);
-        let word_wrap = self.effective_prefs().viewer_word_wrap;
-        self.lister_windows.push(ListerWindow::new_archive_entry(
-            id,
-            zip_path,
-            inner_path,
-            display_name.clone(),
-            word_wrap,
-        ));
-        self.set_status(tr!("Viewing: {}", display_name));
+        self.set_status(status);
     }
 
     /// 將內嵌 Quick View 彈出為跟隨游標的獨立視窗（若已存在則直接聚焦）。
     fn pop_out_quick_view(&mut self) {
-        self.quick_view = None;
         if let Some(existing) = self.lister_windows.iter_mut().find(|w| w.follow_cursor) {
             existing.request_focus();
-            self.set_status(tr!("Quick View detached to its own window"));
-            return;
+        } else {
+            let source = ListerSource::Snapshot {
+                title_name: String::new(),
+                subtitle: String::new(),
+            };
+            // 達到視窗上限時保留內嵌 Quick View，不讓使用者失去預覽。
+            if !self.push_lister_window(source, true) {
+                return;
+            }
         }
+        self.quick_view = None;
+        self.set_status(tr!("Quick View detached to its own window"));
+    }
+
+    /// 新增獨立 Lister 視窗；達到上限時回報錯誤並回傳 `false`。
+    fn push_lister_window(&mut self, source: ListerSource, follow_cursor: bool) -> bool {
         if self.lister_windows.len() >= MAX_LISTER_WINDOWS {
             self.set_error(tr!(
                 "Too many viewer windows open (limit: {}). Close one first.",
                 MAX_LISTER_WINDOWS
             ));
-            return;
+            return false;
         }
         let id = self.next_lister_id;
         self.next_lister_id = self.next_lister_id.saturating_add(1);
         let word_wrap = self.effective_prefs().viewer_word_wrap;
         self.lister_windows
-            .push(ListerWindow::new_follow(id, word_wrap));
-        self.set_status(tr!("Quick View detached to its own window"));
+            .push(ListerWindow::new(id, source, follow_cursor, word_wrap));
+        true
     }
 
     /// 繪製並同步所有已開啟的獨立 Lister／Quick View 視窗。
@@ -10931,6 +10923,14 @@ mod tests {
         }
         harness.step();
         assert_eq!(harness.state().lister_windows[0].find_matches, vec![1, 2]);
+        assert_eq!(harness.state().lister_windows[0].find_current, Some(1));
+
+        // 搜尋欄按 Enter 應循環跳到下一個符合行，且保留焦點可連續按 Enter。
+        harness.key_press(Key::Enter);
+        harness.step();
+        assert_eq!(harness.state().lister_windows[0].find_current, Some(0));
+        harness.key_press(Key::Enter);
+        harness.step();
         assert_eq!(harness.state().lister_windows[0].find_current, Some(1));
 
         // 點擊 Aa 切換為區分大小寫，只剩第 2 行（"third hello"）符合。

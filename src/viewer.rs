@@ -5,7 +5,6 @@ use std::io::{ErrorKind, Read};
 use std::ops::Range;
 use std::path::Path;
 
-pub const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_HEX_BYTES: usize = 64 * 1024;
 
 /// 讀取檔案前綴位元組的結果（附帶原始檔案完整大小，供判斷是否截斷）。
@@ -39,10 +38,6 @@ pub enum ViewerContent {
     },
     Empty,
     Message(String),
-}
-
-pub fn load_viewer(path: &Path) -> ViewerContent {
-    load_viewer_with_limit(path, MAX_TEXT_BYTES)
 }
 
 /// 安全讀取一般檔案的前 `max_bytes` 位元組（拒絕資料夾、FIFO 與裝置檔，遇到 `EINTR` 自動重試）。
@@ -288,12 +283,12 @@ mod tests {
     #[test]
     fn reads_utf8_and_binary() {
         let text_path = temp_file("text", b"hello world\n");
-        match load_viewer(&text_path) {
+        match load_viewer_with_limit(&text_path, 1024) {
             ViewerContent::Text { text, .. } => assert_eq!(text, "hello world\n"),
             other => panic!("unexpected {other:?}"),
         }
         let bin_path = temp_file("bin", &[0u8, 1, 2, 3, 0, 65]);
-        match load_viewer(&bin_path) {
+        match load_viewer_with_limit(&bin_path, 1024) {
             ViewerContent::Hex { lines, .. } => assert_eq!(lines.len(), 1),
             other => panic!("unexpected {other:?}"),
         }
