@@ -156,6 +156,12 @@ fn is_bold(subfamily: &str) -> bool {
     subfamily.trim().to_lowercase().contains("bold")
 }
 
+/// 是否為斜體（Italic / Oblique）字型。
+fn is_italic(subfamily: &str) -> bool {
+    let sub = subfamily.trim().to_lowercase();
+    sub.contains("italic") || sub.contains("oblique")
+}
+
 /// 由家族名稱找到一般字重的字型檔（不分大小寫）。
 ///
 /// 找不到一般字重時回退到該家族的第一個字型檔。
@@ -170,12 +176,36 @@ pub fn find_font_file<'a>(fonts: &'a [FontEntry], family: &str) -> Option<&'a Fo
         .or_else(|| same_family.into_iter().next())
 }
 
+/// 由家族名稱精準匹配指定粗體／斜體組合的字型檔（不分大小寫）。
+pub fn find_style_variant<'a>(
+    fonts: &'a [FontEntry],
+    family: &str,
+    bold: bool,
+    italic: bool,
+) -> Option<&'a FontEntry> {
+    let key = family.trim().to_lowercase();
+    let same_family = fonts
+        .iter()
+        .filter(|entry| entry.family.to_lowercase() == key);
+    match (bold, italic) {
+        (false, false) => find_font_file(fonts, family),
+        (true, false) => same_family
+            .clone()
+            .find(|e| is_bold(&e.subfamily) && !is_italic(&e.subfamily))
+            .or_else(|| same_family.into_iter().find(|e| is_bold(&e.subfamily))),
+        (false, true) => same_family
+            .clone()
+            .find(|e| is_italic(&e.subfamily) && !is_bold(&e.subfamily))
+            .or_else(|| same_family.into_iter().find(|e| is_italic(&e.subfamily))),
+        (true, true) => same_family
+            .into_iter()
+            .find(|e| is_bold(&e.subfamily) && is_italic(&e.subfamily)),
+    }
+}
+
 /// 由家族名稱找到粗體字重的字型檔（不分大小寫）。
 pub fn find_bold_variant<'a>(fonts: &'a [FontEntry], family: &str) -> Option<&'a FontEntry> {
-    let key = family.trim().to_lowercase();
-    fonts
-        .iter()
-        .find(|entry| entry.family.to_lowercase() == key && is_bold(&entry.subfamily))
+    find_style_variant(fonts, family, true, false)
 }
 
 /// 讀取字型檔內容。
@@ -421,14 +451,18 @@ mod tests {
         let root = temp_root("fonts");
         let regular = root.join("Fake.ttf");
         let bold = root.join("FakeBold.ttf");
+        let italic = root.join("FakeItalic.ttf");
+        let bold_italic = root.join("FakeBoldItalic.ttf");
         std::fs::write(&regular, fake_font("Fake Family", "Regular")).unwrap();
         std::fs::write(&bold, fake_font("Fake Family", "Bold")).unwrap();
+        std::fs::write(&italic, fake_font("Fake Family", "Italic")).unwrap();
+        std::fs::write(&bold_italic, fake_font("Fake Family", "Bold Italic")).unwrap();
         // 副檔名不是字型，應該被忽略。
         std::fs::write(root.join("readme.txt"), b"hello").unwrap();
 
         let entries = scan_font_directory(&root);
-        assert_eq!(entries.len(), 2);
-        // 家族名稱去重後只剩一個，但粗體仍要能找到。
+        assert_eq!(entries.len(), 4);
+        // 家族名稱去重後只剩一個，但粗體與斜體仍要能精準找到。
         assert_eq!(family_names(&entries), vec!["Fake Family".to_string()]);
         assert_eq!(
             find_font_file(&entries, "fake family").map(|e| e.path.clone()),
@@ -437,6 +471,14 @@ mod tests {
         assert_eq!(
             find_bold_variant(&entries, "Fake Family").map(|e| e.path.clone()),
             Some(bold.clone())
+        );
+        assert_eq!(
+            find_style_variant(&entries, "Fake Family", false, true).map(|e| e.path.clone()),
+            Some(italic.clone())
+        );
+        assert_eq!(
+            find_style_variant(&entries, "Fake Family", true, true).map(|e| e.path.clone()),
+            Some(bold_italic.clone())
         );
         assert!(find_bold_variant(&entries, "Missing Font").is_none());
 

@@ -38,7 +38,7 @@ use crate::core::compare::{
 };
 use crate::core::config::{
     AppIconStyle, ArchiveOpenAction, ColumnKind, Config, DefaultConflictPolicy, HotlistItem,
-    IconTheme, MAX_FONT_SIZE, MIN_FONT_SIZE, TabConfig, ThemeMode, ViewMode,
+    IconTheme, MAX_FONT_SIZE, MIN_FONT_SIZE, TabConfig, ThemeMode, ToolbarButton, ViewMode,
 };
 use crate::core::entry::{EntryKind, FileEntry};
 use crate::core::fonts::{self, FontEntry};
@@ -510,6 +510,8 @@ pub struct App {
     font_size: f32,
     /// 是否使用所選家族的粗體字重。
     font_bold: bool,
+    /// 是否使用所選家族的斜體字型。
+    font_italic: bool,
     /// 使用者可設定的配色（淺色外觀）。
     theme: ThemeSettings,
     /// 使用者可設定的配色（深色外觀）。
@@ -580,6 +582,7 @@ impl App {
         let font_family = cfg.font_family.clone();
         let font_size = cfg.font_size;
         let font_bold = cfg.font_bold;
+        let font_italic = cfg.font_italic;
         let theme = ThemeSettings::from_hex(
             &cfg.panel_bg,
             &cfg.text_color,
@@ -603,6 +606,7 @@ impl App {
             &font_family,
             font_size,
             font_bold,
+            font_italic,
         )
         .err();
         apply_appearance(ctx, cfg.theme, &theme, &dark_theme);
@@ -721,6 +725,7 @@ impl App {
             font_family,
             font_size,
             font_bold,
+            font_italic,
             theme,
             dark_theme,
             theme_mode: cfg.theme,
@@ -788,10 +793,13 @@ impl App {
             col_width_attr: self.prefs.col_width_attr,
             left_view_mode: self.panel_view_modes[LEFT],
             right_view_mode: self.panel_view_modes[RIGHT],
+            panel_split_ratio: self.prefs.panel_split_ratio,
+            hidden_toolbar_buttons: self.prefs.hidden_toolbar_buttons.clone(),
             row_density: self.prefs.row_density,
             font_family: self.font_family.clone(),
             font_size: self.font_size,
             font_bold: self.font_bold,
+            font_italic: self.font_italic,
             panel_bg: color_to_hex(self.theme.panel_bg),
             text_color: color_to_hex(self.theme.text),
             selection_color: color_to_hex(self.theme.selection),
@@ -829,6 +837,20 @@ impl App {
             keymap_preset: self.keymap.preset(),
             shortcuts: self.keymap.overrides(),
             hotlist: self.hotlist.clone(),
+        }
+    }
+
+    /// 取得目前生效的面板檢視模式（設定對話框開啟中優先預覽編輯中的值）。
+    fn effective_view_mode(&self, panel: usize) -> ViewMode {
+        match &self.modal {
+            Some(Modal::Settings(dialog)) => {
+                if panel == LEFT {
+                    dialog.settings.prefs.left_view_mode
+                } else {
+                    dialog.settings.prefs.right_view_mode
+                }
+            }
+            _ => self.panel_view_modes[panel],
         }
     }
 
@@ -2195,10 +2217,14 @@ impl App {
             .font_list
             .get_or_insert_with(fonts::installed_fonts)
             .clone();
+        let mut prefs = self.prefs.clone();
+        prefs.left_view_mode = self.panel_view_modes[LEFT];
+        prefs.right_view_mode = self.panel_view_modes[RIGHT];
         let settings = DisplaySettings {
             family: self.font_family.trim().to_string(),
             size: self.font_size,
             bold: self.font_bold,
+            italic: self.font_italic,
             theme: self.theme,
             dark_theme: self.dark_theme,
             theme_mode: self.theme_mode,
@@ -2207,7 +2233,7 @@ impl App {
             language: self.language,
             show_hidden: self.show_hidden,
             dirs_first: self.dirs_first,
-            prefs: self.prefs.clone(),
+            prefs,
         };
         self.modal = Some(Modal::Settings(Box::new(SettingsDialog {
             tab: SettingsTab::Display,
@@ -4562,62 +4588,119 @@ impl App {
                     keymap.label(Command::DrivesLeft),
                     keymap.label(Command::DrivesRight)
                 );
+                let hidden = self.effective_prefs().hidden_toolbar_buttons.clone();
+                // (設定識別, 圖示, 顯示文字, 無障礙標籤 / 提示, 分組編號)
                 let items = [
-                    (Icon::Help, tr!("Help"), keymap.hint(Command::Help)),
                     (
+                        ToolbarButton::Help,
+                        Icon::Help,
+                        tr!("Help"),
+                        keymap.hint(Command::Help),
+                        0u8,
+                    ),
+                    (
+                        ToolbarButton::Settings,
                         Icon::Settings,
                         tr!("Settings"),
                         keymap.hint(Command::Settings),
+                        0,
                     ),
                     (
+                        ToolbarButton::Filter,
                         Icon::Filter,
                         tr!("Filter"),
                         keymap.hint(Command::QuickFilter),
+                        0,
                     ),
                     (
+                        ToolbarButton::SelectMask,
                         Icon::SelectMask,
                         tr!("Select"),
                         keymap.hint(Command::SelectMask),
+                        0,
                     ),
-                    (Icon::Drive, tr!("Drives"), drives_hint),
                     (
+                        ToolbarButton::Drive,
+                        Icon::Drive,
+                        tr!("Drives"),
+                        drives_hint,
+                        0,
+                    ),
+                    (
+                        ToolbarButton::Hotlist,
                         Icon::Bookmark,
                         tr!("Hotlist"),
                         keymap.hint(Command::DirectoryHotlist),
+                        0,
                     ),
                     (
+                        ToolbarButton::QuickView,
                         Icon::QuickView,
                         tr!("Quick View"),
                         keymap.hint(Command::QuickView),
+                        1,
                     ),
-                    (Icon::Find, tr!("Find"), keymap.hint(Command::FindFiles)),
-                    (Icon::Compare, tr!("Compare"), keymap.hint(Command::Compare)),
-                    (Icon::Sync, tr!("Sync"), keymap.hint(Command::SyncDirs)),
                     (
+                        ToolbarButton::Find,
+                        Icon::Find,
+                        tr!("Find"),
+                        keymap.hint(Command::FindFiles),
+                        1,
+                    ),
+                    (
+                        ToolbarButton::Compare,
+                        Icon::Compare,
+                        tr!("Compare"),
+                        keymap.hint(Command::Compare),
+                        2,
+                    ),
+                    (
+                        ToolbarButton::Sync,
+                        Icon::Sync,
+                        tr!("Sync"),
+                        keymap.hint(Command::SyncDirs),
+                        2,
+                    ),
+                    (
+                        ToolbarButton::CompareLists,
                         Icon::CompareLists,
                         tr!("Compare Lists"),
                         keymap.hint(Command::CompareLists),
+                        2,
                     ),
                     (
+                        ToolbarButton::HideSame,
                         Icon::HideSame,
                         tr!("Hide Same"),
                         keymap.hint(Command::HideSame),
+                        2,
                     ),
                     (
+                        ToolbarButton::Checksum,
                         Icon::Checksum,
                         tr!("Checksum"),
                         tr!("Create or verify SHA-256 / MD5 checksums").to_string(),
+                        2,
                     ),
                     (
+                        ToolbarButton::Split,
                         Icon::Split,
                         tr!("Split"),
                         tr!("Split a file into parts or combine split parts").to_string(),
+                        2,
                     ),
                 ];
-                for (idx, (icon, label, tip)) in items.into_iter().enumerate() {
-                    if idx == 6 || idx == 8 {
+                let mut prev_group: Option<u8> = None;
+                for (btn, icon, label, tip, group) in items {
+                    if hidden.contains(&btn) {
+                        continue;
+                    }
+                    if let Some(prev) = prev_group
+                        && prev != group
+                    {
                         skin::separator(ui, 44.0);
                     }
+                    prev_group = Some(group);
                     if skin::tool_item(ui, icons, icon, label, &tip)
                         .on_hover_text(tip)
                         .clicked()
@@ -4683,11 +4766,11 @@ impl App {
             self.focus_path_input = None;
         }
 
+        let view_mode = self.effective_view_mode(panel_idx);
         {
             let icons = &self.icons;
             let keymap = &self.keymap;
             let inline_rename = &mut self.inline_rename;
-            let view_mode = self.panel_view_modes[panel_idx];
             let view_mode_tip = match view_mode {
                 ViewMode::Full => tr!("View mode: Full (click to switch)"),
                 ViewMode::Brief => tr!("View mode: Brief (click to switch)"),
@@ -6101,6 +6184,7 @@ impl App {
                 self.font_family = settings.family.trim().to_string();
                 self.font_size = settings.size;
                 self.font_bold = settings.bold;
+                self.font_italic = settings.italic;
                 self.theme = settings.theme;
                 self.dark_theme = settings.dark_theme;
                 self.theme_mode = settings.theme_mode;
@@ -6109,6 +6193,8 @@ impl App {
                 self.language = settings.language;
                 self.show_hidden = settings.show_hidden;
                 self.dirs_first = settings.dirs_first;
+                self.panel_view_modes[LEFT] = settings.prefs.left_view_mode;
+                self.panel_view_modes[RIGHT] = settings.prefs.right_view_mode;
                 self.prefs = settings.prefs;
                 set_external_archive_tools(ExternalArchiveTools {
                     rar_path: self.prefs.rar_path.clone(),
@@ -6166,7 +6252,9 @@ impl eframe::App for App {
         self.refresh_quick_view(ui.ctx());
 
         let total_width = ui.available_width();
-        let half = (total_width * 0.5).max(280.0);
+        let ratio = self.effective_prefs().panel_split_ratio;
+        let max_left = (total_width - 240.0).max(240.0);
+        let half = (total_width * ratio).clamp(240.0, max_left);
 
         egui::Panel::bottom("rscommander_bottom")
             .resizable(false)
@@ -6185,27 +6273,30 @@ impl eframe::App for App {
             self.quick_view.as_ref(),
             Some(qv) if qv.target_panel == LEFT
         );
-        egui::Panel::left("rscommander_left")
-            .resizable(true)
-            .default_size(half)
-            .size_range(260.0..=(total_width - 260.0).max(320.0))
-            .frame(
-                egui::Frame::new()
-                    .fill(panel_bg(
-                        left_active || left_quick_view,
-                        ui.visuals().panel_fill,
-                    ))
-                    .stroke(panel_border(left_active, ui.visuals()))
-                    .corner_radius(4)
-                    .inner_margin(egui::Margin::same(4)),
-            )
-            .show(ui, |ui| {
-                if left_quick_view {
-                    self.quick_view_ui(ui, LEFT);
-                } else {
-                    self.panel_ui(ui, LEFT);
-                }
-            });
+        egui::Panel::left(format!(
+            "rscommander_left_{}",
+            (ratio * 100.0).round() as u32
+        ))
+        .resizable(true)
+        .default_size(half)
+        .size_range(240.0..=(total_width - 240.0).max(280.0))
+        .frame(
+            egui::Frame::new()
+                .fill(panel_bg(
+                    left_active || left_quick_view,
+                    ui.visuals().panel_fill,
+                ))
+                .stroke(panel_border(left_active, ui.visuals()))
+                .corner_radius(4)
+                .inner_margin(egui::Margin::same(4)),
+        )
+        .show(ui, |ui| {
+            if left_quick_view {
+                self.quick_view_ui(ui, LEFT);
+            } else {
+                self.panel_ui(ui, LEFT);
+            }
+        });
 
         let right_active = self.active == RIGHT;
         let right_quick_view = matches!(
@@ -6290,16 +6381,17 @@ fn configure_style(ctx: &egui::Context) {
     skin::apply_chrome_style(ctx);
 }
 
-/// 套用字型設定（字型名稱 + 字型大小 + 粗體）。
+/// 套用字型設定（字型名稱 + 字型大小 + 粗體 + 斜體）。
 ///
 /// `family` 為空字串時使用 egui 內建字型；找不到對應的字型檔時回傳錯誤
-/// 訊息，呼叫端自行決定是否退回內建字型。粗體找不到對應字重時退回一般字重。
+/// 訊息，呼叫端自行決定是否退回內建字型。粗體／斜體找不到對應字型檔時依序退回最接近字重。
 fn apply_font_settings(
     ctx: &egui::Context,
     installed: &[FontEntry],
     family: &str,
     size: f32,
     bold: bool,
+    italic: bool,
 ) -> Result<(), String> {
     let family = family.trim();
     let size = size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
@@ -6307,12 +6399,16 @@ fn apply_font_settings(
         install_builtin_font(ctx, size);
         return Ok(());
     }
-    let entry = if bold {
-        fonts::find_bold_variant(installed, family)
-            .or_else(|| fonts::find_font_file(installed, family))
-    } else {
-        fonts::find_font_file(installed, family)
-    };
+    let entry = fonts::find_style_variant(installed, family, bold, italic)
+        .or_else(|| {
+            if bold && italic {
+                fonts::find_style_variant(installed, family, true, false)
+                    .or_else(|| fonts::find_style_variant(installed, family, false, true))
+            } else {
+                None
+            }
+        })
+        .or_else(|| fonts::find_font_file(installed, family));
     let Some(entry) = entry else {
         return Err(tr!("Font not found: {}", family));
     };
@@ -8409,6 +8505,7 @@ fn render_hotlist_dialog(ctx: &egui::Context, dialog: &mut HotlistDialog) -> Out
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .default_width(580.0)
         .show(ctx, |ui| {
+            skin::dialog_header_strip(ui, tr!("Directory Hotlist"));
             ui.horizontal(|ui| {
                 ui.label(tr!("Filter:"));
                 let resp = skin::field(
@@ -8873,6 +8970,7 @@ fn render_pack_dialog(ctx: &egui::Context, dialog: &mut PackDialog) -> Outcome {
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .default_width(540.0)
         .show(ctx, |ui| {
+            skin::dialog_header_strip(ui, tr!("Pack Archive"));
             ui.label(tr!(
                 "Pack {} item(s) into an archive:",
                 dialog.sources.len()
@@ -10970,6 +11068,7 @@ fn apply_display_settings(
         &settings.family,
         settings.size,
         settings.bold,
+        settings.italic,
     )?;
     apply_appearance(
         ctx,
@@ -10995,13 +11094,28 @@ fn apply_pending_settings(ctx: &egui::Context, dialog: &mut SettingsDialog, icon
         .applied
         .as_ref()
         .is_none_or(|prev| prev.app_icon != desired.app_icon);
-    // 粗體：所選家族沒有粗體字重時退回一般字重，並提示使用者。
-    let bold_available = fonts::find_bold_variant(&dialog.fonts, &desired.family).is_some();
-    dialog.notice = if desired.bold && !bold_available && !desired.family.trim().is_empty() {
-        Some(tr!(
-            "No bold face installed for {}; using the regular face.",
-            desired.family.trim()
-        ))
+    // 粗體／斜體：所選家族沒有對應字型檔時優雅退回並提示使用者。
+    let family_trimmed = desired.family.trim();
+    let style_missing = (desired.bold || desired.italic)
+        && !family_trimmed.is_empty()
+        && fonts::find_style_variant(&dialog.fonts, family_trimmed, desired.bold, desired.italic)
+            .is_none();
+    dialog.notice = if style_missing {
+        match (desired.bold, desired.italic) {
+            (true, true) => Some(tr!(
+                "No bold italic face installed for {}; using closest available face.",
+                family_trimmed
+            )),
+            (true, false) => Some(tr!(
+                "No bold face installed for {}; using the regular face.",
+                family_trimmed
+            )),
+            (false, true) => Some(tr!(
+                "No italic face installed for {}; using the regular face.",
+                family_trimmed
+            )),
+            (false, false) => None,
+        }
     } else {
         None
     };
@@ -14342,6 +14456,66 @@ mod tests {
         assert_eq!(loaded.column_order[0], ColumnKind::Date);
         assert_eq!(loaded.col_width_size, 120.0);
         assert_eq!(loaded.left_view_mode, ViewMode::Full);
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn settings_toolbar_panel_split_and_italic_persist() {
+        let root = temp_root("settings_polish");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        for _ in 0..3 {
+            harness.step();
+        }
+        harness.state_mut().start_settings();
+        harness.step();
+        if let Some(Modal::Settings(dialog)) = &mut harness.state_mut().modal {
+            dialog.settings.italic = true;
+            dialog.settings.prefs.panel_split_ratio = 0.6;
+            dialog.settings.prefs.left_view_mode = ViewMode::Brief;
+            dialog.settings.prefs.right_view_mode = ViewMode::Thumbnails;
+            dialog.settings.prefs.hidden_toolbar_buttons =
+                vec![ToolbarButton::Help, ToolbarButton::Split];
+        }
+        for _ in 0..4 {
+            harness.step();
+        }
+        // 即時預覽應反映到 effective_view_mode
+        assert_eq!(harness.state().effective_view_mode(LEFT), ViewMode::Brief);
+        assert_eq!(
+            harness.state().effective_view_mode(RIGHT),
+            ViewMode::Thumbnails
+        );
+        harness
+            .get_by_role_and_label(egui::Role::Button, "OK")
+            .click();
+        harness.step();
+        harness.step();
+        assert!(harness.state().modal.is_none());
+
+        assert!(harness.state().font_italic);
+        assert_eq!(harness.state().panel_view_modes[LEFT], ViewMode::Brief);
+        assert_eq!(
+            harness.state().panel_view_modes[RIGHT],
+            ViewMode::Thumbnails
+        );
+        assert!((harness.state().prefs.panel_split_ratio - 0.6).abs() < 0.01);
+
+        let loaded = Config::try_load(&root.join("test.ini")).unwrap();
+        assert!(loaded.font_italic);
+        assert_eq!(loaded.left_view_mode, ViewMode::Brief);
+        assert_eq!(loaded.right_view_mode, ViewMode::Thumbnails);
+        assert!((loaded.panel_split_ratio - 0.6).abs() < 0.01);
+        assert_eq!(
+            loaded.hidden_toolbar_buttons,
+            vec![ToolbarButton::Help, ToolbarButton::Split]
+        );
 
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
