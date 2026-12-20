@@ -6330,7 +6330,7 @@ impl App {
                     .on_hover_text(tr!("Identical files are hidden. Press F2 to restore."));
                 }
                 let is_remote_tab = tab.is_remote();
-                let reserve = if is_remote_tab { 142.0 } else { 56.0 };
+                let reserve = if is_remote_tab { 152.0 } else { 66.0 };
                 let avail = (ui.available_width() - reserve).max(90.0);
                 let in_archive_path = tab.is_archive();
                 let resp = skin::field_sized(
@@ -13480,6 +13480,31 @@ mod tests {
         egui_kittest::Harness::builder()
             .with_size(egui::Vec2::new(1200.0, 760.0))
             .build_eframe(move |cc| App::new_with_config(&cc.egui_ctx, startup, Some(config)))
+    }
+
+    #[test]
+    fn left_panel_width_is_stable_across_frames() {
+        let root = temp_root("panel_width_stable");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let mut harness = build_harness(&root, &left, &right);
+        for _ in 0..4 {
+            harness.step();
+        }
+        let right_x = |h: &egui_kittest::Harness<'static, App>| {
+            h.query_all_by_label_contains("Name")
+                .map(|n| n.rect().min.x)
+                .fold(0.0_f32, f32::max)
+        };
+        let before = right_x(&harness);
+        for _ in 0..20 {
+            harness.step();
+        }
+        assert_eq!(right_x(&harness), before, "左面板寬度不應逐幀增長");
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn wait_for_job(harness: &mut egui_kittest::Harness<'static, App>) {
