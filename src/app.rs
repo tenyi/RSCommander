@@ -5821,7 +5821,7 @@ impl App {
         let icons = &self.icons;
         let mut clicked: Option<Icon> = None;
         skin::with_toolbar_background(ui, 4.0, false, |ui| {
-            let layout = Layout::left_to_right(Align::Center).with_main_wrap(true);
+            let layout = Layout::left_to_right(Align::Min).with_main_wrap(true);
             ui.with_layout(layout, |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 // (圖示, 顯示文字, 無障礙標籤 / 提示)
@@ -5966,20 +5966,20 @@ impl App {
                         clicked = Some(icon);
                     }
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(tr!(
-                            "{} free on active drive",
-                            self.panels[self.active]
-                                .active_tab()
-                                .free_bytes
-                                .map(format_size_short)
-                                .unwrap_or_else(|| "?".to_string())
-                        ))
-                        .small()
-                        .color(text_gray()),
-                    );
-                });
+                // 不使用巢狀 right_to_left layout：在換行 layout 中它會取得整塊剩餘高度，
+                // 視窗變窄時會把工具列撐滿。直接併入同一個換行流程。
+                ui.label(
+                    RichText::new(tr!(
+                        "{} free on active drive",
+                        self.panels[self.active]
+                            .active_tab()
+                            .free_bytes
+                            .map(format_size_short)
+                            .unwrap_or_else(|| "?".to_string())
+                    ))
+                    .small()
+                    .color(text_gray()),
+                );
             });
         });
         match clicked {
