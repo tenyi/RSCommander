@@ -1403,6 +1403,12 @@ fn icon_theme_label(theme: IconTheme) -> &'static str {
 
 fn app_icon_label(style: AppIconStyle) -> &'static str {
     match style {
+        AppIconStyle::SplitSlate | AppIconStyle::SplitBlue => tr!("Dual List"),
+        AppIconStyle::FolioRust | AppIconStyle::FolioBlue => tr!("Folio"),
+        AppIconStyle::GlassRust | AppIconStyle::GlassBlue => tr!("Glass"),
+        AppIconStyle::RibbonRust | AppIconStyle::RibbonBlue => tr!("Ribbon"),
+        AppIconStyle::TabsRust | AppIconStyle::TabsBlue => tr!("Tabs"),
+        AppIconStyle::StarRust | AppIconStyle::StarBlue => tr!("Star"),
         AppIconStyle::RustCopper => tr!("Rust Copper"),
         AppIconStyle::DualPane => tr!("Dual Pane"),
         AppIconStyle::ClassicCompass => tr!("Classic"),
@@ -1506,18 +1512,54 @@ fn render_settings_appearance_tab(
         ui.add_space(10.0);
         ui.label(tr!("App icon"));
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 14.0;
-            for style in AppIconStyle::ALL {
-                let selected = dialog.settings.app_icon == style;
-                if app_icon_tile(ui, palette, icons, style, selected, app_icon_label(style))
+        for (group_title, styles, tile_w, spacing) in [
+            (
+                tr!("Rust Slate"),
+                AppIconStyle::RUST_SERIES.as_slice(),
+                66.0,
+                8.0,
+            ),
+            (
+                tr!("Cool Blue"),
+                AppIconStyle::BLUE_SERIES.as_slice(),
+                66.0,
+                8.0,
+            ),
+            (
+                tr!("Classic Series"),
+                AppIconStyle::CLASSIC_SERIES.as_slice(),
+                84.0,
+                14.0,
+            ),
+        ] {
+            ui.label(
+                RichText::new(group_title)
+                    .size(11.5)
+                    .color(palette.secondary),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = spacing;
+                for &style in styles {
+                    let selected = dialog.settings.app_icon == style;
+                    if app_icon_tile(
+                        ui,
+                        palette,
+                        icons,
+                        style,
+                        selected,
+                        app_icon_label(style),
+                        tile_w,
+                    )
                     .clicked()
-                {
-                    dialog.settings.app_icon = style;
+                    {
+                        dialog.settings.app_icon = style;
+                    }
                 }
-            }
-        });
-        ui.add_space(10.0);
+            });
+            ui.add_space(8.0);
+        }
+        ui.add_space(2.0);
     });
 }
 
@@ -1936,9 +1978,10 @@ fn app_icon_tile(
     style: AppIconStyle,
     selected: bool,
     label: &str,
+    tile_width: f32,
 ) -> egui::Response {
-    let icon_size = 48.0;
-    let total = Vec2::new(84.0, icon_size + 26.0);
+    let icon_size = if tile_width < 72.0 { 46.0 } else { 48.0 };
+    let total = Vec2::new(tile_width, icon_size + 26.0);
     let (rect, response) = ui.allocate_exact_size(total, egui::Sense::click());
     response
         .widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, label));
