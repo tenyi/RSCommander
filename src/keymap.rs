@@ -136,6 +136,7 @@ pub enum Command {
     SplitFile,
     CombineFiles,
     CommandHistory,
+    TransferManager,
 }
 
 /// 說明畫面的分類。
@@ -167,7 +168,7 @@ impl Category {
 
 impl Command {
     /// 所有指令（說明畫面依此順序列出）。
-    pub const ALL: [Command; 62] = [
+    pub const ALL: [Command; 63] = [
         Command::DrivesLeft,
         Command::DrivesRight,
         Command::Back,
@@ -230,6 +231,7 @@ impl Command {
         Command::SplitFile,
         Command::CombineFiles,
         Command::CommandHistory,
+        Command::TransferManager,
     ];
 
     /// 顯示名稱（說明畫面、工具列提示與功能鍵列共用）。
@@ -297,6 +299,7 @@ impl Command {
             Command::SplitFile => tr!("Split File"),
             Command::CombineFiles => tr!("Combine Files"),
             Command::CommandHistory => tr!("Command history"),
+            Command::TransferManager => tr!("Background Transfer Manager"),
         }
     }
 
@@ -353,7 +356,7 @@ impl Command {
             | PasteFiles
             | Properties => Category::Files,
             Help | Settings | FindFiles | Compare | SyncDirs | CreateChecksum | VerifyChecksum
-            | SplitFile | CombineFiles | CommandHistory => Category::Tools,
+            | SplitFile | CombineFiles | CommandHistory | TransferManager => Category::Tools,
         }
     }
 }
@@ -643,6 +646,7 @@ impl Keymap {
             (k(Key::S).ctrl().shift(), SplitFile),
             (k(Key::S).alt().shift(), CombineFiles),
             (k(Key::F8).alt(), CommandHistory),
+            (k(Key::B).ctrl().shift(), TransferManager),
         ]
     }
 
@@ -803,6 +807,8 @@ impl Keymap {
             (k(Key::S).alt().shift(), CombineFiles),
             (k(Key::L).cmd().alt(), CommandHistory),
             (k(Key::F8).alt(), CommandHistory),
+            (k(Key::B).cmd().shift(), TransferManager),
+            (k(Key::B).ctrl().shift(), TransferManager),
         ]
     }
 
