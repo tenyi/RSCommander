@@ -45,6 +45,12 @@
 - **實機驗證（Omarchy / Hyprland）**：視窗內選單列已出現在視窗頂端；
   `org.kde.StatusNotifierItem-<pid>-1` 已註冊到 StatusNotifierWatcher（quickshell 系統匣），
   `gdbus` 呼叫 `/MenuBar` 的 `GetLayout` 與 `/org/rscommander/MenuBar` 的 `Start` 皆正確回應。
+- **全域選單註冊（`src/menu_x11.rs`）**：X11 視窗（含 XWayland）從 eframe 視窗控制代碼取得視窗 ID 後，
+  寫入 `_KDE_NET_WM_APPMENU_*` 與 `_GTK_*` 視窗屬性，並在選單所在的同一條 D-Bus 連線上呼叫
+  `com.canonical.AppMenu.Registrar.RegisterWindow`（registrar 以訊息發送者認 bus 名稱，不能換連線）。
+  純 Wayland 視窗沒有通用註冊方式，會直接略過；沒有 registrar 的桌面呼叫失敗屬正常。
+  GMenuModel 另提供 `org.gtk.Actions`（`/org/rscommander`），D-Bus 事件送回主迴圈時會喚醒 UI 重繪。
+  **未在 GNOME / KDE 實機驗證**（開發機 Omarchy 沒有全域選單列），只有單元測試與 GLib `GDBusMenuModel` 讀取驗證。
 - **待驗證**：macOS 部分（`menu_macos.rs` / `tray.rs` 的 NSMenu、NSStatusItem）需在 macOS 主機編譯與實測。
 
 ### 遠端連線（FTP / FTPS / SFTP，`feat/remote-ftp-sftp`）

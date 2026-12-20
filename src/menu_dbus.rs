@@ -54,6 +54,11 @@ pub const GMENU_PATH: &str = "/org/rscommander/MenuBar";
 pub const APP_PATH: &str = "/org/rscommander";
 /// 應用程式在 session bus 上的名稱。
 pub const BUS_NAME: &str = "org.rscommander.RSCommander";
+/// 應用程式 ID（與 bus 名稱相同，供 `_GTK_APPLICATION_ID` 使用）。
+pub const APP_ID: &str = BUS_NAME;
+/// 全域選單註冊服務（KDE kded appmenu、appmenu-gtk-module 等實作）。
+const REGISTRAR_NAME: &str = "com.canonical.AppMenu.Registrar";
+const REGISTRAR_PATH: &str = "/com/canonical/AppMenu/Registrar";
 
 /// 選單項目的種類。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -478,11 +483,56 @@ impl GtkActions {
     fn set_state(&self, _name: String, _value: OwnedValue, _platform_data: PropMap) {}
 }
 
+/// 已啟動的 D-Bus 選單服務。
+pub struct DbusMenuHandle {
+    register_tx: Option<Sender<u32>>,
+    _thread: std::thread::JoinHandle<Result<(), String>>,
+}
+
+impl DbusMenuHandle {
+    /// 還在等待視窗 ID 來註冊。
+    pub fn pending(&self) -> bool {
+        self.register_tx.is_some()
+    }
+
+    /// 告知 X11 視窗 ID；服務會在選單所在的連線上向桌面環境註冊，只會送出一次。
+    pub fn register_window(&mut self, window: u32) {
+        if let Some(tx) = self.register_tx.take() {
+            let _ = tx.send(window);
+        }
+    }
+
+    /// 放棄註冊（例如 Wayland 沒有 X11 視窗 ID）。
+    pub fn give_up(&mut self) {
+        self.register_tx = None;
+    }
+}
+
+/// 向全域選單註冊服務登記視窗。
+///
+/// 必須由服務選單的同一條連線送出：註冊服務是以訊息的發送者作為選單所在的 bus 名稱。
+/// 沒有註冊服務（多數桌面）時會失敗，這是正常情況。
+async fn register_window(connection: &zbus::Connection, window: u32) -> zbus::Result<()> {
+    let path = zbus::zvariant::ObjectPath::try_from(MENU_PATH)?;
+    connection
+        .call_method(
+            Some(REGISTRAR_NAME),
+            REGISTRAR_PATH,
+            Some(REGISTRAR_NAME),
+            "RegisterWindow",
+            &(window, path),
+        )
+        .await?;
+    Ok(())
+}
+
 /// 啟動 D-Bus 匯出服務（在背景執行緒的 tokio runtime 中執行）。
 ///
-/// 回傳的 `JoinHandle` 結束時表示服務已停止；錯誤以 `Result` 回報。
-pub fn start(sink: EventSink) -> std::thread::JoinHandle<Result<(), String>> {
-    std::thread::Builder::new()
+/// 回傳的控制代碼可用來在取得 X11 視窗 ID 後註冊全域選單；
+/// 服務執行緒結束時代表服務已停止，錯誤以 `Result` 回報。
+pub fn start(sink: EventSink) -> DbusMenuHandle {
+    let (register_tx, register_rx) = std::sync::mpsc::channel::<u32>();
+    let thread = std::thread::Builder::new()
         .name("rscommander-dbus-menu".to_string())
         .spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -509,12 +559,35 @@ pub fn start(sink: EventSink) -> std::thread::JoinHandle<Result<(), String>> {
                     .build()
                     .await
                     .map_err(|err| err.to_string())?;
-                // 保持連線直到程序結束。
+                // 等待主視窗回報 X11 視窗 ID，然後註冊；之後保持連線直到程序結束。
+                loop {
+                    match register_rx.try_recv() {
+                        Ok(window) => {
+                            let unique = connection
+                                .unique_name()
+                                .map(|name| name.to_string())
+                                .unwrap_or_default();
+                            let _ = crate::menu_x11::set_properties(
+                                window,
+                                &crate::menu_x11::window_properties(&unique),
+                            );
+                            let _ = register_window(&connection, window).await;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                    }
+                }
                 let _ = connection.closed().await;
                 Ok(())
             })
         })
-        .expect("failed to spawn D-Bus menu thread")
+        .expect("failed to spawn D-Bus menu thread");
+    DbusMenuHandle {
+        register_tx: Some(register_tx),
+        _thread: thread,
+    }
 }
 
 #[cfg(test)]
@@ -736,5 +809,44 @@ mod tests {
         actions.activate(name, vec![], PropMap::new()).unwrap();
         assert!(rx.try_recv().is_ok());
         assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    fn handle() -> (DbusMenuHandle, std::sync::mpsc::Receiver<u32>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(|| Ok(()));
+        (
+            DbusMenuHandle {
+                register_tx: Some(tx),
+                _thread: thread,
+            },
+            rx,
+        )
+    }
+
+    #[test]
+    fn handle_registers_window_only_once() {
+        let (mut handle, rx) = handle();
+        assert!(handle.pending());
+        handle.register_window(10);
+        handle.register_window(11);
+        assert!(!handle.pending());
+        assert_eq!(rx.try_recv(), Ok(10));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn giving_up_drops_the_registration() {
+        let (mut handle, rx) = handle();
+        handle.give_up();
+        assert!(!handle.pending());
+        handle.register_window(10);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn registrar_call_uses_a_valid_menu_object_path() {
+        assert!(zbus::zvariant::ObjectPath::try_from(MENU_PATH).is_ok());
+        assert!(zbus::names::BusName::try_from(REGISTRAR_NAME).is_ok());
+        assert!(zbus::zvariant::ObjectPath::try_from(REGISTRAR_PATH).is_ok());
     }
 }
