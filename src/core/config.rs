@@ -315,22 +315,83 @@ impl IconTheme {
     }
 }
 
-/// 應用程式圖示樣式（預設為 Option 2：Rust 銅橘金屬雙面板）。
+/// 應用程式圖示樣式（預設為 Rust 暖石板雙面清單 `SplitSlate`）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum AppIconStyle {
-    /// Option 2：深槍灰鈦金屬框＋Rust 銅橘色雙面板（預設）
+    /// Rust 暖橘銅／深石板藍：光暗雙面清單（預設，下排左一）
     #[default]
+    SplitSlate,
+    /// Rust 暖橘銅／深石板藍：雙頁書扉
+    FolioRust,
+    /// Rust 暖橘銅／深石板藍：錯位毛玻璃卡
+    GlassRust,
+    /// Rust 暖橘銅／深石板藍：雙色折帶
+    RibbonRust,
+    /// Rust 暖橘銅／深石板藍：活頁索引資料夾
+    TabsRust,
+    /// Rust 暖橘銅／深石板藍：指揮官星芒
+    StarRust,
+    /// 冷藍青系：光暗雙面清單
+    SplitBlue,
+    /// 冷藍青系：雙頁書扉
+    FolioBlue,
+    /// 冷藍青系：錯位毛玻璃卡
+    GlassBlue,
+    /// 冷藍青系：雙色折帶
+    RibbonBlue,
+    /// 冷藍青系：活頁索引資料夾
+    TabsBlue,
+    /// 冷藍青系：指揮官星芒
+    StarBlue,
+    /// 經典 Option 2：深槍灰鈦金屬框＋Rust 銅橘色雙面板
     RustCopper,
-    /// Option 1：深海藍金屬底＋琥珀金／鋼藍雙面板
+    /// 經典 Option 1：深海藍金屬底＋琥珀金／鋼藍雙面板
     DualPane,
-    /// Option 3：拉絲鋁合金框＋雙金色資料夾與藍寶石羅盤
+    /// 經典 Option 3：拉絲鋁合金框＋雙金色資料夾與藍寶石羅盤
     ClassicCompass,
-    /// Option 4：藍紫毛玻璃＋懸浮雙欄卡片
+    /// 經典 Option 4：藍紫毛玻璃＋懸浮雙欄卡片
     LiquidGlass,
 }
 
 impl AppIconStyle {
-    pub const ALL: [AppIconStyle; 4] = [
+    pub const RUST_SERIES: [AppIconStyle; 6] = [
+        AppIconStyle::SplitSlate,
+        AppIconStyle::FolioRust,
+        AppIconStyle::GlassRust,
+        AppIconStyle::RibbonRust,
+        AppIconStyle::TabsRust,
+        AppIconStyle::StarRust,
+    ];
+
+    pub const BLUE_SERIES: [AppIconStyle; 6] = [
+        AppIconStyle::SplitBlue,
+        AppIconStyle::FolioBlue,
+        AppIconStyle::GlassBlue,
+        AppIconStyle::RibbonBlue,
+        AppIconStyle::TabsBlue,
+        AppIconStyle::StarBlue,
+    ];
+
+    pub const CLASSIC_SERIES: [AppIconStyle; 4] = [
+        AppIconStyle::RustCopper,
+        AppIconStyle::DualPane,
+        AppIconStyle::ClassicCompass,
+        AppIconStyle::LiquidGlass,
+    ];
+
+    pub const ALL: [AppIconStyle; 16] = [
+        AppIconStyle::SplitSlate,
+        AppIconStyle::FolioRust,
+        AppIconStyle::GlassRust,
+        AppIconStyle::RibbonRust,
+        AppIconStyle::TabsRust,
+        AppIconStyle::StarRust,
+        AppIconStyle::SplitBlue,
+        AppIconStyle::FolioBlue,
+        AppIconStyle::GlassBlue,
+        AppIconStyle::RibbonBlue,
+        AppIconStyle::TabsBlue,
+        AppIconStyle::StarBlue,
         AppIconStyle::RustCopper,
         AppIconStyle::DualPane,
         AppIconStyle::ClassicCompass,
@@ -340,6 +401,18 @@ impl AppIconStyle {
     /// 供 `rscommander.ini` 與打包腳本使用的識別碼。
     pub fn code(self) -> &'static str {
         match self {
+            AppIconStyle::SplitSlate => "split_slate",
+            AppIconStyle::FolioRust => "folio_rust",
+            AppIconStyle::GlassRust => "glass_rust",
+            AppIconStyle::RibbonRust => "ribbon_rust",
+            AppIconStyle::TabsRust => "tabs_rust",
+            AppIconStyle::StarRust => "star_rust",
+            AppIconStyle::SplitBlue => "split_blue",
+            AppIconStyle::FolioBlue => "folio_blue",
+            AppIconStyle::GlassBlue => "glass_blue",
+            AppIconStyle::RibbonBlue => "ribbon_blue",
+            AppIconStyle::TabsBlue => "tabs_blue",
+            AppIconStyle::StarBlue => "star_blue",
             AppIconStyle::RustCopper => "rust_copper",
             AppIconStyle::DualPane => "dual_pane",
             AppIconStyle::ClassicCompass => "classic_compass",
