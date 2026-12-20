@@ -1,6 +1,6 @@
 [package]
 name = "rscommander"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 description = "A clean-room Rust reimplementation of a dual-pane orthodox file manager in the spirit of Total Commander"
 license = "MIT"
