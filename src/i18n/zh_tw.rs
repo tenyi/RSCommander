@@ -1544,6 +1544,33 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("+ Add current folder", "+ 加入目前資料夾"),
     ("+ Add both panels", "+ 加入雙面板"),
     ("Manage...", "管理…"),
+    // 自訂欄位與檢視模式（Full / Brief / Thumbnails）
+    ("View mode", "檢視模式"),
+    ("View mode: {}", "檢視模式：{}"),
+    ("View mode: Brief", "檢視模式：精簡（僅檔名）"),
+    ("View mode: Full", "檢視模式：完整詳細"),
+    ("View mode: Thumbnails", "檢視模式：縮圖"),
+    ("Full (Details)", "完整詳細"),
+    ("Brief (Names only)", "精簡（僅檔名）"),
+    ("Thumbnails", "縮圖"),
+    (
+        "View mode: Full (click to switch)",
+        "檢視模式：完整詳細（點擊切換）",
+    ),
+    (
+        "View mode: Brief (click to switch)",
+        "檢視模式：精簡（點擊切換）",
+    ),
+    (
+        "View mode: Thumbnails (click to switch)",
+        "檢視模式：縮圖（點擊切換）",
+    ),
+    (
+        "Custom columns (visibility, order, width)",
+        "自訂欄位（顯示、順序與寬度）",
+    ),
+    ("Move column left", "欄位左移"),
+    ("Move column right", "欄位右移"),
     (crate::keymap::FIXED_KEYS_HELP, FIXED_KEYS_HELP),
 ];
 

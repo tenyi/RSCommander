@@ -37,8 +37,8 @@ use crate::core::compare::{
     pick_compare_pair,
 };
 use crate::core::config::{
-    AppIconStyle, ArchiveOpenAction, Config, DefaultConflictPolicy, HotlistItem, IconTheme,
-    MAX_FONT_SIZE, MIN_FONT_SIZE, TabConfig, ThemeMode,
+    AppIconStyle, ArchiveOpenAction, ColumnKind, Config, DefaultConflictPolicy, HotlistItem,
+    IconTheme, MAX_FONT_SIZE, MIN_FONT_SIZE, TabConfig, ThemeMode, ViewMode,
 };
 use crate::core::entry::{EntryKind, FileEntry};
 use crate::core::fonts::{self, FontEntry};
@@ -319,6 +319,157 @@ struct BackgroundJob {
     started: Instant,
 }
 
+const THUMBNAIL_CACHE_MAX: usize = 128;
+const THUMBNAIL_MAX_SIDE: u32 = 96;
+const THUMBNAIL_PENDING_LIMIT: usize = 32;
+
+/// 縮圖快取鍵值：路徑＋修改時間＋檔案大小（避免檔案更新後顯示過時縮圖）。
+type ThumbKey = (PathBuf, Option<std::time::SystemTime>, u64);
+
+enum ThumbState {
+    Loading,
+    Ready(egui::TextureHandle),
+    Failed,
+}
+
+struct ThumbSlot {
+    state: ThumbState,
+    last_used: u64,
+}
+
+/// 縮圖檢視模式用的輕量級非同步圖片縮圖快取（單一懶啟動背景解碼執行緒，主執行緒零阻塞）。
+struct ThumbnailCache {
+    slots: std::collections::HashMap<ThumbKey, ThumbSlot>,
+    clock: u64,
+    pending: usize,
+    req_tx: Option<mpsc::Sender<(ThumbKey, egui::Context)>>,
+    res_rx: Option<mpsc::Receiver<(ThumbKey, Option<egui::ColorImage>)>>,
+}
+
+impl ThumbnailCache {
+    fn new() -> Self {
+        Self {
+            slots: std::collections::HashMap::new(),
+            clock: 0,
+            pending: 0,
+            req_tx: None,
+            res_rx: None,
+        }
+    }
+
+    /// 懶啟動單一背景縮圖解碼執行緒。
+    fn ensure_worker(&mut self) {
+        if self.req_tx.is_some() {
+            return;
+        }
+        let (req_tx, req_rx) = mpsc::channel::<(ThumbKey, egui::Context)>();
+        let (res_tx, res_rx) = mpsc::channel::<(ThumbKey, Option<egui::ColorImage>)>();
+        thread::spawn(move || {
+            while let Ok((key, ctx)) = req_rx.recv() {
+                let decoded = decode_thumbnail_image(&key.0);
+                let _ = res_tx.send((key, decoded));
+                ctx.request_repaint();
+            }
+        });
+        self.req_tx = Some(req_tx);
+        self.res_rx = Some(res_rx);
+    }
+
+    /// 主執行緒每幀接收已解碼縮圖並上傳至 GPU（每幀限量上傳避免掉幀）。
+    fn poll(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.res_rx else { return };
+        let mut uploaded = 0usize;
+        while uploaded < 8 {
+            match rx.try_recv() {
+                Ok((key, img_opt)) => {
+                    self.pending = self.pending.saturating_sub(1);
+                    self.clock = self.clock.wrapping_add(1);
+                    let state = match img_opt {
+                        Some(color_img) => {
+                            let name = format!("thumb_{}", self.clock);
+                            let tex =
+                                ctx.load_texture(name, color_img, egui::TextureOptions::LINEAR);
+                            ThumbState::Ready(tex)
+                        }
+                        None => ThumbState::Failed,
+                    };
+                    self.slots.insert(
+                        key,
+                        ThumbSlot {
+                            state,
+                            last_used: self.clock,
+                        },
+                    );
+                    uploaded += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        if self.slots.len() > THUMBNAIL_CACHE_MAX {
+            self.evict_oldest();
+        }
+    }
+
+    fn evict_oldest(&mut self) {
+        let mut keys_by_age: Vec<(ThumbKey, u64)> = self
+            .slots
+            .iter()
+            .filter(|(_, s)| !matches!(s.state, ThumbState::Loading))
+            .map(|(k, s)| (k.clone(), s.last_used))
+            .collect();
+        keys_by_age.sort_by_key(|(_, age)| *age);
+        let remove_count = self.slots.len().saturating_sub(THUMBNAIL_CACHE_MAX);
+        for (k, _) in keys_by_age.into_iter().take(remove_count) {
+            self.slots.remove(&k);
+        }
+    }
+
+    /// 取得已快取縮圖；若尚未載入則排入背景解碼並回傳 `None`（由介面暫時顯示圖示）。
+    fn get_or_request(
+        &mut self,
+        ctx: &egui::Context,
+        entry: &FileEntry,
+    ) -> Option<&egui::TextureHandle> {
+        let key: ThumbKey = (entry.path.clone(), entry.modified, entry.size);
+        self.clock = self.clock.wrapping_add(1);
+        let now = self.clock;
+        if let Some(slot) = self.slots.get_mut(&key) {
+            slot.last_used = now;
+        } else if self.pending < THUMBNAIL_PENDING_LIMIT {
+            self.ensure_worker();
+            if let Some(tx) = &self.req_tx
+                && tx.send((key.clone(), ctx.clone())).is_ok()
+            {
+                self.pending += 1;
+                self.slots.insert(
+                    key.clone(),
+                    ThumbSlot {
+                        state: ThumbState::Loading,
+                        last_used: now,
+                    },
+                );
+            }
+        }
+        match self.slots.get(&key).map(|s| &s.state) {
+            Some(ThumbState::Ready(tex)) => Some(tex),
+            _ => None,
+        }
+    }
+}
+
+/// 在背景執行緒安全讀取並等比縮放圖片為 96×96 以內的 `ColorImage`。
+fn decode_thumbnail_image(path: &Path) -> Option<egui::ColorImage> {
+    let (bytes, _) = read_image_file_bytes(path).ok()?;
+    let dyn_img = image::load_from_memory(&bytes).ok()?;
+    let thumb = dyn_img.thumbnail(THUMBNAIL_MAX_SIDE, THUMBNAIL_MAX_SIDE);
+    let rgba = thumb.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [w as usize, h as usize],
+        rgba.as_raw(),
+    ))
+}
+
 pub struct App {
     panels: [Panel; 2],
     active: usize,
@@ -379,6 +530,10 @@ pub struct App {
     keymap: Keymap,
     /// 目錄熱清單（常用資料夾書籤，持久化至 `rscommander.ini`）。
     hotlist: Vec<HotlistItem>,
+    /// 左／右面板各自的檢視模式（Full / Brief / Thumbnails）。
+    panel_view_modes: [ViewMode; 2],
+    /// 縮圖檢視模式用的非同步圖片縮圖快取。
+    thumbnails: ThumbnailCache,
     /// 右鍵路徑列「編輯路徑」後，於下一幀將游標聚焦至指定面板的路徑輸入框。
     focus_path_input: Option<usize>,
     /// 跳過確認對話框時（例如關閉刪除／複製確認），暫存待下一幀執行的動作。
@@ -581,6 +736,8 @@ impl App {
                     .map(|(id, keys)| (id.as_str(), keys.as_str())),
             ),
             hotlist: cfg.hotlist.clone(),
+            panel_view_modes: [cfg.left_view_mode, cfg.right_view_mode],
+            thumbnails: ThumbnailCache::new(),
             focus_path_input: None,
             pending_outcome: None,
             pending_inline_rename: None,
@@ -624,6 +781,13 @@ impl App {
             show_col_size: self.prefs.show_col_size,
             show_col_date: self.prefs.show_col_date,
             show_col_attr: self.prefs.show_col_attr,
+            column_order: self.prefs.column_order.clone(),
+            col_width_ext: self.prefs.col_width_ext,
+            col_width_size: self.prefs.col_width_size,
+            col_width_date: self.prefs.col_width_date,
+            col_width_attr: self.prefs.col_width_attr,
+            left_view_mode: self.panel_view_modes[LEFT],
+            right_view_mode: self.panel_view_modes[RIGHT],
             row_density: self.prefs.row_density,
             font_family: self.font_family.clone(),
             font_size: self.font_size,
@@ -1946,6 +2110,18 @@ impl App {
             preview,
             dirty: false,
         }));
+    }
+
+    /// 切換指定面板的檢視模式（Full / Brief / Thumbnails）並於狀態列回饋。
+    fn set_panel_view_mode(&mut self, panel: usize, mode: ViewMode) {
+        self.active = panel;
+        self.panel_view_modes[panel] = mode;
+        let label = match mode {
+            ViewMode::Full => tr!("Full (Details)"),
+            ViewMode::Brief => tr!("Brief (Names only)"),
+            ViewMode::Thumbnails => tr!("Thumbnails"),
+        };
+        self.set_status(tr!("View mode: {}", label));
     }
 
     fn show_command_history(&mut self) {
@@ -3603,6 +3779,9 @@ impl App {
                 self.set_status(tr!("Current path copied to command line."));
             }
             Command::CalculateSpace => self.calculate_space(),
+            Command::ViewModeBrief => self.set_panel_view_mode(active, ViewMode::Brief),
+            Command::ViewModeFull => self.set_panel_view_mode(active, ViewMode::Full),
+            Command::ViewModeThumbnails => self.set_panel_view_mode(active, ViewMode::Thumbnails),
             Command::View => self.view_cursor(),
             Command::Edit => self.edit_cursor(),
             Command::NewFile => self.start_new_file(),
@@ -3802,6 +3981,10 @@ impl App {
             }
             Action::OpenHotlist(panel) => {
                 self.start_hotlist(panel);
+            }
+            Action::CycleViewMode(panel) => {
+                let next = self.panel_view_modes[panel].next();
+                self.set_panel_view_mode(panel, next);
             }
             Action::NavigateText { panel, text } => {
                 self.active = panel;
@@ -4133,6 +4316,9 @@ impl App {
             ContextMenuAction::Sort { panel, column } => {
                 self.active = panel;
                 self.sort_active(column);
+            }
+            ContextMenuAction::SetViewMode { panel, mode } => {
+                self.set_panel_view_mode(panel, mode);
             }
             ContextMenuAction::ToggleDirsFirst => {
                 self.dirs_first = !self.dirs_first;
@@ -4501,6 +4687,13 @@ impl App {
             let icons = &self.icons;
             let keymap = &self.keymap;
             let inline_rename = &mut self.inline_rename;
+            let view_mode = self.panel_view_modes[panel_idx];
+            let view_mode_tip = match view_mode {
+                ViewMode::Full => tr!("View mode: Full (click to switch)"),
+                ViewMode::Brief => tr!("View mode: Brief (click to switch)"),
+                ViewMode::Thumbnails => tr!("View mode: Thumbnails (click to switch)"),
+            };
+            let thumbnails = &mut self.thumbnails;
             let panel = &mut self.panels[panel_idx];
             let active_index = panel.active;
 
@@ -4631,7 +4824,7 @@ impl App {
                     )
                     .on_hover_text(tr!("Identical files are hidden. Press F2 to restore."));
                 }
-                let avail = (ui.available_width() - 28.0).max(100.0);
+                let avail = (ui.available_width() - 56.0).max(90.0);
                 let in_archive_path = tab.is_archive();
                 let resp = skin::field_sized(
                     ui,
@@ -4668,6 +4861,24 @@ impl App {
                     tab.path_input = tab.display_path();
                     resp.surrender_focus();
                 }
+                let view_mode_a11y = format!(
+                    "{} ({})",
+                    tr!("View mode"),
+                    if panel_idx == LEFT { "L" } else { "R" }
+                );
+                if skin::bar_button(
+                    ui,
+                    icons,
+                    None,
+                    view_mode.short_badge(),
+                    Tone::Silver,
+                    &view_mode_a11y,
+                )
+                .on_hover_text(view_mode_tip)
+                .clicked()
+                {
+                    actions.push(Action::CycleViewMode(panel_idx));
+                }
                 let hotlist_a11y = format!(
                     "{} ({})",
                     tr!("Directory Hotlist"),
@@ -4701,6 +4912,7 @@ impl App {
                 in_search_feed,
                 sort_column: sort_col,
                 sort_order,
+                view_mode,
                 dirs_first,
                 show_hidden,
             };
@@ -4719,364 +4931,647 @@ impl App {
                 |ui| {
                     // 檔名等文字不可選取，點擊才會落到整列（選取檔案）而不是開始選文字。
                     ui.style_mut().interaction.selectable_labels = false;
-                    let mut builder = TableBuilder::new(ui)
-                        .id_salt((
-                            table_id,
-                            prefs.show_col_ext,
-                            prefs.show_col_size,
-                            prefs.show_col_date,
-                            prefs.show_col_attr,
-                        ))
-                        .striped(prefs.striped_rows)
-                        .resizable(false)
-                        .sense(egui::Sense::click())
-                        .cell_layout(Layout::left_to_right(Align::Center))
-                        .auto_shrink(egui::Vec2b::new(false, false))
-                        .column(Column::remainder().at_least(120.0).clip(true));
-                    if prefs.show_col_ext {
-                        builder = builder.column(Column::initial(54.0).clip(true));
-                    }
-                    if prefs.show_col_size {
-                        builder = builder.column(Column::initial(88.0).clip(true));
-                    }
-                    if prefs.show_col_date {
-                        let date_width = match prefs.date_format {
-                            crate::core::config::DateFormat::WithSeconds => 144.0,
-                            crate::core::config::DateFormat::DateOnly => 84.0,
-                            crate::core::config::DateFormat::Standard => 126.0,
-                        };
-                        builder = builder.column(Column::initial(date_width).clip(true));
-                    }
-                    if prefs.show_col_attr {
-                        builder = builder.column(Column::initial(52.0).clip(true));
-                    }
-                    if let Some(offset_y) = pending_scroll {
-                        builder = builder.vertical_scroll_offset(offset_y);
-                    } else if need_scroll {
-                        builder = builder.scroll_to_row(cursor, Some(Align::Center));
-                    }
-                    let scroll_out = builder
-                        .header(20.0, |mut header| {
-                            let mut header_cell =
-                                |ui: &mut egui::Ui, label: &str, col: SortColumn| {
-                                    ui.painter().add(skin::header_shape(ui.max_rect()));
-                                    let text = sort_header_label(label, col, sort_col, sort_order);
-                                    if ui
-                                        .add(
-                                            egui::Button::new(RichText::new(text).strong())
-                                                .frame(false),
-                                        )
-                                        .on_hover_text(tr!("Click to sort"))
-                                        .clicked()
+                    if view_mode == ViewMode::Thumbnails {
+                        // 縮圖網格檢視模式（虛擬化列繪製，圖片背景非同步解碼縮圖）。
+                        let cell_w = 108.0_f32;
+                        let cell_h = 104.0_f32;
+                        let gap = 6.0_f32;
+                        let cols = ((ui.available_width() - 12.0) / (cell_w + gap))
+                            .floor()
+                            .max(1.0) as usize;
+                        let num_rows = entries.len().div_ceil(cols);
+                        let mut scroll = egui::ScrollArea::vertical()
+                            .id_salt((table_id, "thumbnails"))
+                            .auto_shrink([false, false]);
+                        if let Some(offset_y) = pending_scroll {
+                            scroll = scroll.vertical_scroll_offset(offset_y);
+                        } else if need_scroll && !entries.is_empty() {
+                            let cursor_row = cursor / cols;
+                            let pitch = cell_h + ui.spacing().item_spacing.y;
+                            let target_y =
+                                (cursor_row as f32 * pitch - table_height * 0.35).max(0.0);
+                            scroll = scroll.vertical_scroll_offset(target_y);
+                        }
+                        let scroll_out = scroll.show_rows(ui, cell_h, num_rows, |ui, row_range| {
+                            for grid_row in row_range {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    let start = grid_row * cols;
+                                    let end = (start + cols).min(entries.len());
+                                    for (idx, entry) in
+                                        entries.iter().enumerate().take(end).skip(start)
                                     {
-                                        actions.push(Action::Sort {
-                                            panel: panel_idx,
-                                            column: col,
-                                        });
-                                    }
-                                };
-                            header.col(|ui| header_cell(ui, tr!("Name"), SortColumn::Name));
-                            if prefs.show_col_ext {
-                                header.col(|ui| header_cell(ui, tr!("Ext"), SortColumn::Ext));
-                            }
-                            if prefs.show_col_size {
-                                header.col(|ui| header_cell(ui, tr!("Size"), SortColumn::Size));
-                            }
-                            if prefs.show_col_date {
-                                header.col(|ui| header_cell(ui, tr!("Date"), SortColumn::Date));
-                            }
-                            if prefs.show_col_attr {
-                                header.col(|ui| {
-                                    ui.painter().add(skin::header_shape(ui.max_rect()));
-                                    ui.add(egui::Label::new(RichText::new(tr!("Attr")).strong()));
-                                });
-                            }
-                        })
-                        .body(|body| {
-                            body.rows(row_height, entries.len(), |mut row| {
-                                let idx = row.index();
-                                let entry = &entries[idx];
-                                let is_cursor = idx == cursor;
-                                let is_selected = selected.contains(&entry.path);
-                                row.set_selected(is_cursor);
-                                let color = match (is_cursor, is_selected) {
-                                    (true, true) => Color32::from_rgb(255, 196, 196),
-                                    (true, false) => Color32::WHITE,
-                                    (false, true) => marked_color,
-                                    (false, false) => normal_color,
-                                };
-
-                                let mut name_col_rect = egui::Rect::NOTHING;
-                                let is_editing_this_row =
-                                    inline_rename.as_ref().is_some_and(|st| {
-                                        st.panel == panel_idx
-                                            && st.tab_idx == active_index
-                                            && st.path == entry.path
-                                    });
-
-                                row.col(|ui| {
-                                    name_col_rect = ui.max_rect();
-                                    if is_cursor {
-                                        ui.painter().add(skin::selection_shape(
-                                            ui.max_rect().expand2(Vec2::new(3.0, 0.0)),
-                                        ));
-                                    }
-                                    if prefs.show_file_icons {
-                                        let (icon_rect, _) = ui.allocate_exact_size(
-                                            Vec2::splat(ROW_ICON_SIZE),
-                                            egui::Sense::hover(),
+                                        let is_cursor = idx == cursor;
+                                        let is_selected = selected.contains(&entry.path);
+                                        let (card_rect, resp) = ui.allocate_exact_size(
+                                            Vec2::new(cell_w, cell_h),
+                                            egui::Sense::click(),
                                         );
-                                        let icon = if entry.is_parent() {
-                                            Icon::Parent
-                                        } else if entry.is_dir_like() {
-                                            Icon::Folder
+                                        let painter = ui.painter();
+                                        if is_cursor {
+                                            painter.add(skin::selection_shape(card_rect));
+                                        } else if is_selected {
+                                            painter.rect_filled(
+                                                card_rect,
+                                                4.0,
+                                                marked_color.linear_multiply(0.18),
+                                            );
+                                            painter.rect_stroke(
+                                                card_rect,
+                                                4.0,
+                                                Stroke::new(1.0, marked_color),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                        } else if resp.hovered() {
+                                            painter.rect_filled(
+                                                card_rect,
+                                                4.0,
+                                                Color32::from_rgba_unmultiplied(128, 128, 128, 32),
+                                            );
+                                        }
+                                        // 縮圖或大圖示區域
+                                        let preview_area = egui::Rect::from_min_size(
+                                            card_rect.min + Vec2::new(10.0, 6.0),
+                                            Vec2::new(cell_w - 20.0, 66.0),
+                                        );
+                                        let thumb_tex = if !in_archive
+                                            && !entry.is_dir_like()
+                                            && is_image_extension(&entry.name)
+                                        {
+                                            thumbnails.get_or_request(ui.ctx(), entry)
                                         } else {
-                                            icon_for_extension(&entry.extension)
+                                            None
                                         };
-                                        icons.paint(
-                                            ui.painter(),
-                                            icon_rect,
-                                            icon,
-                                            entry.is_hidden(),
-                                            entry.kind == EntryKind::Symlink,
-                                        );
-                                    }
-                                    if is_editing_this_row && let Some(st) = inline_rename.as_mut()
-                                    {
-                                        inline_drawn = true;
-                                        let edit_id = ui.make_persistent_id((
-                                            "inline_rename_edit",
-                                            panel_idx,
-                                            active_index,
-                                        ));
-                                        let avail_w = ui.available_width().max(80.0);
-                                        let mut output = egui::TextEdit::singleline(&mut st.buffer)
-                                            .id(edit_id)
-                                            .desired_width(avail_w)
-                                            .show(ui);
-                                        let just_focused = st.needs_init_focus;
-                                        if st.needs_init_focus {
-                                            st.needs_init_focus = false;
-                                            output.response.request_focus();
-                                            let sel_len =
-                                                inline_rename_select_len(&st.buffer, st.is_dir);
-                                            output.state.cursor.set_char_range(Some(
-                                                egui::text::CCursorRange::two(
-                                                    egui::text::CCursor::new(0),
-                                                    egui::text::CCursor::new(sel_len),
+                                        if let Some(tex) = thumb_tex {
+                                            let sz = tex.size_vec2();
+                                            let scale = (preview_area.width() / sz.x.max(1.0))
+                                                .min(preview_area.height() / sz.y.max(1.0))
+                                                .min(1.0);
+                                            let draw_size = sz * scale;
+                                            let img_rect = egui::Rect::from_center_size(
+                                                preview_area.center(),
+                                                draw_size,
+                                            );
+                                            painter.image(
+                                                tex.id(),
+                                                img_rect,
+                                                egui::Rect::from_min_max(
+                                                    egui::Pos2::ZERO,
+                                                    egui::Pos2::new(1.0, 1.0),
                                                 ),
-                                            ));
-                                            output.state.store(ui.ctx(), output.response.id);
+                                                Color32::WHITE,
+                                            );
+                                        } else {
+                                            let icon_rect = egui::Rect::from_center_size(
+                                                preview_area.center(),
+                                                Vec2::splat(52.0),
+                                            );
+                                            let icon = if entry.is_parent() {
+                                                Icon::Parent
+                                            } else if entry.is_dir_like() {
+                                                Icon::Folder
+                                            } else {
+                                                icon_for_extension(&entry.extension)
+                                            };
+                                            icons.paint(
+                                                painter,
+                                                icon_rect,
+                                                icon,
+                                                entry.is_hidden(),
+                                                entry.kind == EntryKind::Symlink,
+                                            );
                                         }
-                                        let enter_pressed = ui.input(|i| i.key_pressed(Key::Enter));
-                                        let esc_pressed = ui.input(|i| i.key_pressed(Key::Escape));
-                                        if esc_pressed {
-                                            inline_event = Some(InlineRenameEvent::Cancel);
-                                        } else if enter_pressed {
-                                            inline_event = Some(InlineRenameEvent::Commit {
-                                                keep_open_on_error: true,
-                                            });
-                                        } else if !just_focused && output.response.lost_focus() {
-                                            inline_event = Some(InlineRenameEvent::Commit {
-                                                keep_open_on_error: false,
-                                            });
-                                        }
-                                    } else {
-                                        ui.add(
+                                        // 卡片底部檔名文字
+                                        let text_color = match (is_cursor, is_selected) {
+                                            (true, true) => Color32::from_rgb(255, 196, 196),
+                                            (true, false) => Color32::WHITE,
+                                            (false, true) => marked_color,
+                                            (false, false) => normal_color,
+                                        };
+                                        let label_rect = egui::Rect::from_min_max(
+                                            egui::Pos2::new(
+                                                card_rect.min.x + 4.0,
+                                                card_rect.max.y - 24.0,
+                                            ),
+                                            egui::Pos2::new(
+                                                card_rect.max.x - 4.0,
+                                                card_rect.max.y - 2.0,
+                                            ),
+                                        );
+                                        let mut child_ui = ui.new_child(
+                                            egui::UiBuilder::new().max_rect(label_rect).layout(
+                                                Layout::centered_and_justified(
+                                                    egui::Direction::LeftToRight,
+                                                ),
+                                            ),
+                                        );
+                                        child_ui.add(
                                             egui::Label::new(
-                                                RichText::new(&entry.name).color(color),
+                                                RichText::new(&entry.name)
+                                                    .small()
+                                                    .color(text_color),
                                             )
                                             .truncate(),
                                         );
+                                        let toggle_click = resp
+                                            .ctx
+                                            .input(|i| i.modifiers.command || i.modifiers.ctrl);
+                                        if resp.clicked() {
+                                            if toggle_click {
+                                                actions.push(Action::RowToggled {
+                                                    panel: panel_idx,
+                                                    idx,
+                                                });
+                                            } else {
+                                                // 縮圖卡片不渲染行內文字編輯框，停用慢點就地改名避免隱形編輯。
+                                                actions.push(Action::RowClicked {
+                                                    panel: panel_idx,
+                                                    idx,
+                                                    on_name_col: false,
+                                                });
+                                            }
+                                        }
+                                        if resp.secondary_clicked() {
+                                            if entry.is_parent() {
+                                                actions.push(Action::ActivatePanel(panel_idx));
+                                            } else {
+                                                actions.push(Action::RowContextClicked {
+                                                    panel: panel_idx,
+                                                    idx,
+                                                });
+                                            }
+                                        }
+                                        if resp.double_clicked()
+                                            && !prefs.single_click_open
+                                            && !toggle_click
+                                        {
+                                            actions.push(Action::RowActivated {
+                                                panel: panel_idx,
+                                                idx,
+                                            });
+                                        }
+                                        if !prefs.right_click_select || entry.is_parent() {
+                                            resp.context_menu(|ui| {
+                                                if entry.is_parent() {
+                                                    if let Some(act) = render_background_menu(
+                                                        ui, icons, keymap, bg_ctx,
+                                                    ) {
+                                                        menu_actions.push(act);
+                                                    }
+                                                } else {
+                                                    let target_count =
+                                                        if selected.contains(&entry.path) {
+                                                            selected.len().max(1)
+                                                        } else {
+                                                            1
+                                                        };
+                                                    let entry_ctx = EntryMenuContext {
+                                                        panel: panel_idx,
+                                                        is_dir: entry.is_dir_like(),
+                                                        is_zip: !in_archive
+                                                            && !entry.is_dir_like()
+                                                            && is_archive_file(&entry.path),
+                                                        is_checksum: !in_archive
+                                                            && !entry.is_dir_like()
+                                                            && is_checksum_file(&entry.path),
+                                                        is_combinable: !in_archive
+                                                            && !entry.is_dir_like()
+                                                            && is_combinable_file(&entry.path),
+                                                        in_archive,
+                                                        in_search_feed,
+                                                        target_count,
+                                                        has_extension: !entry.is_dir_like()
+                                                            && !entry.extension.is_empty(),
+                                                    };
+                                                    if let Some(act) = render_entry_menu(
+                                                        ui, icons, keymap, entry_ctx,
+                                                    ) {
+                                                        menu_actions.push(act);
+                                                    }
+                                                }
+                                            });
+                                        }
                                     }
                                 });
-                                if prefs.show_col_ext {
-                                    row.col(|ui| {
-                                        if is_cursor {
-                                            ui.painter().add(skin::selection_shape(
-                                                ui.max_rect().expand2(Vec2::new(3.0, 0.0)),
-                                            ));
-                                        }
-                                        let ext = if entry.is_dir() {
-                                            ""
-                                        } else {
-                                            entry.extension.as_str()
-                                        };
-                                        ui.add(egui::Label::new(RichText::new(ext).color(color)));
-                                    });
-                                }
-                                if prefs.show_col_size {
-                                    row.col(|ui| {
-                                        if is_cursor {
-                                            ui.painter().add(skin::selection_shape(
-                                                ui.max_rect().expand2(Vec2::new(3.0, 0.0)),
-                                            ));
-                                        }
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                let text = if entry.is_dir() {
-                                                    "<DIR>".to_string()
-                                                } else {
-                                                    format_size_with(entry.size, prefs.size_format)
-                                                };
-                                                ui.add(egui::Label::new(
-                                                    RichText::new(text).color(color).monospace(),
-                                                ));
-                                            },
-                                        );
-                                    });
-                                }
-                                if prefs.show_col_date {
-                                    row.col(|ui| {
-                                        if is_cursor {
-                                            ui.painter().add(skin::selection_shape(
-                                                ui.max_rect().expand2(Vec2::new(3.0, 0.0)),
-                                            ));
-                                        }
-                                        ui.add(egui::Label::new(
-                                            RichText::new(format_datetime_with(
-                                                entry.modified,
-                                                prefs.date_format,
-                                            ))
-                                            .color(color)
-                                            .monospace(),
-                                        ));
-                                    });
-                                }
-                                if prefs.show_col_attr {
-                                    row.col(|ui| {
-                                        if is_cursor {
-                                            ui.painter().add(skin::selection_shape(
-                                                ui.max_rect().expand2(Vec2::new(3.0, 0.0)),
-                                            ));
-                                        }
-                                        ui.add(egui::Label::new(
-                                            RichText::new(format_attributes(entry)).color(color),
-                                        ));
-                                    });
-                                }
-
-                                let response = row.response();
-                                if !is_editing_this_row {
-                                    // Ctrl／Cmd 按住點擊：切換該列選取（非連續多選）。
-                                    let toggle_click = response
-                                        .ctx
-                                        .input(|i| i.modifiers.command || i.modifiers.ctrl);
-                                    if response.clicked() {
-                                        if toggle_click {
-                                            actions.push(Action::RowToggled {
-                                                panel: panel_idx,
-                                                idx,
-                                            });
-                                        } else {
-                                            let on_name_col = response
-                                                .ctx
-                                                .pointer_interact_pos()
-                                                .is_some_and(|p| name_col_rect.contains(p));
-                                            let no_modifiers =
-                                                !response.ctx.input(|i| i.modifiers.any());
-                                            actions.push(Action::RowClicked {
-                                                panel: panel_idx,
-                                                idx,
-                                                on_name_col: on_name_col && no_modifiers,
-                                            });
-                                        }
-                                    }
-                                    if response.secondary_clicked() {
-                                        if entry.is_parent() {
-                                            actions.push(Action::ActivatePanel(panel_idx));
-                                        } else {
-                                            actions.push(Action::RowContextClicked {
-                                                panel: panel_idx,
-                                                idx,
-                                            });
-                                        }
-                                    }
-                                    if response.double_clicked()
-                                        && !prefs.single_click_open
-                                        && !toggle_click
-                                    {
-                                        actions.push(Action::RowActivated {
-                                            panel: panel_idx,
-                                            idx,
-                                        });
-                                    }
-                                }
-                                // Total Commander 滑鼠模式：檔案列右鍵改為標記選取，不彈出右鍵選單。
-                                if !prefs.right_click_select || entry.is_parent() {
-                                    response.context_menu(|ui| {
-                                        if entry.is_parent() {
-                                            if let Some(act) =
-                                                render_background_menu(ui, icons, keymap, bg_ctx)
-                                            {
-                                                menu_actions.push(act);
-                                            }
-                                        } else {
-                                            let target_count = if selected.contains(&entry.path) {
-                                                selected.len().max(1)
-                                            } else {
-                                                1
-                                            };
-                                            let entry_ctx = EntryMenuContext {
-                                                panel: panel_idx,
-                                                is_dir: entry.is_dir_like(),
-                                                is_zip: !in_archive
-                                                    && !entry.is_dir_like()
-                                                    && is_archive_file(&entry.path),
-                                                is_checksum: !in_archive
-                                                    && !entry.is_dir_like()
-                                                    && is_checksum_file(&entry.path),
-                                                is_combinable: !in_archive
-                                                    && !entry.is_dir_like()
-                                                    && is_combinable_file(&entry.path),
-                                                in_archive,
-                                                in_search_feed,
-                                                target_count,
-                                                has_extension: !entry.is_dir_like()
-                                                    && !entry.extension.is_empty(),
-                                            };
-                                            if let Some(act) =
-                                                render_entry_menu(ui, icons, keymap, entry_ctx)
-                                            {
-                                                menu_actions.push(act);
-                                            }
-                                        }
-                                    });
-                                }
-                            });
-                        });
-                    latest_scroll_y = scroll_out.state.clamped_offset().y;
-                    // 列表資料列下方的空白區域支援右鍵背景選單，不遮擋任何檔案列。
-                    let table_rect = ui.max_rect();
-                    // TableBuilder 在表頭與每列之間都會加上 item_spacing.y。
-                    let spacing = ui.spacing().item_spacing.y;
-                    let content_bottom = table_rect.min.y
-                        + 20.0
-                        + spacing
-                        + (entries.len() as f32 * (row_height + spacing))
-                        - latest_scroll_y;
-                    if content_bottom < table_rect.max.y - 2.0 {
-                        let bg_rect = egui::Rect::from_min_max(
-                            egui::Pos2::new(
-                                table_rect.min.x,
-                                content_bottom.max(table_rect.min.y + 20.0),
-                            ),
-                            table_rect.max,
-                        );
-                        let bg_resp = ui.interact(
-                            bg_rect,
-                            ui.make_persistent_id((table_id, "empty_bg")),
-                            egui::Sense::click(),
-                        );
-                        if bg_resp.secondary_clicked() {
-                            actions.push(Action::ActivatePanel(panel_idx));
-                        }
-                        bg_resp.context_menu(|ui| {
-                            if let Some(act) = render_background_menu(ui, icons, keymap, bg_ctx) {
-                                menu_actions.push(act);
                             }
                         });
+                        latest_scroll_y = scroll_out.state.clamped_offset().y;
+                        // 縮圖列下方的空白區域同樣支援右鍵背景選單（方便切回列表、排序或新建資料夾）。
+                        let grid_rect = ui.max_rect();
+                        let spacing = ui.spacing().item_spacing.y;
+                        let content_bottom = grid_rect.min.y
+                            + (num_rows as f32 * (cell_h + spacing))
+                            - latest_scroll_y;
+                        if content_bottom < grid_rect.max.y - 2.0 {
+                            let bg_rect = egui::Rect::from_min_max(
+                                egui::Pos2::new(
+                                    grid_rect.min.x,
+                                    content_bottom.max(grid_rect.min.y),
+                                ),
+                                grid_rect.max,
+                            );
+                            let bg_resp = ui.interact(
+                                bg_rect,
+                                ui.make_persistent_id((table_id, "thumbs_empty_bg")),
+                                egui::Sense::click(),
+                            );
+                            if bg_resp.secondary_clicked() {
+                                actions.push(Action::ActivatePanel(panel_idx));
+                            }
+                            bg_resp.context_menu(|ui| {
+                                if let Some(act) = render_background_menu(ui, icons, keymap, bg_ctx)
+                                {
+                                    menu_actions.push(act);
+                                }
+                            });
+                        }
+                    } else {
+                        // 完整（Full）或精簡（Brief）表格模式：Full 依自訂順序與欄寬建欄，Brief 僅顯示 Name。
+                        let active_cols: Vec<ColumnKind> = if view_mode == ViewMode::Brief {
+                            Vec::new()
+                        } else {
+                            prefs.visible_columns()
+                        };
+                        let col_widths_key: Vec<(ColumnKind, u32)> = active_cols
+                            .iter()
+                            .map(|&c| (c, prefs.col_width(c).round() as u32))
+                            .collect();
+                        let mut builder = TableBuilder::new(ui)
+                            .id_salt((table_id, view_mode, col_widths_key))
+                            .striped(prefs.striped_rows)
+                            .resizable(true)
+                            .sense(egui::Sense::click())
+                            .cell_layout(Layout::left_to_right(Align::Center))
+                            .auto_shrink(egui::Vec2b::new(false, false))
+                            .column(Column::remainder().at_least(120.0).clip(true));
+                        for &col in &active_cols {
+                            builder =
+                                builder.column(Column::initial(prefs.col_width(col)).clip(true));
+                        }
+                        if let Some(offset_y) = pending_scroll {
+                            builder = builder.vertical_scroll_offset(offset_y);
+                        } else if need_scroll {
+                            builder = builder.scroll_to_row(cursor, Some(Align::Center));
+                        }
+                        let scroll_out = builder
+                            .header(20.0, |mut header| {
+                                let mut header_cell =
+                                    |ui: &mut egui::Ui, label: &str, col: SortColumn| {
+                                        ui.painter().add(skin::header_shape(ui.max_rect()));
+                                        let text =
+                                            sort_header_label(label, col, sort_col, sort_order);
+                                        if ui
+                                            .add(
+                                                egui::Button::new(RichText::new(text).strong())
+                                                    .frame(false),
+                                            )
+                                            .on_hover_text(tr!("Click to sort"))
+                                            .clicked()
+                                        {
+                                            actions.push(Action::Sort {
+                                                panel: panel_idx,
+                                                column: col,
+                                            });
+                                        }
+                                    };
+                                header.col(|ui| header_cell(ui, tr!("Name"), SortColumn::Name));
+                                for &col in &active_cols {
+                                    match col {
+                                        ColumnKind::Ext => {
+                                            header.col(|ui| {
+                                                header_cell(ui, tr!("Ext"), SortColumn::Ext)
+                                            });
+                                        }
+                                        ColumnKind::Size => {
+                                            header.col(|ui| {
+                                                header_cell(ui, tr!("Size"), SortColumn::Size)
+                                            });
+                                        }
+                                        ColumnKind::Date => {
+                                            header.col(|ui| {
+                                                header_cell(ui, tr!("Date"), SortColumn::Date)
+                                            });
+                                        }
+                                        ColumnKind::Attr => {
+                                            header.col(|ui| {
+                                                ui.painter().add(skin::header_shape(ui.max_rect()));
+                                                ui.add(egui::Label::new(
+                                                    RichText::new(tr!("Attr")).strong(),
+                                                ));
+                                            });
+                                        }
+                                    }
+                                }
+                            })
+                            .body(|body| {
+                                body.rows(row_height, entries.len(), |mut row| {
+                                    let idx = row.index();
+                                    let entry = &entries[idx];
+                                    let is_cursor = idx == cursor;
+                                    let is_selected = selected.contains(&entry.path);
+                                    row.set_selected(is_cursor);
+                                    let color = match (is_cursor, is_selected) {
+                                        (true, true) => Color32::from_rgb(255, 196, 196),
+                                        (true, false) => Color32::WHITE,
+                                        (false, true) => marked_color,
+                                        (false, false) => normal_color,
+                                    };
+
+                                    let mut name_col_rect = egui::Rect::NOTHING;
+                                    let is_editing_this_row =
+                                        inline_rename.as_ref().is_some_and(|st| {
+                                            st.panel == panel_idx
+                                                && st.tab_idx == active_index
+                                                && st.path == entry.path
+                                        });
+
+                                    row.col(|ui| {
+                                        name_col_rect = ui.max_rect();
+                                        if is_cursor {
+                                            ui.painter().add(skin::selection_shape(
+                                                ui.max_rect().expand2(Vec2::new(3.0, 0.0)),
+                                            ));
+                                        }
+                                        if prefs.show_file_icons {
+                                            let (icon_rect, _) = ui.allocate_exact_size(
+                                                Vec2::splat(ROW_ICON_SIZE),
+                                                egui::Sense::hover(),
+                                            );
+                                            let icon = if entry.is_parent() {
+                                                Icon::Parent
+                                            } else if entry.is_dir_like() {
+                                                Icon::Folder
+                                            } else {
+                                                icon_for_extension(&entry.extension)
+                                            };
+                                            icons.paint(
+                                                ui.painter(),
+                                                icon_rect,
+                                                icon,
+                                                entry.is_hidden(),
+                                                entry.kind == EntryKind::Symlink,
+                                            );
+                                        }
+                                        if is_editing_this_row
+                                            && let Some(st) = inline_rename.as_mut()
+                                        {
+                                            inline_drawn = true;
+                                            let edit_id = ui.make_persistent_id((
+                                                "inline_rename_edit",
+                                                panel_idx,
+                                                active_index,
+                                            ));
+                                            let avail_w = ui.available_width().max(80.0);
+                                            let mut output =
+                                                egui::TextEdit::singleline(&mut st.buffer)
+                                                    .id(edit_id)
+                                                    .desired_width(avail_w)
+                                                    .show(ui);
+                                            let just_focused = st.needs_init_focus;
+                                            if st.needs_init_focus {
+                                                st.needs_init_focus = false;
+                                                output.response.request_focus();
+                                                let sel_len =
+                                                    inline_rename_select_len(&st.buffer, st.is_dir);
+                                                output.state.cursor.set_char_range(Some(
+                                                    egui::text::CCursorRange::two(
+                                                        egui::text::CCursor::new(0),
+                                                        egui::text::CCursor::new(sel_len),
+                                                    ),
+                                                ));
+                                                output.state.store(ui.ctx(), output.response.id);
+                                            }
+                                            let enter_pressed =
+                                                ui.input(|i| i.key_pressed(Key::Enter));
+                                            let esc_pressed =
+                                                ui.input(|i| i.key_pressed(Key::Escape));
+                                            if esc_pressed {
+                                                inline_event = Some(InlineRenameEvent::Cancel);
+                                            } else if enter_pressed {
+                                                inline_event = Some(InlineRenameEvent::Commit {
+                                                    keep_open_on_error: true,
+                                                });
+                                            } else if !just_focused && output.response.lost_focus()
+                                            {
+                                                inline_event = Some(InlineRenameEvent::Commit {
+                                                    keep_open_on_error: false,
+                                                });
+                                            }
+                                        } else {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&entry.name).color(color),
+                                                )
+                                                .truncate(),
+                                            );
+                                        }
+                                    });
+                                    for &col in &active_cols {
+                                        match col {
+                                            ColumnKind::Ext => {
+                                                row.col(|ui| {
+                                                    if is_cursor {
+                                                        ui.painter().add(skin::selection_shape(
+                                                            ui.max_rect()
+                                                                .expand2(Vec2::new(3.0, 0.0)),
+                                                        ));
+                                                    }
+                                                    let ext = if entry.is_dir() {
+                                                        ""
+                                                    } else {
+                                                        entry.extension.as_str()
+                                                    };
+                                                    ui.add(egui::Label::new(
+                                                        RichText::new(ext).color(color),
+                                                    ));
+                                                });
+                                            }
+                                            ColumnKind::Size => {
+                                                row.col(|ui| {
+                                                    if is_cursor {
+                                                        ui.painter().add(skin::selection_shape(
+                                                            ui.max_rect()
+                                                                .expand2(Vec2::new(3.0, 0.0)),
+                                                        ));
+                                                    }
+                                                    ui.with_layout(
+                                                        Layout::right_to_left(Align::Center),
+                                                        |ui| {
+                                                            let text = if entry.is_dir() {
+                                                                "<DIR>".to_string()
+                                                            } else {
+                                                                format_size_with(
+                                                                    entry.size,
+                                                                    prefs.size_format,
+                                                                )
+                                                            };
+                                                            ui.add(egui::Label::new(
+                                                                RichText::new(text)
+                                                                    .color(color)
+                                                                    .monospace(),
+                                                            ));
+                                                        },
+                                                    );
+                                                });
+                                            }
+                                            ColumnKind::Date => {
+                                                row.col(|ui| {
+                                                    if is_cursor {
+                                                        ui.painter().add(skin::selection_shape(
+                                                            ui.max_rect()
+                                                                .expand2(Vec2::new(3.0, 0.0)),
+                                                        ));
+                                                    }
+                                                    ui.add(egui::Label::new(
+                                                        RichText::new(format_datetime_with(
+                                                            entry.modified,
+                                                            prefs.date_format,
+                                                        ))
+                                                        .color(color)
+                                                        .monospace(),
+                                                    ));
+                                                });
+                                            }
+                                            ColumnKind::Attr => {
+                                                row.col(|ui| {
+                                                    if is_cursor {
+                                                        ui.painter().add(skin::selection_shape(
+                                                            ui.max_rect()
+                                                                .expand2(Vec2::new(3.0, 0.0)),
+                                                        ));
+                                                    }
+                                                    ui.add(egui::Label::new(
+                                                        RichText::new(format_attributes(entry))
+                                                            .color(color),
+                                                    ));
+                                                });
+                                            }
+                                        }
+                                    }
+
+                                    let response = row.response();
+                                    if !is_editing_this_row {
+                                        // Ctrl／Cmd 按住點擊：切換該列選取（非連續多選）。
+                                        let toggle_click = response
+                                            .ctx
+                                            .input(|i| i.modifiers.command || i.modifiers.ctrl);
+                                        if response.clicked() {
+                                            if toggle_click {
+                                                actions.push(Action::RowToggled {
+                                                    panel: panel_idx,
+                                                    idx,
+                                                });
+                                            } else {
+                                                let on_name_col = response
+                                                    .ctx
+                                                    .pointer_interact_pos()
+                                                    .is_some_and(|p| name_col_rect.contains(p));
+                                                let no_modifiers =
+                                                    !response.ctx.input(|i| i.modifiers.any());
+                                                actions.push(Action::RowClicked {
+                                                    panel: panel_idx,
+                                                    idx,
+                                                    on_name_col: on_name_col && no_modifiers,
+                                                });
+                                            }
+                                        }
+                                        if response.secondary_clicked() {
+                                            if entry.is_parent() {
+                                                actions.push(Action::ActivatePanel(panel_idx));
+                                            } else {
+                                                actions.push(Action::RowContextClicked {
+                                                    panel: panel_idx,
+                                                    idx,
+                                                });
+                                            }
+                                        }
+                                        if response.double_clicked()
+                                            && !prefs.single_click_open
+                                            && !toggle_click
+                                        {
+                                            actions.push(Action::RowActivated {
+                                                panel: panel_idx,
+                                                idx,
+                                            });
+                                        }
+                                    }
+                                    // Total Commander 滑鼠模式：檔案列右鍵改為標記選取，不彈出右鍵選單。
+                                    if !prefs.right_click_select || entry.is_parent() {
+                                        response.context_menu(|ui| {
+                                            if entry.is_parent() {
+                                                if let Some(act) = render_background_menu(
+                                                    ui, icons, keymap, bg_ctx,
+                                                ) {
+                                                    menu_actions.push(act);
+                                                }
+                                            } else {
+                                                let target_count = if selected.contains(&entry.path)
+                                                {
+                                                    selected.len().max(1)
+                                                } else {
+                                                    1
+                                                };
+                                                let entry_ctx = EntryMenuContext {
+                                                    panel: panel_idx,
+                                                    is_dir: entry.is_dir_like(),
+                                                    is_zip: !in_archive
+                                                        && !entry.is_dir_like()
+                                                        && is_archive_file(&entry.path),
+                                                    is_checksum: !in_archive
+                                                        && !entry.is_dir_like()
+                                                        && is_checksum_file(&entry.path),
+                                                    is_combinable: !in_archive
+                                                        && !entry.is_dir_like()
+                                                        && is_combinable_file(&entry.path),
+                                                    in_archive,
+                                                    in_search_feed,
+                                                    target_count,
+                                                    has_extension: !entry.is_dir_like()
+                                                        && !entry.extension.is_empty(),
+                                                };
+                                                if let Some(act) =
+                                                    render_entry_menu(ui, icons, keymap, entry_ctx)
+                                                {
+                                                    menu_actions.push(act);
+                                                }
+                                            }
+                                        });
+                                    }
+                                });
+                            });
+                        latest_scroll_y = scroll_out.state.clamped_offset().y;
+                        // 列表資料列下方的空白區域支援右鍵背景選單，不遮擋任何檔案列。
+                        let table_rect = ui.max_rect();
+                        // TableBuilder 在表頭與每列之間都會加上 item_spacing.y。
+                        let spacing = ui.spacing().item_spacing.y;
+                        let content_bottom = table_rect.min.y
+                            + 20.0
+                            + spacing
+                            + (entries.len() as f32 * (row_height + spacing))
+                            - latest_scroll_y;
+                        if content_bottom < table_rect.max.y - 2.0 {
+                            let bg_rect = egui::Rect::from_min_max(
+                                egui::Pos2::new(
+                                    table_rect.min.x,
+                                    content_bottom.max(table_rect.min.y + 20.0),
+                                ),
+                                table_rect.max,
+                            );
+                            let bg_resp = ui.interact(
+                                bg_rect,
+                                ui.make_persistent_id((table_id, "empty_bg")),
+                                egui::Sense::click(),
+                            );
+                            if bg_resp.secondary_clicked() {
+                                actions.push(Action::ActivatePanel(panel_idx));
+                            }
+                            bg_resp.context_menu(|ui| {
+                                if let Some(act) = render_background_menu(ui, icons, keymap, bg_ctx)
+                                {
+                                    menu_actions.push(act);
+                                }
+                            });
+                        }
                     }
                 },
             );
@@ -5660,6 +6155,7 @@ impl eframe::App for App {
         self.poll_job();
         self.poll_space_calc(ui.ctx());
         self.poll_inline_rename(ui.ctx());
+        self.thumbnails.poll(ui.ctx());
         self.handle_close_request(ui.ctx());
         self.handle_keyboard(ui.ctx());
         if self.job.is_none() {
@@ -6041,6 +6537,7 @@ enum Action {
         path: PathBuf,
     },
     OpenHotlist(usize),
+    CycleViewMode(usize),
     NavigateText {
         panel: usize,
         text: String,
@@ -13788,6 +14285,63 @@ mod tests {
         // 驗證確實持久化至測試設定檔
         let saved = Config::try_load(&root.join("test.ini")).unwrap();
         assert_eq!(saved.hotlist.len(), 1);
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn view_modes_and_custom_columns_switch_and_persist() {
+        let root = temp_root("view_modes_ui");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("doc.txt"), "hello").unwrap();
+        // 建立一張合法 2x2 PNG 驗證縮圖模式載入不會崩潰
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([20, 120, 220, 255]));
+        img.save(left.join("pic.png")).unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        for _ in 0..3 {
+            harness.step();
+        }
+        assert_eq!(harness.state().panel_view_modes[LEFT], ViewMode::Full);
+
+        // 切換左面板為 Brief、再切為 Thumbnails（右面板仍保持 Full）
+        harness
+            .state_mut()
+            .set_panel_view_mode(LEFT, ViewMode::Brief);
+        harness.step();
+        assert_eq!(harness.state().panel_view_modes[LEFT], ViewMode::Brief);
+        assert_eq!(harness.state().panel_view_modes[RIGHT], ViewMode::Full);
+
+        harness
+            .state_mut()
+            .set_panel_view_mode(LEFT, ViewMode::Thumbnails);
+        for _ in 0..4 {
+            harness.step();
+        }
+        assert_eq!(harness.state().panel_view_modes[LEFT], ViewMode::Thumbnails);
+
+        // 變更自訂欄位順序與欄寬並儲存設定，再重新載入驗證
+        harness.state_mut().prefs.column_order = vec![
+            ColumnKind::Date,
+            ColumnKind::Size,
+            ColumnKind::Ext,
+            ColumnKind::Attr,
+        ];
+        harness.state_mut().prefs.col_width_size = 120.0;
+        harness
+            .state_mut()
+            .set_panel_view_mode(LEFT, ViewMode::Full);
+        harness.step();
+        harness.state_mut().save_config().unwrap();
+
+        let loaded = Config::try_load(&root.join("test.ini")).unwrap();
+        assert_eq!(loaded.column_order[0], ColumnKind::Date);
+        assert_eq!(loaded.col_width_size, 120.0);
+        assert_eq!(loaded.left_view_mode, ViewMode::Full);
 
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
