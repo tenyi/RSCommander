@@ -17360,9 +17360,11 @@ mod tests {
         drop(server);
         let _ = std::fs::remove_dir_all(&root);
     }
+    /// 回歸測試：視窗只有半寬時，工具列換行後不可把檔案面板擠出畫面。
+    /// （曾因換行 layout 的交叉軸置中與巢狀 right_to_left，讓工具列撐滿整個視窗高度。）
     #[test]
-    fn probe_layout_at_narrow_size() {
-        let root = temp_root("probe");
+    fn toolbar_does_not_swallow_window_at_half_width() {
+        let root = temp_root("narrow-toolbar");
         let left = root.join("left");
         let right = root.join("right");
         std::fs::create_dir_all(&left).unwrap();
@@ -17374,19 +17376,23 @@ mod tests {
             right: Some(right.clone()),
         };
         let config = root.join("test.ini");
+        let height = 670.0;
         let mut harness = egui_kittest::Harness::builder()
-            .with_size(egui::Vec2::new(604.0, 670.0))
+            .with_size(egui::Vec2::new(604.0, height))
             .build_eframe(move |cc| App::new_with_config(&cc.egui_ctx, startup, Some(config)));
         harness.state_mut().prefs.show_menubar = false;
         harness.step();
         harness.step();
-        for label in ["a.txt", "Help", "Files", "left"] {
-            if let Some(node) = harness.query_by_label(label) {
-                println!("LABEL {label:?} rect={:?}", node.rect());
-            } else {
-                println!("LABEL {label:?} NOT FOUND");
-            }
-        }
+
+        let file_top = harness
+            .get_by_label("a.txt")
+            .rect()
+            .top();
+        assert!(
+            file_top < height * 0.4,
+            "檔案列從 y={file_top} 才開始，工具列佔用過多高度"
+        );
+        std::fs::remove_dir_all(&root).ok();
     }
 
 }

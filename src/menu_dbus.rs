@@ -18,8 +18,10 @@ use crate::menu::{MenuEntry, TOP_MENUS};
 
 /// dbusmenu 的屬性表。
 type PropMap = HashMap<String, OwnedValue>;
-/// dbusmenu `GetLayout` 的回傳：(revision, (id, 屬性))。
-type LayoutReply = (u32, (i32, PropMap));
+/// dbusmenu 的版面節點：(id, 屬性, 子節點)；子節點是以 variant 包裝的同型別節點。
+type LayoutNode = (i32, PropMap, Vec<OwnedValue>);
+/// dbusmenu `GetLayout` 的回傳：(revision, 版面節點)，簽章 `(u(ia{sv}av))`。
+type LayoutReply = (u32, LayoutNode);
 /// org.gtk.Menus `Start` 的回傳：(group, menu id, 項目屬性列表)。
 type GtkMenuGroup = (u32, u32, Vec<PropMap>);
 
@@ -153,10 +155,29 @@ impl DbusMenu {
             .unwrap_or_default()
     }
 
-    /// 遞迴組出 dbusmenu 的版面（節點格式為 (id, 屬性)）。
+    /// 組出 `GetLayout` 的回覆；`depth` 為 -1 表示展開全部，0 表示不含子節點。
+    fn layout_reply(&self, id: i32, depth: i32) -> LayoutReply {
+        (1, self.node(id, depth))
+    }
+
+    /// 遞迴組出版面節點與其子節點。
+    fn node(&self, id: i32, depth: i32) -> LayoutNode {
+        let (id, attributes) = self.layout(id, depth);
+        let mut children = Vec::new();
+        if depth != 0 {
+            for child in self.children_of(id) {
+                if let Ok(value) = Value::new(self.node(child, depth - 1).clone()).try_to_owned() {
+                    children.push(value);
+                }
+            }
+        }
+        (id, attributes, children)
+    }
+
+    /// 單一節點本身的屬性（不含子節點）。
     fn layout(&self, id: i32, _depth: i32) -> (i32, HashMap<String, OwnedValue>) {
         let Some(item) = self.find(id) else {
-            return (0, props(vec![("children-display", str_value("submenus"))]));
+            return (0, props(vec![("children-display", str_value("submenu"))]));
         };
         let mut entries: Vec<(&str, OwnedValue)> = vec![
             ("label", str_value(item.label)),
@@ -165,8 +186,7 @@ impl DbusMenu {
         ];
         match item.kind {
             ItemKind::Submenu => {
-                entries.push(("children-display", str_value("submenus")));
-                entries.push(("children", ids_value(&item.children)));
+                entries.push(("children-display", str_value("submenu")));
             }
             ItemKind::Separator => {
                 entries.push(("type", str_value("separator")));
@@ -182,40 +202,29 @@ impl DbusMenu {
 
 #[zbus::interface(name = "com.canonical.dbusmenu")]
 impl DbusMenu {
-    /// 取得版面：回傳 revision 與指定節點的 (id, 屬性)。
+    /// 取得版面：回傳 revision 與指定節點（含子節點）。
     #[zbus(name = "GetLayout")]
     fn get_layout(
         &self,
-        parent_id: u32,
+        parent_id: i32,
         recursion_depth: i32,
         _property_names: Vec<String>,
     ) -> zbus::fdo::Result<LayoutReply> {
-        let parent = parent_id as i32;
-        let (id, attributes) = self.layout(parent, recursion_depth);
-        let mut merged = attributes;
-        let child_ids = self.children_of(parent);
-        if !child_ids.is_empty() {
-            merged.insert("children".to_string(), ids_value(&child_ids));
-        }
-        Ok((1, (id, merged)))
+        Ok(self.layout_reply(parent_id, recursion_depth))
     }
 
     /// 取得多個項目的屬性。
     #[zbus(name = "GetGroupProperties")]
     fn get_group_properties(
         &self,
-        ids: Vec<String>,
+        ids: Vec<i32>,
         _property_names: Vec<String>,
-    ) -> zbus::fdo::Result<Vec<(i32, HashMap<String, OwnedValue>)>> {
-        let mut out = Vec::new();
-        for raw in ids {
-            let Ok(id) = raw.parse::<i32>() else {
-                continue;
-            };
-            let (_, attributes) = self.layout(id, 0);
-            out.push((id, attributes));
-        }
-        Ok(out)
+    ) -> zbus::fdo::Result<Vec<(i32, PropMap)>> {
+        Ok(ids
+            .into_iter()
+            .filter(|id| *id == 0 || self.find(*id).is_some())
+            .map(|id| (id, self.layout(id, 0).1))
+            .collect())
     }
 
     /// 取得單一屬性。
@@ -352,4 +361,82 @@ pub fn start(tx: Sender<MenuEntry>) -> std::thread::JoinHandle<Result<(), String
             })
         })
         .expect("failed to spawn D-Bus menu thread")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zbus::zvariant::Type;
+
+    fn menu() -> DbusMenu {
+        DbusMenu {
+            items: build_items(),
+            tx: std::sync::mpsc::channel().0,
+        }
+    }
+
+    #[test]
+    fn get_layout_reply_matches_dbusmenu_signature() {
+        // com.canonical.dbusmenu 規定：GetLayout 回傳 (u, (ia{sv}av))。
+        assert_eq!(<LayoutReply as Type>::SIGNATURE.to_string(), "(u(ia{sv}av))");
+    }
+
+    #[test]
+    fn root_layout_lists_all_top_menus_as_children() {
+        let (_, (id, _, children)) = menu().layout_reply(0, -1);
+        assert_eq!(id, 0);
+        assert_eq!(children.len(), TOP_MENUS.len());
+    }
+
+    #[test]
+    fn depth_limits_how_deep_children_are_returned() {
+        let (_, (_, _, children)) = menu().layout_reply(0, 0);
+        assert!(children.is_empty());
+    }
+
+    #[test]
+    fn ids_are_unique_and_parents_exist() {
+        let items = build_items();
+        let mut seen = std::collections::HashSet::new();
+        for item in &items {
+            assert!(seen.insert(item.id), "重複的選單編號 {}", item.id);
+            assert!(item.parent == 0 || items.iter().any(|p| p.id == item.parent));
+        }
+    }
+
+    #[test]
+    fn clicking_leaf_sends_its_entry_and_submenu_sends_nothing() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let menu = DbusMenu {
+            items: build_items(),
+            tx,
+        };
+        let leaf = menu
+            .items
+            .iter()
+            .find(|i| i.kind == ItemKind::Leaf)
+            .unwrap()
+            .clone();
+        let submenu = menu
+            .items
+            .iter()
+            .find(|i| i.kind == ItemKind::Submenu)
+            .unwrap()
+            .id;
+        let data = bool_value(false);
+        menu.event(submenu, "clicked".into(), data.try_clone().unwrap(), 0)
+            .unwrap();
+        menu.event(leaf.id, "hovered".into(), data.try_clone().unwrap(), 0)
+            .unwrap();
+        assert!(rx.try_recv().is_err());
+        menu.event(leaf.id, "clicked".into(), data, 0).unwrap();
+        assert_eq!(rx.try_recv().unwrap(), leaf.entry.unwrap());
+    }
+
+    #[test]
+    fn group_properties_take_integer_ids() {
+        // 規格為 GetGroupProperties(ai, as)。
+        let reply = menu().get_group_properties(vec![1, 2, 9999], vec![]).unwrap();
+        assert_eq!(reply.len(), 2, "不存在的編號應被略過");
+    }
 }
