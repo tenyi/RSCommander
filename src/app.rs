@@ -698,6 +698,10 @@ pub struct App {
     /// 原生選單項目 ID → 應用程式動作（macOS 選單列與系統匣選單共用）。
     #[allow(dead_code)]
     native_menu_actions: HashMap<String, MenuEntry>,
+    /// muda 選單事件（macOS 選單列 / 系統匣）。設了 event handler 後
+    /// `MenuEvent::receiver()` 收不到事件，所以由 handler 轉送到這裡。
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    native_menu_rx: Option<Receiver<muda::MenuEvent>>,
     /// macOS 原生選單列（維護檢視模式的打勾狀態）。
     #[cfg(target_os = "macos")]
     native_menu: Option<crate::menu_macos::NativeMenu>,
@@ -884,13 +888,19 @@ impl App {
             (Some(rx), Some(handle))
         };
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        if !isolated_config {
-            // 原生選單事件發生在別的執行緒時主動要求重繪，避免選單點擊延遲到下一次輸入。
+        let native_menu_rx = if isolated_config {
+            None
+        } else {
+            // 設了 handler 後 muda 不再把事件送進 MenuEvent::receiver()，
+            // 因此由 handler 轉送到自己的 channel，並要求重繪避免點擊延遲到下一次輸入。
+            let (tx, rx) = mpsc::channel::<muda::MenuEvent>();
             let repaint = ctx.clone();
-            muda::MenuEvent::set_event_handler(Some(move |_event| {
+            muda::MenuEvent::set_event_handler(Some(move |event| {
+                let _ = tx.send(event);
                 repaint.request_repaint();
             }));
-        }
+            Some(rx)
+        };
 
         let mut app = App {
             panels: [
@@ -962,6 +972,8 @@ impl App {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             tray,
             native_menu_actions,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            native_menu_rx,
             #[cfg(target_os = "macos")]
             native_menu,
             #[cfg(target_os = "linux")]
@@ -5916,11 +5928,16 @@ impl App {
     /// 取出原生選單（macOS 選單列 / 系統匣 / Linux D-Bus）送回的事件並執行。
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn poll_native_menu(&mut self, ctx: &egui::Context) {
-        while let Ok(event) = muda::MenuEvent::receiver().try_recv() {
-            let id = event.id().0.clone();
-            if let Some(entry) = self.native_menu_actions.get(&id).copied() {
-                self.run_menu_entry(ctx, entry);
+        let mut picked = Vec::new();
+        if let Some(rx) = &self.native_menu_rx {
+            while let Ok(event) = rx.try_recv() {
+                if let Some(entry) = self.native_menu_actions.get(&event.id().0).copied() {
+                    picked.push(entry);
+                }
             }
+        }
+        for entry in picked {
+            self.run_menu_entry(ctx, entry);
         }
         #[cfg(target_os = "linux")]
         if let Some(rx) = &self.dbus_menu_rx {
