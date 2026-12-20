@@ -13,6 +13,7 @@ use eframe::egui::{
     self, Align, Align2, Color32, FontId, Key, Layout, RichText, Stroke, TextStyle, Vec2,
 };
 
+use crate::core::archive::{ExternalArchiveTools, PackFormat, rar_tool_status_summary};
 use crate::core::config::{
     AppIconStyle, ArchiveOpenAction, Config, DEFAULT_FONT_SIZE, DEFAULT_HISTORY_LIMIT,
     DEFAULT_VIEWER_MAX_MB, DateFormat, DefaultConflictPolicy, IconTheme, MAX_FONT_SIZE,
@@ -144,9 +145,12 @@ pub(crate) struct AppPrefs {
     pub(crate) quick_view_markdown: bool,
     pub(crate) viewer_max_mb: usize,
     // --- Archives ---
+    pub(crate) default_pack_format: PackFormat,
     pub(crate) zip_compress_default: bool,
     pub(crate) archive_open_action: ArchiveOpenAction,
     pub(crate) extract_to_subfolder: bool,
+    pub(crate) rar_path: String,
+    pub(crate) unrar_path: String,
 }
 
 impl Default for AppPrefs {
@@ -198,9 +202,12 @@ impl AppPrefs {
             viewer_max_mb: cfg
                 .viewer_max_mb
                 .clamp(MIN_VIEWER_MAX_MB, MAX_VIEWER_MAX_MB),
+            default_pack_format: cfg.default_pack_format,
             zip_compress_default: cfg.zip_compress_default,
             archive_open_action: cfg.archive_open_action,
             extract_to_subfolder: cfg.extract_to_subfolder,
+            rar_path: cfg.rar_path.clone(),
+            unrar_path: cfg.unrar_path.clone(),
         }
     }
 }
@@ -570,9 +577,12 @@ fn restore_tab_defaults(dialog: &mut SettingsDialog) {
             dialog.settings.prefs.viewer_max_mb = def.viewer_max_mb;
         }
         SettingsTab::Archives => {
+            dialog.settings.prefs.default_pack_format = def.default_pack_format;
             dialog.settings.prefs.zip_compress_default = def.zip_compress_default;
             dialog.settings.prefs.archive_open_action = def.archive_open_action;
             dialog.settings.prefs.extract_to_subfolder = def.extract_to_subfolder;
+            dialog.settings.prefs.rar_path = def.rar_path;
+            dialog.settings.prefs.unrar_path = def.unrar_path;
         }
         SettingsTab::Shortcuts => {
             dialog.keymap = Keymap::default();
@@ -1485,7 +1495,7 @@ fn render_settings_archives_tab(
 
     settings_section_title(ui, palette, tr!("ZIP & Archive Handling"));
     settings_card(ui, palette, |ui| {
-        settings_row(ui, tr!("Opening a ZIP archive:"), |ui| {
+        settings_row(ui, tr!("Opening an archive:"), |ui| {
             egui::ComboBox::from_id_salt("settings_archive_open")
                 .width(220.0)
                 .selected_text(archive_open_label(prefs.archive_open_action))
@@ -1500,16 +1510,61 @@ fn render_settings_archives_tab(
                 });
         });
         settings_row_separator(ui, palette);
+        settings_row(ui, tr!("Default pack format:"), |ui| {
+            egui::ComboBox::from_id_salt("settings_pack_format")
+                .width(220.0)
+                .selected_text(prefs.default_pack_format.label())
+                .show_ui(ui, |ui| {
+                    for fmt in PackFormat::ALL {
+                        ui.selectable_value(&mut prefs.default_pack_format, fmt, fmt.label());
+                    }
+                });
+        });
+        settings_row_separator(ui, palette);
         settings_checkbox_row(
             ui,
             &mut prefs.zip_compress_default,
-            tr!("Enable Deflate compression by default when packing"),
+            tr!("Enable compression by default when packing"),
         );
         settings_row_separator(ui, palette);
         settings_checkbox_row(
             ui,
             &mut prefs.extract_to_subfolder,
             tr!("Extract into a subfolder named after the archive by default"),
+        );
+    });
+
+    settings_section_title(ui, palette, tr!("External RAR Tools"));
+    settings_card(ui, palette, |ui| {
+        settings_row(ui, tr!("RAR executable (pack/encrypt):"), |ui| {
+            skin::field(
+                ui,
+                egui::TextEdit::singleline(&mut prefs.rar_path)
+                    .desired_width(220.0)
+                    .hint_text(tr!("Auto-detect rar")),
+            );
+        });
+        settings_row_separator(ui, palette);
+        settings_row(ui, tr!("UnRAR executable (optional):"), |ui| {
+            skin::field(
+                ui,
+                egui::TextEdit::singleline(&mut prefs.unrar_path)
+                    .desired_width(220.0)
+                    .hint_text(tr!("Auto-detect unrar / open source")),
+            );
+        });
+        settings_row_separator(ui, palette);
+        let status = rar_tool_status_summary(&ExternalArchiveTools {
+            rar_path: prefs.rar_path.clone(),
+            unrar_path: prefs.unrar_path.clone(),
+        });
+        ui.label(RichText::new(status).small().color(palette.secondary));
+        ui.label(
+            RichText::new(tr!(
+                "ZIP, 7z, tar.zst, and zst are built-in. RAR packing uses external rar; extraction falls back to unar/7z/bsdtar when unrar/rar is absent."
+            ))
+            .small()
+            .color(palette.secondary),
         );
     });
 }

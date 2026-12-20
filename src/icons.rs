@@ -125,8 +125,8 @@ pub fn icon_for_extension(ext: &str) -> Icon {
         "mp4" | "mov" | "mkv" | "avi" | "wmv" | "webm" | "m4v" | "flv" | "mpg" | "mpeg" => {
             Icon::Video
         }
-        "zip" | "7z" | "rar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "tar" | "cab" | "dmg"
-        | "iso" | "jar" => Icon::Archive,
+        "zip" | "7z" | "rar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "tzst" | "tar" | "cab"
+        | "dmg" | "iso" | "jar" => Icon::Archive,
         "pdf" => Icon::Pdf,
         "doc" | "docx" | "odt" | "pages" => Icon::Document,
         "xls" | "xlsx" | "ods" | "numbers" => Icon::Spreadsheet,
