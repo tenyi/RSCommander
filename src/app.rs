@@ -37,8 +37,8 @@ use crate::core::compare::{
     pick_compare_pair,
 };
 use crate::core::config::{
-    AppIconStyle, ArchiveOpenAction, Config, DefaultConflictPolicy, IconTheme, MAX_FONT_SIZE,
-    MIN_FONT_SIZE, TabConfig, ThemeMode,
+    AppIconStyle, ArchiveOpenAction, Config, DefaultConflictPolicy, HotlistItem, IconTheme,
+    MAX_FONT_SIZE, MIN_FONT_SIZE, TabConfig, ThemeMode,
 };
 use crate::core::entry::{EntryKind, FileEntry};
 use crate::core::fonts::{self, FontEntry};
@@ -377,6 +377,8 @@ pub struct App {
     font_list: Option<Vec<FontEntry>>,
     /// 快速鍵對照表。
     keymap: Keymap,
+    /// 目錄熱清單（常用資料夾書籤，持久化至 `rscommander.ini`）。
+    hotlist: Vec<HotlistItem>,
     /// 右鍵路徑列「編輯路徑」後，於下一幀將游標聚焦至指定面板的路徑輸入框。
     focus_path_input: Option<usize>,
     /// 跳過確認對話框時（例如關閉刪除／複製確認），暫存待下一幀執行的動作。
@@ -578,6 +580,7 @@ impl App {
                     .iter()
                     .map(|(id, keys)| (id.as_str(), keys.as_str())),
             ),
+            hotlist: cfg.hotlist.clone(),
             focus_path_input: None,
             pending_outcome: None,
             pending_inline_rename: None,
@@ -661,6 +664,7 @@ impl App {
             unrar_path: self.prefs.unrar_path.clone(),
             keymap_preset: self.keymap.preset(),
             shortcuts: self.keymap.overrides(),
+            hotlist: self.hotlist.clone(),
         }
     }
 
@@ -1951,6 +1955,45 @@ impl App {
         }
         let history = self.cmd_history.clone();
         self.modal = Some(Modal::CommandHistory(CommandHistoryDialog { history }));
+    }
+
+    /// 開啟目錄熱清單（Directory Hotlist），供快速跳轉與管理常用資料夾。
+    fn start_hotlist(&mut self, panel: usize) {
+        self.active = panel;
+        let current_tab = self.panels[panel].active_tab();
+        let other_tab = self.panels[1 - panel].active_tab();
+        let current_path = if current_tab.is_archive() {
+            String::new()
+        } else {
+            display_path(&current_tab.path)
+        };
+        let other_path = if other_tab.is_archive() {
+            String::new()
+        } else {
+            display_path(&other_tab.path)
+        };
+        let missing_flags = self
+            .hotlist
+            .iter()
+            .map(|item| !Path::new(item.path.trim()).is_dir())
+            .collect();
+        self.modal = Some(Modal::Hotlist(HotlistDialog {
+            panel,
+            current_path,
+            other_path,
+            items: self.hotlist.clone(),
+            missing_flags,
+            filter: String::new(),
+            selected: 0,
+            managing: false,
+            edit_index: None,
+            edit_title: String::new(),
+            edit_path: String::new(),
+            edit_target: String::new(),
+            error: None,
+            focus_filter: true,
+            needs_save: false,
+        }));
     }
 
     /// 外觀設為「跟隨系統」時，系統切換深淺色後跟著重新套用。
@@ -3535,6 +3578,7 @@ impl App {
             }
             Command::NextTab => self.panels[active].next_tab(),
             Command::PrevTab => self.panels[active].prev_tab(),
+            Command::DirectoryHotlist => self.start_hotlist(active),
             Command::SelectAll => self.panels[active].active_tab_mut().select_all(),
             Command::DeselectAll => self.panels[active].active_tab_mut().deselect_all(),
             Command::SelectMask => self.start_select_mask(true),
@@ -3755,6 +3799,9 @@ impl App {
             Action::NavigatePath { panel, path } => {
                 self.active = panel;
                 self.navigate_panel(panel, &path);
+            }
+            Action::OpenHotlist(panel) => {
+                self.start_hotlist(panel);
             }
             Action::NavigateText { panel, text } => {
                 self.active = panel;
@@ -4348,6 +4395,11 @@ impl App {
                     ),
                     (Icon::Drive, tr!("Drives"), drives_hint),
                     (
+                        Icon::Bookmark,
+                        tr!("Hotlist"),
+                        keymap.hint(Command::DirectoryHotlist),
+                    ),
+                    (
                         Icon::QuickView,
                         tr!("Quick View"),
                         keymap.hint(Command::QuickView),
@@ -4377,7 +4429,7 @@ impl App {
                     ),
                 ];
                 for (idx, (icon, label, tip)) in items.into_iter().enumerate() {
-                    if idx == 5 || idx == 7 {
+                    if idx == 6 || idx == 8 {
                         skin::separator(ui, 44.0);
                     }
                     if skin::tool_item(ui, icons, icon, label, &tip)
@@ -4409,6 +4461,7 @@ impl App {
             Some(Icon::Filter) => self.start_quick_filter(),
             Some(Icon::SelectMask) => self.start_select_mask(true),
             Some(Icon::Drive) => self.start_drive_picker(self.active),
+            Some(Icon::Bookmark) => self.start_hotlist(self.active),
             Some(Icon::QuickView) => self.toggle_quick_view(),
             Some(Icon::Find) => self.start_finder(),
             Some(Icon::Compare) => self.start_compare(),
@@ -4433,6 +4486,7 @@ impl App {
         let new_tab_hint = self.keymap.hint(Command::NewTab);
         let back_hint = self.keymap.hint(Command::Back);
         let forward_hint = self.keymap.hint(Command::Forward);
+        let hotlist_hint = self.keymap.hint(Command::DirectoryHotlist);
         let dirs_first = self.dirs_first;
         let show_hidden = self.show_hidden;
         let prefs = self.effective_prefs().clone();
@@ -4577,7 +4631,7 @@ impl App {
                     )
                     .on_hover_text(tr!("Identical files are hidden. Press F2 to restore."));
                 }
-                let avail = ui.available_width().max(120.0);
+                let avail = (ui.available_width() - 28.0).max(100.0);
                 let in_archive_path = tab.is_archive();
                 let resp = skin::field_sized(
                     ui,
@@ -4613,6 +4667,17 @@ impl App {
                 if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
                     tab.path_input = tab.display_path();
                     resp.surrender_focus();
+                }
+                let hotlist_a11y = format!(
+                    "{} ({})",
+                    tr!("Directory Hotlist"),
+                    if panel_idx == LEFT { "L" } else { "R" }
+                );
+                if skin::bar_button(ui, icons, None, "*", Tone::Silver, &hotlist_a11y)
+                    .on_hover_text(&hotlist_hint)
+                    .clicked()
+                {
+                    actions.push(Action::OpenHotlist(panel_idx));
                 }
             });
 
@@ -5251,6 +5316,15 @@ impl App {
             };
             let default_conflict = self.prefs.default_conflict_policy;
             let outcome = render_modal(ctx, &mut modal, &mut self.icons, default_conflict);
+            if let Modal::Hotlist(dialog) = &mut modal
+                && dialog.needs_save
+            {
+                dialog.needs_save = false;
+                self.hotlist = dialog.items.clone();
+                if let Err(err) = self.save_config() {
+                    self.set_error(tr!("Failed to save hotlist: {}", err));
+                }
+            }
             if matches!(outcome, Outcome::Keep) {
                 self.modal = Some(modal);
                 return;
@@ -5422,6 +5496,17 @@ impl App {
             Outcome::SetCommandLine(command) => {
                 self.cmdline = command;
                 self.set_status(tr!("Command loaded from history."));
+            }
+            Outcome::HotlistJump {
+                panel,
+                path,
+                target_path,
+            } => {
+                self.active = panel;
+                self.navigate_panel(panel, &path);
+                if let Some(target) = target_path {
+                    self.navigate_panel(1 - panel, &target);
+                }
             }
             Outcome::Extract {
                 panel,
@@ -5955,6 +6040,7 @@ enum Action {
         panel: usize,
         path: PathBuf,
     },
+    OpenHotlist(usize),
     NavigateText {
         panel: usize,
         text: String,
@@ -6284,6 +6370,36 @@ struct MessageDialog {
     text: String,
 }
 
+/// 目錄熱清單（Directory Hotlist）對話框狀態。
+struct HotlistDialog {
+    /// 觸發熱清單的面板索引（跳轉目標）。
+    panel: usize,
+    /// 作用中面板目前的實體路徑（封存內為空字串）。
+    current_path: String,
+    /// 對面面板目前的實體路徑（封存內為空字串）。
+    other_path: String,
+    /// 書籤清單複本。
+    items: Vec<HotlistItem>,
+    /// 各書籤路徑是否遺失的快取（避免每幀繪製對磁碟執行 stat）。
+    missing_flags: Vec<bool>,
+    /// 即時過濾關鍵字。
+    filter: String,
+    /// 過濾後清單中的目前選中索引。
+    selected: usize,
+    /// 是否展開書籤管理編輯面板。
+    managing: bool,
+    /// 管理模式中目前正在編輯的原始清單索引。
+    edit_index: Option<usize>,
+    edit_title: String,
+    edit_path: String,
+    edit_target: String,
+    error: Option<String>,
+    /// 開啟對話框的首幀將焦點移至篩選輸入欄。
+    focus_filter: bool,
+    /// 清單有異動，須於本幀結束前寫入 `rscommander.ini`。
+    needs_save: bool,
+}
+
 enum Modal {
     Transfer(TransferDialog),
     Move(MoveDialog),
@@ -6296,6 +6412,7 @@ enum Modal {
     Message(MessageDialog),
     MultiRename(MultiRenameDialog),
     CommandHistory(CommandHistoryDialog),
+    Hotlist(HotlistDialog),
     Extract(ExtractDialog),
     Pack(PackDialog),
     CreateChecksum(CreateChecksumDialog),
@@ -6368,6 +6485,11 @@ enum Outcome {
         plan: Vec<crate::core::rename::RenamePlanItem>,
     },
     SetCommandLine(String),
+    HotlistJump {
+        panel: usize,
+        path: PathBuf,
+        target_path: Option<PathBuf>,
+    },
     Extract {
         panel: usize,
         zip_path: PathBuf,
@@ -6735,6 +6857,7 @@ fn render_modal(
         Modal::Message(dialog) => render_message_dialog(ctx, dialog),
         Modal::MultiRename(dialog) => render_multi_rename_dialog(ctx, dialog),
         Modal::CommandHistory(dialog) => render_command_history_dialog(ctx, dialog),
+        Modal::Hotlist(dialog) => render_hotlist_dialog(ctx, dialog),
         Modal::Extract(dialog) => render_extract_dialog(ctx, dialog),
         Modal::Pack(dialog) => render_pack_dialog(ctx, dialog),
         Modal::CreateChecksum(dialog) => render_create_checksum_dialog(ctx, dialog),
@@ -7716,6 +7839,349 @@ fn render_command_history_dialog(
             if skin::button(ui, tr!("Close")).clicked() {
                 outcome = Outcome::Close;
             }
+        });
+    outcome
+}
+
+/// 由路徑推導預設書籤標題（取最後一段資料夾名稱，若為根目錄則沿用原路徑）。
+fn default_hotlist_title(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| path.to_string())
+}
+
+/// 繪製目錄熱清單（Directory Hotlist）對話框：支援即時過濾、鍵盤跳轉、快速加入目前目錄／雙面板與編輯排序。
+fn render_hotlist_dialog(ctx: &egui::Context, dialog: &mut HotlistDialog) -> Outcome {
+    let mut outcome = Outcome::Keep;
+    let query = dialog.filter.trim().to_ascii_lowercase();
+    let filtered_indices: Vec<usize> = dialog
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| {
+            if query.is_empty() {
+                return true;
+            }
+            item.title.to_ascii_lowercase().contains(&query)
+                || item.path.to_ascii_lowercase().contains(&query)
+                || item.target_path.to_ascii_lowercase().contains(&query)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if filtered_indices.is_empty() {
+        dialog.selected = 0;
+    } else if dialog.selected >= filtered_indices.len() {
+        dialog.selected = filtered_indices.len() - 1;
+    }
+
+    // 一般跳轉模式下支援 Up / Down / Enter 鍵盤快速導覽。
+    if !dialog.managing && !filtered_indices.is_empty() {
+        let (down, up, enter) = ctx.input(|i| {
+            (
+                i.key_pressed(Key::ArrowDown),
+                i.key_pressed(Key::ArrowUp),
+                i.key_pressed(Key::Enter),
+            )
+        });
+        if down {
+            dialog.selected = (dialog.selected + 1).min(filtered_indices.len() - 1);
+        } else if up {
+            dialog.selected = dialog.selected.saturating_sub(1);
+        } else if enter
+            && let Some(&raw_idx) = filtered_indices.get(dialog.selected)
+            && let Some(item) = dialog.items.get(raw_idx)
+        {
+            let target_path = if item.target_path.trim().is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(item.target_path.trim()))
+            };
+            return Outcome::HotlistJump {
+                panel: dialog.panel,
+                path: PathBuf::from(item.path.trim()),
+                target_path,
+            };
+        }
+    }
+
+    egui::Window::new(tr!("Directory Hotlist"))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(580.0)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(tr!("Filter:"));
+                let resp = skin::field(
+                    ui,
+                    egui::TextEdit::singleline(&mut dialog.filter)
+                        .desired_width(460.0)
+                        .hint_text(tr!("Type to filter bookmarks (Enter to jump)...")),
+                );
+                if dialog.focus_filter && !dialog.managing {
+                    resp.request_focus();
+                    dialog.focus_filter = false;
+                }
+            });
+            ui.add_space(6.0);
+
+            egui::ScrollArea::vertical()
+                .max_height(240.0)
+                .min_scrolled_height(140.0)
+                .show(ui, |ui| {
+                    if filtered_indices.is_empty() {
+                        let empty_msg = if dialog.items.is_empty() {
+                            tr!("No bookmarked folders yet. Use '+ Add current folder' below.")
+                        } else {
+                            tr!("No bookmarks match the filter.")
+                        };
+                        ui.label(RichText::new(empty_msg).color(text_gray()));
+                    } else {
+                        for (pos, &raw_idx) in filtered_indices.iter().enumerate() {
+                            let item = &dialog.items[raw_idx];
+                            let is_selected = pos == dialog.selected;
+                            let exists =
+                                !dialog.missing_flags.get(raw_idx).copied().unwrap_or(false);
+                            let title = if item.title.trim().is_empty() {
+                                default_hotlist_title(&item.path)
+                            } else {
+                                item.title.clone()
+                            };
+                            let mut line = format!("{title}   [{}]", item.path);
+                            if !item.target_path.trim().is_empty() {
+                                line.push_str(&format!("  <->  {}", item.target_path));
+                            }
+                            if !exists {
+                                line.push_str("  (missing)");
+                            }
+                            let text = if exists {
+                                RichText::new(line).monospace()
+                            } else {
+                                RichText::new(line)
+                                    .monospace()
+                                    .color(Color32::from_rgb(180, 100, 0))
+                            };
+                            let resp = ui.selectable_label(is_selected, text);
+                            if resp.clicked() {
+                                dialog.selected = pos;
+                                if dialog.managing {
+                                    dialog.edit_index = Some(raw_idx);
+                                    dialog.edit_title = item.title.clone();
+                                    dialog.edit_path = item.path.clone();
+                                    dialog.edit_target = item.target_path.clone();
+                                    dialog.error = None;
+                                } else {
+                                    let target_path = if item.target_path.trim().is_empty() {
+                                        None
+                                    } else {
+                                        Some(PathBuf::from(item.target_path.trim()))
+                                    };
+                                    outcome = Outcome::HotlistJump {
+                                        panel: dialog.panel,
+                                        path: PathBuf::from(item.path.trim()),
+                                        target_path,
+                                    };
+                                }
+                            }
+                        }
+                    }
+                });
+
+            if dialog.managing {
+                ui.separator();
+                ui.label(RichText::new(tr!("Edit Selected Bookmark")).strong());
+                if let Some(edit_idx) = dialog.edit_index.filter(|&i| i < dialog.items.len()) {
+                    ui.horizontal(|ui| {
+                        ui.label(tr!("Title:"));
+                        skin::field(
+                            ui,
+                            egui::TextEdit::singleline(&mut dialog.edit_title).desired_width(440.0),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(tr!("Path:"));
+                        skin::field(
+                            ui,
+                            egui::TextEdit::singleline(&mut dialog.edit_path)
+                                .desired_width(440.0)
+                                .font(TextStyle::Monospace),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(tr!("Target (optional):"));
+                        skin::field(
+                            ui,
+                            egui::TextEdit::singleline(&mut dialog.edit_target)
+                                .desired_width(370.0)
+                                .font(TextStyle::Monospace)
+                                .hint_text(tr!("Also open this folder in opposite panel")),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    let can_reorder = query.is_empty();
+                    ui.horizontal(|ui| {
+                        if skin::button_tone(ui, tr!("Save item"), Tone::Blue).clicked() {
+                            let path_clean = dialog.edit_path.trim().to_string();
+                            if path_clean.is_empty() {
+                                dialog.error =
+                                    Some(tr!("Bookmark path cannot be empty.").to_string());
+                            } else {
+                                let title_clean = if dialog.edit_title.trim().is_empty() {
+                                    default_hotlist_title(&path_clean)
+                                } else {
+                                    dialog.edit_title.trim().to_string()
+                                };
+                                let missing = !Path::new(&path_clean).is_dir();
+                                dialog.items[edit_idx] = HotlistItem {
+                                    title: title_clean,
+                                    path: path_clean,
+                                    target_path: dialog.edit_target.trim().to_string(),
+                                };
+                                if let Some(slot) = dialog.missing_flags.get_mut(edit_idx) {
+                                    *slot = missing;
+                                }
+                                dialog.error = None;
+                                dialog.needs_save = true;
+                            }
+                        }
+                        if skin::enabled_button(
+                            ui,
+                            can_reorder && edit_idx > 0,
+                            tr!("Move Up"),
+                            Tone::Silver,
+                        )
+                        .clicked()
+                        {
+                            dialog.items.swap(edit_idx, edit_idx - 1);
+                            if dialog.missing_flags.len() == dialog.items.len() {
+                                dialog.missing_flags.swap(edit_idx, edit_idx - 1);
+                            }
+                            dialog.edit_index = Some(edit_idx - 1);
+                            dialog.selected = edit_idx - 1;
+                            dialog.needs_save = true;
+                        }
+                        if skin::enabled_button(
+                            ui,
+                            can_reorder && edit_idx + 1 < dialog.items.len(),
+                            tr!("Move Down"),
+                            Tone::Silver,
+                        )
+                        .clicked()
+                        {
+                            dialog.items.swap(edit_idx, edit_idx + 1);
+                            if dialog.missing_flags.len() == dialog.items.len() {
+                                dialog.missing_flags.swap(edit_idx, edit_idx + 1);
+                            }
+                            dialog.edit_index = Some(edit_idx + 1);
+                            dialog.selected = edit_idx + 1;
+                            dialog.needs_save = true;
+                        }
+                        if skin::button_tone(ui, tr!("Remove"), Tone::Red).clicked() {
+                            dialog.items.remove(edit_idx);
+                            if edit_idx < dialog.missing_flags.len() {
+                                dialog.missing_flags.remove(edit_idx);
+                            }
+                            dialog.edit_index = None;
+                            dialog.edit_title.clear();
+                            dialog.edit_path.clear();
+                            dialog.edit_target.clear();
+                            dialog.needs_save = true;
+                        }
+                    });
+                } else {
+                    ui.label(
+                        RichText::new(tr!(
+                            "Click a bookmark above to edit, reorder, or remove it."
+                        ))
+                        .small()
+                        .color(text_gray()),
+                    );
+                }
+            }
+
+            if let Some(err) = &dialog.error {
+                ui.colored_label(error_red(), err);
+            }
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                let can_add = !dialog.current_path.is_empty();
+                if skin::enabled_button(ui, can_add, tr!("+ Add current folder"), Tone::Green)
+                    .clicked()
+                {
+                    let path = dialog.current_path.clone();
+                    let title = default_hotlist_title(&path);
+                    let missing = !Path::new(&path).is_dir();
+                    dialog.items.push(HotlistItem {
+                        title: title.clone(),
+                        path: path.clone(),
+                        target_path: String::new(),
+                    });
+                    dialog.missing_flags.push(missing);
+                    let new_idx = dialog.items.len() - 1;
+                    dialog.filter.clear();
+                    dialog.selected = new_idx;
+                    if dialog.managing {
+                        dialog.edit_index = Some(new_idx);
+                        dialog.edit_title = title;
+                        dialog.edit_path = path;
+                        dialog.edit_target.clear();
+                    }
+                    dialog.needs_save = true;
+                    dialog.error = None;
+                }
+                let can_add_both = can_add && !dialog.other_path.is_empty();
+                if skin::enabled_button(ui, can_add_both, tr!("+ Add both panels"), Tone::Silver)
+                    .clicked()
+                {
+                    let left_title = default_hotlist_title(&dialog.current_path);
+                    let right_title = default_hotlist_title(&dialog.other_path);
+                    let title = format!("{left_title} <-> {right_title}");
+                    let path = dialog.current_path.clone();
+                    let target = dialog.other_path.clone();
+                    let missing = !Path::new(&path).is_dir();
+                    dialog.items.push(HotlistItem {
+                        title: title.clone(),
+                        path: path.clone(),
+                        target_path: target.clone(),
+                    });
+                    dialog.missing_flags.push(missing);
+                    let new_idx = dialog.items.len() - 1;
+                    dialog.filter.clear();
+                    dialog.selected = new_idx;
+                    if dialog.managing {
+                        dialog.edit_index = Some(new_idx);
+                        dialog.edit_title = title;
+                        dialog.edit_path = path;
+                        dialog.edit_target = target;
+                    }
+                    dialog.needs_save = true;
+                    dialog.error = None;
+                }
+                let manage_label = if dialog.managing {
+                    tr!("Done")
+                } else {
+                    tr!("Manage...")
+                };
+                if skin::button(ui, manage_label).clicked() {
+                    dialog.managing = !dialog.managing;
+                    dialog.error = None;
+                    if dialog.managing
+                        && let Some(&raw_idx) = filtered_indices.get(dialog.selected)
+                        && let Some(item) = dialog.items.get(raw_idx)
+                    {
+                        dialog.edit_index = Some(raw_idx);
+                        dialog.edit_title = item.title.clone();
+                        dialog.edit_path = item.path.clone();
+                        dialog.edit_target = item.target_path.clone();
+                    }
+                }
+                if skin::button(ui, tr!("Close")).clicked() {
+                    outcome = Outcome::Close;
+                }
+            });
         });
     outcome
 }
@@ -13255,6 +13721,73 @@ mod tests {
             archive_folder_stem(Path::new("/tmp/backup.tar.zst")).as_deref(),
             Some("backup")
         );
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn directory_hotlist_add_jump_manage_and_persist() {
+        let root = temp_root("hotlist_ui");
+        let left = root.join("left_start");
+        let right = root.join("right_start");
+        let fav_a = root.join("alpha_proj");
+        let fav_b = root.join("beta_deploy");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::create_dir_all(&fav_a).unwrap();
+        std::fs::create_dir_all(&fav_b).unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        for _ in 0..3 {
+            harness.step();
+        }
+        // 切換到 fav_a / fav_b 並用熱清單「+ Add both panels」加入
+        harness.state_mut().navigate_panel(LEFT, &fav_a);
+        harness.state_mut().navigate_panel(RIGHT, &fav_b);
+        harness.state_mut().start_hotlist(LEFT);
+        for _ in 0..4 {
+            harness.step();
+        }
+        harness
+            .get_by_role_and_label(egui::Role::Button, "+ Add both panels")
+            .click();
+        harness.step();
+        harness.step();
+        assert_eq!(harness.state().hotlist.len(), 1);
+        assert!(harness.state().hotlist[0].title.contains("alpha_proj"));
+
+        // 關閉熱清單並移回起始目錄，再重新打開並直接按 Enter 跳回雙面板目標
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Close")
+            .click();
+        harness.step();
+        harness.state_mut().navigate_panel(LEFT, &left);
+        harness.state_mut().navigate_panel(RIGHT, &right);
+        assert_eq!(
+            harness.state().panels[LEFT].active_tab().path,
+            std::fs::canonicalize(&left).unwrap()
+        );
+
+        harness.state_mut().start_hotlist(LEFT);
+        harness.step();
+        harness.step();
+        harness.key_press(Key::Enter);
+        harness.step();
+        harness.step();
+        assert!(harness.state().modal.is_none());
+        assert_eq!(
+            harness.state().panels[LEFT].active_tab().path,
+            std::fs::canonicalize(&fav_a).unwrap()
+        );
+        assert_eq!(
+            harness.state().panels[RIGHT].active_tab().path,
+            std::fs::canonicalize(&fav_b).unwrap()
+        );
+
+        // 驗證確實持久化至測試設定檔
+        let saved = Config::try_load(&root.join("test.ini")).unwrap();
+        assert_eq!(saved.hotlist.len(), 1);
 
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);

@@ -19,6 +19,17 @@ pub struct TabConfig {
     pub filter: String,
 }
 
+/// 目錄熱清單（Directory Hotlist）中的單一書籤項目。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HotlistItem {
+    /// 書籤顯示名稱。
+    pub title: String,
+    /// 點選後作用中面板要切換的目錄路徑。
+    pub path: String,
+    /// 選填：同時切換對面面板的目錄路徑（留空則不動對面面板）。
+    pub target_path: String,
+}
+
 impl Default for TabConfig {
     fn default() -> Self {
         Self {
@@ -447,6 +458,8 @@ pub struct Config {
     pub keymap_preset: KeymapPreset,
     /// 自訂快速鍵：(指令識別字, 以空白分隔的按鍵)，只含與目前方案預設不同的指令。
     pub shortcuts: Vec<(String, String)>,
+    /// 目錄熱清單（常用資料夾書籤）。
+    pub hotlist: Vec<HotlistItem>,
 }
 
 /// 字型大小下限：太小會難以閱讀。
@@ -534,6 +547,7 @@ impl Default for Config {
             unrar_path: String::new(),
             keymap_preset: KeymapPreset::default(),
             shortcuts: Vec::new(),
+            hotlist: Vec::new(),
         }
     }
 }
@@ -815,6 +829,23 @@ impl Config {
                         cfg.command_history.push(value);
                     }
                 }
+                "hotlist_title" => {
+                    cfg.hotlist.push(HotlistItem {
+                        title: value,
+                        path: String::new(),
+                        target_path: String::new(),
+                    });
+                }
+                "hotlist_path" => {
+                    if let Some(item) = cfg.hotlist.last_mut() {
+                        item.path = value;
+                    }
+                }
+                "hotlist_target" => {
+                    if let Some(item) = cfg.hotlist.last_mut() {
+                        item.target_path = value;
+                    }
+                }
                 _ if key.starts_with("shortcut.") => {
                     let id = &key["shortcut.".len()..];
                     cfg.shortcuts
@@ -867,6 +898,8 @@ impl Config {
         cfg.right_active = right_active.min(right_tabs.len() - 1);
         cfg.left_tabs = left_tabs;
         cfg.right_tabs = right_tabs;
+        // 移除缺少有效路徑的殘缺熱清單項目。
+        cfg.hotlist.retain(|item| !item.path.trim().is_empty());
         let limit = cfg
             .command_history_limit
             .clamp(MIN_HISTORY_LIMIT, MAX_HISTORY_LIMIT);
@@ -988,6 +1021,19 @@ impl Config {
         out.push_str(&format!("keymap_preset={}\n", self.keymap_preset.code()));
         for (id, keys) in &self.shortcuts {
             out.push_str(&format!("shortcut.{id}={}\n", encode_value(keys)));
+        }
+        for item in &self.hotlist {
+            if item.path.trim().is_empty() {
+                continue;
+            }
+            out.push_str(&format!("hotlist_title={}\n", encode_value(&item.title)));
+            out.push_str(&format!("hotlist_path={}\n", encode_value(&item.path)));
+            if !item.target_path.trim().is_empty() {
+                out.push_str(&format!(
+                    "hotlist_target={}\n",
+                    encode_value(&item.target_path)
+                ));
+            }
         }
         for tab in &self.left_tabs {
             out.push_str(&format!("left_tab={}\n", encode_value(&tab.path)));
@@ -1166,6 +1212,18 @@ mod tests {
             extract_to_subfolder: true,
             rar_path: "/opt/homebrew/bin/rar".to_string(),
             unrar_path: "/opt/homebrew/bin/unrar".to_string(),
+            hotlist: vec![
+                HotlistItem {
+                    title: "Projects".to_string(),
+                    path: "/tmp/projects".to_string(),
+                    target_path: "/tmp/deploy".to_string(),
+                },
+                HotlistItem {
+                    title: "Downloads".to_string(),
+                    path: "/tmp/downloads".to_string(),
+                    target_path: String::new(),
+                },
+            ],
             ..Config::default()
         };
 
@@ -1217,6 +1275,12 @@ mod tests {
         assert!(parsed.extract_to_subfolder);
         assert_eq!(parsed.rar_path, "/opt/homebrew/bin/rar");
         assert_eq!(parsed.unrar_path, "/opt/homebrew/bin/unrar");
+        assert_eq!(parsed.hotlist.len(), 2);
+        assert_eq!(parsed.hotlist[0].title, "Projects");
+        assert_eq!(parsed.hotlist[0].path, "/tmp/projects");
+        assert_eq!(parsed.hotlist[0].target_path, "/tmp/deploy");
+        assert_eq!(parsed.hotlist[1].title, "Downloads");
+        assert_eq!(parsed.hotlist[1].target_path, "");
     }
 
     #[test]

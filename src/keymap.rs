@@ -85,6 +85,7 @@ pub enum Command {
     CloseTab,
     NextTab,
     PrevTab,
+    DirectoryHotlist,
     // 選取與檢視
     SelectAll,
     DeselectAll,
@@ -163,7 +164,7 @@ impl Category {
 
 impl Command {
     /// 所有指令（說明畫面依此順序列出）。
-    pub const ALL: [Command; 58] = [
+    pub const ALL: [Command; 59] = [
         Command::DrivesLeft,
         Command::DrivesRight,
         Command::Back,
@@ -178,6 +179,7 @@ impl Command {
         Command::CloseTab,
         Command::NextTab,
         Command::PrevTab,
+        Command::DirectoryHotlist,
         Command::SelectAll,
         Command::DeselectAll,
         Command::SelectMask,
@@ -241,6 +243,7 @@ impl Command {
             Command::CloseTab => tr!("Close tab"),
             Command::NextTab => tr!("Next tab"),
             Command::PrevTab => tr!("Previous tab"),
+            Command::DirectoryHotlist => tr!("Directory Hotlist"),
             Command::SelectAll => tr!("Select All"),
             Command::DeselectAll => tr!("Deselect all"),
             Command::SelectMask => tr!("Select mask"),
@@ -301,9 +304,8 @@ impl Command {
         use Command::*;
         match self {
             DrivesLeft | DrivesRight | Back | Forward | GoUp | OpenCursor | OpenInNewTab
-            | SwapDirs | SwapPanels | NewTab | NewTabBackground | CloseTab | NextTab | PrevTab => {
-                Category::Navigation
-            }
+            | SwapDirs | SwapPanels | NewTab | NewTabBackground | CloseTab | NextTab | PrevTab
+            | DirectoryHotlist => Category::Navigation,
             SelectAll
             | DeselectAll
             | SelectMask
@@ -573,6 +575,7 @@ impl Keymap {
             (k(Key::W).ctrl(), CloseTab),
             (k(Key::Tab).ctrl(), NextTab),
             (k(Key::Tab).ctrl().shift(), PrevTab),
+            (k(Key::D).ctrl(), DirectoryHotlist),
             // 選取與檢視
             (k(Key::A).ctrl(), SelectAll),
             (k(Key::Plus).ctrl(), SelectAll),
@@ -698,6 +701,8 @@ impl Keymap {
             (k(Key::CloseBracket).cmd().shift(), NextTab),
             (k(Key::Tab).ctrl().shift(), PrevTab),
             (k(Key::OpenBracket).cmd().shift(), PrevTab),
+            (k(Key::B).cmd(), DirectoryHotlist),
+            (k(Key::D).ctrl(), DirectoryHotlist),
             // 選取與檢視
             (k(Key::A).cmd(), SelectAll),
             (k(Key::A).ctrl(), SelectAll),
