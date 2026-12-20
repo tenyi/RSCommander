@@ -26,6 +26,9 @@ pub fn strip_extended_prefix(path: &str) -> String {
     }
 }
 
+/// 檔名是否不分大小寫：Windows 與 macOS（APFS 預設）是，其他 Unix 區分大小寫。
+pub const CASE_INSENSITIVE_FS: bool = cfg!(any(windows, target_os = "macos"));
+
 /// Key used for path equality comparisons (case-insensitive on Windows and
 /// macOS, separators normalised, extended prefix removed).
 pub fn path_key(path: &Path) -> String {
@@ -36,8 +39,7 @@ pub fn path_key(path: &Path) -> String {
         text
     };
     let text = text.trim_end_matches(KEY_SEP);
-    // Windows 與 macOS（APFS 預設）檔名不分大小寫；其他 Unix 區分大小寫。
-    if cfg!(any(windows, target_os = "macos")) {
+    if CASE_INSENSITIVE_FS {
         text.to_lowercase()
     } else {
         text.to_string()

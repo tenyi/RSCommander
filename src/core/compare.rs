@@ -492,7 +492,7 @@ fn scan_listed_files(dir: &Path, show_hidden: bool) -> io::Result<BTreeMap<Strin
             continue;
         }
         // 只有不分大小寫的檔案系統才把大小寫不同的檔名視為同一個。
-        let key = if cfg!(any(windows, target_os = "macos")) {
+        let key = if super::platform::CASE_INSENSITIVE_FS {
             name.to_lowercase()
         } else {
             name.clone()
@@ -857,6 +857,26 @@ mod tests {
     }
 
     #[test]
+    fn names_differing_only_in_case_are_distinct_on_case_sensitive_fs() {
+        if crate::core::platform::CASE_INSENSITIVE_FS {
+            return;
+        }
+        let root = temp_dir("case-sensitive");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("ReadMe.TXT"), b"case").unwrap();
+        std::fs::write(right.join("readme.txt"), b"case").unwrap();
+
+        let cmp = compare_file_lists(&left, &right, true).unwrap();
+        assert_eq!(cmp.left_only, vec!["ReadMe.TXT"]);
+        assert_eq!(cmp.right_only, vec!["readme.txt"]);
+        assert!(cmp.same_names.is_empty());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
     fn compare_file_lists_classifies_missing_newer_and_size_mismatch() {
         let root = temp_dir("lists");
         let left = root.join("left");
@@ -885,9 +905,12 @@ mod tests {
         // 同時間但大小不同 → 兩邊都要選取。
         write(&left, "size_diff.txt", b"short", base);
         write(&right, "size_diff.txt", b"longer content", base);
-        // 檔名大小寫不同仍視為同一檔案（相同時間與大小）。
-        write(&left, "ReadMe.TXT", b"case", base);
-        write(&right, "readme.txt", b"case", base);
+        // 檔名大小寫不同在不分大小寫的檔案系統上視為同一檔案（相同時間與大小）；
+        // 區分大小寫的系統另有測試。
+        if crate::core::platform::CASE_INSENSITIVE_FS {
+            write(&left, "ReadMe.TXT", b"case", base);
+            write(&right, "readme.txt", b"case", base);
+        }
         // 大小相同但時間不同 → 以較新的一側選取（左邊較新）。
         write(&left, "same_size_diff_time.txt", b"aa", base + 10);
         write(&right, "same_size_diff_time.txt", b"bb", base);
@@ -901,8 +924,14 @@ mod tests {
         );
         assert_eq!(cmp.right_newer, vec!["right_newer.txt"]);
         assert_eq!(cmp.size_diff_same_time, vec!["size_diff.txt"]);
-        assert_eq!(cmp.same_files, 2); // same.txt + readme.txt（大小寫不同）
-        assert_eq!(cmp.same_names.len(), 2);
+        // same.txt；不分大小寫的檔案系統上再加 readme.txt（大小寫不同）。
+        let expected_same: usize = if crate::core::platform::CASE_INSENSITIVE_FS {
+            2
+        } else {
+            1
+        };
+        assert_eq!(cmp.same_files as usize, expected_same);
+        assert_eq!(cmp.same_names.len(), expected_same);
         assert!(cmp.same_names.iter().any(|n| n == "same.txt"));
         assert_eq!(cmp.difference_count(), 6);
 

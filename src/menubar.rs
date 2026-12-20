@@ -212,8 +212,14 @@ mod tests {
                 .accesskit_node()
                 .toggled()
         };
-        assert_eq!(selected(&harness, Command::ViewModeBrief), Some(egui::accesskit::Toggled::True));
-        assert_ne!(selected(&harness, Command::ViewModeFull), Some(egui::accesskit::Toggled::True));
+        assert_eq!(
+            selected(&harness, Command::ViewModeBrief),
+            Some(egui::accesskit::Toggled::True)
+        );
+        assert_ne!(
+            selected(&harness, Command::ViewModeFull),
+            Some(egui::accesskit::Toggled::True)
+        );
     }
 
     #[test]

@@ -278,8 +278,16 @@ mod tests {
     #[test]
     fn top_menus_have_no_leading_trailing_or_doubled_separators() {
         for menu in TOP_MENUS {
-            assert!(!menu.entries.first().unwrap().is_separator(), "{}", menu.title);
-            assert!(!menu.entries.last().unwrap().is_separator(), "{}", menu.title);
+            assert!(
+                !menu.entries.first().unwrap().is_separator(),
+                "{}",
+                menu.title
+            );
+            assert!(
+                !menu.entries.last().unwrap().is_separator(),
+                "{}",
+                menu.title
+            );
             for pair in menu.entries.windows(2) {
                 assert!(
                     !(pair[0].is_separator() && pair[1].is_separator()),
@@ -331,7 +339,10 @@ mod tests {
 
     #[test]
     fn command_and_action_accessors() {
-        assert_eq!(MenuEntry::Command(Command::Help).command(), Some(Command::Help));
+        assert_eq!(
+            MenuEntry::Command(Command::Help).command(),
+            Some(Command::Help)
+        );
         assert_eq!(MenuEntry::Action(AppAction::Quit).command(), None);
         assert_eq!(MenuEntry::Separator.command(), None);
         assert_eq!(MenuEntry::Separator.label(), None);

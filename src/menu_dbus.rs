@@ -34,7 +34,10 @@ pub struct EventSink {
 
 impl EventSink {
     /// `wake` 於每次送出事件後呼叫（通常是 `ctx.request_repaint()`）。
-    pub fn new(tx: Sender<MenuEntry>, wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) -> Self {
+    pub fn new(
+        tx: Sender<MenuEntry>,
+        wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
         Self { tx, wake }
     }
 
@@ -383,7 +386,11 @@ impl GtkMenu {
             .iter()
             .enumerate()
             .map(|(index, items)| {
-                (0, index as u32, items.iter().map(gmenu_item_props).collect())
+                (
+                    0,
+                    index as u32,
+                    items.iter().map(gmenu_item_props).collect(),
+                )
             })
             .collect()
     }
@@ -605,7 +612,10 @@ mod tests {
     #[test]
     fn get_layout_reply_matches_dbusmenu_signature() {
         // com.canonical.dbusmenu 規定：GetLayout 回傳 (u, (ia{sv}av))。
-        assert_eq!(<LayoutReply as Type>::SIGNATURE.to_string(), "(u(ia{sv}av))");
+        assert_eq!(
+            <LayoutReply as Type>::SIGNATURE.to_string(),
+            "(u(ia{sv}av))"
+        );
     }
 
     #[test]
@@ -663,7 +673,9 @@ mod tests {
     #[test]
     fn group_properties_take_integer_ids() {
         // 規格為 GetGroupProperties(ai, as)。
-        let reply = menu().get_group_properties(vec![1, 2, 9999], vec![]).unwrap();
+        let reply = menu()
+            .get_group_properties(vec![1, 2, 9999], vec![])
+            .unwrap();
         assert_eq!(reply.len(), 2, "不存在的編號應被略過");
     }
 
@@ -689,13 +701,19 @@ mod tests {
         for items in &menus {
             for item in items {
                 if let GItem::Submenu { menu, .. } | GItem::Section { menu } = item {
-                    assert!((*menu as usize) < menus.len(), "連結指向不存在的選單 {menu}");
+                    assert!(
+                        (*menu as usize) < menus.len(),
+                        "連結指向不存在的選單 {menu}"
+                    );
                     referenced[*menu as usize] += 1;
                 }
             }
         }
         assert_eq!(referenced[0], 0, "根選單不應被連結");
-        assert!(referenced[1..].iter().all(|n| *n == 1), "每個選單必須剛好被連結一次");
+        assert!(
+            referenced[1..].iter().all(|n| *n == 1),
+            "每個選單必須剛好被連結一次"
+        );
     }
 
     #[test]
@@ -720,7 +738,10 @@ mod tests {
         let actions = GtkActions::new(EventSink::new(std::sync::mpsc::channel().0, None)).list();
         for action in leaves {
             let bare = action.strip_prefix("app.").expect("動作需以 app. 開頭");
-            assert!(actions.iter().any(|name| name == bare), "{action} 沒有對應動作");
+            assert!(
+                actions.iter().any(|name| name == bare),
+                "{action} 沒有對應動作"
+            );
         }
     }
 
@@ -741,7 +762,11 @@ mod tests {
             .iter()
             .filter(|i| matches!(i, GItem::Section { .. }))
             .count();
-        let separators = TOP_MENUS[0].entries.iter().filter(|e| e.is_separator()).count();
+        let separators = TOP_MENUS[0]
+            .entries
+            .iter()
+            .filter(|e| e.is_separator())
+            .count();
         assert_eq!(sections, separators + 1);
     }
 
@@ -777,7 +802,11 @@ mod tests {
             rx.try_recv().unwrap(),
             MenuEntry::Command(crate::keymap::Command::Refresh)
         );
-        assert!(actions.activate("nope".into(), vec![], PropMap::new()).is_err());
+        assert!(
+            actions
+                .activate("nope".into(), vec![], PropMap::new())
+                .is_err()
+        );
         assert!(rx.try_recv().is_err());
     }
 
