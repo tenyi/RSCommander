@@ -18,6 +18,8 @@ use crate::menu::{AppAction, MenuEntry, TOP_MENUS};
 
 /// 已安裝到 `NSApp` 的原生選單列。
 pub struct NativeMenu {
+    /// 選單本體：muda 的 `Menu` 被 drop 時會清掉 NSMenu 的項目，須保持存活。
+    _menu: Menu,
     /// 三種檢視模式的打勾項目。
     view_mode_items: HashMap<ViewMode, CheckMenuItem>,
 }
@@ -118,5 +120,11 @@ pub fn install(version: &str) -> Option<(NativeMenu, HashMap<String, MenuEntry>)
     }
 
     menu.init_for_nsapp();
-    Some((NativeMenu { view_mode_items }, actions))
+    Some((
+        NativeMenu {
+            _menu: menu,
+            view_mode_items,
+        },
+        actions,
+    ))
 }
