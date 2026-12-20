@@ -319,11 +319,10 @@ impl IconTheme {
     }
 }
 
-/// 應用程式圖示樣式（預設為 Rust 暖石板雙面清單 `SplitSlate`）。
+/// 應用程式圖示樣式（預設為 Rust 暖橘銅／深石板藍活頁索引資料夾 `TabsRust`）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum AppIconStyle {
-    /// Rust 暖橘銅／深石板藍：光暗雙面清單（預設，下排左一）
-    #[default]
+    /// Rust 暖橘銅／深石板藍：光暗雙面清單
     SplitSlate,
     /// Rust 暖橘銅／深石板藍：雙頁書扉
     FolioRust,
@@ -331,7 +330,8 @@ pub enum AppIconStyle {
     GlassRust,
     /// Rust 暖橘銅／深石板藍：雙色折帶
     RibbonRust,
-    /// Rust 暖橘銅／深石板藍：活頁索引資料夾
+    /// Rust 暖橘銅／深石板藍：活頁索引資料夾（預設）
+    #[default]
     TabsRust,
     /// Rust 暖橘銅／深石板藍：指揮官星芒
     StarRust,
