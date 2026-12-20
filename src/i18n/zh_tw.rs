@@ -9,8 +9,8 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("Create ZIP", "建立 ZIP"),
     ("Synchronize", "同步"),
     (
-        "RSCommander 0.12 - F1 Help | Tab switch panel | Insert/Space select",
-        "RSCommander 0.12 - F1 說明 | Tab 切換面板 | Insert/空白鍵 選取",
+        "RSCommander 0.13 - F1 Help | Tab switch panel | Insert/Space select",
+        "RSCommander 0.13 - F1 說明 | Tab 切換面板 | Insert/空白鍵 選取",
     ),
     ("Folder: {}", "資料夾：{}"),
     ("Cannot open folder: {}", "無法開啟資料夾：{}"),
