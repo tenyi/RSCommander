@@ -1,6 +1,6 @@
 # RSCommander Handoff
 
-> 更新時間：2026-12-18，已完成繁體中文 i18n、Rust 2024、macOS 風格設定畫面（深淺色外觀 + 圖示主題與 App Icon 切換 + Shortcuts 分頁）、Quick View Markdown / Mermaid 預覽、macOS 預設 Cmd 快速鍵、關閉視窗背景作業確認、捲動位置記憶、Find Files Feed to listbox 與進階篩選條件（大小 / 日期 / 屬性）、擬物化外觀收尾、高解析去背圖示主題包與 macOS `.app` 打包，以及移到回收筒 / 垃圾桶的細部進度與取消（0.12.0）。下一個任務建議見第 4 節。
+> 更新時間：2026-12-20，已完成繁體中文 i18n、Rust 2024、macOS 風格設定畫面（General / Display / Appearance / Operation / Tools & Viewer / Archives / Shortcuts 分頁）、Quick View Markdown / Mermaid 預覽、Total Commander / macOS 雙快速鍵配置方案、右鍵選單、關閉視窗背景作業確認、捲動位置記憶、Find Files Feed to listbox 與進階篩選條件、高解析去背圖示主題包與 macOS `.app` 打包／安裝腳本、回收筒細部進度與取消、SHA-256 / MD5 校驗檔建立與驗證、檔案分割與合併（`.001`/`.crc` + CRC-32），以及慢點兩下就地編輯檔名（0.12.0）。下一個任務建議見第 4 節。
 > 專案根目錄：目前在 macOS `/Users/tenyi/Projects/RSCommander`（git repo，main 分支）；早期 session 在 Windows `D:\Git\RSCommander` 開發。
 > 使用者語言：繁體中文；文件與回覆用繁中，UI 原始字串用英文（同時是翻譯 key）且避免非 ASCII 裝飾字元；繁中譯文在 `src/i18n/zh_tw.rs`。
 
@@ -18,12 +18,27 @@
 ## 2. 目前狀態
 
 - 版本：`Cargo.toml` = **0.12.0**（edition 2024）；UI 狀態列顯示 `RSCommander 0.12`。
-- 測試：**114 passed, 0 failed**（macOS：`cargo test --offline`）。`cargo fmt --check` 與 `cargo build --release --offline` 通過；`./scripts/package_macos.sh` 成功產出 `target/macos/RSCommander.app`。
-- macOS 實機驗證：以臨時 `.app` 包裝 debug 執行檔啟動，截圖確認圖示、擬物化工具列 / 功能鍵列、日期、剩餘空間、磁碟區按鈕（`/`、`Recovery` 等）都正常顯示。
-- Git：回收筒進度 / 取消（分支 `feat/trash-progress-cancel`）已 fast-forward 合併至 `main` 並推送至 `origin/main`。
-- 未 commit（刻意）：`.gitignore` 新增的排除項、`.projectmem/` 與 `.codegraph/` 資料夾。新工作請先開分支再改。
+- 測試：**176 passed, 0 failed**（macOS：`cargo test --offline`）。`cargo fmt --check` 與 `cargo clippy --all-targets --offline -- -D warnings` 零警告通過；`./scripts/package_macos.sh` 與 `./scripts/install_macos.sh` 可建置並安裝 `RSCommander.app`。
+- Git：最新 `main` commit 為 `4db34d9 feat(rename): 新增慢點兩下就地編輯檔名與設定開關`（已合併 `feat/checksum`、`feat/split-combine`、`feat/inline-rename`）；本機 `main` 領先 `origin/main`，尚未 push。
+- 未 commit（刻意）：`.gitignore` 排除的 `.projectmem/` 與 `.codegraph/` 資料夾。新工作請先開分支再改。
 
 ## 3. 近期已完成
+
+### 慢點兩下就地編輯檔名（`4db34d9`，已合併至 `main`）
+
+- **設定與介面（`src/core/config.rs`、`src/settings_ui.rs`）**：新增 `slow_click_rename: bool`（預設 `true`，持久化至 `rscommander.ini`），於「設定 → 操作 → 滑鼠與選取」提供開關，啟用「單擊開啟」時自動停用避免衝突，並支援還原預設值。
+- **觸發與編輯流程（`src/app.rs`）**：僅於作用中面板已選中列的「檔名欄位」無修飾鍵再次左鍵單擊時預約（`SLOW_CLICK_RENAME_DELAY = 400 ms`），確認非雙擊開啟後進入就地編輯；封存檔內、搜尋結果視圖與 `..` 不觸發。進入時檔案預選主檔名（不含副檔名），資料夾／無副檔名檔案／`.gitignore` 類隱藏檔全選；`Enter` 提交改名（呼叫 `ops::rename_in_place`，失敗顯示錯誤並保留編輯框）、`Esc` 取消、失焦自動提交；`Shift+F6` 維持既有改名對話框。
+- **測試與譯文**：補齊繁體中文譯文與 `inline_rename_selects_stem_for_files_and_full_name_for_dirs`、`slow_click_inline_rename_renames_file_and_respects_setting` 等測試（總計 176 passed）。
+
+### 檔案分割與合併（`02e30e0`，已合併至 `main`）
+
+- **核心（`src/core/split.rs`）**：零新增相依，複用 `flate2::Crc` 計算 IEEE CRC-32；支援 Total Commander `.001`/`.002`… + `.crc` 格式（解析含 UTF-8 BOM 與路徑穿越防護）、常用預設大小 / 自訂大小（`B/KB/MB/GB`）/ 依份數平均分割，64 KiB 串流與取消清理殘檔。
+- **UI、快速鍵與右鍵選單（`src/app.rs`、`src/icons.rs`、`src/keymap.rs`、`src/context_menu.rs`）**：新增 `Icon::Split` / `Icon::Combine`、`Command::SplitFile` / `Command::CombineFiles`、工具列智慧按鈕（在 `.001`/`.crc` 上自動開啟合併，否則分割）、合併 CRC-32 不符警告對話框與 2 個 `egui_kittest` 端對端測試。
+
+### SHA-256 / MD5 校驗檔建立與驗證（`7bd1dfb`，已合併至 `main`）
+
+- **核心（`src/core/checksum.rs`）**：支援 SHA-256 / MD5 雜湊計算、單一或每檔獨立校驗檔建立，以及相容 GNU / BSD 格式的批次驗證與取消／進度回報。
+- **UI、快速鍵與右鍵選單**：新增 `Icon::Checksum`、工具列智慧按鈕（在 `.sha256`/`.md5` 上自動驗證，否則建立）、驗證結果總覽對話框與端對端測試。
 
 ### 回收筒 / 垃圾桶細部進度與取消（0.12.0，已合併至 `main`）
 
@@ -219,7 +234,9 @@
 
 ```
 src/
-  app.rs            egui UI、快捷鍵、對話框、背景工作、Quick View、Finder、Compare、Sync、Compare file lists、Shift+F5、macOS 風格設定畫面（Display / Appearance / Colors / Shortcuts）
+  app.rs            egui UI、快捷鍵、對話框、背景工作、Quick View、Finder、Compare、Sync、Compare file lists、Shift+F5、慢點兩下就地編輯檔名
+  settings_ui.rs    macOS 風格設定畫面（General / Display / Appearance / Operation / Tools & Viewer / Archives / Shortcuts 分頁與 AppPrefs）
+  context_menu.rs   檔案列、路徑列、分頁列與空白區域右鍵選單
   panel.rs          Tab / Panel 狀態、ZIP 封存瀏覽、歷史、每目錄游標 / 選取記憶（含 select_files_by_names、compare_side）
   viewer.rs         F3 / Quick View 文字與 hex 載入
   mdview.rs         Quick View Markdown 預覽與 Mermaid SVG 點陣化（egui_commonmark + fermaid + resvg）
