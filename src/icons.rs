@@ -58,10 +58,11 @@ pub enum Icon {
     Combine,
     Bookmark,
     Queue,
+    Remote,
 }
 
 impl Icon {
-    pub const ALL: [Icon; 46] = [
+    pub const ALL: [Icon; 47] = [
         Icon::Parent,
         Icon::Folder,
         Icon::File,
@@ -108,6 +109,7 @@ impl Icon {
         Icon::Combine,
         Icon::Bookmark,
         Icon::Queue,
+        Icon::Remote,
     ];
 }
 
@@ -659,7 +661,8 @@ pub fn render_icon(icon: Icon, size: usize) -> Canvas {
         | Icon::Split
         | Icon::Combine
         | Icon::Bookmark
-        | Icon::Queue => draw_tool_icon(&mut c, icon),
+        | Icon::Queue
+        | Icon::Remote => draw_tool_icon(&mut c, icon),
         _ => {
             draw_page(&mut c);
             draw_page_decoration(&mut c, icon);
@@ -1838,6 +1841,49 @@ fn draw_tool_icon(c: &mut Canvas, icon: Icon) {
                 shaft.min(top).min(bot)
             };
             c.fill(arrow, |_, _| WHITE);
+        }
+        Icon::Remote => {
+            // 3D 擬物化玻璃地球儀＋下方金屬網路連線底座，用於 FTP / FTPS / SFTP 遠端連線。
+            let globe = |x: f32, y: f32| circle(x, y, 32.0, 27.0, 19.0);
+            c.fill_soft(|x, y| globe(x, y - 2.0), |_, _| alpha(BLACK, 0.42), 2.2);
+            c.fill(globe, |x, y| {
+                let dx = (x - 26.0) / 24.0;
+                let dy = (y - 20.0) / 24.0;
+                let t = (dx * dx + dy * dy).sqrt().clamp(0.0, 1.0);
+                vgrad(t, 0.0, 1.0, hex(0x69D2FF), hex(0x0E4E9A))
+            });
+            // 地球經緯線（限於球體內部）。
+            let grid = |x: f32, y: f32| {
+                let inside = globe(x, y);
+                let eq = (y - 27.0).abs() - 1.1;
+                let lat1 = (y - 18.5).abs() - 0.9;
+                let lat2 = (y - 35.5).abs() - 0.9;
+                let mer0 = (x - 32.0).abs() - 1.1;
+                let rx = (x - 32.0) / 9.5;
+                let ry = (y - 27.0) / 18.5;
+                let ell = ((rx * rx + ry * ry).sqrt() - 1.0).abs() * 9.5 - 1.0;
+                let lines = eq.min(lat1).min(lat2).min(mer0).min(ell);
+                inside.max(lines)
+            };
+            c.fill(grid, |_, _| alpha(WHITE, 0.62));
+            c.stroke(globe, 1.4, alpha(hex(0x0B336B), 0.92));
+            gloss(c, globe, 8.0, 26.0, 0.45);
+
+            // 下方金屬底座與網路連線條。
+            let stem = |x: f32, y: f32| rbox(x, y, 29.0, 45.0, 35.0, 53.0, 1.2);
+            let bar = |x: f32, y: f32| rbox(x, y, 13.0, 51.0, 51.0, 56.5, 2.5);
+            let node = |x: f32, y: f32| rbox(x, y, 25.0, 49.5, 39.0, 58.0, 3.0);
+            c.fill(stem, |_, y| {
+                vgrad(y, 45.0, 53.0, hex(0xCFD7E2), hex(0x697687))
+            });
+            c.fill(bar, |_, y| {
+                vgrad(y, 51.0, 56.5, hex(0xE2E8F0), hex(0x748192))
+            });
+            c.stroke(bar, 1.0, alpha(hex(0x3B4552), 0.9));
+            c.fill(node, |_, y| {
+                vgrad(y, 49.5, 58.0, hex(0x5EE87C), hex(0x16803C))
+            });
+            c.stroke(node, 1.1, alpha(hex(0x0B4F24), 0.92));
         }
         _ => {}
     }

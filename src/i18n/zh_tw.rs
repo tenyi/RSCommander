@@ -1669,6 +1669,205 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("Queue: Paused ({})", "佇列：已暫停（{}）"),
     ("Queue: {} ({}%)", "佇列：{} 筆（{}%）"),
     ("Queue: {}", "佇列：{} 筆"),
+    // 遠端連線（FTP / FTPS / SFTP）
+    ("Remote", "遠端"),
+    ("Remote Connections (FTP / SFTP)", "遠端連線（FTP / SFTP）"),
+    ("Disconnect Remote Session", "中斷遠端連線"),
+    ("Remote Connections", "遠端連線管理"),
+    (
+        "Connect to SFTP, FTPS, or FTP servers. Passwords are kept in memory only.",
+        "連線至 SFTP、FTPS 或 FTP 伺服器。密碼僅保留於記憶體中，不寫入設定檔。",
+    ),
+    ("Saved connections", "已儲存連線"),
+    ("No saved connections yet.", "尚未儲存任何連線。"),
+    ("Name:", "名稱："),
+    ("Optional display name", "選填顯示名稱"),
+    ("Protocol:", "協定："),
+    ("Host:", "主機："),
+    ("Port:", "連接埠："),
+    ("Username:", "帳號："),
+    ("Key passphrase:", "私鑰口令："),
+    ("Password:", "密碼："),
+    ("Not saved to disk", "不寫入磁碟"),
+    ("Remote folder:", "遠端目錄："),
+    ("Private key:", "私鑰檔案："),
+    ("Optional SSH key path", "選填 SSH 私鑰路徑"),
+    (
+        "Accept self-signed TLS certificate",
+        "接受自簽或未受信任的 TLS 憑證",
+    ),
+    ("Connecting...", "連線中…"),
+    ("Save", "儲存"),
+    ("Connect", "連線"),
+    ("Disconnect", "中斷連線"),
+    ("Download", "下載"),
+    ("Upload", "上傳"),
+    ("Downloading", "下載中"),
+    ("Uploading", "上傳中"),
+    ("Download from remote", "從遠端下載"),
+    ("Upload to remote", "上傳至遠端"),
+    (
+        "Download {} item(s) to local folder:",
+        "將 {} 個項目下載至本機資料夾：",
+    ),
+    ("Upload {} item(s) to {}:", "將 {} 個項目上傳至 {}："),
+    ("Overwrite existing local files", "覆寫既有的本機檔案"),
+    ("Destination folder does not exist.", "目標資料夾不存在。"),
+    ("Rename on remote", "遠端重新命名"),
+    ("Rename '{}' to:", "將「{}」重新命名為："),
+    (
+        "Downloaded {} file(s), {} bytes{}",
+        "已下載 {} 個檔案，共 {} 位元組{}",
+    ),
+    (
+        "Uploaded {} file(s), {} bytes{}",
+        "已上傳 {} 個檔案，共 {} 位元組{}",
+    ),
+    ("Host name cannot be empty.", "主機名稱不可為空白。"),
+    (
+        "Host name contains invalid characters.",
+        "主機名稱包含無效字元。",
+    ),
+    (
+        "Port must be between 1 and 65535.",
+        "連接埠必須介於 1 與 65535 之間。",
+    ),
+    ("SFTP requires a username.", "SFTP 連線必須填寫帳號。"),
+    (
+        "Username contains invalid characters.",
+        "帳號名稱包含無效字元。",
+    ),
+    ("Invalid remote item name.", "無效的遠端項目名稱。"),
+    (
+        "Remote item name contains invalid characters.",
+        "遠端項目名稱包含無效字元。",
+    ),
+    (
+        "Connection timed out while connecting to SFTP server.",
+        "連線至 SFTP 伺服器逾時。",
+    ),
+    ("SFTP authentication failed.", "SFTP 驗證失敗。"),
+    (
+        "Remote item\n{}\nPress F3 to view.",
+        "遠端項目\n{}\n請按 F3 檢視內容。",
+    ),
+    (
+        "Remote history entry requires an active remote session.",
+        "此遠端歷史紀錄需要作用中的遠端連線。",
+    ),
+    (
+        "Already at remote root (/). Click Disconnect to return to local folder.",
+        "已位於遠端根目錄（/）。點擊「中斷連線」可返回本機資料夾。",
+    ),
+    (
+        "Editing remote files directly is not supported. Download them with F5 first.",
+        "不支援直接編輯遠端檔案，請先按 F5 下載至本機。",
+    ),
+    (
+        "Folder size calculation is not supported on remote connections.",
+        "遠端連線不支援計算資料夾大小。",
+    ),
+    (
+        "Remote downloads require a local filesystem folder in the other panel.",
+        "遠端下載需要另一側面板為本機檔案系統資料夾。",
+    ),
+    (
+        "No file or folder selected to download.",
+        "未選取要下載的檔案或資料夾。",
+    ),
+    ("Remote session is no longer connected.", "遠端連線已中斷。"),
+    (
+        "Uploading directly from an archive is not supported. Extract first.",
+        "不支援直接從壓縮檔內上傳，請先解壓縮。",
+    ),
+    (
+        "No file or folder selected to upload.",
+        "未選取要上傳的檔案或資料夾。",
+    ),
+    (
+        "Copying in place is not supported on remote connections.",
+        "遠端連線不支援同目錄複製改名。",
+    ),
+    (
+        "Packing is not supported on remote connections. Download files first.",
+        "遠端連線不支援封存壓縮，請先下載檔案。",
+    ),
+    (
+        "Checksums are not supported in archives or remote panels.",
+        "壓縮檔與遠端面板不支援校驗碼功能。",
+    ),
+    (
+        "Splitting files is not supported in archives or remote panels.",
+        "壓縮檔與遠端面板不支援分割檔案。",
+    ),
+    (
+        "Combining files is not supported in archives or remote panels.",
+        "壓縮檔與遠端面板不支援合併檔案。",
+    ),
+    (
+        "No file or folder selected to rename.",
+        "未選取要重新命名的檔案或資料夾。",
+    ),
+    (
+        "Use F5 to download from remote or Shift+F6 to rename on the server.",
+        "請使用 F5 從遠端下載，或按 Shift+F6 在伺服器上重新命名。",
+    ),
+    (
+        "Remote rename supports one item at a time.",
+        "遠端重新命名一次僅支援單一項目。",
+    ),
+    (
+        "Use F5 to upload local files to the remote server.",
+        "請使用 F5 將本機檔案上傳至遠端伺服器。",
+    ),
+    (
+        "Creating empty files directly on remote servers is not supported.",
+        "不支援直接在遠端伺服器建立空白檔案。",
+    ),
+    (
+        "Multi-rename is only available for local filesystem folders.",
+        "批次更名僅支援本機檔案系統資料夾。",
+    ),
+    (
+        "Clipboard copy/cut is only available for local filesystem files.",
+        "剪貼簿複製／剪下僅支援本機檔案系統檔案。",
+    ),
+    (
+        "Cannot paste into an archive or remote panel. Open a local folder first.",
+        "無法貼上至壓縮檔或遠端面板，請先開啟本機資料夾。",
+    ),
+    (
+        "Find Files is only available for local filesystem folders.",
+        "尋找檔案僅支援本機檔案系統資料夾。",
+    ),
+    (
+        "Active panel is not connected to a remote server.",
+        "目前作用中面板未連線至遠端伺服器。",
+    ),
+    (
+        "Failed to return to local folder: {}",
+        "無法返回本機資料夾：{}",
+    ),
+    ("Disconnected from {}", "已中斷與 {} 的連線"),
+    ("Connecting to {}...", "正在連線至 {}…"),
+    ("Loading remote folder {}...", "正在讀取遠端資料夾 {}…"),
+    ("Cannot open remote folder", "無法開啟遠端資料夾"),
+    ("Created remote folder: {}", "已建立遠端資料夾：{}"),
+    ("Rename failed", "重新命名失敗"),
+    ("Loading remote file {}...", "正在讀取遠端檔案 {}…"),
+    ("Cannot view remote file", "無法檢視遠端檔案"),
+    (
+        "Remote worker ended unexpectedly.",
+        "遠端背景工作意外中止。",
+    ),
+    ("Connected to {}", "已連線至 {}"),
+    ("Connection failed: {}", "連線失敗：{}"),
+    ("Remote folder: {}{}", "遠端資料夾：{}{}"),
+    (
+        "Failed to save remote profiles: {}",
+        "儲存遠端連線設定失敗：{}",
+    ),
+    ("Remote connection profile saved.", "已儲存遠端連線設定。"),
     (crate::keymap::FIXED_KEYS_HELP, FIXED_KEYS_HELP),
 ];
 

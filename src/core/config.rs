@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use super::archive::PackFormat;
 use super::listing::{SortColumn, SortOrder};
+use super::remote::{RemoteProfile, RemoteProtocol};
 use crate::i18n::Language;
 use crate::keymap::KeymapPreset;
 
@@ -169,10 +170,11 @@ pub enum ToolbarButton {
     Checksum,
     Split,
     Queue,
+    Remote,
 }
 
 impl ToolbarButton {
-    pub const ALL: [ToolbarButton; 15] = [
+    pub const ALL: [ToolbarButton; 16] = [
         ToolbarButton::Help,
         ToolbarButton::Settings,
         ToolbarButton::Filter,
@@ -188,6 +190,7 @@ impl ToolbarButton {
         ToolbarButton::Checksum,
         ToolbarButton::Split,
         ToolbarButton::Queue,
+        ToolbarButton::Remote,
     ];
 
     pub fn code(self) -> &'static str {
@@ -207,6 +210,7 @@ impl ToolbarButton {
             Self::Checksum => "checksum",
             Self::Split => "split",
             Self::Queue => "queue",
+            Self::Remote => "remote",
         }
     }
 
@@ -754,6 +758,8 @@ pub struct Config {
     pub shortcuts: Vec<(String, String)>,
     /// 目錄熱清單（常用資料夾書籤）。
     pub hotlist: Vec<HotlistItem>,
+    /// 遠端連線設定清單（FTP / FTPS / SFTP；絕不包含密碼）。
+    pub remote_profiles: Vec<RemoteProfile>,
 }
 
 /// 字型大小下限：太小會難以閱讀。
@@ -852,6 +858,7 @@ impl Default for Config {
             keymap_preset: KeymapPreset::default(),
             shortcuts: Vec::new(),
             hotlist: Vec::new(),
+            remote_profiles: Vec::new(),
         }
     }
 }
@@ -1183,6 +1190,50 @@ impl Config {
                         item.target_path = value;
                     }
                 }
+                "remote_name" => {
+                    cfg.remote_profiles.push(RemoteProfile {
+                        name: value,
+                        ..RemoteProfile::default()
+                    });
+                }
+                "remote_protocol" => {
+                    if let Some(profile) = cfg.remote_profiles.last_mut() {
+                        profile.protocol = RemoteProtocol::from_code(&value);
+                    }
+                }
+                "remote_host" => {
+                    if let Some(profile) = cfg.remote_profiles.last_mut() {
+                        profile.host = value.trim().to_string();
+                    }
+                }
+                "remote_port" => {
+                    if let Some(profile) = cfg.remote_profiles.last_mut()
+                        && let Ok(p) = value.trim().parse::<u16>()
+                        && p > 0
+                    {
+                        profile.port = p;
+                    }
+                }
+                "remote_user" => {
+                    if let Some(profile) = cfg.remote_profiles.last_mut() {
+                        profile.username = value;
+                    }
+                }
+                "remote_dir" => {
+                    if let Some(profile) = cfg.remote_profiles.last_mut() {
+                        profile.remote_dir = value;
+                    }
+                }
+                "remote_key" => {
+                    if let Some(profile) = cfg.remote_profiles.last_mut() {
+                        profile.key_path = value;
+                    }
+                }
+                "remote_accept_invalid_certs" => {
+                    if let Some(profile) = cfg.remote_profiles.last_mut() {
+                        profile.accept_invalid_certs = flag;
+                    }
+                }
                 _ if key.starts_with("shortcut.") => {
                     let id = &key["shortcut.".len()..];
                     cfg.shortcuts
@@ -1237,6 +1288,9 @@ impl Config {
         cfg.right_tabs = right_tabs;
         // 移除缺少有效路徑的殘缺熱清單項目。
         cfg.hotlist.retain(|item| !item.path.trim().is_empty());
+        // 移除缺少主機名稱的殘缺遠端連線設定。
+        cfg.remote_profiles
+            .retain(|profile| !profile.host.trim().is_empty());
         let limit = cfg
             .command_history_limit
             .clamp(MIN_HISTORY_LIMIT, MAX_HISTORY_LIMIT);
@@ -1407,6 +1461,40 @@ impl Config {
                     "hotlist_target={}\n",
                     encode_value(&item.target_path)
                 ));
+            }
+        }
+        // 遠端連線設定（僅存連線參數，絕不寫入密碼或金鑰口令）。
+        for profile in &self.remote_profiles {
+            if profile.host.trim().is_empty() {
+                continue;
+            }
+            out.push_str(&format!("remote_name={}\n", encode_value(&profile.name)));
+            out.push_str(&format!("remote_protocol={}\n", profile.protocol.code()));
+            out.push_str(&format!(
+                "remote_host={}\n",
+                encode_value(profile.host.trim())
+            ));
+            out.push_str(&format!("remote_port={}\n", profile.port));
+            if !profile.username.is_empty() {
+                out.push_str(&format!(
+                    "remote_user={}\n",
+                    encode_value(&profile.username)
+                ));
+            }
+            if !profile.remote_dir.trim().is_empty() {
+                out.push_str(&format!(
+                    "remote_dir={}\n",
+                    encode_value(profile.remote_dir.trim())
+                ));
+            }
+            if !profile.key_path.trim().is_empty() {
+                out.push_str(&format!(
+                    "remote_key={}\n",
+                    encode_value(profile.key_path.trim())
+                ));
+            }
+            if profile.accept_invalid_certs {
+                out.push_str("remote_accept_invalid_certs=1\n");
             }
         }
         for tab in &self.left_tabs {
@@ -1761,5 +1849,43 @@ mod tests {
             picked_standalone,
             PathBuf::from("/usr/local/bin/rscommander.ini")
         );
+    }
+
+    #[test]
+    fn round_trips_remote_profiles_without_passwords() {
+        let mut cfg = Config::default();
+        cfg.remote_profiles.push(RemoteProfile {
+            name: "Prod SFTP".to_string(),
+            protocol: RemoteProtocol::Sftp,
+            host: "sftp.example.com".to_string(),
+            port: 2222,
+            username: "deploy".to_string(),
+            remote_dir: "/srv/app".to_string(),
+            key_path: "/Users/me/.ssh/id_ed25519".to_string(),
+            accept_invalid_certs: false,
+        });
+        cfg.remote_profiles.push(RemoteProfile {
+            name: "NAS FTPS".to_string(),
+            protocol: RemoteProtocol::Ftps,
+            host: "192.168.1.50".to_string(),
+            port: 21,
+            username: "backup".to_string(),
+            remote_dir: "/backups".to_string(),
+            key_path: String::new(),
+            accept_invalid_certs: true,
+        });
+        // 缺少 host 的殘缺項目不應被序列化或保留。
+        cfg.remote_profiles.push(RemoteProfile {
+            name: "Broken".to_string(),
+            host: "   ".to_string(),
+            ..RemoteProfile::default()
+        });
+
+        let text = cfg.serialize();
+        assert!(!text.contains("password"));
+        let parsed = Config::parse(&text);
+        assert_eq!(parsed.remote_profiles.len(), 2);
+        assert_eq!(parsed.remote_profiles[0], cfg.remote_profiles[0]);
+        assert_eq!(parsed.remote_profiles[1], cfg.remote_profiles[1]);
     }
 }
