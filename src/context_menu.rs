@@ -10,6 +10,7 @@
 
 use eframe::egui::{self, Color32, RichText};
 
+use crate::core::config::ViewMode;
 use crate::core::listing::{SortColumn, SortOrder};
 use crate::icons::{Icon, IconSet};
 use crate::keymap::{Command, Keymap};
@@ -61,6 +62,7 @@ pub enum ContextMenuAction {
     NewFolderInOtherPanel { panel: usize },
     NewFile { panel: usize },
     Sort { panel: usize, column: SortColumn },
+    SetViewMode { panel: usize, mode: ViewMode },
     ToggleDirsFirst,
     ToggleShowHidden,
     SelectAll { panel: usize },
@@ -111,6 +113,7 @@ pub struct BackgroundMenuContext {
     pub in_search_feed: bool,
     pub sort_column: SortColumn,
     pub sort_order: SortOrder,
+    pub view_mode: ViewMode,
     pub dirs_first: bool,
     pub show_hidden: bool,
 }
@@ -814,6 +817,34 @@ pub fn render_background_menu(
     });
 
     ui.separator();
+
+    // 檢視模式子選單
+    ui.menu_button(tr!("View mode"), |ui| {
+        ui.set_min_width(210.0);
+        let modes = [
+            (ViewMode::Full, tr!("Full (Details)"), Command::ViewModeFull),
+            (
+                ViewMode::Brief,
+                tr!("Brief (Names only)"),
+                Command::ViewModeBrief,
+            ),
+            (
+                ViewMode::Thumbnails,
+                tr!("Thumbnails"),
+                Command::ViewModeThumbnails,
+            ),
+        ];
+        for (mode, name, cmd) in modes {
+            let label = if ctx.view_mode == mode {
+                format!("[x] {name}")
+            } else {
+                format!("[ ] {name}")
+            };
+            if menu_item(ui, icons, None, &label, &keymap.label(cmd), true, false) {
+                picked = Some(ContextMenuAction::SetViewMode { panel, mode });
+            }
+        }
+    });
 
     // 排序方式子選單
     ui.menu_button(tr!("Sort by"), |ui| {

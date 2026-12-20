@@ -104,6 +104,9 @@ pub enum Command {
     HideSame,
     CopyPathToCommandLine,
     CalculateSpace,
+    ViewModeBrief,
+    ViewModeFull,
+    ViewModeThumbnails,
     // 檔案作業
     View,
     Edit,
@@ -164,7 +167,7 @@ impl Category {
 
 impl Command {
     /// 所有指令（說明畫面依此順序列出）。
-    pub const ALL: [Command; 59] = [
+    pub const ALL: [Command; 62] = [
         Command::DrivesLeft,
         Command::DrivesRight,
         Command::Back,
@@ -197,6 +200,9 @@ impl Command {
         Command::HideSame,
         Command::CopyPathToCommandLine,
         Command::CalculateSpace,
+        Command::ViewModeBrief,
+        Command::ViewModeFull,
+        Command::ViewModeThumbnails,
         Command::View,
         Command::Edit,
         Command::NewFile,
@@ -261,6 +267,9 @@ impl Command {
             Command::HideSame => tr!("Hide Same"),
             Command::CopyPathToCommandLine => tr!("Copy path to command line"),
             Command::CalculateSpace => tr!("Calculate occupied space"),
+            Command::ViewModeBrief => tr!("View mode: Brief"),
+            Command::ViewModeFull => tr!("View mode: Full"),
+            Command::ViewModeThumbnails => tr!("View mode: Thumbnails"),
             Command::View => tr!("View"),
             Command::Edit => tr!("Edit"),
             Command::NewFile => tr!("New text file"),
@@ -322,7 +331,10 @@ impl Command {
             | CompareLists
             | HideSame
             | CopyPathToCommandLine
-            | CalculateSpace => Category::Selection,
+            | CalculateSpace
+            | ViewModeBrief
+            | ViewModeFull
+            | ViewModeThumbnails => Category::Selection,
             View
             | Edit
             | NewFile
@@ -596,6 +608,9 @@ impl Keymap {
             (k(Key::F2).ctrl().shift(), HideSame),
             (k(Key::P).ctrl(), CopyPathToCommandLine),
             (k(Key::L).ctrl(), CalculateSpace),
+            (k(Key::F1).ctrl(), ViewModeBrief),
+            (k(Key::F2).ctrl(), ViewModeFull),
+            (k(Key::F1).ctrl().shift(), ViewModeThumbnails),
             // 檔案作業
             (k(Key::F3), View),
             (k(Key::F4), Edit),
@@ -732,6 +747,12 @@ impl Keymap {
             (k(Key::F2).ctrl().shift(), HideSame),
             (k(Key::P).ctrl(), CopyPathToCommandLine),
             (k(Key::L).ctrl(), CalculateSpace),
+            (k(Key::Num5).cmd().alt(), ViewModeBrief),
+            (k(Key::F1).ctrl(), ViewModeBrief),
+            (k(Key::Num6).cmd().alt(), ViewModeFull),
+            (k(Key::F2).ctrl(), ViewModeFull),
+            (k(Key::Num7).cmd().alt(), ViewModeThumbnails),
+            (k(Key::F1).ctrl().shift(), ViewModeThumbnails),
             // 檔案作業（F3–F8 維持為底部功能鍵列主鍵）
             (k(Key::F3), View),
             (k(Key::F4), Edit),
