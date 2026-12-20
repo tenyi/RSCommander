@@ -18,4 +18,5 @@ pub mod mdview;
 pub mod panel;
 pub(crate) mod settings_ui;
 pub mod skin;
+pub mod transfer_queue;
 pub mod viewer;

@@ -23,8 +23,7 @@ use crate::context_menu::{
 };
 use crate::core::archive::{
     ArchiveFormat, ExternalArchiveTools, PackFormat, PackOptions, archive_selection_stats,
-    collect_archive_conflicts, create_archive_controlled, detect_archive_format,
-    extract_archive_selection_controlled, inner_path_from_entry, is_archive_file,
+    collect_archive_conflicts, detect_archive_format, inner_path_from_entry, is_archive_file,
     list_archive_directory, read_archive_entry, set_external_archive_tools,
 };
 use crate::core::checksum::{
@@ -77,6 +76,10 @@ use crate::settings_ui::{
     ThemeSettings, color_to_hex, render_settings_dialog as render_settings_ui,
 };
 use crate::skin::{self, Tone};
+use crate::transfer_queue::{
+    FinishedStatus, PauseGate, QueuedTransfer, RunningTransfer, TransferFailure, TransferJobKind,
+    TransferQueue, TransferSpec, TransferWorkerEvent, spawn_transfer_worker,
+};
 use crate::viewer::{ViewerContent, content_from_bytes, load_viewer_with_limit};
 
 const LEFT: usize = 0;
@@ -310,13 +313,98 @@ enum JobFailure {
     Message(String),
 }
 
+/// 前景背景執行緒的事件來源。
+enum JobChannel {
+    /// 可無縫轉交給 Background Transfer Manager 的傳輸作業。
+    Transfer {
+        item: QueuedTransfer,
+        receiver: Receiver<TransferWorkerEvent>,
+    },
+    /// 其他檔案作業（刪除、回收筒、同步、校驗、分割合併）。
+    Other(Receiver<JobEvent>),
+}
+
 struct BackgroundJob {
     kind: JobKind,
-    receiver: Receiver<JobEvent>,
+    channel: JobChannel,
     cancel: Arc<AtomicBool>,
+    pause_gate: Arc<PauseGate>,
     progress: JobProgress,
     clear_cut_on_success: bool,
     started: Instant,
+    paused_accum: Duration,
+    paused_since: Option<Instant>,
+}
+
+impl BackgroundJob {
+    /// 扣除暫停區間後的有效執行秒數。
+    fn elapsed_secs(&self) -> u64 {
+        let extra = self.paused_since.map(|s| s.elapsed()).unwrap_or_default();
+        self.started
+            .elapsed()
+            .saturating_sub(self.paused_accum + extra)
+            .as_secs()
+    }
+
+    fn is_paused(&self) -> bool {
+        self.pause_gate.is_paused()
+    }
+
+    fn toggle_pause(&mut self) {
+        let next = !self.is_paused();
+        self.pause_gate.set_paused(next);
+        match (next, self.paused_since) {
+            (true, None) => self.paused_since = Some(Instant::now()),
+            (false, Some(since)) => {
+                self.paused_accum += since.elapsed();
+                self.paused_since = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn cancel_and_wake(&self) {
+        self.cancel.store(true, Ordering::Release);
+        self.pause_gate.notify_cancel();
+    }
+
+    fn can_send_to_background(&self) -> bool {
+        matches!(self.channel, JobChannel::Transfer { .. })
+    }
+
+    fn into_running_transfer(self) -> Option<RunningTransfer> {
+        let JobChannel::Transfer { item, receiver } = self.channel else {
+            return None;
+        };
+        Some(RunningTransfer::with_pause_state(
+            item,
+            receiver,
+            self.cancel,
+            self.pause_gate,
+            self.progress,
+            self.started,
+            self.paused_accum,
+            self.paused_since,
+        ))
+    }
+
+    fn wait_until(&self, deadline: Instant) {
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            let disconnected = match &self.channel {
+                JobChannel::Transfer { receiver, .. } => matches!(
+                    receiver.recv_timeout(left),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+                ),
+                JobChannel::Other(receiver) => matches!(
+                    receiver.recv_timeout(left),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+                ),
+            };
+            if disconnected {
+                break;
+            }
+        }
+    }
 }
 
 const THUMBNAIL_CACHE_MAX: usize = 128;
@@ -494,6 +582,8 @@ pub struct App {
     quick_search_at: Option<Instant>,
     last_window_size: Vec2,
     job: Option<BackgroundJob>,
+    /// 背景作業佇列管理器（非阻斷式 FIFO 佇列，支援暫停、調序與取消）。
+    transfer_queue: TransferQueue,
     /// 背景工作進行中時收到關閉視窗請求，顯示防呆確認對話框。
     confirm_close_job: bool,
     /// 使用者已確認在背景工作進行中仍要中止並關閉視窗。
@@ -716,6 +806,7 @@ impl App {
             quick_search_at: None,
             last_window_size: Vec2::new(cfg.window_width, cfg.window_height),
             job: None,
+            transfer_queue: TransferQueue::new(),
             confirm_close_job: false,
             allow_close_with_job: false,
             clipboard: None,
@@ -1574,6 +1665,7 @@ impl App {
                 conflicts: None,
                 overwrite_flags: Vec::new(),
                 error: None,
+                queue_in_background: false,
             }));
             return;
         }
@@ -1603,6 +1695,7 @@ impl App {
                     policy,
                     cut_after_success: false,
                     rename_to: None,
+                    enqueue: false,
                 });
                 return;
             }
@@ -1618,6 +1711,7 @@ impl App {
             error: None,
             cut_after_success: false,
             rename_to: None,
+            queue_in_background: false,
         }));
     }
 
@@ -1662,6 +1756,7 @@ impl App {
             error: None,
             cut_after_success: false,
             rename_to,
+            queue_in_background: false,
         }));
     }
 
@@ -1957,6 +2052,7 @@ impl App {
                 error: None,
                 cut_after_success: false,
                 rename_to: None,
+                queue_in_background: false,
             }));
             return;
         }
@@ -2332,6 +2428,7 @@ impl App {
             error: None,
             cut_after_success: cut,
             rename_to: None,
+            queue_in_background: false,
         }));
     }
 
@@ -2690,13 +2787,15 @@ impl App {
         phase: &str,
         items_total: u64,
         bytes_total: u64,
-    ) -> (mpsc::Sender<JobEvent>, Arc<AtomicBool>) {
+    ) -> (mpsc::Sender<JobEvent>, Arc<AtomicBool>, Arc<PauseGate>) {
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
+        let pause_gate = Arc::new(PauseGate::new(false));
         self.job = Some(BackgroundJob {
             kind,
-            receiver: rx,
+            channel: JobChannel::Other(rx),
             cancel: cancel.clone(),
+            pause_gate: pause_gate.clone(),
             progress: JobProgress {
                 phase: phase.to_string(),
                 current: String::new(),
@@ -2707,133 +2806,79 @@ impl App {
             },
             clear_cut_on_success,
             started: Instant::now(),
+            paused_accum: Duration::ZERO,
+            paused_since: None,
         });
-        (tx, cancel)
+        (tx, cancel, pause_gate)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn spawn_copy_job(
-        &mut self,
-        ctx: &egui::Context,
-        panel: usize,
-        sources: Vec<PathBuf>,
-        dest_dir: PathBuf,
-        policy: ConflictPolicy,
-        clear_cut: bool,
-        rename_to: Option<String>,
-    ) {
+    /// 開啟或隱藏 Background Transfer Manager 浮動視窗。
+    fn toggle_transfer_manager(&mut self) {
+        self.transfer_queue.open = !self.transfer_queue.open;
+    }
+
+    /// 將傳輸規格加入背景作業佇列並立即輪詢啟動（若佇列空閒且未暫停）。
+    fn enqueue_transfer(&mut self, ctx: &egui::Context, panel: usize, spec: TransferSpec) {
+        self.active = panel;
+        let summary = spec.summary();
+        let kind_title = spec.kind().title();
+        self.transfer_queue.enqueue(spec);
+        self.transfer_queue.open = true;
+        self.panels[panel].active_tab_mut().deselect_all();
+        self.poll_transfer_queue(ctx);
+        let remaining = self.transfer_queue.remaining_count();
+        if self.transfer_queue.is_paused() {
+            self.set_status(tr!(
+                "Queued {}: {} ({} in queue, paused)",
+                kind_title,
+                summary,
+                remaining
+            ));
+        } else {
+            self.set_status(tr!(
+                "Queued {}: {} ({} in queue)",
+                kind_title,
+                summary,
+                remaining
+            ));
+        }
+    }
+
+    /// 以前景進度視窗啟動可轉背景的傳輸作業（複製／移動／解壓／打包）。
+    fn spawn_transfer_foreground(&mut self, ctx: &egui::Context, panel: usize, spec: TransferSpec) {
         if !self.ensure_not_busy() {
             return;
         }
         self.active = panel;
-        // 大小統計交給背景執行緒（各 execute_* 會自行掃描並回報），不在 UI 執行緒遞迴掃描。
-        let (tx, cancel) = self.begin_job(JobKind::Copy, clear_cut, tr!("Preparing"), 0, 0);
-        let ctx = ctx.clone();
-        thread::spawn(move || {
-            let progress_tx = tx.clone();
-            let repaint_ctx = ctx.clone();
-            let mut last_emit = Instant::now() - Duration::from_secs(1);
-            let mut callback = move |p: &JobProgress| {
-                if last_emit.elapsed() >= Duration::from_millis(50) {
-                    last_emit = Instant::now();
-                    let _ = progress_tx.send(JobEvent::Progress(p.clone()));
-                    repaint_ctx.request_repaint();
-                }
-            };
-            // 同目錄複製改名：只有單一來源且提供新名稱時走指定目的路徑；
-            // 其餘（一般 F5、多選 Shift+F5、剪貼簿貼上）沿用原本的複製到資料夾。
-            let result = if let (Some(name), [src]) = (rename_to.as_deref(), sources.as_slice()) {
-                ops::execute_copy_to_controlled(
-                    src,
-                    &dest_dir.join(name),
-                    policy,
-                    &cancel,
-                    &mut callback,
-                )
-            } else {
-                ops::execute_copy_controlled(&sources, &dest_dir, policy, &cancel, &mut callback)
-            }
-            .map_err(map_op_error);
-            let _ = tx.send(JobEvent::Finished(result));
-            ctx.request_repaint();
-        });
-    }
-
-    fn spawn_move_to_dir_job(
-        &mut self,
-        ctx: &egui::Context,
-        panel: usize,
-        sources: Vec<PathBuf>,
-        dest_dir: PathBuf,
-        policy: ConflictPolicy,
-        clear_cut: bool,
-    ) {
-        if !self.ensure_not_busy() {
-            return;
-        }
-        self.active = panel;
-        // 大小統計交給背景執行緒（各 execute_* 會自行掃描並回報），不在 UI 執行緒遞迴掃描。
-        let (tx, cancel) = self.begin_job(JobKind::Move, clear_cut, tr!("Preparing"), 0, 0);
-        let ctx = ctx.clone();
-        thread::spawn(move || {
-            let progress_tx = tx.clone();
-            let repaint_ctx = ctx.clone();
-            let mut last_emit = Instant::now() - Duration::from_secs(1);
-            let mut callback = move |p: &JobProgress| {
-                if last_emit.elapsed() >= Duration::from_millis(50) {
-                    last_emit = Instant::now();
-                    let _ = progress_tx.send(JobEvent::Progress(p.clone()));
-                    repaint_ctx.request_repaint();
-                }
-            };
-            let result = ops::execute_move_to_dir_controlled(
-                &sources,
-                &dest_dir,
-                policy,
-                &cancel,
-                &mut callback,
-            )
-            .map_err(map_op_error);
-            let _ = tx.send(JobEvent::Finished(result));
-            ctx.request_repaint();
-        });
-    }
-
-    fn spawn_move_single_job(
-        &mut self,
-        ctx: &egui::Context,
-        panel: usize,
-        source: PathBuf,
-        target: PathBuf,
-        overwrite: bool,
-    ) {
-        if !self.ensure_not_busy() {
-            return;
-        }
-        self.active = panel;
-        // move_item_controlled 會在背景執行緒自行統計大小。
-        let (tx, cancel) = self.begin_job(JobKind::Move, false, tr!("Preparing"), 0, 0);
-        let ctx = ctx.clone();
-        thread::spawn(move || {
-            let progress_tx = tx.clone();
-            let repaint_ctx = ctx.clone();
-            let mut last_emit = Instant::now() - Duration::from_secs(1);
-            let mut callback = move |p: &JobProgress| {
-                if last_emit.elapsed() >= Duration::from_millis(50) {
-                    last_emit = Instant::now();
-                    let _ = progress_tx.send(JobEvent::Progress(p.clone()));
-                    repaint_ctx.request_repaint();
-                }
-            };
-            let result =
-                ops::move_item_controlled(&source, &target, overwrite, &cancel, &mut callback)
-                    .map(|_| OpReport {
-                        moved: 1,
-                        ..Default::default()
-                    })
-                    .map_err(map_op_error);
-            let _ = tx.send(JobEvent::Finished(result));
-            ctx.request_repaint();
+        let kind = match spec.kind() {
+            TransferJobKind::Copy => JobKind::Copy,
+            TransferJobKind::Move => JobKind::Move,
+            TransferJobKind::Extract => JobKind::Extract,
+            TransferJobKind::Compress => JobKind::Compress,
+        };
+        let clear_cut = spec.clear_cut_on_success();
+        let item = QueuedTransfer {
+            id: 0,
+            kind: spec.kind(),
+            summary: spec.summary(),
+            clear_cut_on_success: clear_cut,
+            spec: Some(spec.clone()),
+        };
+        let repaint_ctx = ctx.clone();
+        let running = spawn_transfer_worker(item, spec, move || repaint_ctx.request_repaint());
+        self.job = Some(BackgroundJob {
+            kind,
+            channel: JobChannel::Transfer {
+                item: running.item,
+                receiver: running.receiver,
+            },
+            cancel: running.cancel,
+            pause_gate: running.pause_gate,
+            progress: running.progress,
+            clear_cut_on_success: clear_cut,
+            started: running.started,
+            paused_accum: Duration::ZERO,
+            paused_since: None,
         });
     }
 
@@ -2853,15 +2898,21 @@ impl App {
         };
         // 不在 UI 主執行緒遞迴掃描子樹：回收筒直接以頂層項目計數，永久刪除交由背景工作計算總量。
         let initial_items = if permanent { 0 } else { targets.len() as u64 };
-        let (tx, cancel) = self.begin_job(kind, false, phase, initial_items, 0);
+        let (tx, cancel, pause_gate) = self.begin_job(kind, false, phase, initial_items, 0);
         let ctx = ctx.clone();
         thread::spawn(move || {
             let progress_tx = tx.clone();
             let repaint_ctx = ctx.clone();
+            let cb_cancel = cancel.clone();
+            let cb_pause = pause_gate.clone();
             let mut last_emit = Instant::now() - Duration::from_secs(1);
             let mut last_was_preparing = false;
             let preparing_text = tr!("Preparing...");
             let mut callback = move |p: &JobProgress| {
+                cb_pause.wait_if_paused(&cb_cancel);
+                if cb_cancel.load(Ordering::Relaxed) {
+                    return;
+                }
                 let is_preparing = p.current == preparing_text;
                 // 從「準備中...」切換到第一個實際項目時立即放行，避免被 50ms 節流吃掉。
                 let left_preparing = last_was_preparing && !is_preparing;
@@ -2883,81 +2934,6 @@ impl App {
         });
     }
 
-    fn spawn_extract_job(
-        &mut self,
-        ctx: &egui::Context,
-        panel: usize,
-        zip_path: PathBuf,
-        selections: Vec<String>,
-        dest_dir: PathBuf,
-        policy: ConflictPolicy,
-    ) {
-        if !self.ensure_not_busy() {
-            return;
-        }
-        self.active = panel;
-        // 解壓縮函式會在背景執行緒自行統計項目與大小。
-        let (tx, cancel) = self.begin_job(JobKind::Extract, false, tr!("Preparing"), 0, 0);
-        let ctx = ctx.clone();
-        thread::spawn(move || {
-            let progress_tx = tx.clone();
-            let repaint_ctx = ctx.clone();
-            let mut last_emit = Instant::now() - Duration::from_secs(1);
-            let mut callback = move |p: &JobProgress| {
-                if last_emit.elapsed() >= Duration::from_millis(50) {
-                    last_emit = Instant::now();
-                    let _ = progress_tx.send(JobEvent::Progress(p.clone()));
-                    repaint_ctx.request_repaint();
-                }
-            };
-            let result = extract_archive_selection_controlled(
-                &zip_path,
-                &selections,
-                &dest_dir,
-                policy,
-                &cancel,
-                &mut callback,
-            )
-            .map_err(map_op_error);
-            let _ = tx.send(JobEvent::Finished(result));
-            ctx.request_repaint();
-        });
-    }
-
-    fn spawn_compress_job(
-        &mut self,
-        ctx: &egui::Context,
-        panel: usize,
-        zip_path: PathBuf,
-        sources: Vec<PathBuf>,
-        options: PackOptions,
-    ) {
-        if !self.ensure_not_busy() {
-            return;
-        }
-        self.active = panel;
-        // 大小統計交給背景執行緒（各 execute_* 會自行掃描並回報），不在 UI 執行緒遞迴掃描。
-        let (tx, cancel) = self.begin_job(JobKind::Compress, false, tr!("Preparing"), 0, 0);
-        let ctx = ctx.clone();
-        thread::spawn(move || {
-            let progress_tx = tx.clone();
-            let repaint_ctx = ctx.clone();
-            let mut last_emit = Instant::now() - Duration::from_secs(1);
-            let mut callback = move |p: &JobProgress| {
-                if last_emit.elapsed() >= Duration::from_millis(50) {
-                    last_emit = Instant::now();
-                    let _ = progress_tx.send(JobEvent::Progress(p.clone()));
-                    repaint_ctx.request_repaint();
-                }
-            };
-            let result =
-                create_archive_controlled(&zip_path, &sources, &options, &cancel, &mut callback)
-                    .map_err(map_op_error);
-            let _ = tx.send(JobEvent::Finished(result));
-            ctx.request_repaint();
-        });
-    }
-
     fn spawn_sync_job(
         &mut self,
         ctx: &egui::Context,
@@ -2973,7 +2949,7 @@ impl App {
             .filter(|task| task.action != SyncAction::Skip)
             .map(|task| task.size)
             .sum();
-        let (tx, cancel) = self.begin_job(
+        let (tx, cancel, pause_gate) = self.begin_job(
             JobKind::Sync,
             false,
             tr!("Preparing"),
@@ -2984,8 +2960,14 @@ impl App {
         thread::spawn(move || {
             let progress_tx = tx.clone();
             let repaint_ctx = ctx.clone();
+            let cb_cancel = cancel.clone();
+            let cb_pause = pause_gate.clone();
             let mut last_emit = Instant::now() - Duration::from_secs(1);
             let mut callback = move |p: &JobProgress| {
+                cb_pause.wait_if_paused(&cb_cancel);
+                if cb_cancel.load(Ordering::Relaxed) {
+                    return;
+                }
                 if last_emit.elapsed() >= Duration::from_millis(50) {
                     last_emit = Instant::now();
                     let _ = progress_tx.send(JobEvent::Progress(p.clone()));
@@ -3014,14 +2996,21 @@ impl App {
             return;
         }
         self.active = panel;
-        let (tx, cancel) = self.begin_job(JobKind::CreateChecksum, false, tr!("Preparing"), 0, 0);
+        let (tx, cancel, pause_gate) =
+            self.begin_job(JobKind::CreateChecksum, false, tr!("Preparing"), 0, 0);
         let ctx = ctx.clone();
         thread::spawn(move || {
             let progress_tx = tx.clone();
             let repaint_ctx = ctx.clone();
+            let cb_cancel = cancel.clone();
+            let cb_pause = pause_gate.clone();
             let mut last_emit = Instant::now() - Duration::from_secs(1);
             let mut saw_work = false;
             let mut callback = move |p: JobProgress| {
+                cb_pause.wait_if_paused(&cb_cancel);
+                if cb_cancel.load(Ordering::Relaxed) {
+                    return;
+                }
                 let first_work = !saw_work && p.items_total > 0;
                 if first_work || last_emit.elapsed() >= Duration::from_millis(50) {
                     if first_work {
@@ -3050,14 +3039,21 @@ impl App {
         if !self.ensure_not_busy() {
             return;
         }
-        let (tx, cancel) = self.begin_job(JobKind::VerifyChecksum, false, tr!("Preparing"), 0, 0);
+        let (tx, cancel, pause_gate) =
+            self.begin_job(JobKind::VerifyChecksum, false, tr!("Preparing"), 0, 0);
         let ctx = ctx.clone();
         thread::spawn(move || {
             let progress_tx = tx.clone();
             let repaint_ctx = ctx.clone();
+            let cb_cancel = cancel.clone();
+            let cb_pause = pause_gate.clone();
             let mut last_emit = Instant::now() - Duration::from_secs(1);
             let mut saw_work = false;
             let mut callback = move |p: JobProgress| {
+                cb_pause.wait_if_paused(&cb_cancel);
+                if cb_cancel.load(Ordering::Relaxed) {
+                    return;
+                }
                 let first_work = !saw_work && p.items_total > 0;
                 if first_work || last_emit.elapsed() >= Duration::from_millis(50) {
                     if first_work {
@@ -3087,14 +3083,21 @@ impl App {
         if !self.ensure_not_busy() {
             return;
         }
-        let (tx, cancel) = self.begin_job(JobKind::Split, false, tr!("Splitting"), 0, 0);
+        let (tx, cancel, pause_gate) =
+            self.begin_job(JobKind::Split, false, tr!("Splitting"), 0, 0);
         let ctx = ctx.clone();
         thread::spawn(move || {
             let progress_tx = tx.clone();
             let repaint_ctx = ctx.clone();
+            let cb_cancel = cancel.clone();
+            let cb_pause = pause_gate.clone();
             let mut last_emit = Instant::now() - Duration::from_secs(1);
             let mut saw_work = false;
             let mut callback = move |p: &JobProgress| {
+                cb_pause.wait_if_paused(&cb_cancel);
+                if cb_cancel.load(Ordering::Relaxed) {
+                    return;
+                }
                 let first_work = !saw_work && p.items_total > 0;
                 if first_work || last_emit.elapsed() >= Duration::from_millis(50) {
                     if first_work {
@@ -3125,14 +3128,21 @@ impl App {
         if !self.ensure_not_busy() {
             return;
         }
-        let (tx, cancel) = self.begin_job(JobKind::Combine, false, tr!("Combining"), 0, 0);
+        let (tx, cancel, pause_gate) =
+            self.begin_job(JobKind::Combine, false, tr!("Combining"), 0, 0);
         let ctx = ctx.clone();
         thread::spawn(move || {
             let progress_tx = tx.clone();
             let repaint_ctx = ctx.clone();
+            let cb_cancel = cancel.clone();
+            let cb_pause = pause_gate.clone();
             let mut last_emit = Instant::now() - Duration::from_secs(1);
             let mut saw_work = false;
             let mut callback = move |p: &JobProgress| {
+                cb_pause.wait_if_paused(&cb_cancel);
+                if cb_cancel.load(Ordering::Relaxed) {
+                    return;
+                }
                 let first_work = !saw_work && p.items_total > 0;
                 if first_work || last_emit.elapsed() >= Duration::from_millis(50) {
                     if first_work {
@@ -3151,6 +3161,45 @@ impl App {
         self.panels[panel].active_tab_mut().deselect_all();
     }
 
+    /// 輪詢背景作業佇列，並於單筆作業完成時更新面板、剪貼簿與狀態列。
+    fn poll_transfer_queue(&mut self, ctx: &egui::Context) {
+        let repaint_ctx = ctx.clone();
+        let completed = self
+            .transfer_queue
+            .poll(move || repaint_ctx.request_repaint());
+        // 即使 BTM 視窗已隱藏，只要仍有背景作業進行中就定期重繪以刷新狀態列進度與耗時。
+        if self.transfer_queue.active.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if completed.is_empty() {
+            return;
+        }
+        if self.job.is_none() && !self.transfer_queue.has_unfinished() {
+            self.confirm_close_job = false;
+            self.allow_close_with_job = false;
+        }
+        self.refresh_both_active_panels();
+        for ev in completed {
+            if ev.clear_cut {
+                let had_system = self
+                    .clipboard
+                    .as_ref()
+                    .map(|clip| clip.system)
+                    .unwrap_or(false);
+                self.clipboard = None;
+                if had_system {
+                    let _ = platform::clipboard_clear();
+                }
+            }
+            match ev.status {
+                FinishedStatus::Failed => self.set_error(ev.status_message),
+                FinishedStatus::Succeeded | FinishedStatus::Cancelled => {
+                    self.set_status(ev.status_message);
+                }
+            }
+        }
+    }
+
     fn poll_job(&mut self) {
         enum JobDone {
             Standard(Result<OpReport, JobFailure>),
@@ -3161,69 +3210,101 @@ impl App {
         }
         let mut finished: Option<(JobKind, JobDone, bool)> = None;
         if let Some(job) = self.job.as_mut() {
-            loop {
-                match job.receiver.try_recv() {
-                    Ok(JobEvent::Progress(progress)) => job.progress = progress,
-                    Ok(JobEvent::Finished(result)) => {
-                        finished = Some((
-                            job.kind,
-                            JobDone::Standard(result),
-                            job.clear_cut_on_success,
-                        ));
-                        break;
+            match &mut job.channel {
+                JobChannel::Transfer { receiver, .. } => loop {
+                    match receiver.try_recv() {
+                        Ok(TransferWorkerEvent::Progress(progress)) => job.progress = progress,
+                        Ok(TransferWorkerEvent::Finished(result)) => {
+                            let mapped = result.map_err(|err| match err {
+                                TransferFailure::Cancelled(r) => JobFailure::Cancelled(r),
+                                TransferFailure::Message(m) => JobFailure::Message(m),
+                            });
+                            finished = Some((
+                                job.kind,
+                                JobDone::Standard(mapped),
+                                job.clear_cut_on_success,
+                            ));
+                            break;
+                        }
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            finished = Some((
+                                job.kind,
+                                JobDone::Standard(Err(JobFailure::Message(
+                                    tr!("worker ended unexpectedly").to_string(),
+                                ))),
+                                job.clear_cut_on_success,
+                            ));
+                            break;
+                        }
                     }
-                    Ok(JobEvent::ChecksumCreated(result)) => {
-                        finished = Some((
-                            job.kind,
-                            JobDone::ChecksumCreated(result),
-                            job.clear_cut_on_success,
-                        ));
-                        break;
+                },
+                JobChannel::Other(receiver) => loop {
+                    match receiver.try_recv() {
+                        Ok(JobEvent::Progress(progress)) => job.progress = progress,
+                        Ok(JobEvent::Finished(result)) => {
+                            finished = Some((
+                                job.kind,
+                                JobDone::Standard(result),
+                                job.clear_cut_on_success,
+                            ));
+                            break;
+                        }
+                        Ok(JobEvent::ChecksumCreated(result)) => {
+                            finished = Some((
+                                job.kind,
+                                JobDone::ChecksumCreated(result),
+                                job.clear_cut_on_success,
+                            ));
+                            break;
+                        }
+                        Ok(JobEvent::ChecksumVerified(result)) => {
+                            finished = Some((
+                                job.kind,
+                                JobDone::ChecksumVerified(result),
+                                job.clear_cut_on_success,
+                            ));
+                            break;
+                        }
+                        Ok(JobEvent::SplitDone(result)) => {
+                            finished = Some((
+                                job.kind,
+                                JobDone::SplitDone(result),
+                                job.clear_cut_on_success,
+                            ));
+                            break;
+                        }
+                        Ok(JobEvent::CombineDone(result)) => {
+                            finished = Some((
+                                job.kind,
+                                JobDone::CombineDone(result),
+                                job.clear_cut_on_success,
+                            ));
+                            break;
+                        }
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            finished = Some((
+                                job.kind,
+                                JobDone::Standard(Err(JobFailure::Message(
+                                    tr!("worker ended unexpectedly").to_string(),
+                                ))),
+                                job.clear_cut_on_success,
+                            ));
+                            break;
+                        }
                     }
-                    Ok(JobEvent::ChecksumVerified(result)) => {
-                        finished = Some((
-                            job.kind,
-                            JobDone::ChecksumVerified(result),
-                            job.clear_cut_on_success,
-                        ));
-                        break;
-                    }
-                    Ok(JobEvent::SplitDone(result)) => {
-                        finished = Some((
-                            job.kind,
-                            JobDone::SplitDone(result),
-                            job.clear_cut_on_success,
-                        ));
-                        break;
-                    }
-                    Ok(JobEvent::CombineDone(result)) => {
-                        finished = Some((
-                            job.kind,
-                            JobDone::CombineDone(result),
-                            job.clear_cut_on_success,
-                        ));
-                        break;
-                    }
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        finished = Some((
-                            job.kind,
-                            JobDone::Standard(Err(JobFailure::Message(
-                                tr!("worker ended unexpectedly").to_string(),
-                            ))),
-                            job.clear_cut_on_success,
-                        ));
-                        break;
-                    }
-                }
+                },
             }
         }
         let Some((kind, done, clear_cut)) = finished else {
             return;
         };
         self.job = None;
-        self.confirm_close_job = false;
-        self.allow_close_with_job = false;
+        if !self.transfer_queue.has_unfinished() {
+            self.confirm_close_job = false;
+            self.allow_close_with_job = false;
+        }
         self.refresh_both_active_panels();
         match done {
             JobDone::Standard(Ok(report)) => {
@@ -3389,27 +3470,37 @@ impl App {
     }
 
     fn job_ui(&mut self, ctx: &egui::Context) {
-        let (title, progress, cancel, elapsed) = match self.job.as_ref() {
+        let (title, progress, elapsed, paused, can_bg, queue_accepts) = match self.job.as_ref() {
             Some(job) => (
                 tr!("{} - in progress", job.kind.title()),
                 job.progress.clone(),
-                job.cancel.clone(),
-                job.started.elapsed().as_secs(),
+                job.elapsed_secs(),
+                job.is_paused(),
+                job.can_send_to_background(),
+                self.transfer_queue.can_adopt(),
             ),
             None => return,
         };
         let mut cancel_clicked = false;
+        let mut toggle_pause_clicked = false;
+        let mut send_bg_clicked = false;
         egui::Window::new(title)
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-            .default_width(460.0)
+            .default_width(480.0)
             .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(format!("{} {}", progress.phase, progress.current))
-                        .small()
-                        .color(text_gray()),
-                );
+                let status_line = if paused {
+                    format!(
+                        "{} {} ({})",
+                        progress.phase,
+                        progress.current,
+                        tr!("Paused")
+                    )
+                } else {
+                    format!("{} {}", progress.phase, progress.current)
+                };
+                ui.label(RichText::new(status_line).small().color(text_gray()));
                 let items_text = if progress.items_total > 0 {
                     tr!("{}/{} items", progress.items_done, progress.items_total)
                 } else {
@@ -3442,22 +3533,338 @@ impl App {
                         if skin::button(ui, tr!("Cancel")).clicked() {
                             cancel_clicked = true;
                         }
+                        if can_bg {
+                            let bg_resp = skin::enabled_button(
+                                ui,
+                                queue_accepts,
+                                tr!("Background"),
+                                Tone::Silver,
+                            );
+                            if bg_resp.clicked() {
+                                send_bg_clicked = true;
+                            }
+                            if !queue_accepts {
+                                bg_resp.on_disabled_hover_text(tr!(
+                                    "Background Transfer Manager already has an active transfer."
+                                ));
+                            }
+                        }
+                        let pause_label = if paused { tr!("Resume") } else { tr!("Pause") };
+                        let pause_tone = if paused { Tone::Blue } else { Tone::Silver };
+                        if skin::button_tone(ui, pause_label, pause_tone).clicked() {
+                            toggle_pause_clicked = true;
+                        }
                     });
                 });
             });
         if cancel_clicked {
-            cancel.store(true, Ordering::Relaxed);
+            if let Some(job) = self.job.as_ref() {
+                job.cancel_and_wake();
+            }
             self.set_status(tr!("Cancelling..."));
+        } else if send_bg_clicked
+            && self.transfer_queue.can_adopt()
+            && self
+                .job
+                .as_ref()
+                .is_some_and(BackgroundJob::can_send_to_background)
+            && let Some(job) = self.job.take()
+            && let Some(running) = job.into_running_transfer()
+            && self.transfer_queue.adopt_transfer(running)
+        {
+            self.set_status(tr!("Moved operation to Background Transfer Manager"));
+        } else if toggle_pause_clicked {
+            let now_paused = self.job.as_mut().map(|job| {
+                job.toggle_pause();
+                job.is_paused()
+            });
+            if let Some(is_paused) = now_paused {
+                self.set_status(if is_paused {
+                    tr!("Operation paused")
+                } else {
+                    tr!("Operation resumed")
+                });
+            }
         }
         ctx.request_repaint_after(Duration::from_millis(100));
     }
 
-    /// 攔截視窗關閉請求：若仍有背景工作在執行，先取消關閉並跳出確認對話框。
+    /// 非模態浮動視窗：Background Transfer Manager（背景作業佇列）。
+    fn transfer_queue_ui(&mut self, ctx: &egui::Context) {
+        if !self.transfer_queue.open {
+            return;
+        }
+        let mut hide_clicked = false;
+        let mut toggle_pause = false;
+        let mut cancel_active = false;
+        let mut clear_history = false;
+        let mut move_up_id: Option<u64> = None;
+        let mut move_down_id: Option<u64> = None;
+        let mut remove_id: Option<u64> = None;
+        let mut retry_id: Option<u64> = None;
+
+        let is_paused = self.transfer_queue.is_paused();
+        let has_active = self.transfer_queue.active.is_some();
+        let active_cancelling = self.transfer_queue.is_active_cancelling();
+        let has_history = !self.transfer_queue.history.is_empty();
+        let pending_len = self.transfer_queue.pending.len();
+
+        egui::Window::new(tr!("Background Transfer Manager"))
+            .collapsible(false)
+            .resizable(true)
+            .default_width(540.0)
+            .min_width(440.0)
+            .show(ctx, |ui| {
+                skin::dialog_header_strip(ui, tr!("Background Transfer Manager"));
+
+                // 頂部控制列：暫停／恢復、取消目前作業、清除已完成紀錄、隱藏視窗。
+                ui.horizontal(|ui| {
+                    let pause_label = if is_paused {
+                        tr!("Resume")
+                    } else {
+                        tr!("Pause")
+                    };
+                    let pause_tone = if is_paused { Tone::Blue } else { Tone::Silver };
+                    if skin::button_tone(ui, pause_label, pause_tone).clicked() {
+                        toggle_pause = true;
+                    }
+                    let cancel_label = if active_cancelling {
+                        tr!("Cancelling...")
+                    } else {
+                        tr!("Cancel current")
+                    };
+                    if skin::enabled_button(
+                        ui,
+                        has_active && !active_cancelling,
+                        cancel_label,
+                        Tone::Red,
+                    )
+                    .clicked()
+                    {
+                        cancel_active = true;
+                    }
+                    if skin::enabled_button(ui, has_history, tr!("Clear done"), Tone::Silver)
+                        .clicked()
+                    {
+                        clear_history = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if skin::button(ui, tr!("Hide")).clicked() {
+                            hide_clicked = true;
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+                ui.separator();
+
+                // 目前執行中的作業區
+                if let Some(active) = self.transfer_queue.active.as_ref() {
+                    let badge = if is_paused {
+                        tr!("[{}] {} (Paused)", active.item.kind.title(), active.item.summary)
+                    } else {
+                        tr!("[{}] {}", active.item.kind.title(), active.item.summary)
+                    };
+                    ui.label(RichText::new(badge).strong());
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {}",
+                            active.progress.phase, active.progress.current
+                        ))
+                        .small()
+                        .color(text_gray()),
+                    );
+                    let items_text = if active.progress.items_total > 0 {
+                        tr!(
+                            "{}/{} items",
+                            active.progress.items_done,
+                            active.progress.items_total
+                        )
+                    } else {
+                        tr!("{} items", active.progress.items_done)
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(active.progress.items_ratio())
+                            .show_percentage()
+                            .text(items_text),
+                    );
+                    if active.progress.bytes_total > 0 {
+                        let bytes_text = format!(
+                            "{} / {}",
+                            format_size_short(active.progress.bytes_done),
+                            format_size_short(active.progress.bytes_total)
+                        );
+                        ui.add(
+                            egui::ProgressBar::new(active.progress.bytes_ratio())
+                                .show_percentage()
+                                .text(bytes_text),
+                        );
+                    }
+                    ui.label(
+                        RichText::new(tr!("Elapsed: {}s", active.elapsed_secs()))
+                            .small()
+                            .color(text_gray()),
+                    );
+                } else if pending_len > 0 && is_paused {
+                    ui.label(
+                        RichText::new(tr!("Queue is paused ({} pending)", pending_len))
+                            .strong()
+                            .color(Color32::from_rgb(180, 100, 0)),
+                    );
+                } else if pending_len == 0 && !has_history {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(tr!(
+                            "No transfers queued. Use Queue (F2) in Copy, Move, Extract, or Pack dialogs, or click Background on a running job."
+                        ))
+                        .small()
+                        .color(text_gray()),
+                    );
+                    ui.add_space(6.0);
+                } else {
+                    ui.label(
+                        RichText::new(tr!("Idle - all queued transfers finished."))
+                            .small()
+                            .color(text_gray()),
+                    );
+                }
+
+                // 待執行佇列清單
+                if pending_len > 0 {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.label(RichText::new(tr!("Queued ({})", pending_len)).strong());
+                    egui::ScrollArea::vertical()
+                        .id_salt("btm_pending_scroll")
+                        .max_height(150.0)
+                        .show(ui, |ui| {
+                            for (idx, item) in self.transfer_queue.pending.iter().enumerate() {
+                                ui.push_id(item.id, |ui| {
+                                    // 先在右側配置固定按鈕，再以截斷文字佔滿剩餘空間，避免長路徑把按鈕推出視窗。
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if skin::small_button(ui, tr!("Remove")).clicked() {
+                                            remove_id = Some(item.id);
+                                        }
+                                        if idx + 1 < pending_len
+                                            && skin::small_button(ui, tr!("Down")).clicked()
+                                        {
+                                            move_down_id = Some(item.id);
+                                        }
+                                        if idx > 0 && skin::small_button(ui, tr!("Up")).clicked() {
+                                            move_up_id = Some(item.id);
+                                        }
+                                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                            let line = format!(
+                                                "{}. [{}] {}",
+                                                idx + 1,
+                                                item.kind.title(),
+                                                item.summary
+                                            );
+                                            ui.add(egui::Label::new(&line).truncate())
+                                                .on_hover_text(&line);
+                                        });
+                                    });
+                                });
+                            }
+                        });
+                }
+
+                // 已完成／取消／失敗紀錄
+                if has_history {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.label(
+                        RichText::new(tr!("Completed ({})", self.transfer_queue.history.len()))
+                            .strong(),
+                    );
+                    egui::ScrollArea::vertical()
+                        .id_salt("btm_history_scroll")
+                        .max_height(140.0)
+                        .show(ui, |ui| {
+                            for item in &self.transfer_queue.history {
+                                ui.push_id(item.id, |ui| {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if item.status != FinishedStatus::Succeeded
+                                            && item.spec.is_some()
+                                            && skin::small_button(ui, tr!("Retry")).clicked()
+                                        {
+                                            retry_id = Some(item.id);
+                                        }
+                                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                            let (tag, color) = match item.status {
+                                                FinishedStatus::Succeeded => {
+                                                    (tr!("OK"), Color32::from_rgb(30, 130, 60))
+                                                }
+                                                FinishedStatus::Cancelled => (
+                                                    tr!("Cancelled"),
+                                                    Color32::from_rgb(170, 110, 0),
+                                                ),
+                                                FinishedStatus::Failed => {
+                                                    (tr!("Failed"), error_red())
+                                                }
+                                            };
+                                            ui.colored_label(color, format!("[{tag}]"));
+                                            let summary = format!(
+                                                "[{}] {} ({}s)",
+                                                item.kind.title(),
+                                                item.summary,
+                                                item.elapsed_secs
+                                            );
+                                            ui.add(egui::Label::new(&summary).truncate())
+                                                .on_hover_text(&item.message);
+                                        });
+                                    });
+                                });
+                            }
+                        });
+                }
+            });
+
+        if hide_clicked {
+            self.transfer_queue.open = false;
+        }
+        if toggle_pause {
+            self.transfer_queue.toggle_pause();
+            if !self.transfer_queue.is_paused() {
+                self.poll_transfer_queue(ctx);
+            }
+            self.set_status(if self.transfer_queue.is_paused() {
+                tr!("Transfer queue paused")
+            } else {
+                tr!("Transfer queue resumed")
+            });
+        }
+        if cancel_active && self.transfer_queue.cancel_active() {
+            self.set_status(tr!("Cancelling active queued transfer..."));
+        }
+        if clear_history {
+            self.transfer_queue.clear_history();
+        }
+        if let Some(id) = move_up_id {
+            self.transfer_queue.move_pending_up(id);
+        }
+        if let Some(id) = move_down_id {
+            self.transfer_queue.move_pending_down(id);
+        }
+        if let Some(id) = remove_id {
+            self.transfer_queue.remove_pending(id);
+        }
+        if let Some(id) = retry_id
+            && self.transfer_queue.retry_history(id).is_some()
+        {
+            self.poll_transfer_queue(ctx);
+            self.set_status(tr!("Transfer re-queued"));
+        }
+    }
+
+    /// 攔截視窗關閉請求：若仍有前景或背景佇列工作在執行，先取消關閉並跳出確認對話框。
     fn handle_close_request(&mut self, ctx: &egui::Context) {
         if !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
-        if self.job.is_some() && !self.allow_close_with_job {
+        if (self.job.is_some() || self.transfer_queue.has_unfinished())
+            && !self.allow_close_with_job
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm_close_job = true;
         }
@@ -3468,14 +3875,12 @@ impl App {
         if !self.confirm_close_job {
             return;
         }
-        let Some((kind_title, cancel)) = self
-            .job
-            .as_ref()
-            .map(|job| (job.kind.title(), job.cancel.clone()))
-        else {
+        let fg_title = self.job.as_ref().map(|job| job.kind.title());
+        let queue_remaining = self.transfer_queue.remaining_count();
+        if fg_title.is_none() && queue_remaining == 0 {
             self.confirm_close_job = false;
             return;
-        };
+        }
         let mut keep_running = ctx.input(|i| i.key_pressed(Key::Escape));
         let mut cancel_and_exit = false;
         egui::Window::new(tr!("Close RSCommander?"))
@@ -3485,10 +3890,22 @@ impl App {
             .order(egui::Order::Foreground)
             .default_width(420.0)
             .show(ctx, |ui| {
-                ui.label(tr!(
-                    "A background operation ({}) is still in progress. Closing now will cancel it.",
-                    kind_title
-                ));
+                let prompt = match (fg_title, queue_remaining) {
+                    (Some(kind_title), 0) => tr!(
+                        "A background operation ({}) is still in progress. Closing now will cancel it.",
+                        kind_title
+                    ),
+                    (None, count) => tr!(
+                        "{} queued background transfer(s) are still pending or running. Closing now will cancel them.",
+                        count
+                    ),
+                    (Some(kind_title), count) => tr!(
+                        "A background operation ({}) and {} queued transfer(s) are still active. Closing now will cancel them.",
+                        kind_title,
+                        count
+                    ),
+                };
+                ui.label(prompt);
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if skin::button(ui, tr!("Continue running")).clicked() {
@@ -3504,7 +3921,10 @@ impl App {
                 });
             });
         if cancel_and_exit {
-            cancel.store(true, Ordering::Relaxed);
+            if let Some(job) = self.job.as_ref() {
+                job.cancel_and_wake();
+            }
+            self.transfer_queue.cancel_all();
             self.allow_close_with_job = true;
             self.confirm_close_job = false;
             self.set_status(tr!("Cancelling..."));
@@ -3835,6 +4255,7 @@ impl App {
             Command::SplitFile => self.start_split_file(),
             Command::CombineFiles => self.start_combine_files(),
             Command::CommandHistory => self.show_command_history(),
+            Command::TransferManager => self.toggle_transfer_manager(),
         }
     }
 
@@ -4546,6 +4967,7 @@ impl App {
             conflicts: None,
             overwrite_flags: Vec::new(),
             error: None,
+            queue_in_background: false,
         }));
     }
 
@@ -4689,6 +5111,13 @@ impl App {
                         tr!("Split a file into parts or combine split parts").to_string(),
                         2,
                     ),
+                    (
+                        ToolbarButton::Queue,
+                        Icon::Queue,
+                        tr!("Queue"),
+                        keymap.hint(Command::TransferManager),
+                        2,
+                    ),
                 ];
                 let mut prev_group: Option<u8> = None;
                 for (btn, icon, label, tip, group) in items {
@@ -4739,6 +5168,7 @@ impl App {
             Some(Icon::HideSame) => self.start_compare_lists(true),
             Some(Icon::Checksum) => self.start_checksum_smart(ui.ctx()),
             Some(Icon::Split) => self.start_split_or_combine_smart(),
+            Some(Icon::Queue) => self.toggle_transfer_manager(),
             _ => {}
         }
     }
@@ -5874,8 +6304,41 @@ impl App {
             });
         }
 
-        // Status line
-        ui.horizontal(|ui| {
+        // Status line：先在右側配置背景佇列徽章，剩餘寬度再由 status_bar 填滿。
+        let mut toggle_queue = false;
+        let remaining = self.transfer_queue.remaining_count();
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if remaining > 0 {
+                let badge = if self.transfer_queue.is_paused() {
+                    tr!("Queue: Paused ({})", remaining)
+                } else if let Some(active) = self.transfer_queue.active.as_ref() {
+                    let pct = if active.progress.bytes_total > 0 {
+                        (active.progress.bytes_ratio() * 100.0).round() as u32
+                    } else {
+                        (active.progress.items_ratio() * 100.0).round() as u32
+                    };
+                    tr!("Queue: {} ({}%)", remaining, pct)
+                } else {
+                    tr!("Queue: {}", remaining)
+                };
+                let tone = if self.transfer_queue.is_paused() {
+                    Tone::Silver
+                } else {
+                    Tone::Blue
+                };
+                if skin::bar_button(
+                    ui,
+                    &self.icons,
+                    Some(Icon::Queue),
+                    &badge,
+                    tone,
+                    tr!("Background Transfer Manager"),
+                )
+                .clicked()
+                {
+                    toggle_queue = true;
+                }
+            }
             let color = if self.status_is_error {
                 error_red()
             } else {
@@ -5883,6 +6346,9 @@ impl App {
             };
             skin::status_bar(ui, &self.status, color);
         });
+        if toggle_queue {
+            self.toggle_transfer_manager();
+        }
     }
 
     fn modal_ui(&mut self, ctx: &egui::Context) {
@@ -5924,26 +6390,27 @@ impl App {
                 policy,
                 cut_after_success,
                 rename_to,
+                enqueue,
             } => {
-                self.active = panel;
-                match kind {
-                    TransferKind::Copy => self.spawn_copy_job(
-                        ctx,
-                        panel,
+                let spec = match kind {
+                    TransferKind::Copy => TransferSpec::Copy {
                         sources,
                         dest_dir,
                         policy,
-                        cut_after_success,
+                        clear_cut: cut_after_success,
                         rename_to,
-                    ),
-                    TransferKind::Move => self.spawn_move_to_dir_job(
-                        ctx,
-                        panel,
+                    },
+                    TransferKind::Move => TransferSpec::MoveToDir {
                         sources,
                         dest_dir,
                         policy,
-                        cut_after_success,
-                    ),
+                        clear_cut: cut_after_success,
+                    },
+                };
+                if enqueue {
+                    self.enqueue_transfer(ctx, panel, spec);
+                } else {
+                    self.spawn_transfer_foreground(ctx, panel, spec);
                 }
             }
             Outcome::Move {
@@ -5952,31 +6419,55 @@ impl App {
                 target,
                 base_dir,
                 overwrite,
+                enqueue,
             } => {
-                self.active = panel;
                 let target = resolve_typed_path(&base_dir, &target.to_string_lossy());
-                self.spawn_move_single_job(ctx, panel, source, target, overwrite);
+                let spec = TransferSpec::MoveSingle {
+                    source,
+                    target,
+                    overwrite,
+                };
+                if enqueue {
+                    self.enqueue_transfer(ctx, panel, spec);
+                } else {
+                    self.spawn_transfer_foreground(ctx, panel, spec);
+                }
             }
             Outcome::MoveIntoFolder {
                 panel,
                 source,
                 base_dir,
                 dest_dir,
+                enqueue,
             } => {
                 self.active = panel;
                 let conflicts = ops::collect_conflicts(std::slice::from_ref(&source), &dest_dir);
-                self.modal = Some(Modal::Transfer(TransferDialog {
-                    kind: TransferKind::Move,
-                    panel,
-                    sources: vec![source],
-                    base_dir,
-                    dest_dir: display_path(&dest_dir),
-                    conflicts: (!conflicts.is_empty()).then_some(conflicts),
-                    overwrite_flags: Vec::new(),
-                    error: None,
-                    cut_after_success: false,
-                    rename_to: None,
-                }));
+                if enqueue && conflicts.is_empty() {
+                    self.enqueue_transfer(
+                        ctx,
+                        panel,
+                        TransferSpec::MoveToDir {
+                            sources: vec![source],
+                            dest_dir,
+                            policy: ConflictPolicy::Overwrite,
+                            clear_cut: false,
+                        },
+                    );
+                } else {
+                    self.modal = Some(Modal::Transfer(TransferDialog {
+                        kind: TransferKind::Move,
+                        panel,
+                        sources: vec![source],
+                        base_dir,
+                        dest_dir: display_path(&dest_dir),
+                        conflicts: (!conflicts.is_empty()).then_some(conflicts),
+                        overwrite_flags: Vec::new(),
+                        error: None,
+                        cut_after_success: false,
+                        rename_to: None,
+                        queue_in_background: enqueue,
+                    }));
+                }
             }
             Outcome::CreateDir {
                 panel,
@@ -6092,8 +6583,19 @@ impl App {
                 selections,
                 dest_dir,
                 policy,
+                enqueue,
             } => {
-                self.spawn_extract_job(ctx, panel, zip_path, selections, dest_dir, policy);
+                let spec = TransferSpec::Extract {
+                    archive_path: zip_path,
+                    selections,
+                    dest_dir,
+                    policy,
+                };
+                if enqueue {
+                    self.enqueue_transfer(ctx, panel, spec);
+                } else {
+                    self.spawn_transfer_foreground(ctx, panel, spec);
+                }
             }
             Outcome::Pack {
                 panel,
@@ -6102,6 +6604,7 @@ impl App {
                 format,
                 compress,
                 password,
+                enqueue,
             } => {
                 let options = PackOptions {
                     format,
@@ -6109,7 +6612,16 @@ impl App {
                     password,
                     rar_path: self.prefs.rar_path.clone(),
                 };
-                self.spawn_compress_job(ctx, panel, zip_path, sources, options);
+                let spec = TransferSpec::Compress {
+                    archive_path: zip_path,
+                    sources,
+                    options,
+                };
+                if enqueue {
+                    self.enqueue_transfer(ctx, panel, spec);
+                } else {
+                    self.spawn_transfer_foreground(ctx, panel, spec);
+                }
             }
             Outcome::CreateChecksum {
                 panel,
@@ -6239,6 +6751,7 @@ impl eframe::App for App {
         self.last_window_size = ui.max_rect().size();
         self.follow_system_theme(ui.ctx());
         self.poll_job();
+        self.poll_transfer_queue(ui.ctx());
         self.poll_space_calc(ui.ctx());
         self.poll_inline_rename(ui.ctx());
         self.thumbnails.poll(ui.ctx());
@@ -6248,6 +6761,7 @@ impl eframe::App for App {
             self.modal_ui(ui.ctx());
         }
         self.job_ui(ui.ctx());
+        self.transfer_queue_ui(ui.ctx());
         self.close_confirm_ui(ui.ctx());
         self.refresh_quick_view(ui.ctx());
 
@@ -6343,18 +6857,16 @@ impl Drop for App {
             }
             _ => {}
         }
+        // 先同時通知前景與背景佇列取消（含喚醒暫停中的執行緒），再共用單一 5 秒上限並行等待收尾。
         if let Some(job) = &self.job {
-            job.cancel.store(true, Ordering::Relaxed);
-            let deadline = Instant::now() + Duration::from_secs(5);
-            // 工作執行緒結束時會丟棄 sender，recv 便回傳 Disconnected。
-            while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-                if let Err(std::sync::mpsc::RecvTimeoutError::Disconnected) =
-                    job.receiver.recv_timeout(left)
-                {
-                    break;
-                }
-            }
+            job.cancel_and_wake();
         }
+        self.transfer_queue.cancel_all();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        if let Some(job) = &self.job {
+            job.wait_until(deadline);
+        }
+        self.transfer_queue.wait_active_until(deadline);
         if !self.config_load_failed && self.prefs.save_on_exit {
             let _ = self.save_config();
         }
@@ -6689,6 +7201,8 @@ struct TransferDialog {
     /// Some(name)：同目錄複製改名模式（Shift+F5 單選），`base_dir` 下的新檔名；
     /// `dest_dir` 在此模式下不顯示也不使用。None：一般複製/移動到 `dest_dir`。
     rename_to: Option<String>,
+    /// 衝突確認後是否送入背景作業佇列而非前景執行。
+    queue_in_background: bool,
 }
 
 struct ExtractDialog {
@@ -6700,6 +7214,8 @@ struct ExtractDialog {
     conflicts: Option<Vec<PathBuf>>,
     overwrite_flags: Vec<bool>,
     error: Option<String>,
+    /// 衝突確認後是否送入背景作業佇列而非前景執行。
+    queue_in_background: bool,
 }
 
 struct PackDialog {
@@ -7030,6 +7546,8 @@ enum Outcome {
         cut_after_success: bool,
         /// 僅用於同目錄複製改名（Shift+F5）：單一來源的新檔名；None 表示一般複製/移動。
         rename_to: Option<String>,
+        /// 是否送入背景作業佇列（Queue F2）。
+        enqueue: bool,
     },
     Move {
         panel: usize,
@@ -7038,6 +7556,8 @@ enum Outcome {
         base_dir: PathBuf,
         /// 使用者已確認覆寫既有的目標檔。
         overwrite: bool,
+        /// 是否送入背景作業佇列（Queue F2）。
+        enqueue: bool,
     },
     /// 單項搬移的目標是既有資料夾：改用多項搬移的對話框處理衝突（逐項覆寫／略過、合併）。
     MoveIntoFolder {
@@ -7045,6 +7565,7 @@ enum Outcome {
         source: PathBuf,
         base_dir: PathBuf,
         dest_dir: PathBuf,
+        enqueue: bool,
     },
     CreateDir {
         panel: usize,
@@ -7089,6 +7610,7 @@ enum Outcome {
         selections: Vec<String>,
         dest_dir: PathBuf,
         policy: ConflictPolicy,
+        enqueue: bool,
     },
     Pack {
         panel: usize,
@@ -7097,6 +7619,7 @@ enum Outcome {
         format: PackFormat,
         compress: bool,
         password: String,
+        enqueue: bool,
     },
     CreateChecksum {
         panel: usize,
@@ -7464,6 +7987,11 @@ fn render_modal(
     }
 }
 
+/// 僅於無任何修飾鍵時偵測 `F2`（避免 Shift+F2 / Ctrl+F2 / Alt+F2 誤觸發加入佇列）。
+fn is_plain_f2_pressed(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.key_pressed(Key::F2) && i.modifiers.is_none())
+}
+
 fn render_transfer_dialog(
     ctx: &egui::Context,
     dialog: &mut TransferDialog,
@@ -7563,6 +8091,15 @@ fn render_transfer_dialog(
                         }
                     });
                 ui.add_space(4.0);
+                skin::checkbox(
+                    ui,
+                    &mut dialog.queue_in_background,
+                    tr!("Add to background queue (F2)"),
+                );
+                if is_plain_f2_pressed(ctx) {
+                    dialog.queue_in_background = !dialog.queue_in_background;
+                }
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     if skin::button_tone(ui, tr!("Apply choices"), Tone::Blue).clicked() {
                         match validate_transfer_target(dialog) {
@@ -7577,6 +8114,7 @@ fn render_transfer_dialog(
                                     policy,
                                     cut_after_success: dialog.cut_after_success,
                                     rename_to,
+                                    enqueue: dialog.queue_in_background,
                                 };
                             }
                         }
@@ -7593,6 +8131,7 @@ fn render_transfer_dialog(
                                     policy: ConflictPolicy::Overwrite,
                                     cut_after_success: dialog.cut_after_success,
                                     rename_to,
+                                    enqueue: dialog.queue_in_background,
                                 };
                             }
                         }
@@ -7609,6 +8148,7 @@ fn render_transfer_dialog(
                                     policy: ConflictPolicy::Skip,
                                     cut_after_success: dialog.cut_after_success,
                                     rename_to,
+                                    enqueue: dialog.queue_in_background,
                                 };
                             }
                         }
@@ -7619,8 +8159,13 @@ fn render_transfer_dialog(
                 });
             } else {
                 ui.add_space(6.0);
+                let queue_hotkey = is_plain_f2_pressed(ctx);
                 ui.horizontal(|ui| {
-                    if skin::button_tone(ui, title, Tone::Blue).clicked() {
+                    let fg_clicked = skin::button_tone(ui, title, Tone::Blue).clicked();
+                    let queue_clicked =
+                        skin::button(ui, tr!("Queue (F2)")).clicked() || queue_hotkey;
+                    if fg_clicked || queue_clicked {
+                        let enqueue = queue_clicked && !fg_clicked;
                         match validate_transfer_target(dialog) {
                             Err(err) => {
                                 dialog.error = Some(err);
@@ -7653,10 +8198,12 @@ fn render_transfer_dialog(
                                         policy,
                                         cut_after_success: dialog.cut_after_success,
                                         rename_to,
+                                        enqueue,
                                     };
                                 } else {
                                     dialog.overwrite_flags = vec![true; conflicts.len()];
                                     dialog.conflicts = Some(conflicts);
+                                    dialog.queue_in_background = enqueue;
                                     dialog.error = None;
                                 }
                             }
@@ -7756,7 +8303,9 @@ fn render_move_dialog(ctx: &egui::Context, dialog: &mut MoveDialog) -> Outcome {
             }
             ui.add_space(6.0);
             if let Some(existing) = dialog.confirm_overwrite.clone() {
-                // 目標是既有檔案：和 Total Commander 一樣詢問是否覆寫。
+                // 目標是既有檔案：和 Total Commander 一樣詢問是否覆寫（維持單列避免視窗高度跳動）。
+                // Overwrite 明確走前景，Queue (F2) 明確走背景佇列，避免隱藏狀態混淆。
+                let queue_hotkey = !dialog.rename_in_place && is_plain_f2_pressed(ctx);
                 ui.horizontal(|ui| {
                     if skin::button_tone(ui, tr!("Overwrite"), Tone::Red).clicked() {
                         outcome = Outcome::Move {
@@ -7765,6 +8314,19 @@ fn render_move_dialog(ctx: &egui::Context, dialog: &mut MoveDialog) -> Outcome {
                             target: existing.clone(),
                             base_dir: dialog.base_dir.clone(),
                             overwrite: true,
+                            enqueue: false,
+                        };
+                    }
+                    if !dialog.rename_in_place
+                        && (skin::button(ui, tr!("Queue (F2)")).clicked() || queue_hotkey)
+                    {
+                        outcome = Outcome::Move {
+                            panel: dialog.panel,
+                            source: dialog.source.clone(),
+                            target: existing.clone(),
+                            base_dir: dialog.base_dir.clone(),
+                            overwrite: true,
+                            enqueue: true,
                         };
                     }
                     if skin::button(ui, tr!("Cancel")).clicked() {
@@ -7773,8 +8335,13 @@ fn render_move_dialog(ctx: &egui::Context, dialog: &mut MoveDialog) -> Outcome {
                 });
                 return;
             }
+            let queue_hotkey = !dialog.rename_in_place && is_plain_f2_pressed(ctx);
             ui.horizontal(|ui| {
-                if skin::button_tone(ui, title, Tone::Blue).clicked() {
+                let fg_clicked = skin::button_tone(ui, title, Tone::Blue).clicked();
+                let queue_clicked = !dialog.rename_in_place
+                    && (skin::button(ui, tr!("Queue (F2)")).clicked() || queue_hotkey);
+                if fg_clicked || queue_clicked {
+                    let enqueue = queue_clicked && !fg_clicked;
                     let target = resolve_typed_path(&dialog.base_dir, &dialog.target);
                     let target_meta = std::fs::symlink_metadata(&target).ok();
                     let source_is_dir =
@@ -7805,6 +8372,7 @@ fn render_move_dialog(ctx: &egui::Context, dialog: &mut MoveDialog) -> Outcome {
                                 source: dialog.source.clone(),
                                 base_dir: dialog.base_dir.clone(),
                                 dest_dir,
+                                enqueue,
                             };
                         } else {
                             dialog.error =
@@ -7820,6 +8388,7 @@ fn render_move_dialog(ctx: &egui::Context, dialog: &mut MoveDialog) -> Outcome {
                             target: PathBuf::from(dialog.target.clone()),
                             base_dir: dialog.base_dir.clone(),
                             overwrite: false,
+                            enqueue,
                         };
                     }
                 }
@@ -8843,6 +9412,15 @@ fn render_extract_dialog(ctx: &egui::Context, dialog: &mut ExtractDialog) -> Out
                         }
                     });
                 ui.add_space(4.0);
+                skin::checkbox(
+                    ui,
+                    &mut dialog.queue_in_background,
+                    tr!("Add to background queue (F2)"),
+                );
+                if is_plain_f2_pressed(ctx) {
+                    dialog.queue_in_background = !dialog.queue_in_background;
+                }
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     if skin::button_tone(ui, tr!("Apply choices"), Tone::Blue).clicked() {
                         match validate_extract_target(dialog) {
@@ -8856,6 +9434,7 @@ fn render_extract_dialog(ctx: &egui::Context, dialog: &mut ExtractDialog) -> Out
                                     selections: dialog.selections.clone(),
                                     dest_dir: dest,
                                     policy,
+                                    enqueue: dialog.queue_in_background,
                                 };
                             }
                         }
@@ -8868,6 +9447,7 @@ fn render_extract_dialog(ctx: &egui::Context, dialog: &mut ExtractDialog) -> Out
                                 selections: dialog.selections.clone(),
                                 dest_dir: dest,
                                 policy: ConflictPolicy::Overwrite,
+                                enqueue: dialog.queue_in_background,
                             };
                         }
                     if skin::button(ui, tr!("Skip all")).clicked()
@@ -8878,6 +9458,7 @@ fn render_extract_dialog(ctx: &egui::Context, dialog: &mut ExtractDialog) -> Out
                                 selections: dialog.selections.clone(),
                                 dest_dir: dest,
                                 policy: ConflictPolicy::Skip,
+                                enqueue: dialog.queue_in_background,
                             };
                         }
                     if skin::button(ui, tr!("Cancel")).clicked() {
@@ -8886,8 +9467,13 @@ fn render_extract_dialog(ctx: &egui::Context, dialog: &mut ExtractDialog) -> Out
                 });
             } else {
                 ui.add_space(6.0);
+                let queue_hotkey = is_plain_f2_pressed(ctx);
                 ui.horizontal(|ui| {
-                    if skin::button_tone(ui, tr!("Extract"), Tone::Blue).clicked() {
+                    let fg_clicked = skin::button_tone(ui, tr!("Extract"), Tone::Blue).clicked();
+                    let queue_clicked =
+                        skin::button(ui, tr!("Queue (F2)")).clicked() || queue_hotkey;
+                    if fg_clicked || queue_clicked {
+                        let enqueue = queue_clicked && !fg_clicked;
                         match validate_extract_target(dialog) {
                             Err(err) => dialog.error = Some(err),
                             Ok(dest_path) => {
@@ -8908,11 +9494,13 @@ fn render_extract_dialog(ctx: &egui::Context, dialog: &mut ExtractDialog) -> Out
                                                 selections: dialog.selections.clone(),
                                                 dest_dir: dest_path,
                                                 policy: ConflictPolicy::Overwrite,
+                                                enqueue,
                                             };
                                         } else {
                                             dialog.overwrite_flags =
                                                 vec![true; conflicts.len()];
                                             dialog.conflicts = Some(conflicts);
+                                            dialog.queue_in_background = enqueue;
                                             dialog.error = None;
                                         }
                                     }
@@ -9041,8 +9629,12 @@ fn render_pack_dialog(ctx: &egui::Context, dialog: &mut PackDialog) -> Outcome {
                 ui.colored_label(error_red(), err);
             }
             ui.add_space(6.0);
+            let queue_hotkey = is_plain_f2_pressed(ctx);
             ui.horizontal(|ui| {
-                if skin::button_tone(ui, tr!("Pack"), Tone::Blue).clicked() {
+                let fg_clicked = skin::button_tone(ui, tr!("Pack"), Tone::Blue).clicked();
+                let queue_clicked = skin::button(ui, tr!("Queue (F2)")).clicked() || queue_hotkey;
+                if fg_clicked || queue_clicked {
+                    let enqueue = queue_clicked && !fg_clicked;
                     let text = dialog.zip_path.trim().trim_matches('"');
                     if text.is_empty() {
                         dialog.error = Some(tr!("Enter an archive file path.").to_string());
@@ -9090,6 +9682,7 @@ fn render_pack_dialog(ctx: &egui::Context, dialog: &mut PackDialog) -> Outcome {
                                 } else {
                                     String::new()
                                 },
+                                enqueue,
                             };
                         }
                     }
@@ -13258,11 +13851,14 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         harness.state_mut().job = Some(BackgroundJob {
             kind: JobKind::Copy,
-            receiver: rx,
+            channel: JobChannel::Other(rx),
             cancel: cancel.clone(),
+            pause_gate: Arc::new(PauseGate::new(false)),
             progress: JobProgress::default(),
             clear_cut_on_success: false,
             started: Instant::now(),
+            paused_accum: Duration::ZERO,
+            paused_since: None,
         });
 
         // 模擬視窗關閉請求：應攔截並彈出確認視窗。
@@ -14516,6 +15112,301 @@ mod tests {
             loaded.hidden_toolbar_buttons,
             vec![ToolbarButton::Help, ToolbarButton::Split]
         );
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn background_transfer_queue_enqueues_multiple_jobs_and_runs_non_blocking() {
+        let root = temp_root("btm_enqueue_e2e");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("one.txt"), b"first-payload").unwrap();
+        std::fs::write(left.join("two.txt"), b"second-payload").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        // 先暫停佇列，驗證可以非阻斷式連續從 F5 對話框加入多筆作業。
+        harness.state_mut().transfer_queue.set_paused(true);
+
+        let set_cursor = |harness: &mut egui_kittest::Harness<'_, App>, name: &str| {
+            let tab = harness.state_mut().panels[LEFT].active_tab_mut();
+            let idx = tab.entries.iter().position(|e| e.name == name).unwrap();
+            tab.set_cursor(idx);
+        };
+
+        // 第一筆：F5 -> Queue (F2)
+        set_cursor(&mut harness, "one.txt");
+        harness.key_press(Key::F5);
+        harness.step();
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Queue (F2)")
+            .click();
+        harness.step();
+        harness.step();
+        assert!(harness.state().modal.is_none());
+        assert!(harness.state().job.is_none());
+        assert!(harness.state().transfer_queue.open);
+        assert_eq!(harness.state().transfer_queue.pending.len(), 1);
+
+        // 第二筆：主視窗未被鎖定，直接再用 F5 -> Queue (F2) 加入第二筆。
+        set_cursor(&mut harness, "two.txt");
+        harness.key_press(Key::F5);
+        harness.step();
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Queue (F2)")
+            .click();
+        harness.step();
+        harness.step();
+        assert_eq!(harness.state().transfer_queue.pending.len(), 2);
+
+        // 在 BTM 視窗按 Resume，等待全部背景作業循序完成。
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Resume")
+            .click();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while harness.state().transfer_queue.has_unfinished() && Instant::now() < deadline {
+            harness.step();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        harness.step();
+
+        assert!(!harness.state().transfer_queue.has_unfinished());
+        assert_eq!(harness.state().transfer_queue.history.len(), 2);
+        assert!(
+            harness
+                .state()
+                .transfer_queue
+                .history
+                .iter()
+                .all(|h| h.status == FinishedStatus::Succeeded)
+        );
+        assert_eq!(
+            std::fs::read(right.join("one.txt")).unwrap(),
+            b"first-payload"
+        );
+        assert_eq!(
+            std::fs::read(right.join("two.txt")).unwrap(),
+            b"second-payload"
+        );
+        assert!(
+            harness.state().panels[RIGHT]
+                .active_tab()
+                .entries
+                .iter()
+                .any(|e| e.name == "two.txt")
+        );
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn foreground_job_can_pause_and_move_to_background_queue() {
+        let root = temp_root("btm_adopt_fg");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+
+        let (_tx, rx) = mpsc::channel::<TransferWorkerEvent>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let pause_gate = Arc::new(PauseGate::new(false));
+        harness.state_mut().job = Some(BackgroundJob {
+            kind: JobKind::Copy,
+            channel: JobChannel::Transfer {
+                item: QueuedTransfer {
+                    id: 0,
+                    kind: TransferJobKind::Copy,
+                    summary: "big.bin -> right".to_string(),
+                    spec: None,
+                    clear_cut_on_success: false,
+                },
+                receiver: rx,
+            },
+            cancel: cancel.clone(),
+            pause_gate: pause_gate.clone(),
+            progress: JobProgress::default(),
+            clear_cut_on_success: false,
+            started: Instant::now(),
+            paused_accum: Duration::ZERO,
+            paused_since: None,
+        });
+        harness.step();
+        harness.step();
+
+        // 在前景進度視窗按 Pause。
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Pause")
+            .click();
+        harness.step();
+        harness.step();
+        assert!(pause_gate.is_paused());
+
+        // 按 Background 移交給 Background Transfer Manager，主視窗 job 解除鎖定。
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Background")
+            .click();
+        harness.step();
+        harness.step();
+        assert!(harness.state().job.is_none());
+        assert!(harness.state().transfer_queue.open);
+        assert!(harness.state().transfer_queue.active.is_some());
+        assert!(harness.state().transfer_queue.is_paused());
+
+        // 測試結束前主動丟棄 active 以避免 Drop 等滿 5 秒 timeout。
+        harness.state_mut().transfer_queue.active = None;
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn closing_window_with_queued_transfers_prompts_confirmation() {
+        let root = temp_root("btm_close_confirm");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("queued.txt"), b"data").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        harness.state_mut().transfer_queue.set_paused(true);
+        harness
+            .state_mut()
+            .transfer_queue
+            .enqueue(TransferSpec::Copy {
+                sources: vec![left.join("queued.txt")],
+                dest_dir: right.clone(),
+                policy: ConflictPolicy::Overwrite,
+                clear_cut: false,
+                rename_to: None,
+            });
+        harness.step();
+
+        // 模擬視窗關閉請求：因背景佇列有待執行作業，應跳出確認對話框。
+        harness
+            .input_mut()
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+        harness.step();
+        harness.step();
+        assert!(harness.state().confirm_close_job);
+        assert!(!harness.state().allow_close_with_job);
+
+        // 點「Continue running」應保留佇列並取消關閉。
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Continue running")
+            .click();
+        harness.step();
+        harness.step();
+        assert!(!harness.state().confirm_close_job);
+        assert_eq!(harness.state().transfer_queue.pending.len(), 1);
+
+        // 再次觸發關閉並點「Cancel job and exit」：應清空佇列並放行關閉。
+        harness
+            .input_mut()
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+        harness.step();
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Cancel job and exit")
+            .click();
+        harness.step();
+        assert!(harness.state().allow_close_with_job);
+        assert!(!harness.state().transfer_queue.has_unfinished());
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn btm_status_badge_visible_shift_f2_ignored_and_long_name_buttons_clickable() {
+        let root = temp_root("btm_review_regressions");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let long_name = format!("{}.txt", "very_long_filename_segment_".repeat(4));
+        std::fs::write(left.join(&long_name), b"long").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        harness.state_mut().transfer_queue.set_paused(true);
+
+        // 選取超長檔名並按 F5 開啟複製對話框。
+        let idx = harness.state().panels[LEFT]
+            .active_tab()
+            .entries
+            .iter()
+            .position(|e| e.name == long_name)
+            .unwrap();
+        harness.state_mut().panels[LEFT]
+            .active_tab_mut()
+            .set_cursor(idx);
+        harness.key_press(Key::F5);
+        harness.step();
+        harness.step();
+
+        // 按 Shift+F2 不可誤觸發加入佇列，對話框應維持開啟。
+        harness.key_press_modifiers(egui::Modifiers::SHIFT, Key::F2);
+        harness.step();
+        assert!(matches!(harness.state().modal, Some(Modal::Transfer(_))));
+        assert!(harness.state().transfer_queue.pending.is_empty());
+
+        // 按純 F2 應加入佇列，且因佇列已暫停，狀態列須標註 paused。
+        harness.key_press(Key::F2);
+        harness.step();
+        harness.step();
+        assert!(harness.state().modal.is_none());
+        assert_eq!(harness.state().transfer_queue.pending.len(), 1);
+        assert!(harness.state().status.contains("paused"));
+        assert!(harness.state().transfer_queue.open);
+
+        // 先點 Hide 收起 BTM 視窗，再確認底部狀態列的 Queue 徽章在視窗內且可點開。
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Hide")
+            .click();
+        harness.step();
+        harness.step();
+        assert!(!harness.state().transfer_queue.open);
+
+        let badge =
+            harness.get_by_role_and_label(egui::Role::Button, "Background Transfer Manager");
+        let screen = harness.ctx.content_rect();
+        assert!(
+            badge.rect().right() <= screen.right() + 1.0,
+            "status bar queue badge clipped outside viewport: {:?} vs {:?}",
+            badge.rect(),
+            screen
+        );
+        badge.click();
+        harness.step();
+        harness.step();
+        assert!(harness.state().transfer_queue.open);
+
+        // 超長檔名列的右側 Remove 按鈕應保持可見且可點擊。
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Remove")
+            .click();
+        harness.step();
+        harness.step();
+        assert!(harness.state().transfer_queue.pending.is_empty());
 
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
