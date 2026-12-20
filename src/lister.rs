@@ -1,0 +1,1697 @@
+//! 獨立 Lister 視窗與 Quick View 獨立預覽視窗。
+//!
+//! 透過 `egui::Context::show_viewport_immediate` 在原生環境開啟獨立作業系統視窗，
+//! 在無多視窗後端的測試環境（`egui_kittest`）自動退回內嵌視窗；
+//! 支援文字（含行索引、自動換行與即時搜尋）、十六進位（前 64 KiB）、
+//! 圖片（含 GPU 貼圖上限安全縮圖）與 Markdown／Mermaid 預覽，以及「跟隨游標」模式。
+
+use std::io::{ErrorKind, Read};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use eframe::egui::{
+    self, Align, Color32, Key, Layout, RichText, Stroke, Vec2, ViewportBuilder, ViewportClass,
+    ViewportCommand, ViewportId,
+};
+
+use crate::core::archive::{
+    inner_path_from_entry, is_zip_file, list_archive_directory, read_archive_entry,
+};
+use crate::core::entry::FileEntry;
+use crate::core::format::{display_path, format_size};
+use crate::mdview::{MarkdownView, is_markdown_extension};
+use crate::panel::Tab;
+use crate::settings_ui::AppPrefs;
+use crate::skin::{self, Tone};
+use crate::viewer::{
+    MAX_HEX_BYTES, decode_text_bytes, find_matching_lines, hex_dump, is_binary_bytes, line_ranges,
+    load_file_prefix,
+};
+
+/// 同時允許開啟的獨立 Lister 視窗上限，避免誤連按 F3 耗盡 GPU／系統視窗資源。
+pub(crate) const MAX_LISTER_WINDOWS: usize = 16;
+
+/// 圖片預覽可讀取的最大檔案大小（位元組）。
+pub(crate) const MAX_IMAGE_BYTES: u64 = 24 * 1024 * 1024;
+
+/// 圖片預覽允許解碼的最大單邊像素數（防止小檔宣告超大尺寸的解壓縮炸彈）。
+pub(crate) const MAX_IMAGE_SIDE: u32 = 8192;
+
+/// 檢視器與 Quick View 的排版設定。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ViewerRenderOpts {
+    pub(crate) word_wrap: bool,
+    pub(crate) font_size: f32,
+    pub(crate) tab_width: usize,
+}
+
+impl ViewerRenderOpts {
+    pub(crate) fn from_prefs(prefs: &AppPrefs) -> Self {
+        Self {
+            word_wrap: prefs.viewer_word_wrap,
+            font_size: prefs.viewer_font_size,
+            tab_width: prefs.viewer_tab_width,
+        }
+    }
+
+    pub(crate) fn effective_font_size(self) -> f32 {
+        if self.font_size > 0.0 {
+            self.font_size
+        } else {
+            12.0
+        }
+    }
+
+    pub(crate) fn expand_tabs(self, line: &str) -> std::borrow::Cow<'_, str> {
+        if !line.contains('\t') {
+            return std::borrow::Cow::Borrowed(line);
+        }
+        let spaces = " ".repeat(self.tab_width.clamp(1, 16));
+        std::borrow::Cow::Owned(line.replace('\t', &spaces))
+    }
+}
+
+/// 獨立 Lister 視窗載入與渲染時所需的偏好設定。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ListerRenderConfig {
+    pub(crate) viewer: ViewerRenderOpts,
+    pub(crate) render_markdown: bool,
+    pub(crate) max_text_bytes: usize,
+}
+
+impl ListerRenderConfig {
+    pub(crate) fn from_prefs(prefs: &AppPrefs) -> Self {
+        Self {
+            viewer: ViewerRenderOpts::from_prefs(prefs),
+            render_markdown: prefs.quick_view_markdown,
+            max_text_bytes: prefs.viewer_max_mb.saturating_mul(1024 * 1024),
+        }
+    }
+}
+
+/// 判斷副檔名是否為內建支援的圖片預覽格式。
+pub(crate) fn is_image_extension(name: &str) -> bool {
+    let ext = Path::new(name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp"
+    )
+}
+
+/// 先讀標頭檢查尺寸，再在記憶體上限內解碼，避免小檔案宣告巨大尺寸（解壓縮炸彈）。
+pub(crate) fn decode_preview_image(bytes: &[u8]) -> image::ImageResult<image::DynamicImage> {
+    let reader = || image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format();
+    let (width, height) = reader()?.into_dimensions()?;
+    if width == 0 || height == 0 || width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE {
+        return Err(image::ImageError::Limits(
+            image::error::LimitError::from_kind(image::error::LimitErrorKind::DimensionError),
+        ));
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_SIDE);
+    limits.max_image_height = Some(MAX_IMAGE_SIDE);
+    limits.max_alloc = Some(u64::from(MAX_IMAGE_SIDE) * u64::from(MAX_IMAGE_SIDE) * 4);
+    let mut reader = reader()?;
+    reader.limits(limits);
+    reader.decode()
+}
+
+/// 安全讀取磁碟上的圖片位元組（先檢查 `meta.is_file()` 避免 FIFO 阻塞，並嚴格檢查上限）。
+pub(crate) fn read_image_file_bytes(path: &Path) -> Result<(Vec<u8>, u64), String> {
+    let meta = std::fs::metadata(path).map_err(|err| tr!("Cannot read image: {}", err))?;
+    if !meta.is_file() {
+        return Err(tr!("This is not a regular file.").to_string());
+    }
+    if meta.len() > MAX_IMAGE_BYTES {
+        return Err(tr!(
+            "Image too large for preview ({} bytes)",
+            format_size(meta.len())
+        ));
+    }
+    let mut file = std::fs::File::open(path).map_err(|err| tr!("Cannot read image: {}", err))?;
+    // 多讀 1 位元組判斷檔案是否於 metadata 之後長大而超過上限。
+    let cap = MAX_IMAGE_BYTES + 1;
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let remaining = (cap as usize).saturating_sub(bytes.len());
+        if remaining == 0 {
+            break;
+        }
+        let to_read = remaining.min(chunk.len());
+        match file.read(&mut chunk[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(tr!("Cannot read image: {}", err)),
+        }
+    }
+    if bytes.len() as u64 > MAX_IMAGE_BYTES {
+        return Err(tr!(
+            "Image too large for preview ({} bytes)",
+            format_size(bytes.len() as u64)
+        ));
+    }
+    Ok((bytes, meta.len()))
+}
+
+/// 解碼並上傳圖片為 egui 貼圖；若超過目前 GPU 的 `max_texture_side` 會自動等比縮放，
+/// 回傳 `(texture, 原始寬度, 原始高度)`。
+pub(crate) fn load_image_texture(
+    ctx: &egui::Context,
+    bytes: &[u8],
+    name_prefix: &str,
+) -> Result<(egui::TextureHandle, u32, u32), String> {
+    static NEXT_TEXTURE: AtomicUsize = AtomicUsize::new(1);
+    let img = decode_preview_image(bytes).map_err(|err| tr!("Cannot decode image: {}", err))?;
+    let orig_w = img.width();
+    let orig_h = img.height();
+    if orig_w == 0 || orig_h == 0 || orig_w > MAX_IMAGE_SIDE || orig_h > MAX_IMAGE_SIDE {
+        return Err(tr!(
+            "Image dimensions not supported: {} x {}",
+            orig_w,
+            orig_h
+        ));
+    }
+    // 遵守 GPU／egui_kittest 的最大貼圖邊長限制，避免觸發 debug_assert panic。
+    let gpu_max = ctx
+        .input(|i| i.max_texture_side)
+        .clamp(256, MAX_IMAGE_SIDE as usize) as u32;
+    let rgba = if orig_w > gpu_max || orig_h > gpu_max {
+        img.resize(gpu_max, gpu_max, image::imageops::FilterType::Triangle)
+            .to_rgba8()
+    } else {
+        img.to_rgba8()
+    };
+    let (tex_w, tex_h) = (rgba.width(), rgba.height());
+    let color_image =
+        egui::ColorImage::from_rgba_unmultiplied([tex_w as usize, tex_h as usize], rgba.as_raw());
+    let texture = ctx.load_texture(
+        format!(
+            "{}_{}",
+            name_prefix,
+            NEXT_TEXTURE.fetch_add(1, Ordering::Relaxed)
+        ),
+        color_image,
+        egui::TextureOptions::LINEAR,
+    );
+    Ok((texture, orig_w, orig_h))
+}
+
+/// 計算面板目前游標項目的識別字串，供 Quick View 與 Follow 模式判斷是否需要重新載入。
+pub(crate) fn quick_view_identity(tab: &Tab, entry: Option<&FileEntry>) -> String {
+    let Some(entry) = entry else {
+        return "none".to_string();
+    };
+    let mtime = entry
+        .modified
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let archive_key = match &tab.archive {
+        Some(arch) => {
+            let zip_mtime = arch
+                .zip_mtime
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            format!(
+                "zip:{}|{}|{}",
+                display_path(&arch.zip_path),
+                arch.inner_dir,
+                zip_mtime
+            )
+        }
+        None => String::new(),
+    };
+    format!(
+        "{:?}|{}|{}|{}|{}|{}",
+        entry.kind,
+        entry.name,
+        entry.size,
+        mtime,
+        display_path(&entry.path),
+        archive_key
+    )
+}
+
+/// Lister 視窗目前的檢視模式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ListerMode {
+    /// 圖片或 Markdown＋Mermaid 渲染預覽。
+    Preview,
+    /// 純文字檢視（支援自動換行與文字搜尋）。
+    Text,
+    /// 十六進位檢視（前 64 KiB）。
+    Hex,
+}
+
+/// Lister 視窗綁定的檔案來源（鎖定模式時使用）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ListerSource {
+    /// 磁碟上的一般檔案。
+    File(PathBuf),
+    /// ZIP 封存檔內的單一項目。
+    ArchiveEntry {
+        zip_path: PathBuf,
+        inner_path: String,
+        display_name: String,
+    },
+    /// 僅保留快照（例如從 Follow 鎖定在資料夾或空項目時）。
+    Snapshot {
+        title_name: String,
+        subtitle: String,
+    },
+}
+
+impl ListerSource {
+    fn display_name(&self) -> String {
+        match self {
+            ListerSource::File(path) => path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| display_path(path)),
+            ListerSource::ArchiveEntry { display_name, .. } => display_name.clone(),
+            ListerSource::Snapshot { title_name, .. } => title_name.clone(),
+        }
+    }
+
+    fn status_path(&self) -> String {
+        match self {
+            ListerSource::File(path) => display_path(path),
+            ListerSource::ArchiveEntry {
+                zip_path,
+                inner_path,
+                ..
+            } => format!("{} :: {}", display_path(zip_path), inner_path),
+            ListerSource::Snapshot { subtitle, .. } => subtitle.clone(),
+        }
+    }
+
+    fn is_archive(&self) -> bool {
+        matches!(self, ListerSource::ArchiveEntry { .. })
+    }
+}
+
+/// 已解碼並建立行索引的文字快取。
+pub(crate) struct TextCache {
+    pub(crate) text: String,
+    pub(crate) encoding: &'static str,
+    pub(crate) truncated: bool,
+    pub(crate) lines: Vec<Range<usize>>,
+}
+
+/// 已產生的十六進位傾印快取。
+pub(crate) struct HexCache {
+    pub(crate) lines: Vec<String>,
+    pub(crate) truncated: bool,
+}
+
+/// Markdown／Mermaid 預覽快取（記錄建立時的深淺色模式以自動同步主題）。
+pub(crate) struct MarkdownCache {
+    view: MarkdownView,
+    dark_mode: bool,
+}
+
+/// 圖片貼圖快取（保留原始寬高供狀態列與縮放計算）。
+pub(crate) struct ImageCache {
+    texture: egui::TextureHandle,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+}
+
+/// 已載入檔案的快取結構（以 `Box` 包裝避免 `ListerDoc` 列舉體積膨脹）。
+pub(crate) struct LoadedDoc {
+    /// 原始前綴位元組（圖片解碼後僅保留前 `MAX_HEX_BYTES` 節省記憶體）。
+    bytes: Vec<u8>,
+    file_size: u64,
+    is_markdown: bool,
+    is_image: bool,
+    pub(crate) text: Option<TextCache>,
+    pub(crate) hex: Option<HexCache>,
+    pub(crate) markdown: Option<MarkdownCache>,
+    pub(crate) image: Option<ImageCache>,
+}
+
+/// Lister 視窗載入後的文件內容。
+pub(crate) enum ListerDoc {
+    Empty(String),
+    Folder(String),
+    Message(String),
+    Loaded(Box<LoadedDoc>),
+}
+
+/// 單一獨立 Lister／Quick View 視窗的完整狀態。
+pub(crate) struct ListerWindow {
+    pub(crate) id: u64,
+    pub(crate) title: String,
+    pub(crate) source: ListerSource,
+    /// `true` 時隨主視窗目前作用中面板游標自動切換預覽（Quick View 獨立視窗模式）。
+    pub(crate) follow_cursor: bool,
+    pub(crate) mode: ListerMode,
+    pub(crate) word_wrap: bool,
+    pub(crate) image_fit: bool,
+    pub(crate) doc: ListerDoc,
+    /// Follow 模式下用於比對是否需要重建預覽的識別鍵。
+    identity: String,
+    /// 是否需要在下一幀載入內容（支援無 `egui::Context` 時建立視窗）。
+    needs_load: bool,
+    /// 是否需要在下一幀送出 Focus 指令把既有視窗帶到前景。
+    pending_focus: bool,
+    /// 搜尋列展開狀態與查詢字串。
+    pub(crate) find_open: bool,
+    pub(crate) find_query: String,
+    pub(crate) find_case_sensitive: bool,
+    find_focus_next: bool,
+    find_last: Option<(String, bool)>,
+    pub(crate) find_matches: Vec<usize>,
+    pub(crate) find_current: Option<usize>,
+    scroll_to_line: Option<usize>,
+}
+
+impl ListerWindow {
+    /// 建立檢視磁碟檔案的獨立 Lister 視窗。
+    pub(crate) fn new_file(id: u64, path: PathBuf, word_wrap: bool) -> Self {
+        let source = ListerSource::File(path);
+        let title = format_lister_title(&source, false);
+        Self {
+            id,
+            title,
+            source,
+            follow_cursor: false,
+            mode: ListerMode::Text,
+            word_wrap,
+            image_fit: true,
+            doc: ListerDoc::Empty(tr!("Loading preview...").to_string()),
+            identity: String::new(),
+            needs_load: true,
+            pending_focus: false,
+            find_open: false,
+            find_query: String::new(),
+            find_case_sensitive: false,
+            find_focus_next: false,
+            find_last: None,
+            find_matches: Vec::new(),
+            find_current: None,
+            scroll_to_line: None,
+        }
+    }
+
+    /// 建立檢視 ZIP 封存內項目的獨立 Lister 視窗。
+    pub(crate) fn new_archive_entry(
+        id: u64,
+        zip_path: PathBuf,
+        inner_path: String,
+        display_name: String,
+        word_wrap: bool,
+    ) -> Self {
+        let source = ListerSource::ArchiveEntry {
+            zip_path,
+            inner_path,
+            display_name,
+        };
+        let title = format_lister_title(&source, false);
+        Self {
+            id,
+            title,
+            source,
+            follow_cursor: false,
+            mode: ListerMode::Text,
+            word_wrap,
+            image_fit: true,
+            doc: ListerDoc::Empty(tr!("Loading preview...").to_string()),
+            identity: String::new(),
+            needs_load: true,
+            pending_focus: false,
+            find_open: false,
+            find_query: String::new(),
+            find_case_sensitive: false,
+            find_focus_next: false,
+            find_last: None,
+            find_matches: Vec::new(),
+            find_current: None,
+            scroll_to_line: None,
+        }
+    }
+
+    /// 建立跟隨主視窗游標的獨立 Quick View 視窗。
+    pub(crate) fn new_follow(id: u64, word_wrap: bool) -> Self {
+        let source = ListerSource::Snapshot {
+            title_name: String::new(),
+            subtitle: String::new(),
+        };
+        Self {
+            id,
+            title: tr!("Quick View").to_string(),
+            source,
+            follow_cursor: true,
+            mode: ListerMode::Text,
+            word_wrap,
+            image_fit: true,
+            doc: ListerDoc::Empty(tr!("Loading preview...").to_string()),
+            identity: String::new(),
+            needs_load: true,
+            pending_focus: false,
+            find_open: false,
+            find_query: String::new(),
+            find_case_sensitive: false,
+            find_focus_next: false,
+            find_last: None,
+            find_matches: Vec::new(),
+            find_current: None,
+            scroll_to_line: None,
+        }
+    }
+
+    /// 取得此獨立視窗專屬且唯一的 `ViewportId`。
+    pub(crate) fn viewport_id(&self) -> ViewportId {
+        ViewportId::from_hash_of(("rscommander_lister", self.id))
+    }
+
+    /// 判斷此視窗是否正鎖定檢視指定的磁碟檔案。
+    pub(crate) fn matches_file(&self, path: &Path) -> bool {
+        !self.follow_cursor && matches!(&self.source, ListerSource::File(p) if p == path)
+    }
+
+    /// 判斷此視窗是否正鎖定檢視指定的封存檔項目。
+    pub(crate) fn matches_archive_entry(&self, zip_path: &Path, inner_path: &str) -> bool {
+        !self.follow_cursor
+            && matches!(
+                &self.source,
+                ListerSource::ArchiveEntry {
+                    zip_path: z,
+                    inner_path: i,
+                    ..
+                } if z == zip_path && i == inner_path
+            )
+    }
+
+    /// 標記於下一幀重新載入並將視窗帶至前景。
+    pub(crate) fn request_reload_and_focus(&mut self) {
+        self.needs_load = true;
+        self.pending_focus = true;
+    }
+
+    /// 標記於下一幀將視窗帶至前景。
+    pub(crate) fn request_focus(&mut self) {
+        self.pending_focus = true;
+    }
+
+    /// 清除搜尋快取，迫使下次對新載入的文件重新計算匹配行。
+    fn reset_search_results(&mut self) {
+        self.find_matches.clear();
+        self.find_current = None;
+        self.scroll_to_line = None;
+        self.find_last = None;
+    }
+
+    /// 確保目前顯示模式所需的快取（文字／Hex／Markdown）已就緒，並同步深淺色主題。
+    fn ensure_mode_cache(&mut self, ctx: &egui::Context) {
+        let dark_mode = ctx.global_style().visuals.dark_mode;
+        let ListerDoc::Loaded(loaded) = &mut self.doc else {
+            return;
+        };
+        match self.mode {
+            ListerMode::Text => {
+                if loaded.text.is_none() {
+                    loaded.text = Some(build_text_cache(&loaded.bytes, loaded.file_size));
+                }
+            }
+            ListerMode::Hex => {
+                if loaded.hex.is_none() {
+                    loaded.hex = Some(build_hex_cache(&loaded.bytes, loaded.file_size));
+                }
+            }
+            ListerMode::Preview => {
+                if loaded.is_markdown {
+                    if loaded.text.is_none() {
+                        loaded.text = Some(build_text_cache(&loaded.bytes, loaded.file_size));
+                    }
+                    let needs_rebuild = loaded
+                        .markdown
+                        .as_ref()
+                        .is_none_or(|cache| cache.dark_mode != dark_mode);
+                    if needs_rebuild && let Some(text_cache) = loaded.text.as_ref() {
+                        loaded.markdown = Some(MarkdownCache {
+                            view: MarkdownView::build(ctx, &text_cache.text),
+                            dark_mode,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// 依目前 `source` 或 `follow_cursor` 狀態載入／同步文件內容。
+    pub(crate) fn sync_content(
+        &mut self,
+        ctx: &egui::Context,
+        active_tab: &Tab,
+        cfg: ListerRenderConfig,
+    ) {
+        let dark_mode = ctx.global_style().visuals.dark_mode;
+        if self.follow_cursor {
+            let entry = active_tab.cursor_entry();
+            let id = format!(
+                "{}|{}|{}|{}",
+                quick_view_identity(active_tab, entry),
+                dark_mode,
+                cfg.render_markdown,
+                cfg.max_text_bytes,
+            );
+            if !self.needs_load && id == self.identity {
+                self.ensure_mode_cache(ctx);
+                return;
+            }
+            self.needs_load = false;
+            self.identity = id;
+            let (source, doc, default_mode) = load_from_tab_entry(ctx, active_tab, entry, cfg);
+            self.source = source;
+            self.title = format_lister_title(&self.source, true);
+            self.doc = doc;
+            self.mode = default_mode;
+            self.reset_search_results();
+            self.ensure_mode_cache(ctx);
+            if self.find_open && !self.find_query.is_empty() {
+                self.sync_search(false);
+            }
+            return;
+        }
+
+        if self.needs_load {
+            self.needs_load = false;
+            let (doc, default_mode) = load_from_source(ctx, &self.source, cfg);
+            self.title = format_lister_title(&self.source, false);
+            self.doc = doc;
+            self.mode = default_mode;
+            self.reset_search_results();
+            self.ensure_mode_cache(ctx);
+            if self.find_open && !self.find_query.is_empty() {
+                self.sync_search(false);
+            }
+            return;
+        }
+        self.ensure_mode_cache(ctx);
+    }
+
+    /// 更新文字搜尋結果；若查詢有變更或檔案切換則重新掃描。
+    fn sync_search(&mut self, jump_to_first: bool) {
+        if self.mode != ListerMode::Text {
+            return;
+        }
+        let unchanged = self
+            .find_last
+            .as_ref()
+            .is_some_and(|(q, c)| q == &self.find_query && *c == self.find_case_sensitive);
+        if unchanged {
+            return;
+        }
+        self.find_last = Some((self.find_query.clone(), self.find_case_sensitive));
+        self.find_matches.clear();
+        self.find_current = None;
+
+        if self.find_query.is_empty() {
+            return;
+        }
+        let ListerDoc::Loaded(loaded) = &self.doc else {
+            return;
+        };
+        let Some(text_cache) = loaded.text.as_ref() else {
+            return;
+        };
+        self.find_matches = find_matching_lines(
+            &text_cache.text,
+            &text_cache.lines,
+            &self.find_query,
+            self.find_case_sensitive,
+        );
+        if !self.find_matches.is_empty() {
+            self.find_current = Some(0);
+            if jump_to_first {
+                self.scroll_to_line = Some(self.find_matches[0]);
+            }
+        }
+    }
+
+    /// 跳至上一個或下一個搜尋匹配行。
+    pub(crate) fn step_search(&mut self, forward: bool) {
+        self.sync_search(false);
+        let len = self.find_matches.len();
+        if len == 0 {
+            self.find_current = None;
+            return;
+        }
+        let next = match self.find_current {
+            Some(cur) if forward => (cur + 1) % len,
+            Some(cur) => (cur + len - 1) % len,
+            None => 0,
+        };
+        self.find_current = Some(next);
+        self.scroll_to_line = Some(self.find_matches[next]);
+    }
+
+    /// 渲染此獨立 Lister 視窗；回傳 `true` 表示保持開啟，`false` 表示使用者已關閉。
+    pub(crate) fn show(
+        &mut self,
+        ctx: &egui::Context,
+        active_tab: &Tab,
+        cfg: ListerRenderConfig,
+    ) -> bool {
+        self.sync_content(ctx, active_tab, cfg);
+        let vp_id = self.viewport_id();
+        if self.pending_focus {
+            self.pending_focus = false;
+            ctx.send_viewport_cmd_to(vp_id, ViewportCommand::Focus);
+        }
+
+        let builder = ViewportBuilder::default()
+            .with_title(self.title.clone())
+            .with_inner_size([860.0, 620.0])
+            .with_min_inner_size([440.0, 320.0]);
+
+        let mut keep_open = true;
+        ctx.show_viewport_immediate(vp_id, builder, |ui, viewport_class| {
+            // 原生獨立視窗：回應作業系統標題列的關閉按鈕。
+            if viewport_class == ViewportClass::Immediate
+                && ui.ctx().input(|i| i.viewport().close_requested())
+            {
+                keep_open = false;
+                return;
+            }
+            if viewport_class == ViewportClass::EmbeddedWindow {
+                // 內嵌視窗（如測試環境）設定明確最小尺寸，避免首幀高度未定導致版面塌縮。
+                ui.set_min_size(Vec2::new(660.0, 440.0));
+            }
+            if !self.render_inner(ui, viewport_class, cfg) {
+                keep_open = false;
+                if viewport_class == ViewportClass::Immediate {
+                    ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+                }
+                ui.ctx().request_repaint_of(ViewportId::ROOT);
+            }
+        });
+        if !keep_open {
+            ctx.request_repaint_of(ViewportId::ROOT);
+        }
+        keep_open
+    }
+
+    /// 渲染視窗內部（頂部工具列、可選搜尋列、底部狀態列與主內容區）。
+    fn render_inner(
+        &mut self,
+        ui: &mut egui::Ui,
+        viewport_class: ViewportClass,
+        cfg: ListerRenderConfig,
+    ) -> bool {
+        let mut keep_open = true;
+        let is_loaded = matches!(self.doc, ListerDoc::Loaded(_));
+        let has_preview = matches!(
+            &self.doc,
+            ListerDoc::Loaded(loaded) if loaded.is_image || loaded.is_markdown
+        );
+
+        // 原生獨立視窗直接處理視窗專屬快捷鍵（EmbeddedWindow 避免與主視窗快捷鍵衝突）。
+        if viewport_class == ViewportClass::Immediate {
+            let wants_kb = ui.ctx().egui_wants_keyboard_input();
+            let (
+                pressed_esc,
+                pressed_close_cmd,
+                pressed_find,
+                pressed_next,
+                pressed_prev,
+                pressed_reload,
+                pressed_1,
+                pressed_2,
+                pressed_3,
+                pressed_w,
+            ) = ui.ctx().input(|i| {
+                let cmd = i.modifiers.command || i.modifiers.ctrl;
+                let no_mod = !i.modifiers.any();
+                (
+                    i.key_pressed(Key::Escape),
+                    cmd && i.key_pressed(Key::W),
+                    cmd && i.key_pressed(Key::F),
+                    !i.modifiers.shift && i.key_pressed(Key::F3),
+                    i.modifiers.shift && i.key_pressed(Key::F3),
+                    (cmd && i.key_pressed(Key::R)) || (no_mod && i.key_pressed(Key::F5)),
+                    !wants_kb && no_mod && i.key_pressed(Key::Num1),
+                    !wants_kb && no_mod && i.key_pressed(Key::Num2),
+                    !wants_kb && no_mod && i.key_pressed(Key::Num3),
+                    !wants_kb && no_mod && i.key_pressed(Key::W),
+                )
+            });
+            if pressed_close_cmd {
+                return false;
+            }
+            if pressed_esc {
+                if self.find_open {
+                    self.find_open = false;
+                } else {
+                    return false;
+                }
+            }
+            if pressed_find && is_loaded {
+                self.mode = ListerMode::Text;
+                self.ensure_mode_cache(ui.ctx());
+                self.find_open = true;
+                self.find_focus_next = true;
+                if !self.find_query.is_empty() {
+                    self.sync_search(false);
+                }
+            }
+            if pressed_next && self.mode == ListerMode::Text && !self.find_query.is_empty() {
+                self.step_search(true);
+            }
+            if pressed_prev && self.mode == ListerMode::Text && !self.find_query.is_empty() {
+                self.step_search(false);
+            }
+            if pressed_reload {
+                self.needs_load = true;
+                self.identity.clear();
+                // 立即型子視窗由主視窗驅動，重載時須通知 ROOT 重繪。
+                ui.ctx().request_repaint_of(ViewportId::ROOT);
+            }
+            if is_loaded {
+                if pressed_1 {
+                    self.mode = ListerMode::Text;
+                    self.ensure_mode_cache(ui.ctx());
+                    if self.find_open && !self.find_query.is_empty() {
+                        self.sync_search(false);
+                    }
+                } else if pressed_2 {
+                    self.mode = ListerMode::Hex;
+                    self.ensure_mode_cache(ui.ctx());
+                } else if pressed_3 && has_preview {
+                    self.mode = ListerMode::Preview;
+                    self.ensure_mode_cache(ui.ctx());
+                }
+                if pressed_w && self.mode == ListerMode::Text {
+                    self.word_wrap = !self.word_wrap;
+                }
+            }
+        }
+
+        // 頂部工具列＋搜尋列。
+        egui::Panel::top(("lister_top", self.id))
+            .resizable(false)
+            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(6, 4)))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if is_loaded {
+                        if has_preview {
+                            let tone = if self.mode == ListerMode::Preview {
+                                Tone::Blue
+                            } else {
+                                Tone::Silver
+                            };
+                            if skin::button_tone(ui, tr!("Preview"), tone).clicked() {
+                                self.mode = ListerMode::Preview;
+                                self.ensure_mode_cache(ui.ctx());
+                            }
+                        }
+                        let text_tone = if self.mode == ListerMode::Text {
+                            Tone::Blue
+                        } else {
+                            Tone::Silver
+                        };
+                        if skin::button_tone(ui, tr!("Text"), text_tone).clicked() {
+                            self.mode = ListerMode::Text;
+                            self.ensure_mode_cache(ui.ctx());
+                            if self.find_open && !self.find_query.is_empty() {
+                                self.sync_search(false);
+                            }
+                        }
+                        let hex_tone = if self.mode == ListerMode::Hex {
+                            Tone::Blue
+                        } else {
+                            Tone::Silver
+                        };
+                        if skin::button_tone(ui, tr!("Hex"), hex_tone).clicked() {
+                            self.mode = ListerMode::Hex;
+                            self.ensure_mode_cache(ui.ctx());
+                        }
+                        ui.separator();
+
+                        if self.mode == ListerMode::Text {
+                            let wrap_tone = if self.word_wrap {
+                                Tone::Blue
+                            } else {
+                                Tone::Silver
+                            };
+                            if skin::button_tone(ui, tr!("Wrap"), wrap_tone).clicked() {
+                                self.word_wrap = !self.word_wrap;
+                            }
+                            let find_tone = if self.find_open {
+                                Tone::Blue
+                            } else {
+                                Tone::Silver
+                            };
+                            if skin::button_tone(ui, tr!("Find"), find_tone).clicked() {
+                                self.find_open = !self.find_open;
+                                if self.find_open {
+                                    self.find_focus_next = true;
+                                }
+                            }
+                        } else if self.mode == ListerMode::Preview
+                            && matches!(&self.doc, ListerDoc::Loaded(loaded) if loaded.is_image)
+                        {
+                            let fit_label = if self.image_fit {
+                                tr!("Fit window")
+                            } else {
+                                tr!("Actual size (100%)")
+                            };
+                            if skin::button(ui, fit_label).clicked() {
+                                self.image_fit = !self.image_fit;
+                            }
+                        }
+                    }
+
+                    let follow_tone = if self.follow_cursor {
+                        Tone::Blue
+                    } else {
+                        Tone::Silver
+                    };
+                    if skin::button_tone(ui, tr!("Follow cursor"), follow_tone)
+                        .on_hover_text(tr!(
+                            "Automatically preview the item under the cursor in the main window"
+                        ))
+                        .clicked()
+                    {
+                        self.follow_cursor = !self.follow_cursor;
+                        if self.follow_cursor {
+                            self.identity.clear();
+                            self.needs_load = true;
+                            ui.ctx().request_repaint_of(ViewportId::ROOT);
+                        } else {
+                            self.title = format_lister_title(&self.source, false);
+                        }
+                    }
+
+                    if !matches!(self.source, ListerSource::Snapshot { .. })
+                        && skin::button(ui, tr!("Reload")).clicked()
+                    {
+                        self.needs_load = true;
+                        self.identity.clear();
+                        ui.ctx().request_repaint_of(ViewportId::ROOT);
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if skin::button(ui, tr!("Close")).clicked() {
+                            keep_open = false;
+                        }
+                    });
+                });
+
+                // 搜尋列（僅在文字模式展開）。
+                if self.find_open && self.mode == ListerMode::Text && is_loaded {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(tr!("Find:"));
+                        let resp = skin::field(
+                            ui,
+                            egui::TextEdit::singleline(&mut self.find_query)
+                                .desired_width(220.0)
+                                .hint_text(tr!("Search text...")),
+                        );
+                        if self.find_focus_next {
+                            self.find_focus_next = false;
+                            resp.request_focus();
+                        }
+                        if resp.changed() {
+                            self.sync_search(true);
+                        }
+                        if resp.has_focus() && ui.ctx().input(|i| i.key_pressed(Key::Enter)) {
+                            let backward = ui.ctx().input(|i| i.modifiers.shift);
+                            self.step_search(!backward);
+                        }
+                        let case_tone = if self.find_case_sensitive {
+                            Tone::Blue
+                        } else {
+                            Tone::Silver
+                        };
+                        if skin::button_tone(ui, tr!("Aa"), case_tone)
+                            .on_hover_text(tr!("Match case"))
+                            .clicked()
+                        {
+                            self.find_case_sensitive = !self.find_case_sensitive;
+                            self.sync_search(true);
+                        }
+                        if skin::button(ui, tr!("Prev")).clicked() {
+                            self.step_search(false);
+                        }
+                        if skin::button(ui, tr!("Next")).clicked() {
+                            self.step_search(true);
+                        }
+                        if !self.find_query.is_empty() {
+                            if self.find_matches.is_empty() {
+                                ui.colored_label(
+                                    Color32::from_rgb(0xd0, 0x38, 0x38),
+                                    RichText::new(tr!("No matches")).small(),
+                                );
+                            } else {
+                                let cur = self.find_current.map(|i| i + 1).unwrap_or(0);
+                                ui.label(
+                                    RichText::new(tr!(
+                                        "{} / {} line(s)",
+                                        cur,
+                                        self.find_matches.len()
+                                    ))
+                                    .small(),
+                                );
+                            }
+                        }
+                        if skin::small_button(ui, "x").clicked() {
+                            self.find_open = false;
+                        }
+                    });
+                }
+            });
+
+        // 底部狀態列。
+        let status_summary = self.build_status_summary();
+        egui::Panel::bottom(("lister_bottom", self.id))
+            .resizable(false)
+            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(6, 3)))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&status_summary.left)
+                                .small()
+                                .color(text_gray()),
+                        )
+                        .truncate(),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if status_summary.truncated {
+                            ui.colored_label(
+                                error_red(),
+                                RichText::new(tr!("(truncated preview)")).small(),
+                            );
+                        }
+                        if !status_summary.right.is_empty() {
+                            ui.label(
+                                RichText::new(&status_summary.right)
+                                    .small()
+                                    .color(text_gray()),
+                            );
+                        }
+                    });
+                });
+            });
+
+        // 中央主內容區（以視窗 ID 隔離 ScrollArea 狀態，避免多開內嵌視窗互相影響）。
+        let win_id = self.id;
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(ui.visuals().panel_fill)
+                    .inner_margin(egui::Margin::same(6)),
+            )
+            .show(ui, |ui| {
+                ui.push_id(("lister_body", win_id), |ui| {
+                    self.render_body(ui, cfg.viewer);
+                });
+            });
+
+        keep_open
+    }
+
+    /// 繪製主內容區（文字／Hex／圖片／Markdown／資料夾摘要／錯誤訊息）。
+    fn render_body(&mut self, ui: &mut egui::Ui, viewer_opts: ViewerRenderOpts) {
+        let font_size = viewer_opts.effective_font_size();
+        let avail_h = ui.available_height().max(80.0);
+
+        match &mut self.doc {
+            ListerDoc::Empty(msg) | ListerDoc::Folder(msg) => {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .max_height(avail_h)
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(
+                            RichText::new(msg.as_str()).monospace().size(font_size),
+                        ));
+                    });
+            }
+            ListerDoc::Message(msg) => {
+                ui.colored_label(error_red(), msg.as_str());
+            }
+            ListerDoc::Loaded(loaded) => match self.mode {
+                ListerMode::Preview => {
+                    if let Some(img) = &loaded.image {
+                        render_image_body(ui, img, avail_h, self.image_fit);
+                    } else if let Some(md) = &mut loaded.markdown {
+                        md.view.ui(ui, avail_h);
+                    } else if let Some(text_cache) = &loaded.text {
+                        render_text_body(
+                            ui,
+                            text_cache,
+                            avail_h,
+                            viewer_opts,
+                            self.word_wrap,
+                            &self.find_matches,
+                            self.find_current,
+                            &mut self.scroll_to_line,
+                        );
+                    } else {
+                        ui.label(tr!("Preview not available for this file."));
+                    }
+                }
+                ListerMode::Text => {
+                    if let Some(text_cache) = &loaded.text {
+                        render_text_body(
+                            ui,
+                            text_cache,
+                            avail_h,
+                            viewer_opts,
+                            self.word_wrap,
+                            &self.find_matches,
+                            self.find_current,
+                            &mut self.scroll_to_line,
+                        );
+                    }
+                }
+                ListerMode::Hex => {
+                    if let Some(hex_cache) = &loaded.hex {
+                        render_hex_body(ui, hex_cache, avail_h, font_size);
+                    }
+                }
+            },
+        }
+    }
+
+    /// 組合底部狀態列文字。
+    fn build_status_summary(&self) -> StatusSummary {
+        let left = self.source.status_path();
+        match &self.doc {
+            ListerDoc::Empty(_) | ListerDoc::Folder(_) | ListerDoc::Message(_) => StatusSummary {
+                left,
+                right: String::new(),
+                truncated: false,
+            },
+            ListerDoc::Loaded(loaded) => match self.mode {
+                ListerMode::Preview => {
+                    if let Some(img) = &loaded.image {
+                        StatusSummary {
+                            left,
+                            right: format!(
+                                "{} x {} | {}",
+                                img.width,
+                                img.height,
+                                format_size(loaded.file_size)
+                            ),
+                            truncated: false,
+                        }
+                    } else if let Some(t) = &loaded.text {
+                        StatusSummary {
+                            left,
+                            right: tr!(
+                                "Markdown | {} | {} line(s)",
+                                format_size(loaded.file_size),
+                                t.lines.len()
+                            ),
+                            truncated: t.truncated,
+                        }
+                    } else {
+                        StatusSummary {
+                            left,
+                            right: format_size(loaded.file_size),
+                            truncated: false,
+                        }
+                    }
+                }
+                ListerMode::Text => {
+                    if let Some(t) = &loaded.text {
+                        StatusSummary {
+                            left,
+                            right: format!(
+                                "{} | {} | {}",
+                                t.encoding,
+                                tr!("{} line(s)", t.lines.len()),
+                                format_size(loaded.file_size)
+                            ),
+                            truncated: t.truncated,
+                        }
+                    } else {
+                        StatusSummary {
+                            left,
+                            right: format_size(loaded.file_size),
+                            truncated: false,
+                        }
+                    }
+                }
+                ListerMode::Hex => StatusSummary {
+                    left,
+                    right: tr!("Hex | {}", format_size(loaded.file_size)),
+                    truncated: loaded.hex.as_ref().is_some_and(|h| h.truncated),
+                },
+            },
+        }
+    }
+}
+
+struct StatusSummary {
+    left: String,
+    right: String,
+    truncated: bool,
+}
+
+fn format_lister_title(source: &ListerSource, follow_cursor: bool) -> String {
+    let name = source.display_name();
+    if follow_cursor {
+        if name.is_empty() {
+            tr!("Quick View").to_string()
+        } else if source.is_archive() {
+            tr!("Quick View - {} [zip]", name)
+        } else {
+            tr!("Quick View - {}", name)
+        }
+    } else if source.is_archive() {
+        tr!("Lister - {} [zip]", name)
+    } else {
+        tr!("Lister - {}", name)
+    }
+}
+
+fn build_text_cache(bytes: &[u8], file_size: u64) -> TextCache {
+    let decoded = decode_text_bytes(bytes, file_size);
+    let lines = line_ranges(&decoded.text);
+    TextCache {
+        text: decoded.text,
+        encoding: decoded.encoding,
+        truncated: decoded.truncated,
+        lines,
+    }
+}
+
+fn build_hex_cache(bytes: &[u8], file_size: u64) -> HexCache {
+    let hex_limit = bytes.len().min(MAX_HEX_BYTES);
+    let lines = hex_dump(&bytes[..hex_limit]);
+    let truncated = file_size > hex_limit as u64;
+    HexCache { lines, truncated }
+}
+
+/// 依 `ListerSource` 載入檔案內容與預設檢視模式。
+fn load_from_source(
+    ctx: &egui::Context,
+    source: &ListerSource,
+    cfg: ListerRenderConfig,
+) -> (ListerDoc, ListerMode) {
+    match source {
+        ListerSource::File(path) => {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            load_disk_file(ctx, path, &name, cfg)
+        }
+        ListerSource::ArchiveEntry {
+            zip_path,
+            inner_path,
+            display_name,
+        } => load_archive_file(ctx, zip_path, inner_path, display_name, cfg),
+        ListerSource::Snapshot { .. } => (
+            ListerDoc::Empty(tr!("No item under the cursor.").to_string()),
+            ListerMode::Text,
+        ),
+    }
+}
+
+/// 依面板目前游標項目載入（供 Follow 獨立 Quick View 模式使用）。
+fn load_from_tab_entry(
+    ctx: &egui::Context,
+    tab: &Tab,
+    entry: Option<&FileEntry>,
+    cfg: ListerRenderConfig,
+) -> (ListerSource, ListerDoc, ListerMode) {
+    let Some(entry) = entry else {
+        return (
+            ListerSource::Snapshot {
+                title_name: String::new(),
+                subtitle: String::new(),
+            },
+            ListerDoc::Empty(tr!("No item under the cursor.").to_string()),
+            ListerMode::Text,
+        );
+    };
+    if entry.is_parent() {
+        return (
+            ListerSource::Snapshot {
+                title_name: entry.name.clone(),
+                subtitle: display_path(&tab.path),
+            },
+            ListerDoc::Folder(tr!("Parent folder\nPress Enter or Backspace to go up.").to_string()),
+            ListerMode::Text,
+        );
+    }
+    if entry.is_dir_like() {
+        let text = if let Some(arch) = &tab.archive {
+            let inner = inner_path_from_entry(&arch.zip_path, &entry.path).unwrap_or_default();
+            tr!(
+                "Folder inside archive\nArchive: {}\nPath: {}/",
+                display_path(&arch.zip_path),
+                inner.trim_matches('/')
+            )
+        } else {
+            tr!("Folder\n{}", display_path(&entry.path))
+        };
+        return (
+            ListerSource::Snapshot {
+                title_name: entry.name.clone(),
+                subtitle: display_path(&entry.path),
+            },
+            ListerDoc::Folder(text),
+            ListerMode::Text,
+        );
+    }
+    if !tab.is_archive() && is_zip_file(&entry.path) {
+        let summary = match list_archive_directory(&entry.path, "") {
+            Ok(entries) => {
+                let count = entries.iter().filter(|e| e.is_selectable()).count();
+                let mut lines = vec![
+                    tr!("ZIP archive").to_string(),
+                    display_path(&entry.path),
+                    tr!("{} item(s) at archive root", count),
+                    String::new(),
+                ];
+                for item in entries.iter().filter(|e| e.is_selectable()).take(50) {
+                    if item.is_dir() {
+                        lines.push(tr!("[DIR] {}", item.name));
+                    } else {
+                        lines.push(format!("{:>12}  {}", format_size(item.size), item.name));
+                    }
+                }
+                if count > 50 {
+                    lines.push(tr!("... and {} more", count - 50));
+                }
+                lines.join("\n")
+            }
+            Err(err) => tr!("Cannot read archive: {}", err),
+        };
+        return (
+            ListerSource::Snapshot {
+                title_name: entry.name.clone(),
+                subtitle: display_path(&entry.path),
+            },
+            ListerDoc::Folder(summary),
+            ListerMode::Text,
+        );
+    }
+
+    if let Some(arch) = &tab.archive {
+        let Some(inner) = inner_path_from_entry(&arch.zip_path, &entry.path) else {
+            return (
+                ListerSource::Snapshot {
+                    title_name: entry.name.clone(),
+                    subtitle: display_path(&arch.zip_path),
+                },
+                ListerDoc::Message(tr!("Cannot resolve archive entry.").to_string()),
+                ListerMode::Text,
+            );
+        };
+        let source = ListerSource::ArchiveEntry {
+            zip_path: arch.zip_path.clone(),
+            inner_path: inner.clone(),
+            display_name: entry.name.clone(),
+        };
+        let (doc, mode) = load_archive_file(ctx, &arch.zip_path, &inner, &entry.name, cfg);
+        (source, doc, mode)
+    } else {
+        let source = ListerSource::File(entry.path.clone());
+        let (doc, mode) = load_disk_file(ctx, &entry.path, &entry.name, cfg);
+        (source, doc, mode)
+    }
+}
+
+/// 載入磁碟一般檔案（支援圖片、Markdown、純文字與二進位）。
+fn load_disk_file(
+    ctx: &egui::Context,
+    path: &Path,
+    name: &str,
+    cfg: ListerRenderConfig,
+) -> (ListerDoc, ListerMode) {
+    if is_image_extension(name) {
+        return match read_image_file_bytes(path) {
+            Ok((bytes, file_size)) => build_image_doc(ctx, bytes, file_size),
+            Err(err) => (ListerDoc::Message(err), ListerMode::Text),
+        };
+    }
+    match load_file_prefix(path, cfg.max_text_bytes) {
+        Ok(loaded) => build_bytes_doc(ctx, loaded.bytes, loaded.file_size, name, cfg),
+        Err(err) => (ListerDoc::Message(err), ListerMode::Text),
+    }
+}
+
+/// 載入 ZIP 封存內的單一檔案（支援圖片、Markdown、純文字與二進位）。
+fn load_archive_file(
+    ctx: &egui::Context,
+    zip_path: &Path,
+    inner_path: &str,
+    name: &str,
+    cfg: ListerRenderConfig,
+) -> (ListerDoc, ListerMode) {
+    if is_image_extension(name) {
+        return match read_archive_entry(zip_path, inner_path, Some(MAX_IMAGE_BYTES + 1)) {
+            Ok(data) => {
+                if data.size > MAX_IMAGE_BYTES || data.bytes.len() as u64 > MAX_IMAGE_BYTES {
+                    (
+                        ListerDoc::Message(tr!(
+                            "Image too large for preview ({} bytes)",
+                            format_size(data.size)
+                        )),
+                        ListerMode::Text,
+                    )
+                } else {
+                    build_image_doc(ctx, data.bytes, data.size)
+                }
+            }
+            Err(err) => (
+                ListerDoc::Message(tr!("Cannot read archive entry: {}", err)),
+                ListerMode::Text,
+            ),
+        };
+    }
+    let limit = cfg.max_text_bytes.max(MAX_HEX_BYTES) as u64;
+    match read_archive_entry(zip_path, inner_path, Some(limit)) {
+        Ok(data) => build_bytes_doc(ctx, data.bytes, data.size, name, cfg),
+        Err(err) => (
+            ListerDoc::Message(tr!("Cannot read archive entry: {}", err)),
+            ListerMode::Text,
+        ),
+    }
+}
+
+/// 從圖片位元組建立圖片 `ListerDoc`（解碼後只留前 64 KiB 供切換 Hex）。
+fn build_image_doc(
+    ctx: &egui::Context,
+    mut bytes: Vec<u8>,
+    file_size: u64,
+) -> (ListerDoc, ListerMode) {
+    match load_image_texture(ctx, &bytes, "lister_img") {
+        Ok((texture, width, height)) => {
+            bytes.truncate(MAX_HEX_BYTES);
+            bytes.shrink_to_fit();
+            (
+                ListerDoc::Loaded(Box::new(LoadedDoc {
+                    bytes,
+                    file_size,
+                    is_markdown: false,
+                    is_image: true,
+                    text: None,
+                    hex: None,
+                    markdown: None,
+                    image: Some(ImageCache {
+                        texture,
+                        width,
+                        height,
+                    }),
+                })),
+                ListerMode::Preview,
+            )
+        }
+        Err(err) => (ListerDoc::Message(err), ListerMode::Text),
+    }
+}
+
+/// 從一般檔案位元組建立文字／Hex／Markdown `ListerDoc`。
+fn build_bytes_doc(
+    ctx: &egui::Context,
+    bytes: Vec<u8>,
+    file_size: u64,
+    name: &str,
+    cfg: ListerRenderConfig,
+) -> (ListerDoc, ListerMode) {
+    if bytes.is_empty() && file_size == 0 {
+        return (
+            ListerDoc::Empty(tr!("The file is empty.").to_string()),
+            ListerMode::Text,
+        );
+    }
+    if is_binary_bytes(&bytes) {
+        let hex = build_hex_cache(&bytes, file_size);
+        return (
+            ListerDoc::Loaded(Box::new(LoadedDoc {
+                bytes,
+                file_size,
+                is_markdown: false,
+                is_image: false,
+                text: None,
+                hex: Some(hex),
+                markdown: None,
+                image: None,
+            })),
+            ListerMode::Hex,
+        );
+    }
+    let text_cache = build_text_cache(&bytes, file_size);
+    let is_md = is_markdown_extension(name);
+    let (markdown, mode) = if is_md && cfg.render_markdown {
+        let dark_mode = ctx.global_style().visuals.dark_mode;
+        let view = MarkdownView::build(ctx, &text_cache.text);
+        (Some(MarkdownCache { view, dark_mode }), ListerMode::Preview)
+    } else {
+        (None, ListerMode::Text)
+    };
+    (
+        ListerDoc::Loaded(Box::new(LoadedDoc {
+            bytes,
+            file_size,
+            is_markdown: is_md,
+            is_image: false,
+            text: Some(text_cache),
+            hex: None,
+            markdown,
+            image: None,
+        })),
+        mode,
+    )
+}
+
+fn render_image_body(ui: &mut egui::Ui, img: &ImageCache, max_height: f32, fit_window: bool) {
+    if fit_window {
+        let avail_w = ui.available_width().max(80.0);
+        let avail_h = (max_height - 8.0).max(80.0);
+        let scale = (avail_w / img.width as f32)
+            .min(avail_h / img.height as f32)
+            .clamp(0.01, 1.0);
+        let size = Vec2::new(
+            (img.width as f32 * scale).max(1.0),
+            (img.height as f32 * scale).max(1.0),
+        );
+        ui.vertical_centered(|ui| {
+            ui.add(egui::Image::from_texture(egui::load::SizedTexture::new(
+                img.texture.id(),
+                size,
+            )));
+        });
+    } else {
+        let size = Vec2::new(img.width as f32, img.height as f32);
+        egui::ScrollArea::both()
+            .auto_shrink([false, false])
+            .max_height(max_height)
+            .show(ui, |ui| {
+                ui.add(egui::Image::from_texture(egui::load::SizedTexture::new(
+                    img.texture.id(),
+                    size,
+                )));
+            });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_text_body(
+    ui: &mut egui::Ui,
+    cache: &TextCache,
+    max_height: f32,
+    opts: ViewerRenderOpts,
+    word_wrap: bool,
+    find_matches: &[usize],
+    find_current: Option<usize>,
+    scroll_to_line: &mut Option<usize>,
+) {
+    let font_size = opts.effective_font_size();
+    let active_match_line = find_current.and_then(|idx| find_matches.get(idx).copied());
+    let dark = skin::is_dark();
+    let match_bg = if dark {
+        Color32::from_rgb(0x4b, 0x3d, 0x16)
+    } else {
+        Color32::from_rgb(0xff, 0xf2, 0xb2)
+    };
+    let current_bg = if dark {
+        Color32::from_rgb(0x70, 0x52, 0x12)
+    } else {
+        Color32::from_rgb(0xff, 0xd1, 0x66)
+    };
+    let current_stroke = if dark {
+        Color32::from_rgb(0xe0, 0xa8, 0x30)
+    } else {
+        Color32::from_rgb(0xc8, 0x82, 0x10)
+    };
+
+    if word_wrap {
+        let target_line = scroll_to_line.take();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .max_height(max_height)
+            .show(ui, |ui| {
+                for (line_idx, range) in cache.lines.iter().enumerate() {
+                    let line = &cache.text[range.clone()];
+                    let expanded = opts.expand_tabs(line);
+                    let is_current = active_match_line == Some(line_idx);
+                    let is_match = is_current || find_matches.binary_search(&line_idx).is_ok();
+                    let resp = paint_text_line(
+                        ui,
+                        expanded.as_ref(),
+                        font_size,
+                        true,
+                        is_match,
+                        is_current,
+                        match_bg,
+                        current_bg,
+                        current_stroke,
+                    );
+                    if target_line == Some(line_idx) && resp.rect.is_finite() {
+                        ui.scroll_to_rect(resp.rect, Some(Align::Center));
+                    }
+                }
+            });
+    } else {
+        let row_height = (ui.fonts_mut(|f| f.row_height(&egui::FontId::monospace(font_size)))
+            + ui.spacing().item_spacing.y)
+            .max(font_size + 4.0);
+        let total_rows = cache.lines.len().max(1);
+        let mut scroll = egui::ScrollArea::both()
+            .auto_shrink([false, false])
+            .max_height(max_height);
+        if let Some(target_line) = scroll_to_line.take() {
+            let offset_y = target_line.saturating_sub(3) as f32 * row_height;
+            scroll = scroll.vertical_scroll_offset(offset_y);
+        }
+        scroll.show_rows(ui, row_height, total_rows, |ui, rows| {
+            for line_idx in rows {
+                let Some(range) = cache.lines.get(line_idx) else {
+                    continue;
+                };
+                let line = &cache.text[range.clone()];
+                let expanded = opts.expand_tabs(line);
+                let is_current = active_match_line == Some(line_idx);
+                let is_match = is_current || find_matches.binary_search(&line_idx).is_ok();
+                paint_text_line(
+                    ui,
+                    expanded.as_ref(),
+                    font_size,
+                    false,
+                    is_match,
+                    is_current,
+                    match_bg,
+                    current_bg,
+                    current_stroke,
+                );
+            }
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_text_line(
+    ui: &mut egui::Ui,
+    text: &str,
+    font_size: f32,
+    wrap: bool,
+    is_match: bool,
+    is_current: bool,
+    match_bg: Color32,
+    current_bg: Color32,
+    current_stroke: Color32,
+) -> egui::Response {
+    let label = if wrap {
+        egui::Label::new(RichText::new(text).monospace().size(font_size)).wrap()
+    } else {
+        egui::Label::new(RichText::new(text).monospace().size(font_size)).extend()
+    };
+    if is_match {
+        let bg = if is_current { current_bg } else { match_bg };
+        let stroke = if is_current {
+            Stroke::new(1.0, current_stroke)
+        } else {
+            Stroke::NONE
+        };
+        egui::Frame::new()
+            .fill(bg)
+            .stroke(stroke)
+            .corner_radius(2)
+            .show(ui, |ui| ui.add(label))
+            .response
+    } else {
+        ui.add(label)
+    }
+}
+
+fn render_hex_body(ui: &mut egui::Ui, cache: &HexCache, max_height: f32, font_size: f32) {
+    let row_height = (ui.fonts_mut(|f| f.row_height(&egui::FontId::monospace(font_size)))
+        + ui.spacing().item_spacing.y)
+        .max(font_size + 4.0);
+    egui::ScrollArea::both()
+        .auto_shrink([false, false])
+        .max_height(max_height)
+        .show_rows(ui, row_height, cache.lines.len(), |ui, rows| {
+            for line in &cache.lines[rows] {
+                ui.add(egui::Label::new(
+                    RichText::new(line).monospace().size(font_size),
+                ));
+            }
+        });
+}
+
+fn text_gray() -> Color32 {
+    if skin::is_dark() {
+        Color32::from_rgb(0x9a, 0xa2, 0xae)
+    } else {
+        Color32::from_rgb(0x60, 0x60, 0x60)
+    }
+}
+
+fn error_red() -> Color32 {
+    if skin::is_dark() {
+        Color32::from_rgb(0xff, 0x70, 0x70)
+    } else {
+        Color32::from_rgb(0xb0, 0x10, 0x10)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_image_scales_down_to_gpu_texture_limit() {
+        // 預設無後端的 egui::Context 之 max_texture_side 為 2048；
+        // 建立寬 2200 的圖片驗證會等比縮圖上傳而不觸發 debug_assert panic，並保留原始尺寸。
+        let img = image::RgbaImage::from_pixel(2200, 100, image::Rgba([40, 120, 200, 255]));
+        let mut png_bytes = Vec::new();
+        img.write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+
+        let ctx = egui::Context::default();
+        let (texture, orig_w, orig_h) =
+            load_image_texture(&ctx, &png_bytes, "test_oversized").unwrap();
+        assert_eq!((orig_w, orig_h), (2200, 100));
+        let max_side = ctx.input(|i| i.max_texture_side);
+        assert!(texture.size()[0] <= max_side);
+        assert!(texture.size()[1] <= max_side);
+    }
+
+    #[test]
+    fn rejects_directory_as_image_file() {
+        let dir = std::env::temp_dir();
+        let err = read_image_file_bytes(&dir).unwrap_err();
+        assert!(!err.is_empty());
+    }
+}

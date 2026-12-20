@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -65,6 +65,10 @@ use crate::core::sync::{
 use crate::i18n::{self, Language};
 use crate::icons::{self, Icon, IconSet, icon_for_extension};
 use crate::keymap::{Command, Keymap, Shortcut};
+use crate::lister::{
+    ListerRenderConfig, ListerWindow, MAX_IMAGE_BYTES, MAX_LISTER_WINDOWS, ViewerRenderOpts,
+    is_image_extension, load_image_texture, quick_view_identity, read_image_file_bytes,
+};
 use crate::panel::{ArchiveLocation, Panel, Tab, fallback_dir};
 use crate::settings_ui::{
     AppPrefs, DisplaySettings, SettingsDialog, SettingsOutcome, SettingsSave, SettingsTab,
@@ -343,6 +347,10 @@ pub struct App {
     allow_close_with_job: bool,
     clipboard: Option<FileClipboard>,
     quick_view: Option<QuickViewState>,
+    /// 獨立 Lister／Quick View 視窗清單（原生環境為獨立作業系統視窗）。
+    lister_windows: Vec<ListerWindow>,
+    /// 獨立 Lister 視窗遞增 ID，確保每個 ViewportId 唯一。
+    next_lister_id: u64,
     /// 使用者選擇的字型家族名稱；空字串代表使用內建字型。
     font_family: String,
     /// 字型大小（點）。
@@ -543,6 +551,8 @@ impl App {
             allow_close_with_job: false,
             clipboard: None,
             quick_view: None,
+            lister_windows: Vec::new(),
+            next_lister_id: 1,
             font_family,
             font_size,
             font_bold,
@@ -933,16 +943,104 @@ impl App {
         if inner.is_empty() {
             return;
         }
-        match read_archive_entry(zip_path, &inner, Some(crate::viewer::MAX_TEXT_BYTES as u64)) {
-            Ok(data) => {
-                let content = content_from_bytes(data.bytes, data.size);
-                self.modal = Some(Modal::Viewer(ViewerDialog {
-                    title: tr!("View - {} [zip]", entry.name),
-                    content,
-                }));
-            }
-            Err(err) => self.set_error(tr!("Cannot read archive entry: {}", err)),
+        self.open_lister_archive_entry(zip_path.to_path_buf(), inner, entry.name.clone());
+    }
+
+    /// 開啟或聚焦檢視磁碟檔案的獨立 Lister 視窗。
+    fn open_lister_file(&mut self, path: PathBuf) {
+        if let Some(existing) = self
+            .lister_windows
+            .iter_mut()
+            .find(|w| w.matches_file(&path))
+        {
+            existing.request_reload_and_focus();
+            self.set_status(tr!("Viewing: {}", display_path(&path)));
+            return;
         }
+        if self.lister_windows.len() >= MAX_LISTER_WINDOWS {
+            self.set_error(tr!(
+                "Too many viewer windows open (limit: {}). Close one first.",
+                MAX_LISTER_WINDOWS
+            ));
+            return;
+        }
+        let id = self.next_lister_id;
+        self.next_lister_id = self.next_lister_id.saturating_add(1);
+        let word_wrap = self.effective_prefs().viewer_word_wrap;
+        let display = display_path(&path);
+        self.lister_windows
+            .push(ListerWindow::new_file(id, path, word_wrap));
+        self.set_status(tr!("Viewing: {}", display));
+    }
+
+    /// 開啟或聚焦檢視 ZIP 封存內項目的獨立 Lister 視窗。
+    fn open_lister_archive_entry(
+        &mut self,
+        zip_path: PathBuf,
+        inner_path: String,
+        display_name: String,
+    ) {
+        if let Some(existing) = self
+            .lister_windows
+            .iter_mut()
+            .find(|w| w.matches_archive_entry(&zip_path, &inner_path))
+        {
+            existing.request_reload_and_focus();
+            self.set_status(tr!("Viewing: {}", display_name));
+            return;
+        }
+        if self.lister_windows.len() >= MAX_LISTER_WINDOWS {
+            self.set_error(tr!(
+                "Too many viewer windows open (limit: {}). Close one first.",
+                MAX_LISTER_WINDOWS
+            ));
+            return;
+        }
+        let id = self.next_lister_id;
+        self.next_lister_id = self.next_lister_id.saturating_add(1);
+        let word_wrap = self.effective_prefs().viewer_word_wrap;
+        self.lister_windows.push(ListerWindow::new_archive_entry(
+            id,
+            zip_path,
+            inner_path,
+            display_name.clone(),
+            word_wrap,
+        ));
+        self.set_status(tr!("Viewing: {}", display_name));
+    }
+
+    /// 將內嵌 Quick View 彈出為跟隨游標的獨立視窗（若已存在則直接聚焦）。
+    fn pop_out_quick_view(&mut self) {
+        self.quick_view = None;
+        if let Some(existing) = self.lister_windows.iter_mut().find(|w| w.follow_cursor) {
+            existing.request_focus();
+            self.set_status(tr!("Quick View detached to its own window"));
+            return;
+        }
+        if self.lister_windows.len() >= MAX_LISTER_WINDOWS {
+            self.set_error(tr!(
+                "Too many viewer windows open (limit: {}). Close one first.",
+                MAX_LISTER_WINDOWS
+            ));
+            return;
+        }
+        let id = self.next_lister_id;
+        self.next_lister_id = self.next_lister_id.saturating_add(1);
+        let word_wrap = self.effective_prefs().viewer_word_wrap;
+        self.lister_windows
+            .push(ListerWindow::new_follow(id, word_wrap));
+        self.set_status(tr!("Quick View detached to its own window"));
+    }
+
+    /// 繪製並同步所有已開啟的獨立 Lister／Quick View 視窗。
+    fn render_lister_windows(&mut self, ctx: &egui::Context) {
+        if self.lister_windows.is_empty() {
+            return;
+        }
+        let cfg = ListerRenderConfig::from_prefs(self.effective_prefs());
+        let active_tab = self.panels[self.active].active_tab();
+        self.lister_windows
+            .retain_mut(|window| window.show(ctx, active_tab, cfg));
     }
 
     fn close_tab_panel(&mut self, panel: usize, index: usize) {
@@ -1117,12 +1215,7 @@ impl App {
             self.view_archive_entry(&arch.zip_path, &entry);
             return;
         }
-        let limit_bytes = self.prefs.viewer_max_mb.saturating_mul(1024 * 1024);
-        let content = load_viewer_with_limit(&entry.path, limit_bytes);
-        self.modal = Some(Modal::Viewer(ViewerDialog {
-            title: tr!("View - {}", entry.name),
-            content,
-        }));
+        self.open_lister_file(entry.path);
     }
 
     fn edit_cursor(&mut self) {
@@ -2042,6 +2135,7 @@ impl App {
             .map(|q| q.source_panel)
             .unwrap_or(1 - panel_idx);
         let mut close = false;
+        let mut pop_out = false;
         ui.horizontal(|ui| {
             ui.label(RichText::new(tr!("Quick View")).strong());
             ui.separator();
@@ -2063,6 +2157,13 @@ impl App {
                 {
                     close = true;
                 }
+                if ui
+                    .small_button(tr!("Pop out"))
+                    .on_hover_text(tr!("Open Quick View in a separate window"))
+                    .clicked()
+                {
+                    pop_out = true;
+                }
             });
         });
         ui.separator();
@@ -2070,7 +2171,9 @@ impl App {
         if let Some(qv) = self.quick_view.as_mut() {
             render_quick_preview_ui(ui, &mut qv.preview, ui.available_height(), viewer_opts);
         }
-        if close {
+        if pop_out {
+            self.pop_out_quick_view();
+        } else if close {
             self.quick_view = None;
             self.set_status(tr!("Quick View closed"));
         }
@@ -5143,18 +5246,15 @@ impl App {
             let Some(mut modal) = self.modal.take() else {
                 return;
             };
-            let viewer_opts = ViewerRenderOpts::from_prefs(&self.prefs);
             let default_conflict = self.prefs.default_conflict_policy;
-            let outcome = render_modal(
-                ctx,
-                &mut modal,
-                &mut self.icons,
-                viewer_opts,
-                default_conflict,
-            );
+            let outcome = render_modal(ctx, &mut modal, &mut self.icons, default_conflict);
             if matches!(outcome, Outcome::Keep) {
                 self.modal = Some(modal);
                 return;
+            }
+            // 從 Find Files 開啟獨立 Lister 視窗時保留搜尋結果視窗，方便連續檢視多筆結果。
+            if matches!(outcome, Outcome::SearchView { .. }) {
+                self.modal = Some(modal);
             }
             outcome
         };
@@ -5371,16 +5471,7 @@ impl App {
                 self.goto_search_result(panel, &path, is_dir);
             }
             Outcome::SearchView { path } => {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| display_path(&path));
-                let limit_bytes = self.prefs.viewer_max_mb.saturating_mul(1024 * 1024);
-                let content = load_viewer_with_limit(&path, limit_bytes);
-                self.modal = Some(Modal::Viewer(ViewerDialog {
-                    title: tr!("View - {}", name),
-                    content,
-                }));
+                self.open_lister_file(path);
             }
             Outcome::SearchFeed {
                 panel,
@@ -5543,6 +5634,9 @@ impl eframe::App for App {
                     self.panel_ui(ui, RIGHT);
                 }
             });
+
+        // 在主視窗所有面板繪製完成後渲染獨立 Lister／Quick View 視窗。
+        self.render_lister_windows(ui.ctx());
     }
 }
 
@@ -6151,11 +6245,6 @@ struct DeleteDialog {
     permanent: bool,
 }
 
-struct ViewerDialog {
-    title: String,
-    content: ViewerContent,
-}
-
 struct SelectMaskDialog {
     panel: usize,
     /// 由「選取」或「取消選取」指令開啟：決定主要按鈕與 Enter 的動作。
@@ -6184,7 +6273,6 @@ enum Modal {
     Mkdir(MkdirDialog),
     NewFile(NewFileDialog),
     Delete(DeleteDialog),
-    Viewer(ViewerDialog),
     SelectMask(SelectMaskDialog),
     QuickFilter(QuickFilterDialog),
     Drives(DrivesDialog),
@@ -6319,108 +6407,6 @@ enum Outcome {
     Settings(Box<SettingsSave>),
 }
 
-const MAX_IMAGE_BYTES: u64 = 24 * 1024 * 1024;
-const MAX_IMAGE_SIDE: u32 = 8192;
-
-/// 先讀標頭檢查尺寸，再在記憶體上限內解碼，避免小檔案宣告巨大尺寸（解壓縮炸彈）。
-fn decode_preview_image(bytes: &[u8]) -> image::ImageResult<image::DynamicImage> {
-    let reader = || image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format();
-    let (width, height) = reader()?.into_dimensions()?;
-    if width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE {
-        return Err(image::ImageError::Limits(
-            image::error::LimitError::from_kind(image::error::LimitErrorKind::DimensionError),
-        ));
-    }
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_SIDE);
-    limits.max_image_height = Some(MAX_IMAGE_SIDE);
-    limits.max_alloc = Some(u64::from(MAX_IMAGE_SIDE) * u64::from(MAX_IMAGE_SIDE) * 4);
-    let mut reader = reader()?;
-    reader.limits(limits);
-    reader.decode()
-}
-
-fn is_image_extension(name: &str) -> bool {
-    let ext = Path::new(name)
-        .extension()
-        .map(|e| e.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    matches!(
-        ext.as_str(),
-        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp"
-    )
-}
-
-fn quick_view_identity(tab: &Tab, entry: Option<&FileEntry>) -> String {
-    let Some(entry) = entry else {
-        return "none".to_string();
-    };
-    let mtime = entry
-        .modified
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let archive_key = match &tab.archive {
-        Some(arch) => {
-            let zip_mtime = arch
-                .zip_mtime
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            format!(
-                "zip:{}|{}|{}",
-                display_path(&arch.zip_path),
-                arch.inner_dir,
-                zip_mtime
-            )
-        }
-        None => String::new(),
-    };
-    format!(
-        "{:?}|{}|{}|{}|{}|{}",
-        entry.kind,
-        entry.name,
-        entry.size,
-        mtime,
-        display_path(&entry.path),
-        archive_key
-    )
-}
-
-/// F3 檢視器與 Quick View 的文字排版偏好。
-#[derive(Clone, Copy, Debug)]
-struct ViewerRenderOpts {
-    word_wrap: bool,
-    font_size: f32,
-    tab_width: usize,
-}
-
-impl ViewerRenderOpts {
-    fn from_prefs(prefs: &AppPrefs) -> Self {
-        Self {
-            word_wrap: prefs.viewer_word_wrap,
-            font_size: prefs.viewer_font_size,
-            tab_width: prefs.viewer_tab_width,
-        }
-    }
-
-    fn effective_font_size(self) -> f32 {
-        if self.font_size > 0.0 {
-            self.font_size
-        } else {
-            12.0
-        }
-    }
-
-    fn expand_tabs(self, line: &str) -> std::borrow::Cow<'_, str> {
-        if !line.contains('\t') {
-            return std::borrow::Cow::Borrowed(line);
-        }
-        let spaces = " ".repeat(self.tab_width.clamp(1, 16));
-        std::borrow::Cow::Owned(line.replace('\t', &spaces))
-    }
-}
-
 fn build_quick_preview(
     ctx: &egui::Context,
     tab: &Tab,
@@ -6495,74 +6481,39 @@ fn build_quick_preview(
         }
         let bytes_result: Result<Vec<u8>, String> = if let Some(arch) = &tab.archive {
             match inner_path_from_entry(&arch.zip_path, &entry.path) {
-                Some(inner) => read_archive_entry(&arch.zip_path, &inner, Some(MAX_IMAGE_BYTES))
-                    .map(|d| d.bytes)
-                    .map_err(|e| e.to_string()),
+                Some(inner) => {
+                    match read_archive_entry(&arch.zip_path, &inner, Some(MAX_IMAGE_BYTES + 1)) {
+                        Ok(data)
+                            if data.size > MAX_IMAGE_BYTES
+                                || data.bytes.len() as u64 > MAX_IMAGE_BYTES =>
+                        {
+                            Err(tr!(
+                                "Image too large for preview ({} bytes)",
+                                format_size(data.size)
+                            ))
+                        }
+                        Ok(data) => Ok(data.bytes),
+                        Err(err) => Err(err.to_string()),
+                    }
+                }
                 None => Err(tr!("Cannot resolve archive entry").to_string()),
             }
         } else {
-            // 列表中的大小可能已過時：讀取時仍以上限截斷。
-            std::fs::File::open(&entry.path)
-                .and_then(|file| {
-                    let mut bytes = Vec::new();
-                    std::io::Read::read_to_end(
-                        &mut std::io::Read::take(file, MAX_IMAGE_BYTES),
-                        &mut bytes,
-                    )?;
-                    Ok(bytes)
-                })
-                .map_err(|e| e.to_string())
+            read_image_file_bytes(&entry.path).map(|(bytes, _)| bytes)
         };
         return match bytes_result {
-            Ok(bytes) => {
-                static NEXT_TEXTURE: AtomicUsize = AtomicUsize::new(1);
-                match decode_preview_image(&bytes) {
-                    Ok(img) => {
-                        let decoded = img.to_rgba8();
-                        let (width, height) = (decoded.width(), decoded.height());
-                        if width == 0
-                            || height == 0
-                            || width > MAX_IMAGE_SIDE
-                            || height > MAX_IMAGE_SIDE
-                        {
-                            (
-                                key,
-                                QuickPreview::Empty(tr!(
-                                    "Image dimensions not supported: {} x {}",
-                                    width,
-                                    height
-                                )),
-                            )
-                        } else {
-                            let color_image = egui::ColorImage::from_rgba_unmultiplied(
-                                [width as usize, height as usize],
-                                decoded.as_raw(),
-                            );
-                            let texture = ctx.load_texture(
-                                format!(
-                                    "quick_view_{}",
-                                    NEXT_TEXTURE.fetch_add(1, Ordering::Relaxed)
-                                ),
-                                color_image,
-                                egui::TextureOptions::LINEAR,
-                            );
-                            (
-                                key,
-                                QuickPreview::Image {
-                                    texture,
-                                    width,
-                                    height,
-                                },
-                            )
-                        }
-                    }
-                    Err(err) => (
-                        key,
-                        QuickPreview::Empty(tr!("Cannot decode image: {}", err)),
-                    ),
-                }
-            }
-            Err(err) => (key, QuickPreview::Empty(tr!("Cannot read image: {}", err))),
+            Ok(bytes) => match load_image_texture(ctx, &bytes, "quick_view") {
+                Ok((texture, width, height)) => (
+                    key,
+                    QuickPreview::Image {
+                        texture,
+                        width,
+                        height,
+                    },
+                ),
+                Err(err) => (key, QuickPreview::Empty(err)),
+            },
+            Err(err) => (key, QuickPreview::Empty(err)),
         };
     }
 
@@ -6720,7 +6671,6 @@ fn render_modal(
     ctx: &egui::Context,
     modal: &mut Modal,
     icons: &mut IconSet,
-    viewer_opts: ViewerRenderOpts,
     default_conflict: DefaultConflictPolicy,
 ) -> Outcome {
     if ctx.input(|i| i.key_pressed(Key::Escape)) {
@@ -6751,7 +6701,6 @@ fn render_modal(
         Modal::Mkdir(dialog) => render_mkdir_dialog(ctx, dialog),
         Modal::NewFile(dialog) => render_new_file_dialog(ctx, dialog),
         Modal::Delete(dialog) => render_delete_dialog(ctx, dialog),
-        Modal::Viewer(dialog) => render_viewer_dialog(ctx, dialog, viewer_opts),
         Modal::SelectMask(dialog) => render_select_mask_dialog(ctx, dialog),
         Modal::QuickFilter(dialog) => render_quick_filter_dialog(ctx, dialog),
         Modal::Drives(dialog) => render_drives_dialog(ctx, dialog),
@@ -7390,29 +7339,6 @@ fn render_viewer_content_ui(
                 });
         }
     }
-}
-
-fn render_viewer_dialog(
-    ctx: &egui::Context,
-    dialog: &mut ViewerDialog,
-    viewer_opts: ViewerRenderOpts,
-) -> Outcome {
-    let mut outcome = Outcome::Keep;
-    egui::Window::new(&dialog.title)
-        .collapsible(false)
-        .resizable(true)
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .default_size([760.0, 540.0])
-        .show(ctx, |ui| {
-            render_viewer_content_ui(ui, &dialog.content, 440.0, viewer_opts);
-            ui.separator();
-            ui.horizontal(|ui| {
-                if skin::button(ui, tr!("Close")).clicked() {
-                    outcome = Outcome::Close;
-                }
-            });
-        });
-    outcome
 }
 
 fn render_select_mask_dialog(ctx: &egui::Context, dialog: &mut SelectMaskDialog) -> Outcome {
@@ -10930,6 +10856,331 @@ mod tests {
         harness.step();
         harness.step();
         assert!(harness.state().quick_view.is_none());
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn f3_opens_independent_lister_window_with_mode_switch_search_and_reload() {
+        use crate::lister::{ListerDoc, ListerMode};
+
+        let root = temp_root("lister_f3");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let alpha_path = left.join("alpha.txt");
+        let beta_path = left.join("beta.bin");
+        std::fs::write(&alpha_path, "first line\nHello World\nthird hello\n").unwrap();
+        std::fs::write(&beta_path, [0u8, 1, 2, 3, 0x41, 0x42]).unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        {
+            let tab = harness.state_mut().panels[LEFT].active_tab_mut();
+            let idx = tab
+                .entries
+                .iter()
+                .position(|e| e.name == "alpha.txt")
+                .unwrap();
+            tab.set_cursor(idx);
+        }
+        harness.step();
+
+        // F3 開啟獨立 Lister 視窗（非 Modal，不阻斷主視窗）。
+        harness.key_press(Key::F3);
+        harness.step();
+        harness.step();
+        assert!(harness.state().modal.is_none());
+        assert_eq!(harness.state().lister_windows.len(), 1);
+        assert_eq!(harness.state().lister_windows[0].mode, ListerMode::Text);
+
+        // 重複對同一檔案按 F3 應聚焦現有視窗而非重複開新視窗。
+        harness.key_press(Key::F3);
+        harness.step();
+        assert_eq!(harness.state().lister_windows.len(), 1);
+
+        // 切換 Hex 模式再切回 Text 模式。
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Hex")
+            .click();
+        harness.step();
+        harness.step();
+        assert_eq!(harness.state().lister_windows[0].mode, ListerMode::Hex);
+        match &harness.state().lister_windows[0].doc {
+            ListerDoc::Loaded(loaded) => assert!(loaded.hex.is_some()),
+            _ => panic!("expected loaded doc"),
+        }
+
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Text")
+            .click();
+        harness.step();
+        harness.step();
+        assert_eq!(harness.state().lister_windows[0].mode, ListerMode::Text);
+
+        // 展開搜尋列並測試大小寫不敏感與區分大小寫搜尋＋循環跳轉。
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Find")
+            .click();
+        harness.step();
+        {
+            let win = &mut harness.state_mut().lister_windows[0];
+            win.find_query = "hello".to_string();
+            win.step_search(true);
+        }
+        harness.step();
+        assert_eq!(harness.state().lister_windows[0].find_matches, vec![1, 2]);
+        assert_eq!(harness.state().lister_windows[0].find_current, Some(1));
+
+        // 點擊 Aa 切換為區分大小寫，只剩第 2 行（"third hello"）符合。
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Aa")
+            .click();
+        harness.step();
+        assert_eq!(harness.state().lister_windows[0].find_matches, vec![2]);
+        assert_eq!(harness.state().lister_windows[0].find_current, Some(0));
+
+        // 檔案被外部修改後點 Reload，應讀到新內容並同步更新搜尋結果。
+        std::fs::write(&alpha_path, "updated hello\nsecond hello\n").unwrap();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Reload")
+            .click();
+        harness.step();
+        harness.step();
+        assert_eq!(harness.state().lister_windows[0].find_matches, vec![0, 1]);
+
+        // 主視窗未被阻斷，可繼續開第二個二進位檔案的獨立 Lister 視窗（自動選 Hex）。
+        {
+            let tab = harness.state_mut().panels[LEFT].active_tab_mut();
+            let idx = tab
+                .entries
+                .iter()
+                .position(|e| e.name == "beta.bin")
+                .unwrap();
+            tab.set_cursor(idx);
+        }
+        harness.step();
+        harness.key_press(Key::F3);
+        harness.step();
+        harness.step();
+        assert_eq!(harness.state().lister_windows.len(), 2);
+        assert_eq!(harness.state().lister_windows[1].mode, ListerMode::Hex);
+
+        // 關閉第一個視窗只剩第二個，再點 Close 全部關閉。
+        harness.state_mut().lister_windows.remove(0);
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Close")
+            .click();
+        harness.step();
+        assert!(harness.state().lister_windows.is_empty());
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quick_view_pop_out_creates_follow_cursor_window_and_tracks_selection() {
+        use crate::lister::{ListerDoc, ListerMode};
+
+        let root = temp_root("lister_popout");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("note.txt"), b"standalone quick view text").unwrap();
+        std::fs::write(
+            left.join("readme.md"),
+            "# Heading\n\n```mermaid\nflowchart LR\n  A --> B\n```\n",
+        )
+        .unwrap();
+        let img = image::RgbaImage::from_pixel(3, 4, image::Rgba([0, 200, 100, 255]));
+        img.save(left.join("photo.png")).unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        {
+            let tab = harness.state_mut().panels[LEFT].active_tab_mut();
+            let idx = tab
+                .entries
+                .iter()
+                .position(|e| e.name == "note.txt")
+                .unwrap();
+            tab.set_cursor(idx);
+        }
+        harness.step();
+
+        // 先開內嵌 Quick View，再點 Pop out 彈出成獨立跟隨視窗。
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::Q);
+        harness.step();
+        harness.step();
+        assert!(harness.state().quick_view.is_some());
+
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Pop out")
+            .click();
+        harness.step();
+        harness.step();
+        assert!(harness.state().quick_view.is_none());
+        assert_eq!(harness.state().lister_windows.len(), 1);
+        assert!(harness.state().lister_windows[0].follow_cursor);
+        assert_eq!(harness.state().lister_windows[0].mode, ListerMode::Text);
+
+        // 主視窗游標移到圖片，獨立視窗應自動切換為圖片預覽。
+        {
+            let tab = harness.state_mut().panels[LEFT].active_tab_mut();
+            let idx = tab
+                .entries
+                .iter()
+                .position(|e| e.name == "photo.png")
+                .unwrap();
+            tab.set_cursor(idx);
+        }
+        harness.step();
+        harness.step();
+        assert_eq!(harness.state().lister_windows[0].mode, ListerMode::Preview);
+        match &harness.state().lister_windows[0].doc {
+            ListerDoc::Loaded(loaded) => {
+                let img = loaded.image.as_ref().expect("image cache");
+                assert_eq!((img.width, img.height), (3, 4));
+            }
+            _ => panic!("expected image doc"),
+        }
+
+        // 主視窗游標移到 Markdown，應自動渲染 Markdown＋Mermaid。
+        {
+            let tab = harness.state_mut().panels[LEFT].active_tab_mut();
+            let idx = tab
+                .entries
+                .iter()
+                .position(|e| e.name == "readme.md")
+                .unwrap();
+            tab.set_cursor(idx);
+        }
+        harness.step();
+        harness.step();
+        assert_eq!(harness.state().lister_windows[0].mode, ListerMode::Preview);
+        match &harness.state().lister_windows[0].doc {
+            ListerDoc::Loaded(loaded) => assert!(loaded.markdown.is_some()),
+            _ => panic!("expected markdown doc"),
+        }
+
+        // 關閉 Follow cursor 鎖定目前檔案後，再移動主視窗游標不應改變視窗內容。
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Follow cursor")
+            .click();
+        harness.step();
+        assert!(!harness.state().lister_windows[0].follow_cursor);
+        {
+            let tab = harness.state_mut().panels[LEFT].active_tab_mut();
+            let idx = tab
+                .entries
+                .iter()
+                .position(|e| e.name == "note.txt")
+                .unwrap();
+            tab.set_cursor(idx);
+        }
+        harness.step();
+        harness.step();
+        assert!(
+            harness.state().lister_windows[0]
+                .title
+                .contains("readme.md")
+        );
+
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Close")
+            .click();
+        harness.step();
+        assert!(harness.state().lister_windows.is_empty());
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn f3_inside_zip_archive_opens_lister_for_text_and_image() {
+        use crate::lister::{ListerDoc, ListerMode};
+        use std::io::Write;
+
+        let root = temp_root("lister_zip");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+
+        let zip_path = left.join("bundle.zip");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            writer.start_file("hello.txt", opts).unwrap();
+            writer.write_all(b"inside zip hello\n").unwrap();
+
+            let img = image::RgbaImage::from_pixel(4, 5, image::Rgba([255, 0, 128, 255]));
+            let mut png_bytes = Vec::new();
+            img.write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+            writer.start_file("pic.png", opts).unwrap();
+            writer.write_all(&png_bytes).unwrap();
+            writer.finish().unwrap();
+        }
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        harness.state_mut().open_archive_panel(LEFT, &zip_path, "");
+        harness.step();
+
+        // 在 ZIP 內對文字檔按 F3，開啟獨立 Lister 視窗並顯示 [zip] 標題。
+        {
+            let tab = harness.state_mut().panels[LEFT].active_tab_mut();
+            let idx = tab
+                .entries
+                .iter()
+                .position(|e| e.name == "hello.txt")
+                .unwrap();
+            tab.set_cursor(idx);
+        }
+        harness.key_press(Key::F3);
+        harness.step();
+        harness.step();
+        assert_eq!(harness.state().lister_windows.len(), 1);
+        assert!(harness.state().lister_windows[0].title.contains("[zip]"));
+        match &harness.state().lister_windows[0].doc {
+            ListerDoc::Loaded(loaded) => {
+                let text = loaded.text.as_ref().expect("zip text cache");
+                assert!(text.text.contains("inside zip hello"));
+            }
+            _ => panic!("expected loaded zip text"),
+        }
+
+        // 在 ZIP 內對圖片檔按 F3，直接預覽圖片。
+        {
+            let tab = harness.state_mut().panels[LEFT].active_tab_mut();
+            let idx = tab
+                .entries
+                .iter()
+                .position(|e| e.name == "pic.png")
+                .unwrap();
+            tab.set_cursor(idx);
+        }
+        harness.key_press(Key::F3);
+        harness.step();
+        harness.step();
+        assert_eq!(harness.state().lister_windows.len(), 2);
+        assert_eq!(harness.state().lister_windows[1].mode, ListerMode::Preview);
+        match &harness.state().lister_windows[1].doc {
+            ListerDoc::Loaded(loaded) => {
+                let img = loaded.image.as_ref().expect("zip image cache");
+                assert_eq!((img.width, img.height), (4, 5));
+            }
+            _ => panic!("expected loaded zip image"),
+        }
+
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
     }
