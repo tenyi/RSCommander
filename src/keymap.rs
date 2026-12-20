@@ -137,6 +137,8 @@ pub enum Command {
     CombineFiles,
     CommandHistory,
     TransferManager,
+    RemoteConnect,
+    RemoteDisconnect,
 }
 
 /// 說明畫面的分類。
@@ -168,7 +170,7 @@ impl Category {
 
 impl Command {
     /// 所有指令（說明畫面依此順序列出）。
-    pub const ALL: [Command; 63] = [
+    pub const ALL: [Command; 65] = [
         Command::DrivesLeft,
         Command::DrivesRight,
         Command::Back,
@@ -232,6 +234,8 @@ impl Command {
         Command::CombineFiles,
         Command::CommandHistory,
         Command::TransferManager,
+        Command::RemoteConnect,
+        Command::RemoteDisconnect,
     ];
 
     /// 顯示名稱（說明畫面、工具列提示與功能鍵列共用）。
@@ -300,6 +304,8 @@ impl Command {
             Command::CombineFiles => tr!("Combine Files"),
             Command::CommandHistory => tr!("Command history"),
             Command::TransferManager => tr!("Background Transfer Manager"),
+            Command::RemoteConnect => tr!("Remote Connections (FTP / SFTP)"),
+            Command::RemoteDisconnect => tr!("Disconnect Remote Session"),
         }
     }
 
@@ -356,7 +362,8 @@ impl Command {
             | PasteFiles
             | Properties => Category::Files,
             Help | Settings | FindFiles | Compare | SyncDirs | CreateChecksum | VerifyChecksum
-            | SplitFile | CombineFiles | CommandHistory | TransferManager => Category::Tools,
+            | SplitFile | CombineFiles | CommandHistory | TransferManager | RemoteConnect
+            | RemoteDisconnect => Category::Tools,
         }
     }
 }
@@ -647,6 +654,8 @@ impl Keymap {
             (k(Key::S).alt().shift(), CombineFiles),
             (k(Key::F8).alt(), CommandHistory),
             (k(Key::B).ctrl().shift(), TransferManager),
+            (k(Key::F).ctrl(), RemoteConnect),
+            (k(Key::F).ctrl().shift(), RemoteDisconnect),
         ]
     }
 
@@ -809,6 +818,10 @@ impl Keymap {
             (k(Key::F8).alt(), CommandHistory),
             (k(Key::B).cmd().shift(), TransferManager),
             (k(Key::B).ctrl().shift(), TransferManager),
+            (k(Key::K).cmd(), RemoteConnect),
+            (k(Key::F).ctrl(), RemoteConnect),
+            (k(Key::K).cmd().shift(), RemoteDisconnect),
+            (k(Key::F).ctrl().shift(), RemoteDisconnect),
         ]
     }
 

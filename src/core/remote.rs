@@ -1,0 +1,2197 @@
+//! 遠端連線核心（FTP / FTPS / SFTP）。
+//!
+//! 封裝 `suppaftp`（FTP 與 Explicit FTPS，使用 `rustls` + `aws-lc-rs`）與
+//! `russh` + `russh-sftp`（SSH SFTP，支援密碼與私鑰認證），對上層面板與
+//! 背景作業佇列提供一致的目錄瀏覽、建立資料夾、改名、遞迴刪除、檔案前綴
+//! 檢視與串流上傳／下載介面。
+//!
+//! 安全原則：
+//! - 密碼與私鑰口令僅存於記憶體 [`RemoteCredentials`]，絕不寫入設定檔，
+//!   且自訂 `Debug` 遮蔽內容避免誤洩至日誌。
+//! - 所有遠端檔名區段在組裝本機或遠端路徑前均驗證不含 `/`、`\`、`\0`、
+//!   `..` 與 CR/LF，防止路徑穿越與 FTP 指令注入。
+
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate, load_secret_key};
+use russh_sftp::client::SftpSession;
+use russh_sftp::protocol::FileType as SftpFileType;
+use suppaftp::list::File as FtpListFile;
+use suppaftp::rustls::client::danger::{
+    HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+};
+use suppaftp::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use suppaftp::rustls::{self, ClientConfig, DigitallySignedStruct, SignatureScheme};
+use suppaftp::types::FileType as FtpTransferType;
+use suppaftp::{FtpError, RustlsConnector, RustlsFtpStream};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use super::entry::{
+    EntryKind, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FileEntry,
+};
+use super::ops::{ConflictPolicy, JobProgress, OpError, OpReport};
+
+/// TCP / SSH 連線逾時上限。
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// 資料讀寫逾時上限。
+const IO_TIMEOUT: Duration = Duration::from_secs(30);
+/// 串流上傳／下載每塊大小（64 KiB），與本機檔案作業一致以便即時暫停與取消。
+const STREAM_BUF_SIZE: usize = 64 * 1024;
+/// 單次遠端遞迴操作最大目錄深度，避免符號連結迴圈造成無限遞迴。
+const MAX_RECURSION_DEPTH: usize = 64;
+
+/// 支援的遠端傳輸協定。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RemoteProtocol {
+    #[default]
+    Sftp,
+    Ftps,
+    Ftp,
+}
+
+impl RemoteProtocol {
+    /// 所有支援的協定清單（依 UI 下拉選單順序）。
+    pub const ALL: [RemoteProtocol; 3] = [
+        RemoteProtocol::Sftp,
+        RemoteProtocol::Ftps,
+        RemoteProtocol::Ftp,
+    ];
+
+    /// 供 `rscommander.ini` 儲存的穩定代碼。
+    pub fn code(self) -> &'static str {
+        match self {
+            RemoteProtocol::Sftp => "sftp",
+            RemoteProtocol::Ftps => "ftps",
+            RemoteProtocol::Ftp => "ftp",
+        }
+    }
+
+    /// 由設定檔代碼還原協定，未知值退回 SFTP。
+    pub fn from_code(code: &str) -> RemoteProtocol {
+        match code.trim().to_ascii_lowercase().as_str() {
+            "ftp" => RemoteProtocol::Ftp,
+            "ftps" => RemoteProtocol::Ftps,
+            _ => RemoteProtocol::Sftp,
+        }
+    }
+
+    /// 供 UI 顯示的簡短協定名稱（純 ASCII）。
+    pub fn label(self) -> &'static str {
+        match self {
+            RemoteProtocol::Sftp => "SFTP",
+            RemoteProtocol::Ftps => "FTPS",
+            RemoteProtocol::Ftp => "FTP",
+        }
+    }
+
+    /// 網址前綴（純 ASCII）。
+    pub fn scheme(self) -> &'static str {
+        self.code()
+    }
+
+    /// 協定預設連接埠。
+    pub fn default_port(self) -> u16 {
+        match self {
+            RemoteProtocol::Sftp => 22,
+            RemoteProtocol::Ftps | RemoteProtocol::Ftp => 21,
+        }
+    }
+}
+
+/// 可持久化儲存於 `rscommander.ini` 的遠端連線設定（不含密碼）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteProfile {
+    /// 使用者自訂連線名稱（例如 `Prod Server`）。
+    pub name: String,
+    /// 傳輸協定（SFTP / FTPS / FTP）。
+    pub protocol: RemoteProtocol,
+    /// 遠端主機名稱或 IP。
+    pub host: String,
+    /// 連接埠（預設隨協定帶入 22 或 21）。
+    pub port: u16,
+    /// 登入帳號（FTP 留空將以 `anonymous` 登入）。
+    pub username: String,
+    /// 登入後自動切換的初始遠端目錄（留空使用伺服器預設目錄）。
+    pub remote_dir: String,
+    /// SFTP 私鑰檔路徑（選填；留空時改用密碼登入）。
+    pub key_path: String,
+    /// FTPS 是否允許自簽或未受信憑證（預設 `false`）。
+    pub accept_invalid_certs: bool,
+}
+
+impl Default for RemoteProfile {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            protocol: RemoteProtocol::Sftp,
+            host: String::new(),
+            port: RemoteProtocol::Sftp.default_port(),
+            username: String::new(),
+            remote_dir: String::new(),
+            key_path: String::new(),
+            accept_invalid_certs: false,
+        }
+    }
+}
+
+impl RemoteProfile {
+    /// 驗證連線設定欄位是否完整且不含控制字元。
+    pub fn validate(&self) -> io::Result<()> {
+        let host = self.host.trim();
+        if host.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                tr!("Host name cannot be empty."),
+            ));
+        }
+        if host.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                tr!("Host name contains invalid characters."),
+            ));
+        }
+        if self.port == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                tr!("Port must be between 1 and 65535."),
+            ));
+        }
+        if self.protocol == RemoteProtocol::Sftp && self.username.trim().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                tr!("SFTP requires a username."),
+            ));
+        }
+        if self.username.chars().any(|c| c == '\r' || c == '\n') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                tr!("Username contains invalid characters."),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 顯示用名稱：優先使用自訂名稱，否則回退為 `host`。
+    pub fn display_name(&self) -> String {
+        let trimmed = self.name.trim();
+        if !trimmed.is_empty() {
+            trimmed.to_string()
+        } else if !self.host.trim().is_empty() {
+            self.host.trim().to_string()
+        } else {
+            "Remote".to_string()
+        }
+    }
+
+    /// 產生不含目錄的連線前綴（例如 `sftp://alice@example.com`）。
+    pub fn endpoint_label(&self) -> String {
+        let host = self.host.trim();
+        let host_part = if host.contains(':') && !host.starts_with('[') {
+            format!("[{}]", host)
+        } else {
+            host.to_string()
+        };
+        let port_part = if self.port == self.protocol.default_port() {
+            String::new()
+        } else {
+            format!(":{}", self.port)
+        };
+        let user = self.username.trim();
+        if user.is_empty() {
+            format!("{}://{}{}", self.protocol.scheme(), host_part, port_part)
+        } else {
+            format!(
+                "{}://{}@{}{}",
+                self.protocol.scheme(),
+                user,
+                host_part,
+                port_part
+            )
+        }
+    }
+}
+
+/// 僅存於記憶體的登入憑證（絕不寫入設定檔）。
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct RemoteCredentials {
+    /// 帳號密碼，或 SFTP 私鑰保護口令。
+    pub password: String,
+}
+
+impl fmt::Debug for RemoteCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteCredentials")
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
+/// 完整遠端連線規格（設定檔 + 記憶體憑證），供主連線與背景傳輸 worker 共用。
+#[derive(Clone, Debug)]
+pub struct RemoteConnectionSpec {
+    pub profile: RemoteProfile,
+    pub credentials: RemoteCredentials,
+}
+
+/// 遠端面板上的單筆檔案或資料夾描述（用於下載與刪除操作）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteItem {
+    /// 正規化後的遠端 POSIX 完整路徑（例如 `/pub/report.pdf`）。
+    pub remote_path: String,
+    /// 顯示名稱（不含路徑分隔字元）。
+    pub name: String,
+    /// 是否為資料夾。
+    pub is_dir: bool,
+    /// 已知檔案大小（位元組；資料夾為 0）。
+    pub size: u64,
+}
+
+/// 正規化遠端 POSIX 路徑：反斜線轉 `/`、收斂 `.` 與 `..`，保證以 `/` 開頭。
+pub fn normalize_remote_path(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in normalized.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            seg => parts.push(seg),
+        }
+    }
+    if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
+}
+
+/// 串接遠端目錄與子項目名稱並正規化。
+pub fn join_remote_path(dir: &str, name: &str) -> String {
+    let base = normalize_remote_path(dir);
+    let clean = name.trim_start_matches(['/', '\\']);
+    if clean.is_empty() {
+        base
+    } else if base == "/" {
+        normalize_remote_path(&format!("/{}", clean))
+    } else {
+        normalize_remote_path(&format!("{}/{}", base, clean))
+    }
+}
+
+/// 取得遠端路徑的上層目錄；若已在根目錄 `/` 則回傳 `None`。
+pub fn parent_remote_path(path: &str) -> Option<String> {
+    let norm = normalize_remote_path(path);
+    if norm == "/" {
+        return None;
+    }
+    match norm.rfind('/') {
+        Some(0) | None => Some("/".to_string()),
+        Some(idx) => Some(norm[..idx].to_string()),
+    }
+}
+
+/// 取得遠端路徑的最後一段名稱。
+pub fn remote_file_name(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    trimmed.rsplit('/').next().unwrap_or("")
+}
+
+/// 驗證單一遠端檔名或資料夾名稱，防止路徑穿越與指令注入。
+pub fn validate_remote_segment(name: &str) -> io::Result<&str> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            tr!("Invalid remote item name."),
+        ));
+    }
+    if trimmed.contains(['/', '\\', '\0', '\r', '\n']) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            tr!("Remote item name contains invalid characters."),
+        ));
+    }
+    Ok(trimmed)
+}
+
+/// 格式化遠端面板顯示路徑（例如 `sftp://alice@host/var/www`）。
+pub fn format_remote_url(profile: &RemoteProfile, remote_dir: &str) -> String {
+    let norm = normalize_remote_path(remote_dir);
+    format!("{}{}", profile.endpoint_label(), norm)
+}
+
+/// 將遠端目錄項目清單轉換為面板使用的 [`FileEntry`]，不補 `..`（由面板層統一補齊）。
+fn build_remote_entry(
+    parent_dir: &str,
+    name: String,
+    kind: EntryKind,
+    size: u64,
+    modified: Option<SystemTime>,
+    readonly: bool,
+    symlink_is_dir: bool,
+) -> Option<FileEntry> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
+        return None;
+    }
+    let full = join_remote_path(parent_dir, &name);
+    let mut attributes = 0u32;
+    if kind == EntryKind::Directory || (kind == EntryKind::Symlink && symlink_is_dir) {
+        attributes |= FILE_ATTRIBUTE_DIRECTORY;
+    }
+    if kind == EntryKind::Symlink {
+        attributes |= FILE_ATTRIBUTE_REPARSE_POINT;
+    }
+    if name.starts_with('.') {
+        attributes |= FILE_ATTRIBUTE_HIDDEN;
+    }
+    if readonly {
+        attributes |= FILE_ATTRIBUTE_READONLY;
+    }
+    let extension = if kind == EntryKind::Directory || symlink_is_dir {
+        String::new()
+    } else {
+        Path::new(&name)
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default()
+    };
+    Some(FileEntry {
+        name,
+        path: PathBuf::from(full),
+        kind,
+        size: if kind == EntryKind::Directory {
+            0
+        } else {
+            size
+        },
+        modified,
+        attributes,
+        extension,
+    })
+}
+
+/// 可接受自簽憑證的 TLS 憑證驗證器（僅於使用者明確勾選 `accept_invalid_certs` 時啟用）。
+#[derive(Debug)]
+struct AcceptAnyCertVerifier {
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl ServerCertVerifier for AcceptAnyCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// 建立 FTPS 專用的 `rustls::ClientConfig`。
+fn build_ftps_tls_config(accept_invalid_certs: bool) -> io::Result<Arc<ClientConfig>> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let builder = ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| io::Error::other(format!("TLS init failed: {}", e)))?;
+    let cfg = if accept_invalid_certs {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyCertVerifier { provider }))
+            .with_no_client_auth()
+    } else {
+        let root_store =
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        builder
+            .with_root_certificates(root_store)
+            .with_no_client_auth()
+    };
+    Ok(Arc::new(cfg))
+}
+
+/// 將 `suppaftp::FtpError` 轉換為 `io::Error`。
+fn map_ftp_err(err: FtpError) -> io::Error {
+    match err {
+        FtpError::ConnectionError(io_err) => io_err,
+        other => io::Error::other(other.to_string()),
+    }
+}
+
+/// 解析主機位址為 `SocketAddr` 列表，方便套用連線逾時。
+fn resolve_socket_addrs(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
+    if addrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            format!("Could not resolve {}:{}", host, port),
+        ));
+    }
+    Ok(addrs)
+}
+
+/// 具逾時保護的 FTP / FTPS 連線後端。
+struct FtpBackend {
+    stream: RustlsFtpStream,
+}
+
+impl FtpBackend {
+    fn connect(spec: &RemoteConnectionSpec) -> io::Result<(Self, String)> {
+        let profile = &spec.profile;
+        profile.validate()?;
+        let host = profile.host.trim();
+        let addrs = resolve_socket_addrs(host, profile.port)?;
+        let mut last_err = None;
+        let mut connected = None;
+        for addr in addrs {
+            match RustlsFtpStream::connect_timeout(addr, CONNECT_TIMEOUT) {
+                Ok(stream) => {
+                    connected = Some(stream);
+                    break;
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+        let mut stream = match connected {
+            Some(s) => s,
+            None => {
+                return Err(map_ftp_err(last_err.unwrap_or_else(|| {
+                    FtpError::ConnectionError(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "Connection failed",
+                    ))
+                })));
+            }
+        };
+        let _ = stream.get_ref().set_read_timeout(Some(IO_TIMEOUT));
+        let _ = stream.get_ref().set_write_timeout(Some(IO_TIMEOUT));
+
+        if profile.protocol == RemoteProtocol::Ftps {
+            let tls_cfg = build_ftps_tls_config(profile.accept_invalid_certs)?;
+            stream = stream
+                .into_secure(RustlsConnector::from(tls_cfg), host)
+                .map_err(map_ftp_err)?;
+        }
+
+        let user = if profile.username.trim().is_empty() {
+            "anonymous"
+        } else {
+            profile.username.trim()
+        };
+        let pass = if profile.username.trim().is_empty() && spec.credentials.password.is_empty() {
+            "anonymous@localhost"
+        } else {
+            spec.credentials.password.as_str()
+        };
+        stream.login(user, pass).map_err(map_ftp_err)?;
+        let _ = stream.transfer_type(FtpTransferType::Binary);
+
+        let initial_dir = if !profile.remote_dir.trim().is_empty() {
+            let target = normalize_remote_path(profile.remote_dir.trim());
+            stream.cwd(&target).map_err(map_ftp_err)?;
+            target
+        } else {
+            stream
+                .pwd()
+                .map(|p| normalize_remote_path(&p))
+                .unwrap_or_else(|_| "/".to_string())
+        };
+
+        Ok((Self { stream }, initial_dir))
+    }
+
+    fn list_dir(&mut self, remote_dir: &str) -> io::Result<Vec<FileEntry>> {
+        let dir = normalize_remote_path(remote_dir);
+        self.stream.cwd(&dir).map_err(map_ftp_err)?;
+        let lines = self.stream.list(None).map_err(map_ftp_err)?;
+        let mut out = Vec::with_capacity(lines.len());
+        for line in lines {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("total ") {
+                continue;
+            }
+            let Ok(parsed) = FtpListFile::try_from(trimmed) else {
+                continue;
+            };
+            let kind = if parsed.is_directory() {
+                EntryKind::Directory
+            } else if parsed.is_symlink() {
+                EntryKind::Symlink
+            } else {
+                EntryKind::File
+            };
+            let readonly = !parsed.can_write(suppaftp::list::PosixPexQuery::Owner);
+            if let Some(entry) = build_remote_entry(
+                &dir,
+                parsed.name().to_string(),
+                kind,
+                parsed.size() as u64,
+                Some(parsed.modified()),
+                readonly,
+                false,
+            ) {
+                out.push(entry);
+            }
+        }
+        Ok(out)
+    }
+
+    fn mkdir(&mut self, remote_dir: &str) -> io::Result<()> {
+        let dir = normalize_remote_path(remote_dir);
+        self.stream.mkdir(&dir).map_err(map_ftp_err)
+    }
+
+    fn rename(&mut self, from: &str, to: &str) -> io::Result<()> {
+        let old_path = normalize_remote_path(from);
+        let new_path = normalize_remote_path(to);
+        self.stream
+            .rename(&old_path, &new_path)
+            .map_err(map_ftp_err)
+    }
+
+    fn remove_file(&mut self, remote_path: &str) -> io::Result<()> {
+        let path = normalize_remote_path(remote_path);
+        self.stream.rm(&path).map_err(map_ftp_err)
+    }
+
+    fn remove_dir(&mut self, remote_path: &str) -> io::Result<()> {
+        let path = normalize_remote_path(remote_path);
+        self.stream.rmdir(&path).map_err(map_ftp_err)
+    }
+
+    fn read_file_prefix(
+        &mut self,
+        remote_path: &str,
+        max_bytes: usize,
+    ) -> io::Result<(Vec<u8>, bool)> {
+        let path = normalize_remote_path(remote_path);
+        let _ = self.stream.transfer_type(FtpTransferType::Binary);
+        let mut reader = self.stream.retr_as_stream(&path).map_err(map_ftp_err)?;
+        let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
+        let mut chunk = [0u8; 8192];
+        let mut reached_eof = false;
+        while buf.len() < max_bytes {
+            let want = (max_bytes - buf.len()).min(chunk.len());
+            let n = reader.read(&mut chunk[..want])?;
+            if n == 0 {
+                reached_eof = true;
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        if reached_eof {
+            reader.finish().map_err(map_ftp_err)?;
+            Ok((buf, false))
+        } else {
+            // 提前截斷大檔預覽時，不同 FTP 伺服器的 ABOR 回應數量不一，容易造成控制通道錯位；
+            // 主動標記需重建連線以確保後續指令絕對同步。
+            let _ = self.stream.abort(reader);
+            Ok((buf, true))
+        }
+    }
+
+    fn download_file(
+        &mut self,
+        remote_path: &str,
+        local_dest: &Path,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<u64, OpError> {
+        let path = normalize_remote_path(remote_path);
+        let _ = self.stream.transfer_type(FtpTransferType::Binary);
+        let mut reader = self
+            .stream
+            .retr_as_stream(&path)
+            .map_err(|e| OpError::Io(map_ftp_err(e)))?;
+        let mut out = File::create(local_dest).map_err(OpError::Io)?;
+        let mut buf = vec![0u8; STREAM_BUF_SIZE];
+        let mut copied = 0u64;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                drop(out);
+                let _ = fs::remove_file(local_dest);
+                let _ = self.stream.abort(reader);
+                return Err(OpError::Cancelled(OpReport::default()));
+            }
+            let n = match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(err) => {
+                    drop(out);
+                    let _ = fs::remove_file(local_dest);
+                    let _ = self.stream.abort(reader);
+                    return Err(OpError::Io(err));
+                }
+            };
+            if let Err(err) = out.write_all(&buf[..n]) {
+                drop(out);
+                let _ = fs::remove_file(local_dest);
+                let _ = self.stream.abort(reader);
+                return Err(OpError::Io(err));
+            }
+            copied += n as u64;
+            progress(n as u64);
+        }
+        out.flush().map_err(OpError::Io)?;
+        reader.finish().map_err(|e| OpError::Io(map_ftp_err(e)))?;
+        Ok(copied)
+    }
+
+    fn upload_file(
+        &mut self,
+        local_src: &Path,
+        remote_dest: &str,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<u64, OpError> {
+        let path = normalize_remote_path(remote_dest);
+        let _ = self.stream.transfer_type(FtpTransferType::Binary);
+        let mut input = File::open(local_src).map_err(OpError::Io)?;
+        let mut writer = self
+            .stream
+            .put_with_stream(&path)
+            .map_err(|e| OpError::Io(map_ftp_err(e)))?;
+        let mut buf = vec![0u8; STREAM_BUF_SIZE];
+        let mut copied = 0u64;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = self.stream.abort(writer);
+                return Err(OpError::Cancelled(OpReport::default()));
+            }
+            let n = match input.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(err) => {
+                    let _ = self.stream.abort(writer);
+                    return Err(OpError::Io(err));
+                }
+            };
+            if let Err(err) = writer.write_all(&buf[..n]) {
+                let _ = self.stream.abort(writer);
+                return Err(OpError::Io(err));
+            }
+            copied += n as u64;
+            progress(n as u64);
+        }
+        writer.flush().map_err(OpError::Io)?;
+        writer.finish().map_err(|e| OpError::Io(map_ftp_err(e)))?;
+        Ok(copied)
+    }
+
+    fn disconnect(&mut self) {
+        let _ = self.stream.quit();
+    }
+}
+
+/// `russh` 客戶端事件處理器。
+struct SshClientHandler;
+
+impl russh::client::Handler for SshClientHandler {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        _server_public_key: &PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        // 目前尚未實作互動式 known_hosts 視窗，先允許連線並於後續版本補上指紋確認。
+        Ok(true)
+    }
+}
+
+/// 透過專屬單執行緒 Tokio Runtime 執行的 SFTP 連線後端。
+struct SftpBackend {
+    runtime: tokio::runtime::Runtime,
+    _ssh: russh::client::Handle<SshClientHandler>,
+    sftp: SftpSession,
+}
+
+impl SftpBackend {
+    fn connect(spec: &RemoteConnectionSpec) -> io::Result<(Self, String)> {
+        let profile = &spec.profile;
+        profile.validate()?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+
+        let (ssh, sftp, initial_dir) = runtime.block_on(async {
+            let ssh_cfg = russh::client::Config {
+                inactivity_timeout: Some(Duration::from_secs(300)),
+                keepalive_interval: Some(Duration::from_secs(30)),
+                ..Default::default()
+            };
+            let addr = (profile.host.trim(), profile.port);
+            let mut handle = tokio::time::timeout(
+                CONNECT_TIMEOUT,
+                russh::client::connect(Arc::new(ssh_cfg), addr, SshClientHandler),
+            )
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    tr!("Connection timed out while connecting to SFTP server."),
+                )
+            })?
+            .map_err(|e| io::Error::other(format!("SSH connect failed: {}", e)))?;
+
+            let user = profile.username.trim();
+            let key_path = profile.key_path.trim();
+            let auth_ok = if !key_path.is_empty() {
+                let passphrase = if spec.credentials.password.is_empty() {
+                    None
+                } else {
+                    Some(spec.credentials.password.as_str())
+                };
+                let key = load_secret_key(key_path, passphrase).map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("Failed to load private key: {}", e),
+                    )
+                })?;
+                let hash_alg = handle
+                    .best_supported_rsa_hash()
+                    .await
+                    .map_err(|e| io::Error::other(e.to_string()))?
+                    .flatten();
+                handle
+                    .authenticate_publickey(
+                        user,
+                        PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg),
+                    )
+                    .await
+                    .map_err(|e| io::Error::other(format!("SSH key auth failed: {}", e)))?
+                    .success()
+            } else {
+                handle
+                    .authenticate_password(user, &spec.credentials.password)
+                    .await
+                    .map_err(|e| io::Error::other(format!("SSH password auth failed: {}", e)))?
+                    .success()
+            };
+
+            if !auth_ok {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    tr!("SFTP authentication failed."),
+                ));
+            }
+
+            let channel = handle
+                .channel_open_session()
+                .await
+                .map_err(|e| io::Error::other(format!("SSH channel failed: {}", e)))?;
+            channel
+                .request_subsystem(true, "sftp")
+                .await
+                .map_err(|e| io::Error::other(format!("SFTP subsystem failed: {}", e)))?;
+            let sftp = SftpSession::new(channel.into_stream())
+                .await
+                .map_err(|e| io::Error::other(format!("SFTP init failed: {}", e)))?;
+            sftp.set_timeout(IO_TIMEOUT.as_secs());
+
+            let initial_dir = if !profile.remote_dir.trim().is_empty() {
+                let target = normalize_remote_path(profile.remote_dir.trim());
+                sftp.canonicalize(target.as_str())
+                    .await
+                    .map(|s| normalize_remote_path(s.as_str()))
+                    .map_err(|e| io::Error::other(format!("Remote folder not accessible: {}", e)))?
+            } else {
+                sftp.canonicalize(".")
+                    .await
+                    .map(|s| normalize_remote_path(s.as_str()))
+                    .unwrap_or_else(|_| "/".to_string())
+            };
+
+            Ok::<_, io::Error>((handle, sftp, initial_dir))
+        })?;
+
+        Ok((
+            Self {
+                runtime,
+                _ssh: ssh,
+                sftp,
+            },
+            initial_dir,
+        ))
+    }
+
+    fn list_dir(&mut self, remote_dir: &str) -> io::Result<Vec<FileEntry>> {
+        let dir = normalize_remote_path(remote_dir);
+        self.runtime.block_on(async {
+            let entries = self
+                .sftp
+                .read_dir(dir.as_str())
+                .await
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            let mut out = Vec::new();
+            for item in entries {
+                let name = item.file_name();
+                let meta = item.metadata();
+                let ft = item.file_type();
+                let kind = match ft {
+                    SftpFileType::Dir => EntryKind::Directory,
+                    SftpFileType::Symlink => EntryKind::Symlink,
+                    _ => EntryKind::File,
+                };
+                let symlink_is_dir = if kind == EntryKind::Symlink {
+                    let full = join_remote_path(&dir, &name);
+                    self.sftp
+                        .metadata(full.as_str())
+                        .await
+                        .map(|m| m.file_type().is_dir())
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+                let size = meta.size.unwrap_or(0);
+                let modified = meta
+                    .mtime
+                    .map(|secs| UNIX_EPOCH + Duration::from_secs(secs as u64));
+                let readonly = meta.permissions.is_some_and(|p| (p & 0o200) == 0);
+                if let Some(entry) =
+                    build_remote_entry(&dir, name, kind, size, modified, readonly, symlink_is_dir)
+                {
+                    out.push(entry);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    fn mkdir(&mut self, remote_dir: &str) -> io::Result<()> {
+        let dir = normalize_remote_path(remote_dir);
+        self.runtime.block_on(async {
+            self.sftp
+                .create_dir(dir.as_str())
+                .await
+                .map_err(|e| io::Error::other(e.to_string()))
+        })
+    }
+
+    fn rename(&mut self, from: &str, to: &str) -> io::Result<()> {
+        let old_path = normalize_remote_path(from);
+        let new_path = normalize_remote_path(to);
+        self.runtime.block_on(async {
+            match self
+                .sftp
+                .posix_rename(old_path.as_str(), new_path.as_str())
+                .await
+            {
+                Ok(true) => Ok(()),
+                Ok(false) => self
+                    .sftp
+                    .rename(old_path.as_str(), new_path.as_str())
+                    .await
+                    .map_err(|e| io::Error::other(e.to_string())),
+                Err(err) => Err(io::Error::other(err.to_string())),
+            }
+        })
+    }
+
+    fn remove_file(&mut self, remote_path: &str) -> io::Result<()> {
+        let path = normalize_remote_path(remote_path);
+        self.runtime.block_on(async {
+            self.sftp
+                .remove_file(path.as_str())
+                .await
+                .map_err(|e| io::Error::other(e.to_string()))
+        })
+    }
+
+    fn remove_dir(&mut self, remote_path: &str) -> io::Result<()> {
+        let path = normalize_remote_path(remote_path);
+        self.runtime.block_on(async {
+            self.sftp
+                .remove_dir(path.as_str())
+                .await
+                .map_err(|e| io::Error::other(e.to_string()))
+        })
+    }
+
+    fn read_file_prefix(&mut self, remote_path: &str, max_bytes: usize) -> io::Result<Vec<u8>> {
+        let path = normalize_remote_path(remote_path);
+        self.runtime.block_on(async {
+            let mut file = self
+                .sftp
+                .open(path.as_str())
+                .await
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
+            let mut chunk = [0u8; 8192];
+            while buf.len() < max_bytes {
+                let want = (max_bytes - buf.len()).min(chunk.len());
+                let n = file.read(&mut chunk[..want]).await?;
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let _ = file.shutdown().await;
+            Ok(buf)
+        })
+    }
+
+    fn download_file(
+        &mut self,
+        remote_path: &str,
+        local_dest: &Path,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<u64, OpError> {
+        let path = normalize_remote_path(remote_path);
+        self.runtime.block_on(async {
+            let mut remote = self
+                .sftp
+                .open(path.as_str())
+                .await
+                .map_err(|e| OpError::Io(io::Error::other(e.to_string())))?;
+            let mut out = File::create(local_dest).map_err(OpError::Io)?;
+            let mut buf = vec![0u8; STREAM_BUF_SIZE];
+            let mut copied = 0u64;
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    drop(out);
+                    let _ = fs::remove_file(local_dest);
+                    let _ = remote.shutdown().await;
+                    return Err(OpError::Cancelled(OpReport::default()));
+                }
+                let n = match remote.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(err) => {
+                        drop(out);
+                        let _ = fs::remove_file(local_dest);
+                        let _ = remote.shutdown().await;
+                        return Err(OpError::Io(err));
+                    }
+                };
+                if let Err(err) = out.write_all(&buf[..n]) {
+                    drop(out);
+                    let _ = fs::remove_file(local_dest);
+                    let _ = remote.shutdown().await;
+                    return Err(OpError::Io(err));
+                }
+                copied += n as u64;
+                progress(n as u64);
+            }
+            out.flush().map_err(OpError::Io)?;
+            let _ = remote.shutdown().await;
+            Ok(copied)
+        })
+    }
+
+    fn upload_file(
+        &mut self,
+        local_src: &Path,
+        remote_dest: &str,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<u64, OpError> {
+        let path = normalize_remote_path(remote_dest);
+        self.runtime.block_on(async {
+            let mut input = File::open(local_src).map_err(OpError::Io)?;
+            let mut remote = self
+                .sftp
+                .create(path.as_str())
+                .await
+                .map_err(|e| OpError::Io(io::Error::other(e.to_string())))?;
+            let mut buf = vec![0u8; STREAM_BUF_SIZE];
+            let mut copied = 0u64;
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = remote.shutdown().await;
+                    return Err(OpError::Cancelled(OpReport::default()));
+                }
+                let n = match input.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(err) => {
+                        let _ = remote.shutdown().await;
+                        return Err(OpError::Io(err));
+                    }
+                };
+                if let Err(err) = remote.write_all(&buf[..n]).await {
+                    let _ = remote.shutdown().await;
+                    return Err(OpError::Io(err));
+                }
+                copied += n as u64;
+                progress(n as u64);
+            }
+            remote.flush().await.map_err(OpError::Io)?;
+            remote.shutdown().await.map_err(OpError::Io)?;
+            Ok(copied)
+        })
+    }
+
+    fn disconnect(&mut self) {
+        let _ = self.runtime.block_on(self.sftp.close());
+    }
+}
+
+/// 統一協定後端列舉。
+enum RemoteBackend {
+    Ftp(FtpBackend),
+    Sftp(SftpBackend),
+}
+
+impl RemoteBackend {
+    fn connect(spec: &RemoteConnectionSpec) -> io::Result<(Self, String)> {
+        match spec.profile.protocol {
+            RemoteProtocol::Ftp | RemoteProtocol::Ftps => {
+                let (b, dir) = FtpBackend::connect(spec)?;
+                Ok((RemoteBackend::Ftp(b), dir))
+            }
+            RemoteProtocol::Sftp => {
+                let (b, dir) = SftpBackend::connect(spec)?;
+                Ok((RemoteBackend::Sftp(b), dir))
+            }
+        }
+    }
+
+    fn list_dir(&mut self, remote_dir: &str) -> io::Result<Vec<FileEntry>> {
+        match self {
+            RemoteBackend::Ftp(b) => b.list_dir(remote_dir),
+            RemoteBackend::Sftp(b) => b.list_dir(remote_dir),
+        }
+    }
+
+    fn mkdir(&mut self, remote_dir: &str) -> io::Result<()> {
+        match self {
+            RemoteBackend::Ftp(b) => b.mkdir(remote_dir),
+            RemoteBackend::Sftp(b) => b.mkdir(remote_dir),
+        }
+    }
+
+    fn rename(&mut self, from: &str, to: &str) -> io::Result<()> {
+        match self {
+            RemoteBackend::Ftp(b) => b.rename(from, to),
+            RemoteBackend::Sftp(b) => b.rename(from, to),
+        }
+    }
+
+    fn remove_file(&mut self, remote_path: &str) -> io::Result<()> {
+        match self {
+            RemoteBackend::Ftp(b) => b.remove_file(remote_path),
+            RemoteBackend::Sftp(b) => b.remove_file(remote_path),
+        }
+    }
+
+    fn remove_dir(&mut self, remote_path: &str) -> io::Result<()> {
+        match self {
+            RemoteBackend::Ftp(b) => b.remove_dir(remote_path),
+            RemoteBackend::Sftp(b) => b.remove_dir(remote_path),
+        }
+    }
+
+    fn read_file_prefix(
+        &mut self,
+        remote_path: &str,
+        max_bytes: usize,
+    ) -> io::Result<(Vec<u8>, bool)> {
+        match self {
+            RemoteBackend::Ftp(b) => b.read_file_prefix(remote_path, max_bytes),
+            RemoteBackend::Sftp(b) => b
+                .read_file_prefix(remote_path, max_bytes)
+                .map(|v| (v, false)),
+        }
+    }
+
+    fn download_file(
+        &mut self,
+        remote_path: &str,
+        local_dest: &Path,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<u64, OpError> {
+        match self {
+            RemoteBackend::Ftp(b) => b.download_file(remote_path, local_dest, cancel, progress),
+            RemoteBackend::Sftp(b) => b.download_file(remote_path, local_dest, cancel, progress),
+        }
+    }
+
+    fn upload_file(
+        &mut self,
+        local_src: &Path,
+        remote_dest: &str,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<u64, OpError> {
+        match self {
+            RemoteBackend::Ftp(b) => b.upload_file(local_src, remote_dest, cancel, progress),
+            RemoteBackend::Sftp(b) => b.upload_file(local_src, remote_dest, cancel, progress),
+        }
+    }
+
+    fn disconnect(&mut self) {
+        match self {
+            RemoteBackend::Ftp(b) => b.disconnect(),
+            RemoteBackend::Sftp(b) => b.disconnect(),
+        }
+    }
+}
+
+/// 執行緒安全的遠端瀏覽工作階段（供面板瀏覽、mkdir、rename、檢視與重連共用）。
+#[derive(Clone)]
+pub struct RemoteSession {
+    spec: RemoteConnectionSpec,
+    backend: Arc<Mutex<Option<RemoteBackend>>>,
+}
+
+impl RemoteSession {
+    /// 建立新的遠端連線，回傳工作階段與登入後的正規化初始遠端目錄。
+    pub fn connect(spec: RemoteConnectionSpec) -> io::Result<(Self, String)> {
+        let (backend, initial_dir) = RemoteBackend::connect(&spec)?;
+        Ok((
+            Self {
+                spec,
+                backend: Arc::new(Mutex::new(Some(backend))),
+            },
+            initial_dir,
+        ))
+    }
+
+    /// 取得此連線的完整規格（供背景傳輸建立獨立連線使用）。
+    pub fn spec(&self) -> &RemoteConnectionSpec {
+        &self.spec
+    }
+
+    /// 執行唯讀遠端指令；若連線閒置斷開則嘗試重連並重試一次。
+    fn with_backend_read<T>(
+        &self,
+        op: impl Fn(&mut RemoteBackend) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let mut guard = self.backend.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            let (fresh, _) = RemoteBackend::connect(&self.spec)?;
+            *guard = Some(fresh);
+        }
+        let first = op(guard.as_mut().expect("backend initialized"));
+        if first.is_ok() {
+            return first;
+        }
+        if let Err(ref err) = first
+            && matches!(
+                err.kind(),
+                io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::InvalidInput
+                    | io::ErrorKind::NotFound
+            )
+        {
+            return first;
+        }
+        if let Ok((mut fresh, _)) = RemoteBackend::connect(&self.spec) {
+            let retry = op(&mut fresh);
+            *guard = Some(fresh);
+            return retry;
+        }
+        first
+    }
+
+    /// 執行寫入型遠端指令（mkdir / rename）；絕不對非冪等寫入靜默重試。
+    fn with_backend_write<T>(
+        &self,
+        op: impl Fn(&mut RemoteBackend) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let mut guard = self.backend.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            let (fresh, _) = RemoteBackend::connect(&self.spec)?;
+            *guard = Some(fresh);
+        }
+        op(guard.as_mut().expect("backend initialized"))
+    }
+
+    /// 列出指定遠端目錄內容。
+    pub fn list_dir(&self, remote_dir: &str) -> io::Result<Vec<FileEntry>> {
+        self.with_backend_read(|b| b.list_dir(remote_dir))
+    }
+
+    /// 在遠端建立目錄。
+    pub fn mkdir(&self, remote_dir: &str) -> io::Result<()> {
+        self.with_backend_write(|b| b.mkdir(remote_dir))
+    }
+
+    /// 遠端改名或同伺服器移動。
+    pub fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.with_backend_write(|b| b.rename(from, to))
+    }
+
+    /// 讀取遠端檔案開頭最多 `max_bytes` 位元組（供 F3 Lister / Quick View 檢視）。
+    pub fn read_file_prefix(&self, remote_path: &str, max_bytes: usize) -> io::Result<Vec<u8>> {
+        let (bytes, reset_conn) =
+            self.with_backend_read(|b| b.read_file_prefix(remote_path, max_bytes))?;
+        if reset_conn {
+            let mut guard = self.backend.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mut old) = guard.take() {
+                old.disconnect();
+            }
+        }
+        Ok(bytes)
+    }
+
+    /// 主動中斷遠端連線。
+    pub fn disconnect(&self) {
+        let mut guard = self.backend.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut b) = guard.take() {
+            b.disconnect();
+        }
+    }
+}
+
+/// 開啟獨立遠端連線並執行下載（支援單／多檔與資料夾遞迴、暫停、取消與衝突處理）。
+pub fn download_controlled(
+    spec: &RemoteConnectionSpec,
+    items: &[RemoteItem],
+    local_dest_dir: &Path,
+    policy: &ConflictPolicy,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(&JobProgress),
+) -> Result<OpReport, OpError> {
+    if !local_dest_dir.is_dir() {
+        return Err(OpError::Io(io::Error::new(
+            io::ErrorKind::NotFound,
+            tr!("Destination folder does not exist."),
+        )));
+    }
+    let (mut backend, _) = RemoteBackend::connect(spec).map_err(OpError::Io)?;
+    let mut state = JobProgress {
+        phase: tr!("Downloading").to_string(),
+        current: tr!("Connecting...").to_string(),
+        items_done: 0,
+        items_total: items.len() as u64,
+        bytes_done: 0,
+        bytes_total: items.iter().filter(|i| !i.is_dir).map(|i| i.size).sum(),
+    };
+    progress(&state);
+
+    let mut report = OpReport::default();
+    for item in items {
+        if cancel.load(Ordering::Relaxed) {
+            backend.disconnect();
+            return Err(OpError::Cancelled(report));
+        }
+        let safe_name = validate_remote_segment(&item.name).map_err(OpError::Io)?;
+        let local_target = local_dest_dir.join(safe_name);
+        let res = if item.is_dir {
+            download_dir_recursive(
+                &mut backend,
+                &item.remote_path,
+                &local_target,
+                policy,
+                cancel,
+                &mut state,
+                &mut report,
+                &mut progress,
+                0,
+            )
+        } else {
+            download_single_file(
+                &mut backend,
+                &item.remote_path,
+                &local_target,
+                policy,
+                cancel,
+                &mut state,
+                &mut report,
+                &mut progress,
+            )
+        };
+        if let Err(err) = res {
+            backend.disconnect();
+            return Err(match err {
+                OpError::Cancelled(_) => OpError::Cancelled(report),
+                other => other,
+            });
+        }
+    }
+
+    backend.disconnect();
+    Ok(report)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_single_file(
+    backend: &mut RemoteBackend,
+    remote_path: &str,
+    local_target: &Path,
+    policy: &ConflictPolicy,
+    cancel: &AtomicBool,
+    state: &mut JobProgress,
+    report: &mut OpReport,
+    progress: &mut dyn FnMut(&JobProgress),
+) -> Result<(), OpError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(OpError::Cancelled(report.clone()));
+    }
+    state.current = remote_path.to_string();
+    progress(state);
+
+    if local_target.exists() && !policy.should_overwrite(local_target) {
+        report.skipped += 1;
+        state.items_done += 1;
+        progress(state);
+        return Ok(());
+    }
+
+    let mut chunk_cb = |delta: u64| {
+        state.bytes_done += delta;
+        progress(state);
+    };
+    let copied = backend.download_file(remote_path, local_target, cancel, &mut chunk_cb)?;
+    report.copied_files += 1;
+    report.copied_bytes += copied;
+    state.items_done += 1;
+    progress(state);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_dir_recursive(
+    backend: &mut RemoteBackend,
+    remote_dir: &str,
+    local_dir: &Path,
+    policy: &ConflictPolicy,
+    cancel: &AtomicBool,
+    state: &mut JobProgress,
+    report: &mut OpReport,
+    progress: &mut dyn FnMut(&JobProgress),
+    depth: usize,
+) -> Result<(), OpError> {
+    if depth >= MAX_RECURSION_DEPTH {
+        return Err(OpError::Io(io::Error::other(
+            "Maximum remote folder recursion depth exceeded",
+        )));
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(OpError::Cancelled(report.clone()));
+    }
+    fs::create_dir_all(local_dir).map_err(OpError::Io)?;
+
+    let children = backend.list_dir(remote_dir).map_err(OpError::Io)?;
+    // 動態納入掃描到的子檔案數與大小，讓進度條隨展開更新。
+    state.items_total += children.len() as u64;
+    for c in &children {
+        if !c.is_dir_like() {
+            state.bytes_total += c.size;
+        }
+    }
+    progress(state);
+
+    for child in children {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(OpError::Cancelled(report.clone()));
+        }
+        let safe_name = validate_remote_segment(&child.name).map_err(OpError::Io)?;
+        let child_remote = join_remote_path(remote_dir, safe_name);
+        let child_local = local_dir.join(safe_name);
+        if child.is_dir() {
+            download_dir_recursive(
+                backend,
+                &child_remote,
+                &child_local,
+                policy,
+                cancel,
+                state,
+                report,
+                progress,
+                depth + 1,
+            )?;
+            state.items_done += 1;
+            progress(state);
+        } else if child.kind == EntryKind::File {
+            download_single_file(
+                backend,
+                &child_remote,
+                &child_local,
+                policy,
+                cancel,
+                state,
+                report,
+                progress,
+            )?;
+        } else {
+            // 略過遠端 symlink，避免外部惡意連結逃逸本機目錄。
+            report.skipped += 1;
+            state.items_done += 1;
+            progress(state);
+        }
+    }
+    Ok(())
+}
+
+/// 預先掃描本機來源檔案數與位元組總量，供上傳進度條準確顯示百分比。
+fn scan_local_upload_totals(sources: &[PathBuf]) -> (usize, u64) {
+    let mut items = 0usize;
+    let mut bytes = 0u64;
+    let mut stack: Vec<(PathBuf, usize)> = sources.iter().cloned().map(|p| (p, 0)).collect();
+    while let Some((path, depth)) = stack.pop() {
+        if depth >= MAX_RECURSION_DEPTH {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        items += 1;
+        if meta.is_dir() {
+            if let Ok(rd) = fs::read_dir(&path) {
+                for entry in rd.flatten() {
+                    stack.push((entry.path(), depth + 1));
+                }
+            }
+        } else if meta.is_file() {
+            bytes += meta.len();
+        }
+    }
+    (items, bytes)
+}
+
+/// 開啟獨立遠端連線並執行上傳（支援單／多檔與資料夾遞迴、暫停與取消）。
+pub fn upload_controlled(
+    spec: &RemoteConnectionSpec,
+    local_sources: &[PathBuf],
+    remote_dest_dir: &str,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(&JobProgress),
+) -> Result<OpReport, OpError> {
+    let (items_total, bytes_total) = scan_local_upload_totals(local_sources);
+    let mut state = JobProgress {
+        phase: tr!("Uploading").to_string(),
+        current: tr!("Connecting...").to_string(),
+        items_done: 0,
+        items_total: items_total as u64,
+        bytes_done: 0,
+        bytes_total,
+    };
+    progress(&state);
+
+    let (mut backend, _) = RemoteBackend::connect(spec).map_err(OpError::Io)?;
+    let dest_root = normalize_remote_path(remote_dest_dir);
+    let mut report = OpReport::default();
+
+    for src in local_sources {
+        if cancel.load(Ordering::Relaxed) {
+            backend.disconnect();
+            return Err(OpError::Cancelled(report));
+        }
+        let Some(name_os) = src.file_name() else {
+            continue;
+        };
+        let name = name_os.to_string_lossy();
+        let safe_name = match validate_remote_segment(&name) {
+            Ok(s) => s,
+            Err(err) => {
+                backend.disconnect();
+                return Err(OpError::Io(err));
+            }
+        };
+        let remote_target = join_remote_path(&dest_root, safe_name);
+        let res = upload_path_recursive(
+            &mut backend,
+            src,
+            &remote_target,
+            cancel,
+            &mut state,
+            &mut report,
+            &mut progress,
+            0,
+        );
+        if let Err(err) = res {
+            backend.disconnect();
+            return Err(match err {
+                OpError::Cancelled(_) => OpError::Cancelled(report),
+                other => other,
+            });
+        }
+    }
+
+    backend.disconnect();
+    Ok(report)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_path_recursive(
+    backend: &mut RemoteBackend,
+    local_path: &Path,
+    remote_target: &str,
+    cancel: &AtomicBool,
+    state: &mut JobProgress,
+    report: &mut OpReport,
+    progress: &mut dyn FnMut(&JobProgress),
+    depth: usize,
+) -> Result<(), OpError> {
+    if depth >= MAX_RECURSION_DEPTH {
+        return Err(OpError::Io(io::Error::other(
+            "Maximum folder recursion depth exceeded",
+        )));
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(OpError::Cancelled(report.clone()));
+    }
+    let meta = fs::symlink_metadata(local_path).map_err(OpError::Io)?;
+    if meta.file_type().is_symlink() {
+        report.skipped += 1;
+        return Ok(());
+    }
+    state.current = local_path.to_string_lossy().into_owned();
+    progress(state);
+
+    if meta.is_dir() {
+        // 目標遠端資料夾若已存在，部分伺服器會回報錯誤，直接繼續上傳內部檔案。
+        let _ = backend.mkdir(remote_target);
+        state.items_done += 1;
+        progress(state);
+
+        let mut children: Vec<PathBuf> = fs::read_dir(local_path)
+            .map_err(OpError::Io)?
+            .filter_map(|e| e.ok().map(|de| de.path()))
+            .collect();
+        children.sort();
+        for child in children {
+            let Some(name_os) = child.file_name() else {
+                continue;
+            };
+            let name = name_os.to_string_lossy();
+            let safe_name = validate_remote_segment(&name).map_err(OpError::Io)?;
+            let child_remote = join_remote_path(remote_target, safe_name);
+            upload_path_recursive(
+                backend,
+                &child,
+                &child_remote,
+                cancel,
+                state,
+                report,
+                progress,
+                depth + 1,
+            )?;
+        }
+    } else if meta.is_file() {
+        let mut chunk_cb = |delta: u64| {
+            state.bytes_done += delta;
+            progress(state);
+        };
+        let copied = backend.upload_file(local_path, remote_target, cancel, &mut chunk_cb)?;
+        report.copied_files += 1;
+        report.copied_bytes += copied;
+        state.items_done += 1;
+        progress(state);
+    }
+    Ok(())
+}
+
+/// 開啟獨立遠端連線並執行遞迴刪除（檔案與資料夾皆可，支援進度與取消）。
+pub fn delete_remote_controlled(
+    spec: &RemoteConnectionSpec,
+    items: &[RemoteItem],
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(&JobProgress),
+) -> Result<OpReport, OpError> {
+    let mut state = JobProgress {
+        phase: tr!("Deleting").to_string(),
+        current: tr!("Connecting...").to_string(),
+        items_done: 0,
+        items_total: items.len() as u64,
+        bytes_done: 0,
+        bytes_total: 0,
+    };
+    progress(&state);
+
+    let (mut backend, _) = RemoteBackend::connect(spec).map_err(OpError::Io)?;
+    let mut report = OpReport::default();
+
+    for item in items {
+        if cancel.load(Ordering::Relaxed) {
+            backend.disconnect();
+            return Err(OpError::Cancelled(report));
+        }
+        let res = if item.is_dir {
+            delete_remote_dir_recursive(
+                &mut backend,
+                &item.remote_path,
+                cancel,
+                &mut state,
+                &mut report,
+                &mut progress,
+                0,
+            )
+        } else {
+            state.current = item.remote_path.clone();
+            progress(&state);
+            backend
+                .remove_file(&item.remote_path)
+                .map_err(OpError::Io)
+                .map(|()| {
+                    report.removed += 1;
+                    state.items_done += 1;
+                    progress(&state);
+                })
+        };
+        if let Err(err) = res {
+            backend.disconnect();
+            return Err(match err {
+                OpError::Cancelled(_) => OpError::Cancelled(report),
+                other => other,
+            });
+        }
+    }
+
+    backend.disconnect();
+    Ok(report)
+}
+
+fn delete_remote_dir_recursive(
+    backend: &mut RemoteBackend,
+    remote_dir: &str,
+    cancel: &AtomicBool,
+    state: &mut JobProgress,
+    report: &mut OpReport,
+    progress: &mut dyn FnMut(&JobProgress),
+    depth: usize,
+) -> Result<(), OpError> {
+    if depth >= MAX_RECURSION_DEPTH {
+        return Err(OpError::Io(io::Error::other(
+            "Maximum remote folder recursion depth exceeded",
+        )));
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(OpError::Cancelled(report.clone()));
+    }
+    let children = backend.list_dir(remote_dir).map_err(OpError::Io)?;
+    state.items_total += children.len() as u64;
+    progress(state);
+
+    for child in children {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(OpError::Cancelled(report.clone()));
+        }
+        let safe_name = validate_remote_segment(&child.name).map_err(OpError::Io)?;
+        let child_path = join_remote_path(remote_dir, safe_name);
+        if child.is_dir() {
+            delete_remote_dir_recursive(
+                backend,
+                &child_path,
+                cancel,
+                state,
+                report,
+                progress,
+                depth + 1,
+            )?;
+        } else {
+            state.current = child_path.clone();
+            progress(state);
+            backend.remove_file(&child_path).map_err(OpError::Io)?;
+            report.removed += 1;
+            state.items_done += 1;
+            progress(state);
+        }
+    }
+
+    state.current = remote_dir.to_string();
+    progress(state);
+    backend.remove_dir(remote_dir).map_err(OpError::Io)?;
+    report.removed += 1;
+    state.items_done += 1;
+    progress(state);
+    Ok(())
+}
+
+/// 供離線單元測試與 `egui_kittest` 端對端測試使用的本機 loopback FTP 模擬伺服器。
+#[cfg(test)]
+pub(crate) mod mock_ftp {
+    use std::fs::{self, File};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+
+    use super::{RemoteConnectionSpec, RemoteCredentials, RemoteProfile, RemoteProtocol};
+
+    /// 以本機資料夾作為根目錄的簡易 RFC 959 FTP 測試伺服器（僅監聽 `127.0.0.1`）。
+    pub struct MockFtpServer {
+        pub port: u16,
+        stop: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl MockFtpServer {
+        /// 啟動模擬 FTP 伺服器，帳密固定為 `user` / `pass`。
+        pub fn start(root: PathBuf) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock ftp");
+            let port = listener.local_addr().unwrap().port();
+            listener.set_nonblocking(true).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = stop.clone();
+            let root_bg = root.clone();
+            let handle = thread::spawn(move || {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let r = root_bg.clone();
+                            thread::spawn(move || {
+                                let _ = handle_client(stream, &r);
+                            });
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                port,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        /// 產生指向此模擬伺服器的連線規格。
+        pub fn spec(&self) -> RemoteConnectionSpec {
+            RemoteConnectionSpec {
+                profile: RemoteProfile {
+                    name: "Mock FTP".to_string(),
+                    protocol: RemoteProtocol::Ftp,
+                    host: "127.0.0.1".to_string(),
+                    port: self.port,
+                    username: "user".to_string(),
+                    remote_dir: String::new(),
+                    key_path: String::new(),
+                    accept_invalid_certs: false,
+                },
+                credentials: RemoteCredentials {
+                    password: "pass".to_string(),
+                },
+            }
+        }
+    }
+
+    impl Drop for MockFtpServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn resolve_under_root(root: &Path, cwd: &str, arg: &str) -> PathBuf {
+        let combined = if arg.starts_with('/') {
+            super::normalize_remote_path(arg)
+        } else {
+            super::join_remote_path(cwd, arg)
+        };
+        let rel = combined.trim_start_matches('/');
+        if rel.is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(rel)
+        }
+    }
+
+    fn handle_client(mut control: TcpStream, root: &Path) -> std::io::Result<()> {
+        let mut reader = BufReader::new(control.try_clone()?);
+        control.write_all(b"220 Mock FTP ready\r\n")?;
+        let mut cwd = "/".to_string();
+        let mut user = String::new();
+        let mut pasv_listener: Option<TcpListener> = None;
+        let mut rename_from: Option<PathBuf> = None;
+
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            let (cmd, arg) = match trimmed.split_once(' ') {
+                Some((c, a)) => (c.to_ascii_uppercase(), a.trim()),
+                None => (trimmed.to_ascii_uppercase(), ""),
+            };
+            match cmd.as_str() {
+                "USER" => {
+                    user = arg.to_string();
+                    control.write_all(b"331 Password required\r\n")?;
+                }
+                "PASS" => {
+                    if user == "user" && arg == "pass" {
+                        control.write_all(b"230 Login successful\r\n")?;
+                    } else {
+                        control.write_all(b"530 Login incorrect\r\n")?;
+                    }
+                }
+                "SYST" => control.write_all(b"215 UNIX Type: L8\r\n")?,
+                "TYPE" => control.write_all(b"200 Type set\r\n")?,
+                "NOOP" => control.write_all(b"200 OK\r\n")?,
+                "PWD" => {
+                    let msg = format!("257 \"{}\" is current directory\r\n", cwd);
+                    control.write_all(msg.as_bytes())?;
+                }
+                "CWD" => {
+                    let next = if arg.starts_with('/') {
+                        super::normalize_remote_path(arg)
+                    } else {
+                        super::join_remote_path(&cwd, arg)
+                    };
+                    let fs_path = resolve_under_root(root, &cwd, &next);
+                    if fs_path.is_dir() {
+                        cwd = next;
+                        control.write_all(b"250 Directory changed\r\n")?;
+                    } else {
+                        control.write_all(b"550 Directory not found\r\n")?;
+                    }
+                }
+                "CDUP" => {
+                    cwd = super::parent_remote_path(&cwd).unwrap_or_else(|| "/".to_string());
+                    control.write_all(b"250 Directory changed\r\n")?;
+                }
+                "PASV" => {
+                    let dl = TcpListener::bind("127.0.0.1:0")?;
+                    let p = dl.local_addr()?.port();
+                    let p1 = p / 256;
+                    let p2 = p % 256;
+                    pasv_listener = Some(dl);
+                    let msg = format!("227 Entering Passive Mode (127,0,0,1,{},{})\r\n", p1, p2);
+                    control.write_all(msg.as_bytes())?;
+                }
+                "EPSV" => {
+                    let dl = TcpListener::bind("127.0.0.1:0")?;
+                    let p = dl.local_addr()?.port();
+                    pasv_listener = Some(dl);
+                    let msg = format!("229 Entering Extended Passive Mode (|||{}|)\r\n", p);
+                    control.write_all(msg.as_bytes())?;
+                }
+                "LIST" => {
+                    let Some(dl) = pasv_listener.take() else {
+                        control.write_all(b"425 Use PASV first\r\n")?;
+                        continue;
+                    };
+                    let dir_path = if arg.is_empty() {
+                        resolve_under_root(root, &cwd, ".")
+                    } else {
+                        resolve_under_root(root, &cwd, arg)
+                    };
+                    control.write_all(b"150 Opening ASCII mode data connection\r\n")?;
+                    let (mut data, _) = dl.accept()?;
+                    if let Ok(rd) = fs::read_dir(&dir_path) {
+                        let mut entries: Vec<_> = rd.flatten().collect();
+                        entries.sort_by_key(|e| e.file_name());
+                        for e in entries {
+                            let meta = match e.metadata() {
+                                Ok(m) => m,
+                                Err(_) => continue,
+                            };
+                            let perms = if meta.is_dir() {
+                                "drwxr-xr-x"
+                            } else {
+                                "-rw-r--r--"
+                            };
+                            let size = if meta.is_dir() { 0 } else { meta.len() };
+                            let name = e.file_name().to_string_lossy().into_owned();
+                            let row = format!(
+                                "{} 1 user group {:>10} Jan 01 00:00 {}\r\n",
+                                perms, size, name
+                            );
+                            let _ = data.write_all(row.as_bytes());
+                        }
+                    }
+                    drop(data);
+                    control.write_all(b"226 Transfer complete\r\n")?;
+                }
+                "RETR" => {
+                    let Some(dl) = pasv_listener.take() else {
+                        control.write_all(b"425 Use PASV first\r\n")?;
+                        continue;
+                    };
+                    let target = resolve_under_root(root, &cwd, arg);
+                    match File::open(&target) {
+                        Ok(mut f) => {
+                            control.write_all(b"150 Opening BINARY data connection\r\n")?;
+                            let (mut data, _) = dl.accept()?;
+                            let mut buf = [0u8; 8192];
+                            loop {
+                                let n = f.read(&mut buf)?;
+                                if n == 0 {
+                                    break;
+                                }
+                                if data.write_all(&buf[..n]).is_err() {
+                                    break;
+                                }
+                            }
+                            drop(data);
+                            control.write_all(b"226 Transfer complete\r\n")?;
+                        }
+                        Err(_) => control.write_all(b"550 File not found\r\n")?,
+                    }
+                }
+                "STOR" => {
+                    let Some(dl) = pasv_listener.take() else {
+                        control.write_all(b"425 Use PASV first\r\n")?;
+                        continue;
+                    };
+                    let target = resolve_under_root(root, &cwd, arg);
+                    if let Some(parent) = target.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    match File::create(&target) {
+                        Ok(mut f) => {
+                            control.write_all(b"150 Opening BINARY data connection\r\n")?;
+                            let (mut data, _) = dl.accept()?;
+                            let mut buf = [0u8; 8192];
+                            loop {
+                                let n = data.read(&mut buf)?;
+                                if n == 0 {
+                                    break;
+                                }
+                                f.write_all(&buf[..n])?;
+                            }
+                            drop(data);
+                            control.write_all(b"226 Transfer complete\r\n")?;
+                        }
+                        Err(_) => control.write_all(b"550 Cannot create file\r\n")?,
+                    }
+                }
+                "MKD" => {
+                    let target = resolve_under_root(root, &cwd, arg);
+                    if fs::create_dir(&target).is_ok() {
+                        control.write_all(b"257 Directory created\r\n")?;
+                    } else {
+                        control.write_all(b"550 Cannot create directory\r\n")?;
+                    }
+                }
+                "RMD" => {
+                    let target = resolve_under_root(root, &cwd, arg);
+                    if fs::remove_dir(&target).is_ok() {
+                        control.write_all(b"250 Directory removed\r\n")?;
+                    } else {
+                        control.write_all(b"550 Cannot remove directory\r\n")?;
+                    }
+                }
+                "DELE" => {
+                    let target = resolve_under_root(root, &cwd, arg);
+                    if fs::remove_file(&target).is_ok() {
+                        control.write_all(b"250 File deleted\r\n")?;
+                    } else {
+                        control.write_all(b"550 Cannot delete file\r\n")?;
+                    }
+                }
+                "RNFR" => {
+                    let target = resolve_under_root(root, &cwd, arg);
+                    if target.exists() {
+                        rename_from = Some(target);
+                        control.write_all(b"350 Ready for RNTO\r\n")?;
+                    } else {
+                        control.write_all(b"550 Source not found\r\n")?;
+                    }
+                }
+                "RNTO" => {
+                    let target = resolve_under_root(root, &cwd, arg);
+                    if let Some(src) = rename_from.take()
+                        && fs::rename(&src, &target).is_ok()
+                    {
+                        control.write_all(b"250 Renamed\r\n")?;
+                    } else {
+                        control.write_all(b"550 Rename failed\r\n")?;
+                    }
+                }
+                "ABOR" => control.write_all(b"226 Aborted\r\n")?,
+                "QUIT" => {
+                    control.write_all(b"221 Goodbye\r\n")?;
+                    break;
+                }
+                _ => control.write_all(b"502 Command not implemented\r\n")?,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rscommander_remote_{}_{}_{}",
+            tag,
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn remote_path_helpers_normalize_and_guard_traversal() {
+        assert_eq!(normalize_remote_path(""), "/");
+        assert_eq!(normalize_remote_path("/a/b/../c/"), "/a/c");
+        assert_eq!(normalize_remote_path("\\foo\\bar\\"), "/foo/bar");
+        assert_eq!(join_remote_path("/", "docs"), "/docs");
+        assert_eq!(join_remote_path("/docs", "a.txt"), "/docs/a.txt");
+        assert_eq!(parent_remote_path("/"), None);
+        assert_eq!(parent_remote_path("/docs"), Some("/".to_string()));
+        assert_eq!(parent_remote_path("/docs/sub"), Some("/docs".to_string()));
+        assert_eq!(remote_file_name("/docs/a.txt"), "a.txt");
+
+        assert!(validate_remote_segment("report.txt").is_ok());
+        assert!(validate_remote_segment("..").is_err());
+        assert!(validate_remote_segment("a/b").is_err());
+        assert!(validate_remote_segment("a\\b").is_err());
+        assert!(validate_remote_segment("bad\r\nQUIT").is_err());
+    }
+
+    #[test]
+    fn credentials_debug_redacts_password() {
+        let creds = RemoteCredentials {
+            password: "super-secret-value".to_string(),
+        };
+        let rendered = format!("{:?}", creds);
+        assert!(!rendered.contains("super-secret-value"));
+        assert!(rendered.contains("redacted"));
+    }
+
+    #[test]
+    fn ftp_session_lists_transfers_mutates_and_deletes_end_to_end() {
+        let remote_root = temp_dir("ftp_srv");
+        let local_root = temp_dir("ftp_local");
+        fs::write(remote_root.join("hello.txt"), b"hello remote world").unwrap();
+        fs::create_dir_all(remote_root.join("sub")).unwrap();
+        fs::write(remote_root.join("sub/nested.bin"), vec![42u8; 4096]).unwrap();
+
+        let server = mock_ftp::MockFtpServer::start(remote_root.clone());
+        let spec = server.spec();
+
+        let (session, initial_dir) = RemoteSession::connect(spec.clone()).unwrap();
+        assert_eq!(initial_dir, "/");
+
+        let entries = session.list_dir("/").unwrap();
+        assert!(entries.iter().any(|e| e.name == "hello.txt" && !e.is_dir()));
+        assert!(entries.iter().any(|e| e.name == "sub" && e.is_dir()));
+
+        // 讀取檔案前綴（供 Lister 預覽）。
+        let prefix = session.read_file_prefix("/hello.txt", 5).unwrap();
+        assert_eq!(prefix, b"hello");
+
+        // 建立資料夾與改名。
+        session.mkdir("/created").unwrap();
+        assert!(remote_root.join("created").is_dir());
+        session.rename("/created", "/renamed").unwrap();
+        assert!(remote_root.join("renamed").is_dir());
+
+        // 下載檔案與整個子資料夾。
+        let cancel = AtomicBool::new(false);
+        let dl_items = vec![
+            RemoteItem {
+                remote_path: "/hello.txt".to_string(),
+                name: "hello.txt".to_string(),
+                is_dir: false,
+                size: 18,
+            },
+            RemoteItem {
+                remote_path: "/sub".to_string(),
+                name: "sub".to_string(),
+                is_dir: true,
+                size: 0,
+            },
+        ];
+        let dl_report = download_controlled(
+            &spec,
+            &dl_items,
+            &local_root,
+            &ConflictPolicy::Overwrite,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(dl_report.copied_files, 2);
+        assert_eq!(
+            fs::read(local_root.join("hello.txt")).unwrap(),
+            b"hello remote world"
+        );
+        assert_eq!(
+            fs::read(local_root.join("sub/nested.bin")).unwrap(),
+            vec![42u8; 4096]
+        );
+
+        // 上傳本機檔案與資料夾至遠端。
+        let up_dir = local_root.join("upload_dir");
+        fs::create_dir_all(&up_dir).unwrap();
+        fs::write(up_dir.join("up.txt"), b"uploaded content").unwrap();
+        let up_report = upload_controlled(&spec, &[up_dir], "/renamed", &cancel, |_| {}).unwrap();
+        assert_eq!(up_report.copied_files, 1);
+        assert_eq!(
+            fs::read(remote_root.join("renamed/upload_dir/up.txt")).unwrap(),
+            b"uploaded content"
+        );
+
+        // 遞迴刪除遠端資料夾。
+        let del_report = delete_remote_controlled(
+            &spec,
+            &[RemoteItem {
+                remote_path: "/renamed".to_string(),
+                name: "renamed".to_string(),
+                is_dir: true,
+                size: 0,
+            }],
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(del_report.removed, 3);
+        assert!(!remote_root.join("renamed").exists());
+
+        session.disconnect();
+        let _ = fs::remove_dir_all(&remote_root);
+        let _ = fs::remove_dir_all(&local_root);
+    }
+}
