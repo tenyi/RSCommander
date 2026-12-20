@@ -57,10 +57,11 @@ pub enum Icon {
     Split,
     Combine,
     Bookmark,
+    Queue,
 }
 
 impl Icon {
-    pub const ALL: [Icon; 45] = [
+    pub const ALL: [Icon; 46] = [
         Icon::Parent,
         Icon::Folder,
         Icon::File,
@@ -106,6 +107,7 @@ impl Icon {
         Icon::Split,
         Icon::Combine,
         Icon::Bookmark,
+        Icon::Queue,
     ];
 }
 
@@ -644,7 +646,8 @@ pub fn render_icon(icon: Icon, size: usize) -> Canvas {
         | Icon::Checksum
         | Icon::Split
         | Icon::Combine
-        | Icon::Bookmark => draw_tool_icon(&mut c, icon),
+        | Icon::Bookmark
+        | Icon::Queue => draw_tool_icon(&mut c, icon),
         _ => {
             draw_page(&mut c);
             draw_page_decoration(&mut c, icon);
@@ -1790,6 +1793,39 @@ fn draw_tool_icon(c: &mut Canvas, icon: Icon) {
                 1.4,
             );
             c.fill(star, |_, y| vgrad(y, 18.0, 48.0, WHITE, hex(0xFFFBEB)));
+        }
+        Icon::Queue => {
+            // 3D 擬物化鈷藍立體徽章＋三列傳輸佇列條與右下角綠色傳輸箭頭，用於背景作業佇列。
+            let badge = |x: f32, y: f32| rbox(x, y, 8.0, 10.0, 56.0, 54.0, 10.0);
+            c.fill_soft(|x, y| badge(x, y - 2.2), |_, _| alpha(BLACK, 0.42), 2.4);
+            c.fill(badge, |_, y| {
+                vgrad(y, 10.0, 54.0, hex(0x5BB3FF), hex(0x1D5FB8))
+            });
+            c.stroke(badge, 1.4, alpha(hex(0x0E3A78), 0.92));
+            gloss(c, badge, 10.0, 30.0, 0.42);
+
+            // 三條佇列任務橫條（第一條最長表示進行中，其餘兩條表示排隊項目）。
+            let bar1 = |x: f32, y: f32| rbox(x, y, 16.0, 19.0, 48.0, 25.0, 2.5);
+            let bar2 = |x: f32, y: f32| rbox(x, y, 16.0, 29.0, 42.0, 35.0, 2.5);
+            let bar3 = |x: f32, y: f32| rbox(x, y, 16.0, 39.0, 34.0, 45.0, 2.5);
+            c.fill(bar1, |_, _| WHITE);
+            c.fill(bar2, |_, _| alpha(WHITE, 0.88));
+            c.fill(bar3, |_, _| alpha(WHITE, 0.74));
+
+            // 右下角綠色圓形背景與右箭頭，象徵背景傳輸執行中。
+            let dot = |x: f32, y: f32| circle(x, y, 47.0, 45.0, 11.0);
+            c.fill_soft(|x, y| dot(x, y - 1.4), |_, _| alpha(BLACK, 0.45), 1.6);
+            c.fill(dot, |_, y| {
+                vgrad(y, 34.0, 56.0, hex(0x6EE787), hex(0x16803C))
+            });
+            c.stroke(dot, 1.2, alpha(hex(0x0B4F24), 0.92));
+            let arrow = |x: f32, y: f32| {
+                let shaft = segment(x, y, (41.5, 45.0), (51.5, 45.0), 1.8);
+                let top = segment(x, y, (47.5, 40.5), (52.0, 45.0), 1.7);
+                let bot = segment(x, y, (47.5, 49.5), (52.0, 45.0), 1.7);
+                shaft.min(top).min(bot)
+            };
+            c.fill(arrow, |_, _| WHITE);
         }
         _ => {}
     }
