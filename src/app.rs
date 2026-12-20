@@ -75,6 +75,8 @@ use crate::lister::{
     ViewerRenderOpts, is_image_extension, load_image_texture, quick_view_identity,
     read_image_file_bytes,
 };
+use crate::menu::{AppAction, MenuEntry};
+use crate::menubar;
 use crate::panel::{ArchiveLocation, Panel, RemoteLocation, Tab, fallback_dir};
 use crate::settings_ui::{
     AppPrefs, DisplaySettings, SettingsDialog, SettingsOutcome, SettingsSave, SettingsTab,
@@ -689,6 +691,19 @@ pub struct App {
     pending_inline_rename: Option<PendingInlineRename>,
     /// 目前進行中的就地編輯檔名狀態。
     inline_rename: Option<InlineRenameState>,
+    /// 系統匣圖示（macOS 選單列圖示 / Linux 狀態列圖示）。
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[allow(dead_code)]
+    tray: Option<crate::tray::Tray>,
+    /// 原生選單項目 ID → 應用程式動作（macOS 選單列與系統匣選單共用）。
+    #[allow(dead_code)]
+    native_menu_actions: HashMap<String, MenuEntry>,
+    /// macOS 原生選單列（維護檢視模式的打勾狀態）。
+    #[cfg(target_os = "macos")]
+    native_menu: Option<crate::menu_macos::NativeMenu>,
+    /// Linux D-Bus 全域選單送回的選單事件。
+    #[cfg(target_os = "linux")]
+    dbus_menu_rx: Option<Receiver<MenuEntry>>,
 }
 
 impl App {
@@ -705,6 +720,8 @@ impl App {
         crate::mdview::warm_up_in_background();
         // 有顯式指定 config_path_override（例如測試隔離設定檔）時，不可 fallback 讀使用者真實的 user_path()。
         let config_fallback = config_path_override.is_none();
+        // 測試使用隔離設定檔時不建立原生選單、系統匣圖示與 D-Bus 服務。
+        let isolated_config = config_path_override.is_some();
         let (config_path, loaded) = match config_path_override {
             Some(path) => {
                 let loaded = Config::try_load(&path);
@@ -831,6 +848,43 @@ impl App {
             cfg.right_active.min(right_tabs.len() - 1)
         };
 
+        // 原生選單與系統匣圖示只在真實執行時建立（測試用隔離設定檔時不建立）。
+        let mut native_menu_actions: HashMap<String, MenuEntry> = HashMap::new();
+        #[cfg(target_os = "macos")]
+        let native_menu = if isolated_config {
+            None
+        } else {
+            crate::menu_macos::install(env!("CARGO_PKG_VERSION")).map(|(menu, actions)| {
+                native_menu_actions.extend(actions);
+                Some(menu)
+            })
+        };
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let tray = if isolated_config || !prefs.show_tray_icon {
+            None
+        } else {
+            crate::tray::install(cfg.app_icon).map(|(tray, actions)| {
+                native_menu_actions.extend(actions);
+                tray
+            })
+        };
+        #[cfg(target_os = "linux")]
+        let dbus_menu_rx = if isolated_config {
+            None
+        } else {
+            let (tx, rx) = mpsc::channel::<MenuEntry>();
+            crate::menu_dbus::start(tx);
+            Some(rx)
+        };
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if !isolated_config {
+            // 原生選單事件發生在別的執行緒時主動要求重繪，避免選單點擊延遲到下一次輸入。
+            let repaint = ctx.clone();
+            muda::MenuEvent::set_event_handler(Some(move |_event| {
+                repaint.request_repaint();
+            }));
+        }
+
         let mut app = App {
             panels: [
                 Panel {
@@ -898,6 +952,13 @@ impl App {
             pending_outcome: None,
             pending_inline_rename: None,
             inline_rename: None,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            tray,
+            native_menu_actions,
+            #[cfg(target_os = "macos")]
+            native_menu,
+            #[cfg(target_os = "linux")]
+            dbus_menu_rx,
         };
         // 字型套用失敗（例如字型已被移除）時在狀態列說明，並沿用內建字型。
         if let Some(err) = font_error {
@@ -927,6 +988,8 @@ impl App {
             default_right_path: self.prefs.default_right_path.clone(),
             save_on_exit: self.prefs.save_on_exit,
             show_toolbar: self.prefs.show_toolbar,
+            show_menubar: self.prefs.show_menubar,
+            show_tray_icon: self.prefs.show_tray_icon,
             show_drive_bar: self.prefs.show_drive_bar,
             show_command_line: self.prefs.show_command_line,
             show_function_bar: self.prefs.show_function_bar,
@@ -5817,6 +5880,71 @@ impl App {
     // Rendering
     // ------------------------------------------------------------------
 
+    /// 是否顯示視窗內選單列：macOS 由原生選單列（NSMenu）取代，其餘依設定。
+    fn show_menubar(&self) -> bool {
+        if cfg!(target_os = "macos") {
+            return false;
+        }
+        self.effective_prefs().show_menubar
+    }
+
+    /// 繪製視窗內選單列，並執行被點選的項目。
+    fn menubar_ui(&mut self, ui: &mut egui::Ui) {
+        let picked = {
+            let active = self.active;
+            let state = menubar::MenubarState {
+                keymap: &self.keymap,
+                active_view_mode: self.effective_view_mode(active),
+                has_selection: self.panels[active].active_tab().selected_count() > 0,
+            };
+            menubar::draw(ui, &state)
+        };
+        if let Some(entry) = picked {
+            self.run_menu_entry(ui.ctx(), entry);
+        }
+    }
+
+    /// 取出原生選單（macOS 選單列 / 系統匣 / Linux D-Bus）送回的事件並執行。
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn poll_native_menu(&mut self, ctx: &egui::Context) {
+        while let Ok(event) = muda::MenuEvent::receiver().try_recv() {
+            let id = event.id().0.clone();
+            if let Some(entry) = self.native_menu_actions.get(&id).copied() {
+                self.run_menu_entry(ctx, entry);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(rx) = &self.dbus_menu_rx {
+            // 先收完事件再執行，避免在持有借用的同時呼叫 &mut self 的方法。
+            let mut pending = Vec::new();
+            while let Ok(entry) = rx.try_recv() {
+                pending.push(entry);
+            }
+            for entry in pending {
+                self.run_menu_entry(ctx, entry);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(native) = &self.native_menu {
+            native.set_view_mode(self.effective_view_mode(self.active));
+        }
+    }
+
+    /// 執行選單項目：既有指令走 run_command，應用程式層級動作另外處理。
+    fn run_menu_entry(&mut self, ctx: &egui::Context, entry: MenuEntry) {
+        match entry {
+            MenuEntry::Command(cmd) => self.run_command(ctx, cmd),
+            MenuEntry::Action(AppAction::ShowWindow) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            MenuEntry::Action(AppAction::Quit) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            MenuEntry::Separator => {}
+        }
+    }
+
     fn top_summary_ui(&mut self, ui: &mut egui::Ui) {
         let icons = &self.icons;
         let mut clicked: Option<Icon> = None;
@@ -7665,6 +7793,8 @@ impl eframe::App for App {
         self.thumbnails.poll(ui.ctx());
         self.handle_close_request(ui.ctx());
         self.handle_keyboard(ui.ctx());
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        self.poll_native_menu(ui.ctx());
         if self.job.is_none() {
             self.modal_ui(ui.ctx());
         }
@@ -7682,6 +7812,13 @@ impl eframe::App for App {
             .resizable(false)
             .frame(egui::Frame::new().inner_margin(egui::Margin::same(4)))
             .show(ui, |ui| self.bottom_ui(ui));
+
+        if self.show_menubar() {
+            egui::Panel::top("rscommander_menubar")
+                .resizable(false)
+                .frame(egui::Frame::new().inner_margin(egui::Margin::same(2)))
+                .show(ui, |ui| self.menubar_ui(ui));
+        }
 
         if self.effective_prefs().show_toolbar {
             egui::Panel::top("rscommander_top")
@@ -17223,4 +17360,33 @@ mod tests {
         drop(server);
         let _ = std::fs::remove_dir_all(&root);
     }
+    #[test]
+    fn probe_layout_at_narrow_size() {
+        let root = temp_root("probe");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("a.txt"), b"a").unwrap();
+
+        let startup = StartupPaths {
+            left: Some(left.clone()),
+            right: Some(right.clone()),
+        };
+        let config = root.join("test.ini");
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(604.0, 670.0))
+            .build_eframe(move |cc| App::new_with_config(&cc.egui_ctx, startup, Some(config)));
+        harness.state_mut().prefs.show_menubar = false;
+        harness.step();
+        harness.step();
+        for label in ["a.txt", "Help", "Files", "left"] {
+            if let Some(node) = harness.query_by_label(label) {
+                println!("LABEL {label:?} rect={:?}", node.rect());
+            } else {
+                println!("LABEL {label:?} NOT FOUND");
+            }
+        }
+    }
+
 }

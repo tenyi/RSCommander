@@ -1,6 +1,12 @@
 //! 繁體中文（台灣）介面字串。key 是原始碼中的英文字串。
 
 pub const ENTRIES: &[(&str, &str)] = &[
+    ("Files", "檔案"),
+    ("Show Window", "顯示視窗"),
+    ("Quit", "結束 RSCommander"),
+    ("This command needs a selection.", "此指令需要先選取檔案。"),
+    ("Show menu bar", "顯示選單列"),
+    ("Show tray icon", "顯示系統匣圖示"),
     ("Copy", "複製"),
     ("Move", "移動"),
     ("Delete", "刪除"),
