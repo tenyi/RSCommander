@@ -285,6 +285,13 @@ pub(crate) enum ListerSource {
         inner_path: String,
         display_name: String,
     },
+    /// 遠端檔案前綴快照（透過 FTP / FTPS / SFTP 非同步載入）。
+    RemoteBuffer {
+        display_name: String,
+        remote_url: String,
+        bytes: Vec<u8>,
+        total_size: u64,
+    },
     /// 僅保留快照（例如從 Follow 鎖定在資料夾或空項目時）。
     Snapshot {
         title_name: String,
@@ -300,6 +307,7 @@ impl ListerSource {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| display_path(path)),
             ListerSource::ArchiveEntry { display_name, .. } => display_name.clone(),
+            ListerSource::RemoteBuffer { display_name, .. } => display_name.clone(),
             ListerSource::Snapshot { title_name, .. } => title_name.clone(),
         }
     }
@@ -312,6 +320,7 @@ impl ListerSource {
                 inner_path,
                 ..
             } => format!("{} :: {}", display_path(zip_path), inner_path),
+            ListerSource::RemoteBuffer { remote_url, .. } => remote_url.clone(),
             ListerSource::Snapshot { subtitle, .. } => subtitle.clone(),
         }
     }
@@ -1197,6 +1206,21 @@ fn load_from_source(
             inner_path,
             display_name,
         } => load_archive_file(ctx, zip_path, inner_path, display_name, cfg),
+        ListerSource::RemoteBuffer {
+            display_name,
+            bytes,
+            total_size,
+            ..
+        } => {
+            let size = (*total_size).max(bytes.len() as u64);
+            if is_image_extension(display_name)
+                && bytes.len() as u64 <= MAX_IMAGE_BYTES
+                && let Ok(img_doc) = build_image_doc(ctx, bytes.clone(), size)
+            {
+                return img_doc;
+            }
+            build_bytes_doc(ctx, bytes.clone(), size, display_name, cfg)
+        }
         ListerSource::Snapshot { .. } => (
             ListerDoc::Empty(tr!("No item under the cursor.").to_string()),
             ListerMode::Text,
@@ -1228,6 +1252,17 @@ fn load_from_tab_entry(
                 subtitle: display_path(&tab.path),
             },
             ListerDoc::Folder(tr!("Parent folder\nPress Enter or Backspace to go up.").to_string()),
+            ListerMode::Text,
+        );
+    }
+    if let Some(rem) = &tab.remote {
+        let remote_url = format!("{}{}", rem.endpoint, entry.path.to_string_lossy());
+        return (
+            ListerSource::Snapshot {
+                title_name: entry.name.clone(),
+                subtitle: remote_url.clone(),
+            },
+            ListerDoc::Folder(tr!("Remote item\n{}\nPress F3 to view.", remote_url)),
             ListerMode::Text,
         );
     }

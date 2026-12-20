@@ -57,10 +57,12 @@ pub enum Icon {
     Split,
     Combine,
     Bookmark,
+    Queue,
+    Remote,
 }
 
 impl Icon {
-    pub const ALL: [Icon; 45] = [
+    pub const ALL: [Icon; 47] = [
         Icon::Parent,
         Icon::Folder,
         Icon::File,
@@ -106,6 +108,8 @@ impl Icon {
         Icon::Split,
         Icon::Combine,
         Icon::Bookmark,
+        Icon::Queue,
+        Icon::Remote,
     ];
 }
 
@@ -198,6 +202,18 @@ fn embedded_toolbar_png(theme: IconTheme, icon: Icon) -> Option<&'static [u8]> {
 /// 依應用程式圖示樣式回傳內嵌的 512×512 去背 PNG 位元組。
 fn embedded_app_icon_png(style: AppIconStyle) -> &'static [u8] {
     match style {
+        AppIconStyle::SplitSlate => include_bytes!("../assets/icons/app/split_slate.png"),
+        AppIconStyle::FolioRust => include_bytes!("../assets/icons/app/folio_rust.png"),
+        AppIconStyle::GlassRust => include_bytes!("../assets/icons/app/glass_rust.png"),
+        AppIconStyle::RibbonRust => include_bytes!("../assets/icons/app/ribbon_rust.png"),
+        AppIconStyle::TabsRust => include_bytes!("../assets/icons/app/tabs_rust.png"),
+        AppIconStyle::StarRust => include_bytes!("../assets/icons/app/star_rust.png"),
+        AppIconStyle::SplitBlue => include_bytes!("../assets/icons/app/split_blue.png"),
+        AppIconStyle::FolioBlue => include_bytes!("../assets/icons/app/folio_blue.png"),
+        AppIconStyle::GlassBlue => include_bytes!("../assets/icons/app/glass_blue.png"),
+        AppIconStyle::RibbonBlue => include_bytes!("../assets/icons/app/ribbon_blue.png"),
+        AppIconStyle::TabsBlue => include_bytes!("../assets/icons/app/tabs_blue.png"),
+        AppIconStyle::StarBlue => include_bytes!("../assets/icons/app/star_blue.png"),
         AppIconStyle::RustCopper => include_bytes!("../assets/icons/app/rust_copper.png"),
         AppIconStyle::DualPane => include_bytes!("../assets/icons/app/dual_pane.png"),
         AppIconStyle::ClassicCompass => include_bytes!("../assets/icons/app/classic_compass.png"),
@@ -644,7 +660,9 @@ pub fn render_icon(icon: Icon, size: usize) -> Canvas {
         | Icon::Checksum
         | Icon::Split
         | Icon::Combine
-        | Icon::Bookmark => draw_tool_icon(&mut c, icon),
+        | Icon::Bookmark
+        | Icon::Queue
+        | Icon::Remote => draw_tool_icon(&mut c, icon),
         _ => {
             draw_page(&mut c);
             draw_page_decoration(&mut c, icon);
@@ -1790,6 +1808,82 @@ fn draw_tool_icon(c: &mut Canvas, icon: Icon) {
                 1.4,
             );
             c.fill(star, |_, y| vgrad(y, 18.0, 48.0, WHITE, hex(0xFFFBEB)));
+        }
+        Icon::Queue => {
+            // 3D 擬物化鈷藍立體徽章＋三列傳輸佇列條與右下角綠色傳輸箭頭，用於背景作業佇列。
+            let badge = |x: f32, y: f32| rbox(x, y, 8.0, 10.0, 56.0, 54.0, 10.0);
+            c.fill_soft(|x, y| badge(x, y - 2.2), |_, _| alpha(BLACK, 0.42), 2.4);
+            c.fill(badge, |_, y| {
+                vgrad(y, 10.0, 54.0, hex(0x5BB3FF), hex(0x1D5FB8))
+            });
+            c.stroke(badge, 1.4, alpha(hex(0x0E3A78), 0.92));
+            gloss(c, badge, 10.0, 30.0, 0.42);
+
+            // 三條佇列任務橫條（第一條最長表示進行中，其餘兩條表示排隊項目）。
+            let bar1 = |x: f32, y: f32| rbox(x, y, 16.0, 19.0, 48.0, 25.0, 2.5);
+            let bar2 = |x: f32, y: f32| rbox(x, y, 16.0, 29.0, 42.0, 35.0, 2.5);
+            let bar3 = |x: f32, y: f32| rbox(x, y, 16.0, 39.0, 34.0, 45.0, 2.5);
+            c.fill(bar1, |_, _| WHITE);
+            c.fill(bar2, |_, _| alpha(WHITE, 0.88));
+            c.fill(bar3, |_, _| alpha(WHITE, 0.74));
+
+            // 右下角綠色圓形背景與右箭頭，象徵背景傳輸執行中。
+            let dot = |x: f32, y: f32| circle(x, y, 47.0, 45.0, 11.0);
+            c.fill_soft(|x, y| dot(x, y - 1.4), |_, _| alpha(BLACK, 0.45), 1.6);
+            c.fill(dot, |_, y| {
+                vgrad(y, 34.0, 56.0, hex(0x6EE787), hex(0x16803C))
+            });
+            c.stroke(dot, 1.2, alpha(hex(0x0B4F24), 0.92));
+            let arrow = |x: f32, y: f32| {
+                let shaft = segment(x, y, (41.5, 45.0), (51.5, 45.0), 1.8);
+                let top = segment(x, y, (47.5, 40.5), (52.0, 45.0), 1.7);
+                let bot = segment(x, y, (47.5, 49.5), (52.0, 45.0), 1.7);
+                shaft.min(top).min(bot)
+            };
+            c.fill(arrow, |_, _| WHITE);
+        }
+        Icon::Remote => {
+            // 3D 擬物化玻璃地球儀＋下方金屬網路連線底座，用於 FTP / FTPS / SFTP 遠端連線。
+            let globe = |x: f32, y: f32| circle(x, y, 32.0, 27.0, 19.0);
+            c.fill_soft(|x, y| globe(x, y - 2.0), |_, _| alpha(BLACK, 0.42), 2.2);
+            c.fill(globe, |x, y| {
+                let dx = (x - 26.0) / 24.0;
+                let dy = (y - 20.0) / 24.0;
+                let t = (dx * dx + dy * dy).sqrt().clamp(0.0, 1.0);
+                vgrad(t, 0.0, 1.0, hex(0x69D2FF), hex(0x0E4E9A))
+            });
+            // 地球經緯線（限於球體內部）。
+            let grid = |x: f32, y: f32| {
+                let inside = globe(x, y);
+                let eq = (y - 27.0).abs() - 1.1;
+                let lat1 = (y - 18.5).abs() - 0.9;
+                let lat2 = (y - 35.5).abs() - 0.9;
+                let mer0 = (x - 32.0).abs() - 1.1;
+                let rx = (x - 32.0) / 9.5;
+                let ry = (y - 27.0) / 18.5;
+                let ell = ((rx * rx + ry * ry).sqrt() - 1.0).abs() * 9.5 - 1.0;
+                let lines = eq.min(lat1).min(lat2).min(mer0).min(ell);
+                inside.max(lines)
+            };
+            c.fill(grid, |_, _| alpha(WHITE, 0.62));
+            c.stroke(globe, 1.4, alpha(hex(0x0B336B), 0.92));
+            gloss(c, globe, 8.0, 26.0, 0.45);
+
+            // 下方金屬底座與網路連線條。
+            let stem = |x: f32, y: f32| rbox(x, y, 29.0, 45.0, 35.0, 53.0, 1.2);
+            let bar = |x: f32, y: f32| rbox(x, y, 13.0, 51.0, 51.0, 56.5, 2.5);
+            let node = |x: f32, y: f32| rbox(x, y, 25.0, 49.5, 39.0, 58.0, 3.0);
+            c.fill(stem, |_, y| {
+                vgrad(y, 45.0, 53.0, hex(0xCFD7E2), hex(0x697687))
+            });
+            c.fill(bar, |_, y| {
+                vgrad(y, 51.0, 56.5, hex(0xE2E8F0), hex(0x748192))
+            });
+            c.stroke(bar, 1.0, alpha(hex(0x3B4552), 0.9));
+            c.fill(node, |_, y| {
+                vgrad(y, 49.5, 58.0, hex(0x5EE87C), hex(0x16803C))
+            });
+            c.stroke(node, 1.1, alpha(hex(0x0B4F24), 0.92));
         }
         _ => {}
     }
