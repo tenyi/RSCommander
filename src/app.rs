@@ -873,7 +873,11 @@ impl App {
             None
         } else {
             let (tx, rx) = mpsc::channel::<MenuEntry>();
-            crate::menu_dbus::start(tx);
+            let repaint = ctx.clone();
+            crate::menu_dbus::start(crate::menu_dbus::EventSink::new(
+                tx,
+                Some(std::sync::Arc::new(move || repaint.request_repaint())),
+            ));
             Some(rx)
         };
         #[cfg(any(target_os = "macos", target_os = "linux"))]
