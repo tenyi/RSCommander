@@ -15,10 +15,10 @@ use eframe::egui::{
 
 use crate::core::archive::{ExternalArchiveTools, PackFormat, rar_tool_status_summary};
 use crate::core::config::{
-    AppIconStyle, ArchiveOpenAction, Config, DEFAULT_FONT_SIZE, DEFAULT_HISTORY_LIMIT,
-    DEFAULT_VIEWER_MAX_MB, DateFormat, DefaultConflictPolicy, IconTheme, MAX_FONT_SIZE,
-    MAX_HISTORY_LIMIT, MAX_VIEWER_MAX_MB, MIN_FONT_SIZE, MIN_HISTORY_LIMIT, MIN_VIEWER_MAX_MB,
-    RowDensity, SizeFormat, ThemeMode,
+    AppIconStyle, ArchiveOpenAction, ColumnKind, Config, DEFAULT_FONT_SIZE, DEFAULT_HISTORY_LIMIT,
+    DEFAULT_VIEWER_MAX_MB, DateFormat, DefaultConflictPolicy, IconTheme, MAX_COL_WIDTH,
+    MAX_FONT_SIZE, MAX_HISTORY_LIMIT, MAX_VIEWER_MAX_MB, MIN_COL_WIDTH, MIN_FONT_SIZE,
+    MIN_HISTORY_LIMIT, MIN_VIEWER_MAX_MB, RowDensity, SizeFormat, ThemeMode,
 };
 use crate::core::fonts::{self, FontEntry};
 use crate::i18n::Language;
@@ -124,6 +124,11 @@ pub(crate) struct AppPrefs {
     pub(crate) show_col_size: bool,
     pub(crate) show_col_date: bool,
     pub(crate) show_col_attr: bool,
+    pub(crate) column_order: Vec<ColumnKind>,
+    pub(crate) col_width_ext: f32,
+    pub(crate) col_width_size: f32,
+    pub(crate) col_width_date: f32,
+    pub(crate) col_width_attr: f32,
     pub(crate) row_density: RowDensity,
     // --- Appearance ---
     pub(crate) striped_rows: bool,
@@ -183,6 +188,11 @@ impl AppPrefs {
             show_col_size: cfg.show_col_size,
             show_col_date: cfg.show_col_date,
             show_col_attr: cfg.show_col_attr,
+            column_order: cfg.column_order.clone(),
+            col_width_ext: cfg.col_width_ext.clamp(MIN_COL_WIDTH, MAX_COL_WIDTH),
+            col_width_size: cfg.col_width_size.clamp(MIN_COL_WIDTH, MAX_COL_WIDTH),
+            col_width_date: cfg.col_width_date.clamp(MIN_COL_WIDTH, MAX_COL_WIDTH),
+            col_width_attr: cfg.col_width_attr.clamp(MIN_COL_WIDTH, MAX_COL_WIDTH),
             row_density: cfg.row_density,
             striped_rows: cfg.striped_rows,
             show_file_icons: cfg.show_file_icons,
@@ -209,6 +219,35 @@ impl AppPrefs {
             rar_path: cfg.rar_path.clone(),
             unrar_path: cfg.unrar_path.clone(),
         }
+    }
+
+    /// 查詢指定附加欄位是否顯示。
+    pub(crate) fn is_col_visible(&self, col: ColumnKind) -> bool {
+        match col {
+            ColumnKind::Ext => self.show_col_ext,
+            ColumnKind::Size => self.show_col_size,
+            ColumnKind::Date => self.show_col_date,
+            ColumnKind::Attr => self.show_col_attr,
+        }
+    }
+
+    /// 查詢指定附加欄位的自訂寬度（邏輯像素）。
+    pub(crate) fn col_width(&self, col: ColumnKind) -> f32 {
+        match col {
+            ColumnKind::Ext => self.col_width_ext,
+            ColumnKind::Size => self.col_width_size,
+            ColumnKind::Date => self.col_width_date,
+            ColumnKind::Attr => self.col_width_attr,
+        }
+    }
+
+    /// 依設定順序回傳目前啟用的附加欄位清單。
+    pub(crate) fn visible_columns(&self) -> Vec<ColumnKind> {
+        self.column_order
+            .iter()
+            .copied()
+            .filter(|&c| self.is_col_visible(c))
+            .collect()
     }
 }
 
@@ -547,6 +586,11 @@ fn restore_tab_defaults(dialog: &mut SettingsDialog) {
             dialog.settings.prefs.show_col_size = def.show_col_size;
             dialog.settings.prefs.show_col_date = def.show_col_date;
             dialog.settings.prefs.show_col_attr = def.show_col_attr;
+            dialog.settings.prefs.column_order = def.column_order;
+            dialog.settings.prefs.col_width_ext = def.col_width_ext;
+            dialog.settings.prefs.col_width_size = def.col_width_size;
+            dialog.settings.prefs.col_width_date = def.col_width_date;
+            dialog.settings.prefs.col_width_attr = def.col_width_attr;
             dialog.settings.prefs.row_density = def.row_density;
         }
         SettingsTab::Appearance => {
@@ -1158,16 +1202,66 @@ fn render_settings_display_tab(
         });
         settings_row_separator(ui, palette);
         ui.add_space(6.0);
-        ui.label(RichText::new(tr!("Visible columns")).color(palette.secondary));
+        ui.label(
+            RichText::new(tr!("Custom columns (visibility, order, width)"))
+                .color(palette.secondary),
+        );
         ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-            skin::checkbox(ui, &mut prefs.show_col_ext, tr!("Ext"));
-            skin::checkbox(ui, &mut prefs.show_col_size, tr!("Size"));
-            skin::checkbox(ui, &mut prefs.show_col_date, tr!("Date"));
-            skin::checkbox(ui, &mut prefs.show_col_attr, tr!("Attr"));
-        });
-        ui.add_space(8.0);
+        let mut swap_action: Option<(usize, usize)> = None;
+        let col_count = prefs.column_order.len();
+        for idx in 0..col_count {
+            let col = prefs.column_order[idx];
+            let (label, checked, width) = match col {
+                ColumnKind::Ext => (
+                    tr!("Ext"),
+                    &mut prefs.show_col_ext,
+                    &mut prefs.col_width_ext,
+                ),
+                ColumnKind::Size => (
+                    tr!("Size"),
+                    &mut prefs.show_col_size,
+                    &mut prefs.col_width_size,
+                ),
+                ColumnKind::Date => (
+                    tr!("Date"),
+                    &mut prefs.show_col_date,
+                    &mut prefs.col_width_date,
+                ),
+                ColumnKind::Attr => (
+                    tr!("Attr"),
+                    &mut prefs.show_col_attr,
+                    &mut prefs.col_width_attr,
+                ),
+            };
+            ui.horizontal(|ui| {
+                ui.set_min_height(28.0);
+                skin::checkbox(ui, checked, label);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if skin::enabled_button(ui, idx + 1 < col_count, "v", Tone::Silver)
+                        .on_hover_text(tr!("Move column right"))
+                        .clicked()
+                    {
+                        swap_action = Some((idx, idx + 1));
+                    }
+                    if skin::enabled_button(ui, idx > 0, "^", Tone::Silver)
+                        .on_hover_text(tr!("Move column left"))
+                        .clicked()
+                    {
+                        swap_action = Some((idx - 1, idx));
+                    }
+                    ui.label("px");
+                    ui.add(
+                        egui::DragValue::new(width)
+                            .range(MIN_COL_WIDTH..=MAX_COL_WIDTH)
+                            .speed(2.0),
+                    );
+                });
+            });
+        }
+        if let Some((a, b)) = swap_action {
+            prefs.column_order.swap(a, b);
+        }
+        ui.add_space(6.0);
     });
 }
 
