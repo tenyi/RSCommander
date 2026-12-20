@@ -1,0 +1,69 @@
+//! 系統匣圖示（macOS 選單列圖示 / Linux 狀態列圖示）。
+//!
+//! - macOS：`tray-icon` 使用 AppKit 的 `NSStatusItem`，選單為原生 `NSMenu`。
+//! - Linux：`tray-icon` 的 KSNI（StatusNotifierItem）後端，選單透過
+//!   `com.canonical.dbusmenu` 匯出，不需要 GTK。
+//!
+//! 圖示沿用應用程式圖示（`icons::app_icon_data`），選單項目定義與
+//! `crate::menu::TRAY_MENU` 共用。
+
+use std::collections::HashMap;
+
+use muda::{Menu, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+
+use crate::core::config::AppIconStyle;
+use crate::icons;
+use crate::menu::{MenuEntry, TRAY_MENU};
+
+/// 系統匣圖示。欄位存在的目的是讓圖示與選單在程式結束前保持存活。
+pub struct Tray {
+    _icon: TrayIcon,
+}
+
+/// 建立系統匣圖示與選單。
+///
+/// 回傳 `(圖示, 項目 ID → 應用程式動作)`；點擊事件由呼叫端透過 muda 的
+/// 全域事件接收器取出並交給主迴圈執行。
+pub fn install(icon_style: AppIconStyle) -> Option<(Tray, HashMap<String, MenuEntry>)> {
+    let icon_data = icons::app_icon_data(icon_style, 64);
+    let icon = Icon::from_rgba(icon_data.rgba, icon_data.width, icon_data.height).ok()?;
+    let (menu, actions) = build_menu();
+    let tray = TrayIconBuilder::new()
+        // 固定 ID：桌面環境的系統匣以 ID 記住「釘選」狀態，ID 變動就會失去釘選。
+        .with_id("rscommander")
+        .with_title("RSCommander")
+        .with_menu(Box::new(menu))
+        .with_icon(icon)
+        .with_tooltip("RSCommander")
+        .with_menu_on_left_click(false)
+        .build()
+        .ok()?;
+    Some((Tray { _icon: tray }, actions))
+}
+
+/// 建立系統匣選單。
+fn build_menu() -> (Menu, HashMap<String, MenuEntry>) {
+    let menu = Menu::new();
+    let mut actions: HashMap<String, MenuEntry> = HashMap::new();
+    for entry in TRAY_MENU {
+        match *entry {
+            MenuEntry::Separator => {
+                let _ = menu.append(&PredefinedMenuItem::separator());
+            }
+            MenuEntry::Command(cmd) => {
+                let id = format!("tray.command.{}", cmd.id());
+                let item = MenuItem::with_id(&id, cmd.name(), true, None);
+                actions.insert(id, MenuEntry::Command(cmd));
+                let _ = menu.append(&item);
+            }
+            MenuEntry::Action(action) => {
+                let id = format!("tray.action.{action:?}");
+                let item = MenuItem::with_id(&id, action.label(), true, None);
+                actions.insert(id, MenuEntry::Action(action));
+                let _ = menu.append(&item);
+            }
+        }
+    }
+    (menu, actions)
+}

@@ -640,6 +640,10 @@ pub struct Config {
     pub save_on_exit: bool,
     /// 是否顯示上方工具列。
     pub show_toolbar: bool,
+    /// 是否顯示視窗內選單列（macOS 由原生選單列取代，不受此設定影響）。
+    pub show_menubar: bool,
+    /// 是否在系統匣（macOS 選單列圖示 / Linux 狀態列圖示）顯示圖示。
+    pub show_tray_icon: bool,
     /// 是否顯示各面板磁碟機列按鈕。
     pub show_drive_bar: bool,
     /// 是否顯示底部命令列。
@@ -797,6 +801,8 @@ impl Default for Config {
             default_right_path: String::new(),
             save_on_exit: true,
             show_toolbar: true,
+            show_menubar: true,
+            show_tray_icon: true,
             show_drive_bar: true,
             show_command_line: true,
             show_function_bar: true,
@@ -1037,6 +1043,8 @@ impl Config {
                     }
                 }
                 "show_toolbar" => cfg.show_toolbar = flag,
+                "show_menubar" => cfg.show_menubar = flag,
+                "show_tray_icon" => cfg.show_tray_icon = flag,
                 "show_drive_bar" => cfg.show_drive_bar = flag,
                 "show_command_line" => cfg.show_command_line = flag,
                 "show_function_bar" => cfg.show_function_bar = flag,
@@ -1331,6 +1339,8 @@ impl Config {
                 .clamp(MIN_HISTORY_LIMIT, MAX_HISTORY_LIMIT)
         ));
         bool_line(&mut out, "show_toolbar", self.show_toolbar);
+        bool_line(&mut out, "show_menubar", self.show_menubar);
+        bool_line(&mut out, "show_tray_icon", self.show_tray_icon);
         bool_line(&mut out, "show_drive_bar", self.show_drive_bar);
         bool_line(&mut out, "show_command_line", self.show_command_line);
         bool_line(&mut out, "show_function_bar", self.show_function_bar);

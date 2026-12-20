@@ -112,6 +112,8 @@ pub(crate) struct AppPrefs {
     pub(crate) save_on_exit: bool,
     pub(crate) command_history_limit: usize,
     pub(crate) show_toolbar: bool,
+    pub(crate) show_menubar: bool,
+    pub(crate) show_tray_icon: bool,
     pub(crate) show_drive_bar: bool,
     pub(crate) show_command_line: bool,
     pub(crate) show_function_bar: bool,
@@ -181,6 +183,8 @@ impl AppPrefs {
                 .command_history_limit
                 .clamp(MIN_HISTORY_LIMIT, MAX_HISTORY_LIMIT),
             show_toolbar: cfg.show_toolbar,
+            show_menubar: cfg.show_menubar,
+            show_tray_icon: cfg.show_tray_icon,
             show_drive_bar: cfg.show_drive_bar,
             show_command_line: cfg.show_command_line,
             show_function_bar: cfg.show_function_bar,
@@ -580,6 +584,8 @@ fn restore_tab_defaults(dialog: &mut SettingsDialog) {
             dialog.settings.prefs.save_on_exit = def.save_on_exit;
             dialog.settings.prefs.command_history_limit = def.command_history_limit;
             dialog.settings.prefs.show_toolbar = def.show_toolbar;
+            dialog.settings.prefs.show_menubar = def.show_menubar;
+            dialog.settings.prefs.show_tray_icon = def.show_tray_icon;
             dialog.settings.prefs.show_drive_bar = def.show_drive_bar;
             dialog.settings.prefs.show_command_line = def.show_command_line;
             dialog.settings.prefs.show_function_bar = def.show_function_bar;
@@ -1009,6 +1015,15 @@ fn render_settings_general_tab(
     settings_card(ui, palette, |ui| {
         settings_checkbox_row(ui, &mut prefs.show_toolbar, tr!("Show top toolbar"));
         settings_row_separator(ui, palette);
+        // macOS 由原生選單列（NSMenu）提供選單，視窗內選單列只給其他平台。
+        if !cfg!(target_os = "macos") {
+            settings_checkbox_row(ui, &mut prefs.show_menubar, tr!("Show menu bar"));
+            settings_row_separator(ui, palette);
+        }
+        if cfg!(any(target_os = "macos", target_os = "linux")) {
+            settings_checkbox_row(ui, &mut prefs.show_tray_icon, tr!("Show tray icon"));
+            settings_row_separator(ui, palette);
+        }
         settings_checkbox_row(ui, &mut prefs.show_drive_bar, tr!("Show drive buttons"));
         settings_row_separator(ui, palette);
         settings_checkbox_row(

@@ -44,7 +44,23 @@
 - **SHA-256 / MD5 校驗檔（Ctrl+Shift+H / Alt+Shift+H）**：單一或每檔獨立建立（遞迴資料夾）、相容 GNU / BSD 校驗檔驗證與錯誤篩選報告。
 - **檔案分割與合併（Ctrl+Shift+S / Alt+Shift+S）**：Total Commander `.001`/`.002`… + `.crc` 格式，複用 `flate2::Crc` 計算 CRC-32，支援常用預設／自訂大小／依份數平均分割。
 
-### 擬物化外觀、繁體中文 i18n 與七大分頁設定（Alt+O / Cmd+,）
+### 選單列與系統匣（跨平台原生選單）
+
+- **統一選單樹（`src/menu.rs`）**：檔案 / 編輯 / 檢視 / 選取 / 工具 / 選項 六個頂層選單，
+  涵蓋全部 65 個指令，與工具列、快速鍵共用同一套 `Command` 與 i18n 文案。
+- **視窗內選單列（Linux / Windows）**：以 egui `MenuBar` 繪製，顯示快捷鍵提示、
+  依面板狀態自動停用需要選取的指令，並為目前的檢視模式打勾。
+- **macOS 原生選單列**：`muda` 建立 `NSMenu` 掛到 `NSApp`，螢幕最上方即出現系統選單列
+  （含 Apple 應用程式選單、⌘, 設定、⌘Q 結束）；其餘快捷鍵仍由 egui 處理，
+  避免 AppKit 吃掉按鍵後文字框無法複製貼上。
+- **Linux 全域選單（D-Bus）**：在 session bus 上匯出 `com.canonical.dbusmenu` 與
+  `org.gtk.Menus`（GMenuModel over D-Bus），GNOME／KDE 風格的全域選單列可讀取；
+  選單點擊會回到主迴圈執行既有指令。
+- **系統匣圖示**：macOS 為選單列圖示（`NSStatusItem`），Linux 為 StatusNotifierItem
+  （KSNI，不需要 GTK），選單含顯示視窗 / 熱清單 / 搜尋 / 設定 / 結束。
+  可於「設定 → 一般 → 介面配置」切換「顯示選單列」與「顯示系統匣圖示」。
+
+### 擬物化外觀、繁體中文 i18n 與七大分頁設定（Alt+O / Cmd,+）
 - **3D 擬物化風格（iOS 5 風格）**：支援淺色／深色／跟隨系統外觀、四種工具列圖示風格與四種 App Icon 樣式（高解析去背內嵌 PNG 搭配 CPU SDF 光柵器備援）、金屬漸層工具列／表頭／對話框標題條與光澤按鈕。
 - **七大分頁 macOS 風格設定畫面**：
   1. **General**：啟動還原、預設路徑、指令歷史上限、介面元件開關與**工具列按鈕自訂**。
@@ -137,6 +153,11 @@ src/
   settings_ui.rs    macOS 風格七大分頁設定介面與 AppPrefs
   context_menu.rs   檔案列、路徑列、分頁列與空白區域右鍵選單
   keymap.rs         Command 列舉、Total Commander / macOS 快速鍵配置方案與覆寫
+  menu.rs           統一選單樹（六個頂層選單、涵蓋全部 65 個指令）與系統匣精簡選單
+  menubar.rs        視窗內選單列（egui MenuBar；Linux / Windows）
+  menu_macos.rs     macOS 原生選單列（muda NSMenu，含 ⌘Q 結束與 ⌘, 設定）
+  menu_dbus.rs      Linux 全域選單匯出（com.canonical.dbusmenu + org.gtk.Menus）
+  tray.rs           系統匣圖示（macOS NSStatusItem / Linux KSNI）
   icons.rs          高解析內嵌 PNG 圖示主題、App Icon 與 CPU SDF 光柵器
   skin.rs           iOS 5 擬物化外觀（漸層工具列、光澤按鈕、對話框標題條、深淺色配色）
   i18n/             tr! 巨集與繁體中文譯表（含完整度測試）

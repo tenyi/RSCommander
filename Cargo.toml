@@ -48,6 +48,17 @@ tokio = { version = "1", default-features = false, features = ["rt", "net", "io-
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# Linux 全域選單匯出（session bus 上的 dbusmenu / GMenuModel）與系統匣圖示。
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+muda = { version = "0.20", default-features = false, features = ["snapshot"] }
+tray-icon = { version = "0.25", default-features = false, features = ["ksni"] }
+
+# macOS 原生選單列（NSMenu）與系統匣圖示（NSStatusItem）。
+[target.'cfg(target_os = "macos")'.dependencies]
+muda = { version = "0.20", default-features = false }
+tray-icon = { version = "0.25", default-features = false }
+
 # Vendored egui_commonmark_backend with a line-height patch (see vendor/egui_commonmark_backend/PATCHES.md).
 [patch.crates-io]
 egui_commonmark_backend = { path = "vendor/egui_commonmark_backend" }

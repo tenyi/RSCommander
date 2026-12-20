@@ -15,8 +15,16 @@ pub mod icons;
 pub mod keymap;
 pub(crate) mod lister;
 pub mod mdview;
+pub mod menu;
+#[cfg(target_os = "linux")]
+pub mod menu_dbus;
+#[cfg(target_os = "macos")]
+pub mod menu_macos;
+pub mod menubar;
 pub mod panel;
 pub(crate) mod settings_ui;
 pub mod skin;
 pub mod transfer_queue;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod tray;
 pub mod viewer;

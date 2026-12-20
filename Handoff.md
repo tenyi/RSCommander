@@ -24,6 +24,29 @@
 
 ## 3. 近期已完成
 
+### 系統 menubar：原生選單列 / 視窗內選單列 / 系統匣 / Linux 全域選單
+
+- **共用選單樹（新增 `src/menu.rs`）**：六個頂層選單（檔案 / 編輯 / 檢視 / 選取 / 工具 / 選項）
+  涵蓋全部 65 個 `Command`，每個指令只出現一次（單元測試 `every_command_appears_exactly_once` 驗證）。
+  選單與工具列、快速鍵共用同一個 `App::run_command` 入口與 i18n 文案。
+- **視窗內選單列（新增 `src/menubar.rs`）**：egui `MenuBar` 繪製，Linux / Windows 顯示、macOS 隱藏；
+  項目右側顯示快捷鍵、需要選取的指令在沒有選取時停用、目前的檢視模式打勾。
+- **macOS 原生選單列（新增 `src/menu_macos.rs`）**：`muda` 建立 `NSMenu` 並 `init_for_nsapp()`，
+  螢幕最上方出現系統選單列（Apple 應用程式選單 + 六個頂層選單 + ⌘, 設定 + ⌘Q 結束）；
+  只有 App 層級項目綁 ⌘ 等價鍵，其餘快捷鍵仍由 egui 處理，避免 AppKit 吃掉按鍵。
+- **Linux 全域選單（新增 `src/menu_dbus.rs`）**：session bus 上以 `org.rscommander.RSCommander`
+  匯出 `com.canonical.dbusmenu`（`/MenuBar`）與 `org.gtk.Menus`（`/org/rscommander/MenuBar`），
+  供 GNOME／KDE 風格的全域選單列讀取；點擊事件經 channel 回到主迴圈執行指令。
+- **系統匣圖示（新增 `src/tray.rs`）**：macOS 用 `NSStatusItem`，Linux 用 KSNI（StatusNotifierItem，
+  不需要 GTK）；圖示沿用 App Icon，ID 固定為 `rscommander`（方便桌面環境記住釘選狀態），
+  選單含顯示視窗 / 目錄熱清單 / 搜尋檔案 / 命令歷史 / 設定 / 說明 / 結束。
+- **設定項**：`Config::show_menubar`（視窗內選單列）與 `Config::show_tray_icon`（系統匣圖示），
+  兩者皆預設開啟，可在「設定 → 一般 → 介面配置」切換；macOS 不顯示選單列開關（使用原生選單列）。
+- **實機驗證（Omarchy / Hyprland）**：視窗內選單列已出現在視窗頂端；
+  `org.kde.StatusNotifierItem-<pid>-1` 已註冊到 StatusNotifierWatcher（quickshell 系統匣），
+  `gdbus` 呼叫 `/MenuBar` 的 `GetLayout` 與 `/org/rscommander/MenuBar` 的 `Start` 皆正確回應。
+- **待驗證**：macOS 部分（`menu_macos.rs` / `tray.rs` 的 NSMenu、NSStatusItem）需在 macOS 主機編譯與實測。
+
 ### 遠端連線（FTP / FTPS / SFTP，`feat/remote-ftp-sftp`）
 
 - **遠端核心（`src/core/remote.rs`、`Cargo.toml`）**：
