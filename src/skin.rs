@@ -810,6 +810,58 @@ pub fn selectable_row(ui: &mut Ui, selected: bool, text: &str) -> Response {
     response
 }
 
+/// 擬物化對話框頂端金屬漸層標題橫幅（iOS 5 風格，附頂部高光與浮雕字體，保留原生視窗拖曳與無障礙標題）。
+pub fn dialog_header_strip(ui: &mut Ui, title: &str) {
+    let width = ui.available_width().max(120.0);
+    let height = 26.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let painter = ui.painter();
+    painter.add(gradient_shape(
+        rect,
+        5.0,
+        &[
+            (0.0, pick(0xF6F8FB, 0x4A4E56)),
+            (0.49, pick(0xE2E7EE, 0x3C4047)),
+            (0.51, pick(0xD6DCE6, 0x33373E)),
+            (1.0, pick(0xC5CDD9, 0x2B2E34)),
+        ],
+    ));
+    painter.rect_stroke(
+        rect.shrink(0.5),
+        5.0,
+        Stroke::new(1.0, pick(0x9BA5B2, 0x1B1E22)),
+        StrokeKind::Inside,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(rect.left() + 5.0, rect.top() + 1.5),
+            Pos2::new(rect.right() - 5.0, rect.top() + 1.5),
+        ],
+        Stroke::new(
+            1.0,
+            Color32::from_white_alpha(if is_dark() { 32 } else { 185 }),
+        ),
+    );
+    let font = TextStyle::Body.resolve(ui.style());
+    let galley = painter.layout_no_wrap(title.to_string(), font, Color32::PLACEHOLDER);
+    let text_pos = Pos2::new(rect.left() + 10.0, rect.center().y - galley.size().y * 0.5);
+    let (text_color, shadow_color, shadow_dy) = if is_dark() {
+        (rgb(0xECEFF4), Color32::from_black_alpha(140), -1.0)
+    } else {
+        (rgb(0x25303C), Color32::from_white_alpha(210), 1.0)
+    };
+    painter.galley(
+        text_pos + Vec2::new(0.0, shadow_dy),
+        galley.clone(),
+        shadow_color,
+    );
+    painter.galley(text_pos, galley, text_color);
+    ui.add_space(4.0);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -879,5 +931,17 @@ mod tests {
             .click();
         harness.run();
         assert_eq!(*harness.state(), (1, true));
+    }
+
+    #[test]
+    fn dialog_header_strip_renders_in_light_and_dark() {
+        for dark in [false, true] {
+            set_dark(dark);
+            let mut harness = egui_kittest::Harness::new_ui(|ui| {
+                dialog_header_strip(ui, "Pack Archive");
+            });
+            harness.step();
+        }
+        set_dark(false);
     }
 }

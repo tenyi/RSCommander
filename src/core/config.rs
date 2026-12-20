@@ -151,6 +151,90 @@ impl ColumnKind {
     }
 }
 
+/// 頂部工具列可自訂顯示／隱藏的按鈕識別。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ToolbarButton {
+    Help,
+    Settings,
+    Filter,
+    SelectMask,
+    Drive,
+    Hotlist,
+    QuickView,
+    Find,
+    Compare,
+    Sync,
+    CompareLists,
+    HideSame,
+    Checksum,
+    Split,
+}
+
+impl ToolbarButton {
+    pub const ALL: [ToolbarButton; 14] = [
+        ToolbarButton::Help,
+        ToolbarButton::Settings,
+        ToolbarButton::Filter,
+        ToolbarButton::SelectMask,
+        ToolbarButton::Drive,
+        ToolbarButton::Hotlist,
+        ToolbarButton::QuickView,
+        ToolbarButton::Find,
+        ToolbarButton::Compare,
+        ToolbarButton::Sync,
+        ToolbarButton::CompareLists,
+        ToolbarButton::HideSame,
+        ToolbarButton::Checksum,
+        ToolbarButton::Split,
+    ];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Help => "help",
+            Self::Settings => "settings",
+            Self::Filter => "filter",
+            Self::SelectMask => "select",
+            Self::Drive => "drives",
+            Self::Hotlist => "hotlist",
+            Self::QuickView => "quick_view",
+            Self::Find => "find",
+            Self::Compare => "compare",
+            Self::Sync => "sync",
+            Self::CompareLists => "compare_lists",
+            Self::HideSame => "hide_same",
+            Self::Checksum => "checksum",
+            Self::Split => "split",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|b| b.code().eq_ignore_ascii_case(code.trim()))
+    }
+
+    pub fn parse_list(text: &str) -> Vec<Self> {
+        let mut out = Vec::new();
+        for part in text.split(',') {
+            if let Some(btn) = Self::from_code(part)
+                && !out.contains(&btn)
+            {
+                out.push(btn);
+            }
+        }
+        out
+    }
+
+    pub fn format_list(list: &[Self]) -> String {
+        list.iter().map(|b| b.code()).collect::<Vec<_>>().join(",")
+    }
+}
+
+/// 左右面板分割比例上下限與預設值。
+pub const MIN_PANEL_SPLIT_RATIO: f32 = 0.2;
+pub const MAX_PANEL_SPLIT_RATIO: f32 = 0.8;
+pub const DEFAULT_PANEL_SPLIT_RATIO: f32 = 0.5;
+
 /// 欄位寬度上下限與預設值（邏輯像素）。
 pub const MIN_COL_WIDTH: f32 = 32.0;
 pub const MAX_COL_WIDTH: f32 = 320.0;
@@ -506,6 +590,10 @@ pub struct Config {
     /// 左／右面板各自的檢視模式（Full / Brief / Thumbnails）。
     pub left_view_mode: ViewMode,
     pub right_view_mode: ViewMode,
+    /// 左右面板寬度分割比例（0.2..=0.8，預設 0.5）。
+    pub panel_split_ratio: f32,
+    /// 使用者於頂部工具列中隱藏的按鈕清單（預設空＝全部顯示）。
+    pub hidden_toolbar_buttons: Vec<ToolbarButton>,
     /// 檔案清單列高密度。
     pub row_density: RowDensity,
     /// 使用者選擇的字型家族名稱；空字串代表使用內建字型。
@@ -514,6 +602,8 @@ pub struct Config {
     pub font_size: f32,
     /// 是否使用所選家族的粗體字重。
     pub font_bold: bool,
+    /// 是否使用所選家族的斜體字型。
+    pub font_italic: bool,
     /// 面板背景色（hex，例如 `ececec`）；空字串代表使用預設色。
     pub panel_bg: String,
     /// 一般文字色（hex）；空字串代表使用預設色。
@@ -642,10 +732,13 @@ impl Default for Config {
             col_width_attr: DEFAULT_COL_WIDTH_ATTR,
             left_view_mode: ViewMode::default(),
             right_view_mode: ViewMode::default(),
+            panel_split_ratio: DEFAULT_PANEL_SPLIT_RATIO,
+            hidden_toolbar_buttons: Vec::new(),
             row_density: RowDensity::default(),
             font_family: String::new(),
             font_size: DEFAULT_FONT_SIZE,
             font_bold: false,
+            font_italic: false,
             panel_bg: String::new(),
             text_color: String::new(),
             selection_color: String::new(),
@@ -894,6 +987,15 @@ impl Config {
                 }
                 "left_view_mode" => cfg.left_view_mode = ViewMode::from_code(&value),
                 "right_view_mode" => cfg.right_view_mode = ViewMode::from_code(&value),
+                "panel_split_ratio" => {
+                    if let Some(v) = number {
+                        cfg.panel_split_ratio =
+                            v.clamp(MIN_PANEL_SPLIT_RATIO, MAX_PANEL_SPLIT_RATIO);
+                    }
+                }
+                "toolbar_hidden" => {
+                    cfg.hidden_toolbar_buttons = ToolbarButton::parse_list(&value);
+                }
                 "row_density" => cfg.row_density = RowDensity::from_code(&value),
                 "window_width" => {
                     if let Some(v) = number {
@@ -917,6 +1019,7 @@ impl Config {
                     }
                 }
                 "font_bold" => cfg.font_bold = flag,
+                "font_italic" => cfg.font_italic = flag,
                 "panel_bg" => cfg.panel_bg = value.trim().to_string(),
                 "text_color" => cfg.text_color = value.trim().to_string(),
                 "selection_color" => cfg.selection_color = value.trim().to_string(),
@@ -1133,6 +1236,17 @@ impl Config {
             "right_view_mode={}\n",
             self.right_view_mode.code()
         ));
+        out.push_str(&format!(
+            "panel_split_ratio={:.2}\n",
+            self.panel_split_ratio
+                .clamp(MIN_PANEL_SPLIT_RATIO, MAX_PANEL_SPLIT_RATIO)
+        ));
+        if !self.hidden_toolbar_buttons.is_empty() {
+            out.push_str(&format!(
+                "toolbar_hidden={}\n",
+                ToolbarButton::format_list(&self.hidden_toolbar_buttons)
+            ));
+        }
         out.push_str(&format!("row_density={}\n", self.row_density.code()));
         out.push_str(&format!("window_width={:.1}\n", self.window_width));
         out.push_str(&format!("window_height={:.1}\n", self.window_height));
@@ -1144,6 +1258,7 @@ impl Config {
         ));
         out.push_str(&format!("font_size={:.1}\n", self.font_size));
         bool_line(&mut out, "font_bold", self.font_bold);
+        bool_line(&mut out, "font_italic", self.font_italic);
         for (key, value) in [
             ("panel_bg", &self.panel_bg),
             ("text_color", &self.text_color),
@@ -1382,7 +1497,10 @@ mod tests {
             col_width_attr: 64.0,
             left_view_mode: ViewMode::Brief,
             right_view_mode: ViewMode::Thumbnails,
+            panel_split_ratio: 0.65,
+            hidden_toolbar_buttons: vec![ToolbarButton::Help, ToolbarButton::Split],
             row_density: RowDensity::Comfortable,
+            font_italic: true,
             marked_color: "cc2200".to_string(),
             dark_marked_color: "ff8877".to_string(),
             striped_rows: false,
@@ -1457,6 +1575,12 @@ mod tests {
         assert_eq!(parsed.col_width_attr, 64.0);
         assert_eq!(parsed.left_view_mode, ViewMode::Brief);
         assert_eq!(parsed.right_view_mode, ViewMode::Thumbnails);
+        assert!((parsed.panel_split_ratio - 0.65).abs() < 0.01);
+        assert_eq!(
+            parsed.hidden_toolbar_buttons,
+            vec![ToolbarButton::Help, ToolbarButton::Split]
+        );
+        assert!(parsed.font_italic);
         assert_eq!(parsed.row_density, RowDensity::Comfortable);
         assert_eq!(parsed.marked_color, "cc2200");
         assert_eq!(parsed.dark_marked_color, "ff8877");

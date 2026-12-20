@@ -1571,6 +1571,24 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ),
     ("Move column left", "欄位左移"),
     ("Move column right", "欄位右移"),
+    // 設定畫面擴充（工具列自訂、斜體、每面板設定）
+    ("Toolbar Buttons", "工具列按鈕自訂"),
+    (
+        "Italic (use the italic face of this family)",
+        "斜體（使用此字型家族的斜體字型）",
+    ),
+    ("Per-Panel View & Split", "各面板檢視與分割比例"),
+    ("Left panel view mode:", "左面板檢視模式："),
+    ("Right panel view mode:", "右面板檢視模式："),
+    ("Left panel width (%):", "左面板寬度比例（%）："),
+    (
+        "No bold italic face installed for {}; using closest available face.",
+        "找不到 {} 的粗斜體字型檔，已改用最接近的字型樣式。",
+    ),
+    (
+        "No italic face installed for {}; using the regular face.",
+        "找不到 {} 的斜體字型檔，已改用一般字重。",
+    ),
     (crate::keymap::FIXED_KEYS_HELP, FIXED_KEYS_HELP),
 ];
 
