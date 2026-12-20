@@ -56,10 +56,11 @@ pub enum Icon {
     Checksum,
     Split,
     Combine,
+    Bookmark,
 }
 
 impl Icon {
-    pub const ALL: [Icon; 44] = [
+    pub const ALL: [Icon; 45] = [
         Icon::Parent,
         Icon::Folder,
         Icon::File,
@@ -104,6 +105,7 @@ impl Icon {
         Icon::Checksum,
         Icon::Split,
         Icon::Combine,
+        Icon::Bookmark,
     ];
 }
 
@@ -641,7 +643,8 @@ pub fn render_icon(icon: Icon, size: usize) -> Canvas {
         | Icon::History
         | Icon::Checksum
         | Icon::Split
-        | Icon::Combine => draw_tool_icon(&mut c, icon),
+        | Icon::Combine
+        | Icon::Bookmark => draw_tool_icon(&mut c, icon),
         _ => {
             draw_page(&mut c);
             draw_page_decoration(&mut c, icon);
@@ -1757,6 +1760,36 @@ fn draw_tool_icon(c: &mut Canvas, icon: Icon) {
             };
             c.fill(up_arrow, |_, _| WHITE);
             c.fill(down_arrow, |_, _| WHITE);
+        }
+        Icon::Bookmark => {
+            // 3D 擬物化琥珀金立體書籤徽章＋中央白色五角星，用於目錄熱清單。
+            let badge = |x: f32, y: f32| rbox(x, y, 10.0, 10.0, 54.0, 54.0, 10.0);
+            c.fill_soft(|x, y| badge(x, y - 2.2), |_, _| alpha(BLACK, 0.42), 2.4);
+            c.fill(badge, |_, y| {
+                vgrad(y, 10.0, 54.0, hex(0xFFE066), hex(0xD97706))
+            });
+            c.stroke(badge, 1.4, alpha(hex(0x92400E), 0.92));
+            gloss(c, badge, 10.0, 31.0, 0.44);
+
+            // 中央五角星（以 5 條從中心射出的光束線段組成，乾淨對稱）。
+            let star = |x: f32, y: f32| {
+                let cx = 32.0;
+                let cy = 33.0;
+                let mut d = circle(x, y, cx, cy, 5.5);
+                for k in 0..5 {
+                    let angle =
+                        -std::f32::consts::FRAC_PI_2 + (k as f32) * std::f32::consts::TAU / 5.0;
+                    let tip = (cx + angle.cos() * 14.5, cy + angle.sin() * 14.5);
+                    d = d.min(segment(x, y, (cx, cy), tip, 2.8));
+                }
+                d
+            };
+            c.fill_soft(
+                |x, y| star(x, y - 1.2),
+                |_, _| alpha(hex(0x78350F), 0.55),
+                1.4,
+            );
+            c.fill(star, |_, y| vgrad(y, 18.0, 48.0, WHITE, hex(0xFFFBEB)));
         }
         _ => {}
     }
