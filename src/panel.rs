@@ -10,9 +10,10 @@ use crate::core::archive::{
 };
 use crate::core::compare::{CompareFile, CompareSide, CursorTarget};
 use crate::core::config::TabConfig;
-use crate::core::entry::{EntryKind, FileEntry};
+use crate::core::entry::{EntryKind, FILE_ATTRIBUTE_DIRECTORY, FileEntry};
 use crate::core::listing::{ListOptions, SortColumn, SortOrder, list_directory, sort_entries};
 use crate::core::platform::{free_space, path_key, strip_extended_prefix};
+use crate::core::remote::{RemoteProtocol, normalize_remote_path, parent_remote_path};
 use crate::core::search::SearchMatch;
 use crate::core::wildcard::matches_mask;
 
@@ -39,10 +40,26 @@ pub struct ArchiveLocation {
     pub zip_mtime: Option<std::time::SystemTime>,
 }
 
+/// 遠端連線（FTP / FTPS / SFTP）的虛擬瀏覽位置。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteLocation {
+    /// 對應 `App` 連線表中的工作階段識別碼。
+    pub session_id: u64,
+    /// 傳輸協定（用於分頁標題與介面提示）。
+    pub protocol: RemoteProtocol,
+    /// 連線顯示名稱（例如 `Prod Server`）。
+    pub profile_name: String,
+    /// 不含目錄的端點前綴（例如 `sftp://alice@example.com`）。
+    pub endpoint: String,
+    /// 目前瀏覽的正規化 POSIX 遠端目錄（例如 `/` 或 `/var/www`）。
+    pub remote_dir: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum HistoryLocation {
     Fs(PathBuf),
     Archive(ArchiveLocation),
+    Remote(RemoteLocation),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -59,6 +76,10 @@ pub struct Tab {
     /// contains the archive file.
     pub path: PathBuf,
     pub archive: Option<ArchiveLocation>,
+    /// 遠端連線瀏覽位置（與 `archive`、`search_feed` 互斥）。
+    pub remote: Option<RemoteLocation>,
+    /// 遠端目前目錄的未排序原始項目快取（調整排序／篩選時免重新連網）。
+    remote_raw_entries: Vec<FileEntry>,
     pub entries: Vec<FileEntry>,
     pub selected: HashSet<PathBuf>,
     pub cursor: usize,
@@ -106,6 +127,8 @@ impl Tab {
         let mut tab = Tab {
             path: start,
             archive: None,
+            remote: None,
+            remote_raw_entries: Vec::new(),
             entries: Vec::new(),
             selected: HashSet::new(),
             cursor: 0,
@@ -194,6 +217,16 @@ impl Tab {
         self.archive.is_some()
     }
 
+    /// 是否處於遠端連線（FTP / FTPS / SFTP）虛擬瀏覽模式。
+    pub fn is_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    /// 取得目前的遠端位置資訊（若有）。
+    pub fn remote_location(&self) -> Option<&RemoteLocation> {
+        self.remote.as_ref()
+    }
+
     /// 是否處於 Find Files「Feed to listbox」搜尋結果檢視。
     pub fn in_search_feed(&self) -> bool {
         self.search_feed.is_some()
@@ -206,6 +239,9 @@ impl Tab {
                 feed.query_label,
                 strip_extended_prefix(&feed.root.to_string_lossy())
             );
+        }
+        if let Some(remote) = &self.remote {
+            return format!("{}{}", remote.endpoint, remote.remote_dir);
         }
         match &self.archive {
             Some(arch) => {
@@ -227,6 +263,9 @@ impl Tab {
     pub fn tab_title(&self) -> String {
         if let Some(feed) = &self.search_feed {
             return format!("Search: {}", feed.query_label);
+        }
+        if let Some(remote) = &self.remote {
+            return format!("[{}] {}", remote.protocol.label(), remote.profile_name);
         }
         if let Some(arch) = &self.archive {
             if arch.inner_dir.is_empty() {
@@ -266,7 +305,14 @@ impl Tab {
         }
     }
 
-    fn location_key_for(archive: &Option<ArchiveLocation>, path: &Path) -> String {
+    fn location_key_for(
+        archive: &Option<ArchiveLocation>,
+        remote: &Option<RemoteLocation>,
+        path: &Path,
+    ) -> String {
+        if let Some(rem) = remote {
+            return format!("remote:{}\u{1}{}", rem.session_id, rem.remote_dir);
+        }
         match archive {
             Some(arch) => format!(
                 "zip:{}\u{1}{}",
@@ -278,7 +324,7 @@ impl Tab {
     }
 
     fn location_key(&self) -> String {
-        Self::location_key_for(&self.archive, &self.path)
+        Self::location_key_for(&self.archive, &self.remote, &self.path)
     }
 
     fn save_current_memory(&mut self) {
@@ -389,6 +435,8 @@ impl Tab {
         self.save_current_memory();
         self.comparison = None;
         self.archive = None;
+        self.remote = None;
+        self.remote_raw_entries.clear();
         let normalized_root = normalize_dir(&root).unwrap_or(root);
         let items: Vec<FileEntry> = matches
             .iter()
@@ -497,6 +545,15 @@ impl Tab {
             sort_entries(&mut entries, &opts);
             self.install_entries(entries, previous_name);
             self.update_free_space();
+        } else if let Some(remote) = self.remote.clone() {
+            let entries = Self::build_remote_display_entries(
+                &remote.remote_dir,
+                &self.remote_raw_entries,
+                &opts,
+            );
+            self.install_entries(entries, previous_name);
+            self.free_bytes = None;
+            self.total_bytes = None;
         } else if let Some(arch) = self.archive.clone() {
             let mut entries = list_archive_directory(&arch.zip_path, &arch.inner_dir)?;
             post_process_archive_entries(&mut entries, &opts);
@@ -575,6 +632,7 @@ impl Tab {
             HistoryLocation::Fs(normalized.clone()),
             normalized,
             None,
+            None,
             entries,
             show_hidden,
             dirs_first,
@@ -623,6 +681,7 @@ impl Tab {
             HistoryLocation::Archive(location.clone()),
             parent,
             Some(location),
+            None,
             entries,
             show_hidden,
             dirs_first,
@@ -631,12 +690,127 @@ impl Tab {
         Ok(())
     }
 
+    /// 依目前的隱藏檔設定、篩選器與排序選項整理遠端項目，並於非根目錄補齊 `..`。
+    fn build_remote_display_entries(
+        remote_dir: &str,
+        raw_entries: &[FileEntry],
+        opts: &ListOptions,
+    ) -> Vec<FileEntry> {
+        let filter = opts.filter.trim();
+        let filter_all = filter.is_empty() || filter == "*" || filter == "*.*";
+        let mut entries: Vec<FileEntry> = raw_entries
+            .iter()
+            .filter(|e| opts.show_hidden || !e.is_hidden())
+            .filter(|e| e.is_dir_like() || filter_all || matches_mask(&e.name, filter))
+            .cloned()
+            .collect();
+        sort_entries(&mut entries, opts);
+        if let Some(parent) = parent_remote_path(remote_dir) {
+            entries.insert(
+                0,
+                FileEntry {
+                    name: "..".to_string(),
+                    path: PathBuf::from(parent),
+                    kind: EntryKind::Parent,
+                    size: 0,
+                    modified: None,
+                    attributes: FILE_ATTRIBUTE_DIRECTORY,
+                    extension: String::new(),
+                },
+            );
+        }
+        entries
+    }
+
+    /// 進入或更新遠端目錄清單（由背景遠端載入完成後呼叫，不進行任何同步網路 I/O）。
+    pub fn set_remote_listing(
+        &mut self,
+        mut location: RemoteLocation,
+        raw_entries: Vec<FileEntry>,
+        show_hidden: bool,
+        dirs_first: bool,
+        push_history: bool,
+    ) {
+        location.remote_dir = normalize_remote_path(&location.remote_dir);
+        let same_location = self.remote.as_ref() == Some(&location);
+        let opts = self.options(show_hidden, dirs_first);
+        let entries = Self::build_remote_display_entries(&location.remote_dir, &raw_entries, &opts);
+        self.remote_raw_entries = raw_entries;
+
+        if same_location && !push_history {
+            let previous_name = self.entries.get(self.cursor).map(|e| e.name.clone());
+            self.remote = Some(location);
+            self.archive = None;
+            self.search_feed = None;
+            self.install_entries(entries, previous_name);
+            self.free_bytes = None;
+            self.total_bytes = None;
+            self.error = None;
+            return;
+        }
+
+        let current_local = self.path.clone();
+        self.apply_location(
+            HistoryLocation::Remote(location.clone()),
+            current_local,
+            None,
+            Some(location),
+            entries,
+            show_hidden,
+            dirs_first,
+            push_history,
+        );
+    }
+
+    /// 離開遠端模式並切回此分頁原本的本機目錄。
+    pub fn leave_remote(&mut self, show_hidden: bool, dirs_first: bool) -> io::Result<()> {
+        if self.remote.is_none() {
+            return Ok(());
+        }
+        self.remote = None;
+        self.remote_raw_entries.clear();
+        let target = self.path.clone();
+        self.navigate_internal(&target, show_hidden, dirs_first, false)
+    }
+
+    /// 若上一筆瀏覽歷史指向遠端目錄，回傳該遠端位置（供 `App` 走非同步遠端載入）。
+    pub fn peek_back_remote(&self) -> Option<RemoteLocation> {
+        if !self.can_go_back() {
+            return None;
+        }
+        match self.history.get(self.hist_index - 1) {
+            Some(HistoryLocation::Remote(loc)) => Some(loc.clone()),
+            _ => None,
+        }
+    }
+
+    /// 若下一筆瀏覽歷史指向遠端目錄，回傳該遠端位置（供 `App` 走非同步遠端載入）。
+    pub fn peek_forward_remote(&self) -> Option<RemoteLocation> {
+        if !self.can_go_forward() {
+            return None;
+        }
+        match self.history.get(self.hist_index + 1) {
+            Some(HistoryLocation::Remote(loc)) => Some(loc.clone()),
+            _ => None,
+        }
+    }
+
+    /// 在非同步遠端歷史跳轉完成後推進或回退歷史游標。
+    pub fn commit_history_step(&mut self, forward: bool) {
+        if forward && self.can_go_forward() {
+            self.hist_index += 1;
+        } else if !forward && self.can_go_back() {
+            self.hist_index -= 1;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn apply_location(
         &mut self,
         history_location: HistoryLocation,
         new_path: PathBuf,
         new_archive: Option<ArchiveLocation>,
+        new_remote: Option<RemoteLocation>,
         new_entries: Vec<FileEntry>,
         show_hidden: bool,
         dirs_first: bool,
@@ -646,11 +820,15 @@ impl Tab {
         self.save_current_memory();
         self.comparison = None;
         self.search_feed = None;
-        let new_key = Self::location_key_for(&new_archive, &new_path);
+        let new_key = Self::location_key_for(&new_archive, &new_remote, &new_path);
         let (cursor, selected, saved_scroll) =
             Self::memory_for(&self.dir_memory, &new_key, &new_entries);
         self.path = new_path;
         self.archive = new_archive;
+        self.remote = new_remote;
+        if self.remote.is_none() {
+            self.remote_raw_entries.clear();
+        }
         self.entries = new_entries;
         self.cursor = cursor.min(self.entries.len().saturating_sub(1));
         self.selected = selected;
@@ -664,7 +842,7 @@ impl Tab {
             self.scroll_to_cursor = true;
         }
         self.error = None;
-        if self.archive.is_some() {
+        if self.archive.is_some() || self.remote.is_some() {
             self.free_bytes = None;
             self.total_bytes = None;
         } else {
@@ -779,6 +957,10 @@ impl Tab {
                 dirs_first,
                 false,
             ),
+            HistoryLocation::Remote(_) => Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                tr!("Remote history entry requires an active remote session."),
+            )),
         }
     }
 

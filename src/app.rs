@@ -4,7 +4,7 @@
 //! Tab switches panels, Insert/Space selects, F3-F8 are view/edit/copy/move/
 //! mkdir/delete, and the command line sits above the function-key bar.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,6 +48,11 @@ use crate::core::format::{
 use crate::core::listing::{SortColumn, SortOrder};
 use crate::core::ops::{self, ConflictPolicy, JobProgress, OpError, OpReport};
 use crate::core::platform::{self, DriveInfo, is_same_or_inside, path_key, same_path};
+use crate::core::remote::{
+    self, RemoteConnectionSpec, RemoteCredentials, RemoteItem, RemoteProfile, RemoteProtocol,
+    RemoteSession, format_remote_url, join_remote_path, normalize_remote_path, parent_remote_path,
+    validate_remote_segment,
+};
 use crate::core::rename::{CaseMode, RenameRules, build_rename_plan, execute_rename_plan};
 use crate::core::search::{
     AgeUnit, AttrFilter, AttrState, SearchMatch, SearchProgress, SearchQuery, SearchResult,
@@ -70,7 +75,7 @@ use crate::lister::{
     ViewerRenderOpts, is_image_extension, load_image_texture, quick_view_identity,
     read_image_file_bytes,
 };
-use crate::panel::{ArchiveLocation, Panel, Tab, fallback_dir};
+use crate::panel::{ArchiveLocation, Panel, RemoteLocation, Tab, fallback_dir};
 use crate::settings_ui::{
     AppPrefs, DisplaySettings, SettingsDialog, SettingsOutcome, SettingsSave, SettingsTab,
     ThemeSettings, color_to_hex, render_settings_dialog as render_settings_ui,
@@ -274,6 +279,8 @@ enum JobKind {
     Recycle,
     Extract,
     Compress,
+    Download,
+    Upload,
     Sync,
     CreateChecksum,
     VerifyChecksum,
@@ -290,6 +297,8 @@ impl JobKind {
             JobKind::Recycle => tr!("Recycle Bin"),
             JobKind::Extract => tr!("Extract"),
             JobKind::Compress => tr!("Create ZIP"),
+            JobKind::Download => tr!("Download"),
+            JobKind::Upload => tr!("Upload"),
             JobKind::Sync => tr!("Synchronize"),
             JobKind::CreateChecksum => tr!("Create Checksum"),
             JobKind::VerifyChecksum => tr!("Verify Checksums"),
@@ -297,6 +306,41 @@ impl JobKind {
             JobKind::Combine => tr!("Combine Files"),
         }
     }
+}
+
+/// 非阻塞遠端工作結果（連線、列目錄、建立資料夾、改名、讀取檔案預覽）。
+enum RemoteTaskEvent {
+    Connected {
+        panel: usize,
+        session: RemoteSession,
+        remote_dir: String,
+        entries: Vec<FileEntry>,
+    },
+    ConnectFailed(String),
+    Listed {
+        panel: usize,
+        location: RemoteLocation,
+        entries: Vec<FileEntry>,
+        push_history: bool,
+        history_step: Option<bool>,
+        status_override: Option<String>,
+        select_name: Option<String>,
+    },
+    OpFailed {
+        title: String,
+        message: String,
+    },
+    PreviewLoaded {
+        display_name: String,
+        remote_url: String,
+        bytes: Vec<u8>,
+        total_size: u64,
+    },
+}
+
+/// 進行中的單一非同步遠端控制工作（連線／瀏覽／改名／檢視）。
+struct PendingRemoteTask {
+    receiver: Receiver<RemoteTaskEvent>,
 }
 
 enum JobEvent {
@@ -317,7 +361,7 @@ enum JobFailure {
 enum JobChannel {
     /// 可無縫轉交給 Background Transfer Manager 的傳輸作業。
     Transfer {
-        item: QueuedTransfer,
+        item: Box<QueuedTransfer>,
         receiver: Receiver<TransferWorkerEvent>,
     },
     /// 其他檔案作業（刪除、回收筒、同步、校驗、分割合併）。
@@ -377,7 +421,7 @@ impl BackgroundJob {
             return None;
         };
         Some(RunningTransfer::with_pause_state(
-            item,
+            *item,
             receiver,
             self.cancel,
             self.pause_gate,
@@ -622,6 +666,17 @@ pub struct App {
     keymap: Keymap,
     /// 目錄熱清單（常用資料夾書籤，持久化至 `rscommander.ini`）。
     hotlist: Vec<HotlistItem>,
+    /// 遠端連線設定清單（FTP / FTPS / SFTP，不含密碼，持久化至 `rscommander.ini`）。
+    remote_profiles: Vec<RemoteProfile>,
+    /// 活躍中的遠端工作階段表（以 `session_id` 索引）。
+    remote_sessions: HashMap<u64, RemoteSession>,
+    /// 遠端工作階段遞增識別碼。
+    next_remote_session_id: u64,
+    /// 進行中的非同步遠端控制工作（連線、切換目錄、建資料夾、改名、讀取預覽）。
+    /// 支援同時多個工作（例如左右兩側皆為遠端面板同時刷新）。
+    remote_tasks: Vec<PendingRemoteTask>,
+    /// 最近一幀的 egui Context（供背景遠端執行緒完成後主動觸發重繪）。
+    repaint_ctx: Option<egui::Context>,
     /// 左／右面板各自的檢視模式（Full / Brief / Thumbnails）。
     panel_view_modes: [ViewMode; 2],
     /// 縮圖檢視模式用的非同步圖片縮圖快取。
@@ -832,6 +887,11 @@ impl App {
                     .map(|(id, keys)| (id.as_str(), keys.as_str())),
             ),
             hotlist: cfg.hotlist.clone(),
+            remote_profiles: cfg.remote_profiles.clone(),
+            remote_sessions: HashMap::new(),
+            next_remote_session_id: 1,
+            remote_tasks: Vec::new(),
+            repaint_ctx: None,
             panel_view_modes: [cfg.left_view_mode, cfg.right_view_mode],
             thumbnails: ThumbnailCache::new(),
             focus_path_input: None,
@@ -928,6 +988,7 @@ impl App {
             keymap_preset: self.keymap.preset(),
             shortcuts: self.keymap.overrides(),
             hotlist: self.hotlist.clone(),
+            remote_profiles: self.remote_profiles.clone(),
         }
     }
 
@@ -1040,6 +1101,16 @@ impl App {
     }
 
     fn go_up_panel(&mut self, panel: usize) {
+        if let Some(remote) = self.panels[panel].active_tab().remote_location().cloned() {
+            if let Some(parent) = parent_remote_path(&remote.remote_dir) {
+                self.spawn_remote_list_dir(panel, remote, parent, true, None, None, None);
+            } else {
+                self.set_status(tr!(
+                    "Already at remote root (/). Click Disconnect to return to local folder."
+                ));
+            }
+            return;
+        }
         let show_hidden = self.show_hidden;
         let dirs_first = self.dirs_first;
         let result = self.panels[panel]
@@ -1051,6 +1122,11 @@ impl App {
     }
 
     fn go_back_panel(&mut self, panel: usize) {
+        if let Some(target) = self.panels[panel].active_tab().peek_back_remote() {
+            let remote_dir = target.remote_dir.clone();
+            self.spawn_remote_list_dir(panel, target, remote_dir, false, Some(false), None, None);
+            return;
+        }
         let show_hidden = self.show_hidden;
         let dirs_first = self.dirs_first;
         let result = self.panels[panel]
@@ -1062,6 +1138,11 @@ impl App {
     }
 
     fn go_forward_panel(&mut self, panel: usize) {
+        if let Some(target) = self.panels[panel].active_tab().peek_forward_remote() {
+            let remote_dir = target.remote_dir.clone();
+            self.spawn_remote_list_dir(panel, target, remote_dir, false, Some(true), None, None);
+            return;
+        }
         let show_hidden = self.show_hidden;
         let dirs_first = self.dirs_first;
         let result = self.panels[panel]
@@ -1073,6 +1154,11 @@ impl App {
     }
 
     fn refresh_panel(&mut self, panel: usize) {
+        if let Some(remote) = self.panels[panel].active_tab().remote_location().cloned() {
+            let dir = remote.remote_dir.clone();
+            self.spawn_remote_list_dir(panel, remote, dir, false, None, None, None);
+            return;
+        }
         let show_hidden = self.show_hidden;
         let dirs_first = self.dirs_first;
         let tab = self.panels[panel].active_tab_mut();
@@ -1332,6 +1418,7 @@ impl App {
             return;
         }
         self.panels[panel].close_tab(index);
+        self.prune_unused_remote_sessions();
     }
 
     fn swap_dirs(&mut self) {
@@ -1429,13 +1516,24 @@ impl App {
 
     fn activate_row(&mut self, panel: usize, idx: usize) {
         self.active = panel;
-        let (entry, archive) = {
+        let (entry, archive, remote) = {
             let tab = self.panels[panel].active_tab();
-            (tab.entries.get(idx).cloned(), tab.archive.clone())
+            (
+                tab.entries.get(idx).cloned(),
+                tab.archive.clone(),
+                tab.remote.clone(),
+            )
         };
         let Some(entry) = entry else { return };
         if entry.is_parent() {
             self.go_up_panel(panel);
+        } else if let Some(rem) = remote {
+            if entry.is_dir_like() {
+                let target_dir = join_remote_path(&rem.remote_dir, &entry.name);
+                self.spawn_remote_list_dir(panel, rem, target_dir, true, None, None, None);
+            } else {
+                self.spawn_remote_view_file(&rem, &entry);
+            }
         } else if entry.is_dir_like() {
             if let Some(arch) = archive {
                 if let Some(inner) = inner_path_from_entry(&arch.zip_path, &entry.path) {
@@ -1493,7 +1591,14 @@ impl App {
             );
             return;
         }
-        let archive = self.panels[active].active_tab().archive.clone();
+        let (archive, remote) = {
+            let tab = self.panels[active].active_tab();
+            (tab.archive.clone(), tab.remote.clone())
+        };
+        if let Some(rem) = remote {
+            self.spawn_remote_view_file(&rem, &entry);
+            return;
+        }
         if let Some(arch) = archive {
             self.view_archive_entry(&arch.zip_path, &entry);
             return;
@@ -1512,6 +1617,12 @@ impl App {
         if self.panels[active].active_tab().is_archive() {
             self.set_error(tr!(
                 "Editing files inside archives is not supported. Extract them with F5 first."
+            ));
+            return;
+        }
+        if self.panels[active].active_tab().is_remote() {
+            self.set_error(tr!(
+                "Editing remote files directly is not supported. Download them with F5 first."
             ));
             return;
         }
@@ -1554,6 +1665,12 @@ impl App {
             return;
         }
         let active = self.active;
+        if self.panels[active].active_tab().is_remote() {
+            self.set_error(tr!(
+                "Folder size calculation is not supported on remote connections."
+            ));
+            return;
+        }
         let (targets, archive) = {
             let tab = self.panels[active].active_tab();
             (tab.targets(), tab.archive.clone())
@@ -1635,10 +1752,91 @@ impl App {
             return;
         }
         let active = self.active;
-        let (archive, targets) = {
+        let other = 1 - active;
+        let (archive, src_remote, targets) = {
             let tab = self.panels[active].active_tab();
-            (tab.archive.clone(), tab.targets())
+            (tab.archive.clone(), tab.remote.clone(), tab.targets())
         };
+        let dst_remote = self.panels[other].active_tab().remote_location().cloned();
+        let dst_archive = self.panels[other].active_tab().is_archive();
+
+        // 遠端面板 -> 本機面板：下載（支援前景與背景佇列）。
+        if let Some(rem) = src_remote {
+            if dst_remote.is_some() || dst_archive {
+                self.set_error(tr!(
+                    "Remote downloads require a local filesystem folder in the other panel."
+                ));
+                return;
+            }
+            if targets.is_empty() {
+                self.set_error(tr!("No file or folder selected to download."));
+                return;
+            }
+            let Some(session) = self.remote_sessions.get(&rem.session_id) else {
+                self.set_error(tr!("Remote session is no longer connected."));
+                return;
+            };
+            let items: Vec<RemoteItem> = targets
+                .into_iter()
+                .map(|e| {
+                    let is_dir = e.is_dir();
+                    RemoteItem {
+                        remote_path: join_remote_path(&rem.remote_dir, &e.name),
+                        name: e.name,
+                        is_dir,
+                        size: e.size,
+                    }
+                })
+                .collect();
+            let dest = self.panels[other].active_tab().path.clone();
+            self.modal = Some(Modal::RemoteTransfer(RemoteTransferDialog {
+                panel: active,
+                direction: RemoteTransferDirection::Download {
+                    spec: session.spec().clone(),
+                    items,
+                    base_local_dir: dest.clone(),
+                },
+                target_input: display_path(&dest),
+                overwrite_existing: !matches!(
+                    self.prefs.default_conflict_policy,
+                    DefaultConflictPolicy::Skip
+                ),
+                error: None,
+            }));
+            return;
+        }
+
+        // 本機面板 -> 遠端面板：上傳（支援前景與背景佇列）。
+        if let Some(rem) = dst_remote {
+            if archive.is_some() {
+                self.set_error(tr!(
+                    "Uploading directly from an archive is not supported. Extract first."
+                ));
+                return;
+            }
+            let sources: Vec<PathBuf> = targets.into_iter().map(|e| e.path).collect();
+            if sources.is_empty() {
+                self.set_error(tr!("No file or folder selected to upload."));
+                return;
+            }
+            let Some(session) = self.remote_sessions.get(&rem.session_id) else {
+                self.set_error(tr!("Remote session is no longer connected."));
+                return;
+            };
+            self.modal = Some(Modal::RemoteTransfer(RemoteTransferDialog {
+                panel: active,
+                direction: RemoteTransferDirection::Upload {
+                    spec: session.spec().clone(),
+                    sources,
+                    endpoint: rem.endpoint.clone(),
+                },
+                target_input: rem.remote_dir.clone(),
+                overwrite_existing: true,
+                error: None,
+            }));
+            return;
+        }
+
         if let Some(arch) = archive {
             if targets.is_empty() {
                 self.set_error(tr!("No file or folder selected to extract."));
@@ -1734,6 +1932,12 @@ impl App {
             ));
             return;
         }
+        if self.panels[active].active_tab().is_remote() {
+            self.set_error(tr!(
+                "Copying in place is not supported on remote connections."
+            ));
+            return;
+        }
         if targets.is_empty() {
             self.set_error(tr!("No file or folder selected to copy."));
             return;
@@ -1767,6 +1971,12 @@ impl App {
         let active = self.active;
         if self.panels[active].active_tab().is_archive() {
             self.set_error(tr!("Packing is not supported from inside an archive."));
+            return;
+        }
+        if self.panels[active].active_tab().is_remote() {
+            self.set_error(tr!(
+                "Packing is not supported on remote connections. Download files first."
+            ));
             return;
         }
         let targets = self.panels[active].active_tab().targets();
@@ -1828,8 +2038,12 @@ impl App {
             return;
         }
         let active = self.active;
-        if self.panels[active].active_tab().is_archive() {
-            self.set_error(tr!("Checksums are not supported inside an archive."));
+        if self.panels[active].active_tab().is_archive()
+            || self.panels[active].active_tab().is_remote()
+        {
+            self.set_error(tr!(
+                "Checksums are not supported in archives or remote panels."
+            ));
             return;
         }
         let targets = self.panels[active].active_tab().targets();
@@ -1858,8 +2072,12 @@ impl App {
             return;
         }
         let active = self.active;
-        if self.panels[active].active_tab().is_archive() {
-            self.set_error(tr!("Checksums are not supported inside an archive."));
+        if self.panels[active].active_tab().is_archive()
+            || self.panels[active].active_tab().is_remote()
+        {
+            self.set_error(tr!(
+                "Checksums are not supported in archives or remote panels."
+            ));
             return;
         }
         let targets = self.panels[active].active_tab().targets();
@@ -1911,8 +2129,12 @@ impl App {
             return;
         }
         let active = self.active;
-        if self.panels[active].active_tab().is_archive() {
-            self.set_error(tr!("Splitting files is not supported inside an archive."));
+        if self.panels[active].active_tab().is_archive()
+            || self.panels[active].active_tab().is_remote()
+        {
+            self.set_error(tr!(
+                "Splitting files is not supported in archives or remote panels."
+            ));
             return;
         }
         let targets = self.panels[active].active_tab().targets();
@@ -1954,8 +2176,12 @@ impl App {
             return;
         }
         let active = self.active;
-        if self.panels[active].active_tab().is_archive() {
-            self.set_error(tr!("Combining files is not supported inside an archive."));
+        if self.panels[active].active_tab().is_archive()
+            || self.panels[active].active_tab().is_remote()
+        {
+            self.set_error(tr!(
+                "Combining files is not supported in archives or remote panels."
+            ));
             return;
         }
         let targets = self.panels[active].active_tab().targets();
@@ -2021,6 +2247,38 @@ impl App {
             self.set_error(tr!(
                 "Moving or renaming inside an archive is not supported. Extract first."
             ));
+            return;
+        }
+        if let Some(rem) = self.panels[active].active_tab().remote_location().cloned() {
+            let targets = self.panels[active].active_tab().targets();
+            if targets.is_empty() {
+                self.set_error(tr!("No file or folder selected to rename."));
+                return;
+            }
+            if !rename_in_place {
+                self.set_error(tr!(
+                    "Use F5 to download from remote or Shift+F6 to rename on the server."
+                ));
+                return;
+            }
+            if targets.len() > 1 {
+                self.show_message(
+                    tr!("Rename"),
+                    tr!("Remote rename supports one item at a time."),
+                );
+                return;
+            }
+            self.modal = Some(Modal::RemoteRename(RemoteRenameDialog {
+                panel: active,
+                location: rem,
+                original_name: targets[0].name.clone(),
+                new_name: targets[0].name.clone(),
+                error: None,
+            }));
+            return;
+        }
+        if !rename_in_place && self.panels[1 - active].active_tab().is_remote() {
+            self.set_error(tr!("Use F5 to upload local files to the remote server."));
             return;
         }
         let targets = self.panels[active].active_tab().targets();
@@ -2094,6 +2352,20 @@ impl App {
             ));
             return;
         }
+        if let Some(rem) = self.panels[target_panel]
+            .active_tab()
+            .remote_location()
+            .cloned()
+        {
+            self.modal = Some(Modal::Mkdir(MkdirDialog {
+                panel: target_panel,
+                parent: PathBuf::from(format!("{}{}", rem.endpoint, rem.remote_dir)),
+                name: tr!("New Folder").to_string(),
+                error: None,
+                remote: Some(rem),
+            }));
+            return;
+        }
         let parent = if in_other_panel {
             self.panels[1 - active].active_tab().path.clone()
         } else {
@@ -2104,6 +2376,7 @@ impl App {
             parent,
             name: tr!("New Folder").to_string(),
             error: None,
+            remote: None,
         }));
     }
 
@@ -2114,6 +2387,12 @@ impl App {
         let active = self.active;
         if self.panels[active].active_tab().is_archive() {
             self.set_error(tr!("Creating files inside an archive is not supported."));
+            return;
+        }
+        if self.panels[active].active_tab().is_remote() {
+            self.set_error(tr!(
+                "Creating empty files directly on remote servers is not supported."
+            ));
             return;
         }
         if self.panels[active].active_tab().in_search_feed() {
@@ -2142,6 +2421,37 @@ impl App {
             ));
             return;
         }
+        if let Some(rem) = self.panels[active].active_tab().remote_location().cloned() {
+            let entries = self.panels[active].active_tab().targets();
+            if entries.is_empty() {
+                self.set_error(tr!("No file or folder selected to delete."));
+                return;
+            }
+            let Some(session) = self.remote_sessions.get(&rem.session_id) else {
+                self.set_error(tr!("Remote session is no longer connected."));
+                return;
+            };
+            let targets: Vec<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
+            let remote_items: Vec<RemoteItem> = entries
+                .into_iter()
+                .map(|e| {
+                    let is_dir = e.is_dir();
+                    RemoteItem {
+                        remote_path: join_remote_path(&rem.remote_dir, &e.name),
+                        name: e.name,
+                        is_dir,
+                        size: e.size,
+                    }
+                })
+                .collect();
+            // 遠端伺服器沒有回收筒，一律以永久刪除確認對話框防呆。
+            self.modal = Some(Modal::Delete(DeleteDialog {
+                targets,
+                permanent: true,
+                remote: Some((session.spec().clone(), remote_items)),
+            }));
+            return;
+        }
         let targets = self.panels[active].active_tab().target_paths();
         if targets.is_empty() {
             self.set_error(tr!("No file or folder selected to delete."));
@@ -2153,12 +2463,14 @@ impl App {
             self.pending_outcome = Some(Outcome::Delete {
                 targets,
                 permanent: false,
+                remote: None,
             });
             return;
         }
         self.modal = Some(Modal::Delete(DeleteDialog {
             targets,
             permanent: effective_permanent,
+            remote: None,
         }));
     }
 
@@ -2207,9 +2519,11 @@ impl App {
             return;
         }
         let active = self.active;
-        if self.panels[active].active_tab().is_archive() {
+        if self.panels[active].active_tab().is_archive()
+            || self.panels[active].active_tab().is_remote()
+        {
             self.set_error(tr!(
-                "Multi-rename inside an archive is not supported. Extract first."
+                "Multi-rename is only available for local filesystem folders."
             ));
             return;
         }
@@ -2352,9 +2666,11 @@ impl App {
             return;
         }
         let active = self.active;
-        if self.panels[active].active_tab().is_archive() {
+        if self.panels[active].active_tab().is_archive()
+            || self.panels[active].active_tab().is_remote()
+        {
             self.set_error(tr!(
-                "Copying archive entries to the clipboard is not supported. Extract with F5 first."
+                "Clipboard copy/cut is only available for local filesystem files."
             ));
             return;
         }
@@ -2387,9 +2703,11 @@ impl App {
             return;
         }
         let active = self.active;
-        if self.panels[active].active_tab().is_archive() {
+        if self.panels[active].active_tab().is_archive()
+            || self.panels[active].active_tab().is_remote()
+        {
             self.set_error(tr!(
-                "Cannot paste into an archive. Open a filesystem folder first."
+                "Cannot paste into an archive or remote panel. Open a local folder first."
             ));
             return;
         }
@@ -2538,6 +2856,12 @@ impl App {
             return;
         }
         let active = self.active;
+        if root_override.is_none() && self.panels[active].active_tab().is_remote() {
+            self.set_error(tr!(
+                "Find Files is only available for local filesystem folders."
+            ));
+            return;
+        }
         let (root_display, base_dir, filter) = {
             let tab = self.panels[active].active_tab();
             let base = root_override.unwrap_or_else(|| tab.path.clone());
@@ -2618,6 +2942,8 @@ impl App {
         }
         if self.panels[LEFT].active_tab().is_archive()
             || self.panels[RIGHT].active_tab().is_archive()
+            || self.panels[LEFT].active_tab().is_remote()
+            || self.panels[RIGHT].active_tab().is_remote()
         {
             self.set_error(tr!(
                 "Compare by content is only available for filesystem files in both panels."
@@ -2683,7 +3009,11 @@ impl App {
         }
         let left_tab = self.panels[LEFT].active_tab();
         let right_tab = self.panels[RIGHT].active_tab();
-        if left_tab.is_archive() || right_tab.is_archive() {
+        if left_tab.is_archive()
+            || right_tab.is_archive()
+            || left_tab.is_remote()
+            || right_tab.is_remote()
+        {
             self.set_error(tr!(
                 "Synchronize directories is only available for filesystem folders in both panels."
             ));
@@ -2722,6 +3052,8 @@ impl App {
         }
         if self.panels[LEFT].active_tab().is_archive()
             || self.panels[RIGHT].active_tab().is_archive()
+            || self.panels[LEFT].active_tab().is_remote()
+            || self.panels[RIGHT].active_tab().is_remote()
         {
             self.set_error(tr!(
                 "Compare file lists is only available for filesystem folders in both panels."
@@ -2817,6 +3149,450 @@ impl App {
         self.transfer_queue.open = !self.transfer_queue.open;
     }
 
+    /// 開啟遠端連線管理員（FTP / FTPS / SFTP）。
+    fn start_remote_manager(&mut self) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        let selected = if self.remote_profiles.is_empty() {
+            None
+        } else {
+            Some(0)
+        };
+        let draft = selected
+            .and_then(|i| self.remote_profiles.get(i).cloned())
+            .unwrap_or_default();
+        let port_input = draft.port.to_string();
+        self.modal = Some(Modal::RemoteManager(RemoteManagerDialog {
+            panel: self.active,
+            profiles: self.remote_profiles.clone(),
+            selected,
+            draft,
+            port_input,
+            password: String::new(),
+            connecting: false,
+            error: None,
+            needs_save: false,
+        }));
+    }
+
+    /// 中斷指定面板（預設作用中面板）的遠端連線並切回本機目錄。
+    fn disconnect_remote_panel(&mut self, panel: usize) {
+        let Some(remote) = self.panels[panel].active_tab().remote_location().cloned() else {
+            self.set_status(tr!("Active panel is not connected to a remote server."));
+            return;
+        };
+        let show_hidden = self.show_hidden;
+        let dirs_first = self.dirs_first;
+        if let Err(err) = self.panels[panel]
+            .active_tab_mut()
+            .leave_remote(show_hidden, dirs_first)
+        {
+            self.set_error(tr!("Failed to return to local folder: {}", err));
+        } else {
+            self.set_status(tr!("Disconnected from {}", remote.profile_name));
+        }
+        self.prune_unused_remote_sessions();
+    }
+
+    /// 清除所有已沒有任何分頁引用的遠端工作階段。
+    fn prune_unused_remote_sessions(&mut self) {
+        let used: HashSet<u64> = self
+            .panels
+            .iter()
+            .flat_map(|p| p.tabs.iter())
+            .filter_map(|t| t.remote_location().map(|r| r.session_id))
+            .collect();
+        let stale: Vec<u64> = self
+            .remote_sessions
+            .keys()
+            .copied()
+            .filter(|id| !used.contains(id))
+            .collect();
+        for id in stale {
+            if let Some(session) = self.remote_sessions.remove(&id) {
+                // 在背景關閉 socket 避免斷線握手拖慢主執行緒。
+                thread::spawn(move || session.disconnect());
+            }
+        }
+    }
+
+    /// 在背景建立遠端連線並讀取初始目錄清單。
+    fn spawn_remote_connect(&mut self, panel: usize, spec: RemoteConnectionSpec) {
+        let (tx, rx) = mpsc::channel();
+        let repaint = self.repaint_ctx.clone();
+        self.remote_tasks.push(PendingRemoteTask { receiver: rx });
+        self.set_status(tr!("Connecting to {}...", spec.profile.endpoint_label()));
+        thread::spawn(move || {
+            let event = match RemoteSession::connect(spec) {
+                Ok((session, initial_dir)) => match session.list_dir(&initial_dir) {
+                    Ok(entries) => RemoteTaskEvent::Connected {
+                        panel,
+                        session,
+                        remote_dir: initial_dir,
+                        entries,
+                    },
+                    Err(err) => {
+                        session.disconnect();
+                        RemoteTaskEvent::ConnectFailed(err.to_string())
+                    }
+                },
+                Err(err) => RemoteTaskEvent::ConnectFailed(err.to_string()),
+            };
+            let _ = tx.send(event);
+            if let Some(ctx) = repaint {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// 在背景列出指定遠端目錄（供進入子資料夾、回上層、歷史跳轉、路徑列輸入與 F2 刷新使用）。
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_remote_list_dir(
+        &mut self,
+        panel: usize,
+        mut location: RemoteLocation,
+        target_dir: String,
+        push_history: bool,
+        history_step: Option<bool>,
+        status_override: Option<String>,
+        select_name: Option<String>,
+    ) {
+        let Some(session) = self.remote_sessions.get(&location.session_id).cloned() else {
+            self.set_error(tr!("Remote session is no longer connected."));
+            return;
+        };
+        location.remote_dir = normalize_remote_path(&target_dir);
+        let dir_for_worker = location.remote_dir.clone();
+        let (tx, rx) = mpsc::channel();
+        let repaint = self.repaint_ctx.clone();
+        self.remote_tasks.push(PendingRemoteTask { receiver: rx });
+        self.set_status(tr!("Loading remote folder {}...", dir_for_worker));
+        thread::spawn(move || {
+            let event = match session.list_dir(&dir_for_worker) {
+                Ok(entries) => RemoteTaskEvent::Listed {
+                    panel,
+                    location,
+                    entries,
+                    push_history,
+                    history_step,
+                    status_override,
+                    select_name,
+                },
+                Err(err) => RemoteTaskEvent::OpFailed {
+                    title: tr!("Cannot open remote folder").to_string(),
+                    message: err.to_string(),
+                },
+            };
+            let _ = tx.send(event);
+            if let Some(ctx) = repaint {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// 在背景於遠端建立資料夾並重新讀取目錄。
+    fn spawn_remote_mkdir(&mut self, panel: usize, location: RemoteLocation, name: String) {
+        let Some(session) = self.remote_sessions.get(&location.session_id).cloned() else {
+            self.set_error(tr!("Remote session is no longer connected."));
+            return;
+        };
+        let target = join_remote_path(&location.remote_dir, &name);
+        let list_dir = location.remote_dir.clone();
+        let (tx, rx) = mpsc::channel();
+        let repaint = self.repaint_ctx.clone();
+        self.remote_tasks.push(PendingRemoteTask { receiver: rx });
+        thread::spawn(move || {
+            let event = match session.mkdir(&target) {
+                Ok(()) => match session.list_dir(&list_dir) {
+                    Ok(entries) => RemoteTaskEvent::Listed {
+                        panel,
+                        location,
+                        entries,
+                        push_history: false,
+                        history_step: None,
+                        status_override: Some(tr!("Created remote folder: {}", target)),
+                        select_name: Some(name),
+                    },
+                    Err(err) => RemoteTaskEvent::OpFailed {
+                        title: tr!("Create folder failed").to_string(),
+                        message: err.to_string(),
+                    },
+                },
+                Err(err) => RemoteTaskEvent::OpFailed {
+                    title: tr!("Create folder failed").to_string(),
+                    message: err.to_string(),
+                },
+            };
+            let _ = tx.send(event);
+            if let Some(ctx) = repaint {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// 在背景執行遠端改名並重新讀取目錄。
+    fn spawn_remote_rename(
+        &mut self,
+        panel: usize,
+        location: RemoteLocation,
+        old_name: String,
+        new_name: String,
+    ) {
+        let Some(session) = self.remote_sessions.get(&location.session_id).cloned() else {
+            self.set_error(tr!("Remote session is no longer connected."));
+            return;
+        };
+        let from = join_remote_path(&location.remote_dir, &old_name);
+        let to = join_remote_path(&location.remote_dir, &new_name);
+        let list_dir = location.remote_dir.clone();
+        let (tx, rx) = mpsc::channel();
+        let repaint = self.repaint_ctx.clone();
+        self.remote_tasks.push(PendingRemoteTask { receiver: rx });
+        thread::spawn(move || {
+            let event = match session.rename(&from, &to) {
+                Ok(()) => match session.list_dir(&list_dir) {
+                    Ok(entries) => RemoteTaskEvent::Listed {
+                        panel,
+                        location,
+                        entries,
+                        push_history: false,
+                        history_step: None,
+                        status_override: Some(tr!("Renamed {} to {}", old_name, new_name)),
+                        select_name: Some(new_name),
+                    },
+                    Err(err) => RemoteTaskEvent::OpFailed {
+                        title: tr!("Rename failed").to_string(),
+                        message: err.to_string(),
+                    },
+                },
+                Err(err) => RemoteTaskEvent::OpFailed {
+                    title: tr!("Rename failed").to_string(),
+                    message: err.to_string(),
+                },
+            };
+            let _ = tx.send(event);
+            if let Some(ctx) = repaint {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// 在背景讀取遠端檔案前綴位元組，完成後開啟獨立 Lister 視窗檢視。
+    fn spawn_remote_view_file(&mut self, location: &RemoteLocation, entry: &FileEntry) {
+        let Some(session) = self.remote_sessions.get(&location.session_id).cloned() else {
+            self.set_error(tr!("Remote session is no longer connected."));
+            return;
+        };
+        let remote_path = join_remote_path(&location.remote_dir, &entry.name);
+        let remote_url = format!("{}{}", location.endpoint, remote_path);
+        let display_name = entry.name.clone();
+        let total_size = entry.size;
+        let max_bytes = if is_image_extension(&display_name) {
+            (MAX_IMAGE_BYTES as usize).min(8 * 1024 * 1024)
+        } else {
+            self.prefs.viewer_max_mb.saturating_mul(1024 * 1024)
+        };
+        let (tx, rx) = mpsc::channel();
+        let repaint = self.repaint_ctx.clone();
+        self.remote_tasks.push(PendingRemoteTask { receiver: rx });
+        self.set_status(tr!("Loading remote file {}...", display_name));
+        thread::spawn(move || {
+            let event = match session.read_file_prefix(&remote_path, max_bytes) {
+                Ok(bytes) => RemoteTaskEvent::PreviewLoaded {
+                    display_name,
+                    remote_url,
+                    bytes,
+                    total_size,
+                },
+                Err(err) => RemoteTaskEvent::OpFailed {
+                    title: tr!("Cannot view remote file").to_string(),
+                    message: err.to_string(),
+                },
+            };
+            let _ = tx.send(event);
+            if let Some(ctx) = repaint {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// 以背景進度視窗執行遠端檔案／資料夾遞迴刪除。
+    fn spawn_remote_delete_job(
+        &mut self,
+        ctx: &egui::Context,
+        spec: RemoteConnectionSpec,
+        items: Vec<RemoteItem>,
+    ) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        let total = items.len() as u64;
+        let (tx, cancel, pause_gate) =
+            self.begin_job(JobKind::Delete, false, tr!("Deleting"), total, 0);
+        let repaint_ctx = ctx.clone();
+        thread::spawn(move || {
+            let progress_tx = tx.clone();
+            let cb_cancel = cancel.clone();
+            let cb_pause = pause_gate.clone();
+            let cb_ctx = repaint_ctx.clone();
+            let mut last_emit = Instant::now() - Duration::from_secs(1);
+            let result = remote::delete_remote_controlled(&spec, &items, &cancel, |p| {
+                cb_pause.wait_if_paused(&cb_cancel);
+                if cb_cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                if last_emit.elapsed() >= Duration::from_millis(50) {
+                    last_emit = Instant::now();
+                    let _ = progress_tx.send(JobEvent::Progress(p.clone()));
+                    cb_ctx.request_repaint();
+                }
+            })
+            .map_err(|err| match err {
+                OpError::Cancelled(report) => JobFailure::Cancelled(report),
+                OpError::Io(io_err) => JobFailure::Message(io_err.to_string()),
+            });
+            let _ = tx.send(JobEvent::Finished(result));
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    /// 輪詢非同步遠端控制工作的回傳結果。
+    fn poll_remote_task(&mut self, ctx: &egui::Context) {
+        if self.remote_tasks.is_empty() {
+            return;
+        }
+        let mut ready = Vec::new();
+        let mut disconnected = false;
+        let mut still_running = Vec::with_capacity(self.remote_tasks.len());
+        for task in self.remote_tasks.drain(..) {
+            match task.receiver.try_recv() {
+                Ok(ev) => ready.push(ev),
+                Err(mpsc::TryRecvError::Empty) => still_running.push(task),
+                Err(mpsc::TryRecvError::Disconnected) => disconnected = true,
+            }
+        }
+        self.remote_tasks = still_running;
+        if !self.remote_tasks.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+        if disconnected {
+            if let Some(Modal::RemoteManager(dialog)) = &mut self.modal {
+                dialog.connecting = false;
+                dialog.error = Some(tr!("Remote worker ended unexpectedly.").to_string());
+            } else {
+                self.set_error(tr!("Remote worker ended unexpectedly."));
+            }
+        }
+
+        for event in ready {
+            match event {
+                RemoteTaskEvent::Connected {
+                    panel,
+                    session,
+                    remote_dir,
+                    entries,
+                } => {
+                    let id = self.next_remote_session_id;
+                    self.next_remote_session_id += 1;
+                    let profile = session.spec().profile.clone();
+                    let location = RemoteLocation {
+                        session_id: id,
+                        protocol: profile.protocol,
+                        profile_name: profile.display_name(),
+                        endpoint: profile.endpoint_label(),
+                        remote_dir: remote_dir.clone(),
+                    };
+                    self.remote_sessions.insert(id, session);
+                    let show_hidden = self.show_hidden;
+                    let dirs_first = self.dirs_first;
+                    self.panels[panel].active_tab_mut().set_remote_listing(
+                        location.clone(),
+                        entries,
+                        show_hidden,
+                        dirs_first,
+                        true,
+                    );
+                    self.active = panel;
+                    if matches!(self.modal, Some(Modal::RemoteManager(_))) {
+                        self.modal = None;
+                    }
+                    self.prune_unused_remote_sessions();
+                    self.set_status(tr!(
+                        "Connected to {}",
+                        format_remote_url(&profile, &remote_dir)
+                    ));
+                }
+                RemoteTaskEvent::ConnectFailed(err) => {
+                    if let Some(Modal::RemoteManager(dialog)) = &mut self.modal {
+                        dialog.connecting = false;
+                        dialog.error = Some(err.clone());
+                    }
+                    self.set_error(tr!("Connection failed: {}", err));
+                }
+                RemoteTaskEvent::Listed {
+                    panel,
+                    location,
+                    entries,
+                    push_history,
+                    history_step,
+                    status_override,
+                    select_name,
+                } => {
+                    let show_hidden = self.show_hidden;
+                    let dirs_first = self.dirs_first;
+                    let tab = self.panels[panel].active_tab_mut();
+                    tab.set_remote_listing(
+                        location.clone(),
+                        entries,
+                        show_hidden,
+                        dirs_first,
+                        push_history,
+                    );
+                    if let Some(forward) = history_step {
+                        tab.commit_history_step(forward);
+                    }
+                    if let Some(name) = select_name
+                        && let Some(pos) = tab.entries.iter().position(|e| e.name == name)
+                    {
+                        tab.set_cursor(pos);
+                    }
+                    if let Some(msg) = status_override {
+                        self.set_status(msg);
+                    } else {
+                        self.set_status(tr!(
+                            "Remote folder: {}{}",
+                            location.endpoint,
+                            location.remote_dir
+                        ));
+                    }
+                }
+                RemoteTaskEvent::OpFailed { title, message } => {
+                    self.set_error(format!("{}: {}", title, message));
+                }
+                RemoteTaskEvent::PreviewLoaded {
+                    display_name,
+                    remote_url,
+                    bytes,
+                    total_size,
+                } => {
+                    let status = tr!("Viewing: {}", display_name);
+                    if self.push_lister_window(
+                        ListerSource::RemoteBuffer {
+                            display_name,
+                            remote_url,
+                            bytes,
+                            total_size,
+                        },
+                        false,
+                    ) {
+                        self.set_status(status);
+                    }
+                }
+            }
+        }
+    }
+
     /// 將傳輸規格加入背景作業佇列並立即輪詢啟動（若佇列空閒且未暫停）。
     fn enqueue_transfer(&mut self, ctx: &egui::Context, panel: usize, spec: TransferSpec) {
         self.active = panel;
@@ -2855,6 +3631,8 @@ impl App {
             TransferJobKind::Move => JobKind::Move,
             TransferJobKind::Extract => JobKind::Extract,
             TransferJobKind::Compress => JobKind::Compress,
+            TransferJobKind::Download => JobKind::Download,
+            TransferJobKind::Upload => JobKind::Upload,
         };
         let clear_cut = spec.clear_cut_on_success();
         let item = QueuedTransfer {
@@ -2869,7 +3647,7 @@ impl App {
         self.job = Some(BackgroundJob {
             kind,
             channel: JobChannel::Transfer {
-                item: running.item,
+                item: Box::new(running.item),
                 receiver: running.receiver,
             },
             cancel: running.cancel,
@@ -4256,6 +5034,8 @@ impl App {
             Command::CombineFiles => self.start_combine_files(),
             Command::CommandHistory => self.show_command_history(),
             Command::TransferManager => self.toggle_transfer_manager(),
+            Command::RemoteConnect => self.start_remote_manager(),
+            Command::RemoteDisconnect => self.disconnect_remote_panel(self.active),
         }
     }
 
@@ -4364,6 +5144,26 @@ impl App {
         }
         let panel = state.panel;
         let tab_idx = state.tab_idx;
+        // 遠端面板慢點兩下就地改名：驗證遠端檔名後非同步呼叫遠端 rename。
+        if let Some(rem) = self.panels[panel]
+            .tabs
+            .get(tab_idx)
+            .and_then(|tab| tab.remote_location().cloned())
+        {
+            match validate_remote_segment(&new_name) {
+                Ok(valid) => {
+                    self.spawn_remote_rename(panel, rem, state.original_name, valid.to_string());
+                }
+                Err(err) => {
+                    self.set_error(tr!("Cannot rename {}: {}", state.original_name, err));
+                    if keep_open_on_error {
+                        state.needs_init_focus = true;
+                        self.inline_rename = Some(state);
+                    }
+                }
+            }
+            return;
+        }
         // 使用者同一幀可能已點選其他列；僅在游標仍停在被改名項目時才移到新名稱。
         let cursor_on_renamed = self.panels[panel]
             .tabs
@@ -4429,12 +5229,34 @@ impl App {
             Action::OpenHotlist(panel) => {
                 self.start_hotlist(panel);
             }
+            Action::DisconnectRemote(panel) => {
+                self.active = panel;
+                self.disconnect_remote_panel(panel);
+            }
             Action::CycleViewMode(panel) => {
                 let next = self.panel_view_modes[panel].next();
                 self.set_panel_view_mode(panel, next);
             }
             Action::NavigateText { panel, text } => {
                 self.active = panel;
+                if let Some(rem) = self.panels[panel].active_tab().remote_location().cloned() {
+                    let trimmed = text.trim();
+                    let next_dir = if let Some(rest) = trimmed.strip_prefix(&rem.endpoint) {
+                        normalize_remote_path(rest)
+                    } else if trimmed.starts_with('/') {
+                        normalize_remote_path(trimmed)
+                    } else if !trimmed.is_empty() {
+                        join_remote_path(&rem.remote_dir, trimmed)
+                    } else {
+                        rem.remote_dir.clone()
+                    };
+                    self.panels[panel].active_tab_mut().path_input =
+                        self.panels[panel].active_tab().display_path();
+                    if next_dir != rem.remote_dir {
+                        self.spawn_remote_list_dir(panel, rem, next_dir, true, None, None, None);
+                    }
+                    return;
+                }
                 let base = self.panels[panel].active_tab().path.clone();
                 let is_archive = self.panels[panel].active_tab().is_archive();
                 let display = self.panels[panel].active_tab().display_path();
@@ -5118,6 +5940,13 @@ impl App {
                         keymap.hint(Command::TransferManager),
                         2,
                     ),
+                    (
+                        ToolbarButton::Remote,
+                        Icon::Remote,
+                        tr!("Remote"),
+                        keymap.hint(Command::RemoteConnect),
+                        2,
+                    ),
                 ];
                 let mut prev_group: Option<u8> = None;
                 for (btn, icon, label, tip, group) in items {
@@ -5169,6 +5998,7 @@ impl App {
             Some(Icon::Checksum) => self.start_checksum_smart(ui.ctx()),
             Some(Icon::Split) => self.start_split_or_combine_smart(),
             Some(Icon::Queue) => self.toggle_transfer_manager(),
+            Some(Icon::Remote) => self.start_remote_manager(),
             _ => {}
         }
     }
@@ -5224,8 +6054,13 @@ impl App {
                         } else {
                             Tone::Silver
                         };
+                        let tab_icon = if tab.is_remote() {
+                            Icon::Remote
+                        } else {
+                            Icon::Folder
+                        };
                         let tab_resp =
-                            skin::bar_button(ui, icons, Some(Icon::Folder), &title, tone, &title);
+                            skin::bar_button(ui, icons, Some(tab_icon), &title, tone, &title);
                         if tab_resp.clicked() {
                             actions.push(Action::ActivateTab {
                                 panel: panel_idx,
@@ -5337,7 +6172,9 @@ impl App {
                     )
                     .on_hover_text(tr!("Identical files are hidden. Press F2 to restore."));
                 }
-                let avail = (ui.available_width() - 56.0).max(90.0);
+                let is_remote_tab = tab.is_remote();
+                let reserve = if is_remote_tab { 142.0 } else { 56.0 };
+                let avail = (ui.available_width() - reserve).max(90.0);
                 let in_archive_path = tab.is_archive();
                 let resp = skin::field_sized(
                     ui,
@@ -5373,6 +6210,22 @@ impl App {
                 if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
                     tab.path_input = tab.display_path();
                     resp.surrender_focus();
+                }
+                if is_remote_tab {
+                    let disconnect_tip = keymap.hint(Command::RemoteDisconnect);
+                    if skin::bar_button(
+                        ui,
+                        icons,
+                        None,
+                        tr!("Disconnect"),
+                        Tone::Red,
+                        tr!("Disconnect"),
+                    )
+                    .on_hover_text(disconnect_tip)
+                    .clicked()
+                    {
+                        actions.push(Action::DisconnectRemote(panel_idx));
+                    }
                 }
                 let view_mode_a11y = format!(
                     "{} ({})",
@@ -6369,12 +7222,30 @@ impl App {
                     self.set_error(tr!("Failed to save hotlist: {}", err));
                 }
             }
+            if let Modal::RemoteManager(dialog) = &mut modal
+                && dialog.needs_save
+            {
+                dialog.needs_save = false;
+                self.remote_profiles = dialog.profiles.clone();
+                if let Err(err) = self.save_config() {
+                    self.set_error(tr!("Failed to save remote profiles: {}", err));
+                } else {
+                    self.set_status(tr!("Remote connection profile saved."));
+                }
+            }
             if matches!(outcome, Outcome::Keep) {
                 self.modal = Some(modal);
                 return;
             }
-            // 從 Find Files 開啟獨立 Lister 視窗時保留搜尋結果視窗，方便連續檢視多筆結果。
-            if matches!(outcome, Outcome::SearchView { .. }) {
+            // 遠端連線中保留連線管理員對話框以顯示進度與錯誤；連上後由 poll_remote_task 自動關閉。
+            // 從 Find Files 開啟獨立 Lister 視窗時也保留搜尋結果視窗，方便連續檢視多筆結果。
+            if matches!(outcome, Outcome::RemoteConnect { .. }) {
+                if let Modal::RemoteManager(dialog) = &mut modal {
+                    dialog.connecting = true;
+                    dialog.error = None;
+                }
+                self.modal = Some(modal);
+            } else if matches!(outcome, Outcome::SearchView { .. }) {
                 self.modal = Some(modal);
             }
             outcome
@@ -6473,14 +7344,19 @@ impl App {
                 panel,
                 parent,
                 name,
+                remote,
             } => {
                 self.active = panel;
-                match ops::create_directory(&parent, &name) {
-                    Ok(path) => {
-                        self.refresh_both_active_panels();
-                        self.set_status(tr!("Created folder: {}", display_path(&path)));
+                if let Some(rem) = remote {
+                    self.spawn_remote_mkdir(panel, rem, name);
+                } else {
+                    match ops::create_directory(&parent, &name) {
+                        Ok(path) => {
+                            self.refresh_both_active_panels();
+                            self.set_status(tr!("Created folder: {}", display_path(&path)));
+                        }
+                        Err(err) => self.fail(tr!("Create folder failed"), err),
                     }
-                    Err(err) => self.fail(tr!("Create folder failed"), err),
                 }
             }
             Outcome::CreateFile {
@@ -6500,8 +7376,38 @@ impl App {
                     Err(err) => self.fail(tr!("Create file failed"), err),
                 }
             }
-            Outcome::Delete { targets, permanent } => {
-                self.spawn_delete_job(ctx, targets, permanent);
+            Outcome::Delete {
+                targets,
+                permanent,
+                remote,
+            } => {
+                if let Some((spec, items)) = remote {
+                    self.spawn_remote_delete_job(ctx, spec, items);
+                } else {
+                    self.spawn_delete_job(ctx, targets, permanent);
+                }
+            }
+            Outcome::RemoteConnect { panel, spec } => {
+                self.spawn_remote_connect(panel, spec);
+            }
+            Outcome::RemoteTransfer {
+                panel,
+                spec,
+                enqueue,
+            } => {
+                if enqueue {
+                    self.enqueue_transfer(ctx, panel, spec);
+                } else {
+                    self.spawn_transfer_foreground(ctx, panel, spec);
+                }
+            }
+            Outcome::RemoteRename {
+                panel,
+                location,
+                old_name,
+                new_name,
+            } => {
+                self.spawn_remote_rename(panel, location, old_name, new_name);
             }
             Outcome::Navigate { panel, path } => {
                 self.active = panel;
@@ -6748,10 +7654,12 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.repaint_ctx = Some(ui.ctx().clone());
         self.last_window_size = ui.max_rect().size();
         self.follow_system_theme(ui.ctx());
         self.poll_job();
         self.poll_transfer_queue(ui.ctx());
+        self.poll_remote_task(ui.ctx());
         self.poll_space_calc(ui.ctx());
         self.poll_inline_rename(ui.ctx());
         self.thumbnails.poll(ui.ctx());
@@ -6867,6 +7775,10 @@ impl Drop for App {
             job.wait_until(deadline);
         }
         self.transfer_queue.wait_active_until(deadline);
+        // 優雅關閉所有尚在連線中的遠端工作階段。
+        for (_, session) in self.remote_sessions.drain() {
+            session.disconnect();
+        }
         if !self.config_load_failed && self.prefs.save_on_exit {
             let _ = self.save_config();
         }
@@ -7145,6 +8057,7 @@ enum Action {
         path: PathBuf,
     },
     OpenHotlist(usize),
+    DisconnectRemote(usize),
     CycleViewMode(usize),
     NavigateText {
         panel: usize,
@@ -7443,6 +8356,8 @@ struct MkdirDialog {
     parent: PathBuf,
     name: String,
     error: Option<String>,
+    /// 若在遠端面板建資料夾，保存遠端位置。
+    remote: Option<RemoteLocation>,
 }
 
 struct NewFileDialog {
@@ -7455,6 +8370,55 @@ struct NewFileDialog {
 struct DeleteDialog {
     targets: Vec<PathBuf>,
     permanent: bool,
+    /// 若在遠端面板刪除，保存連線規格與遠端項目清單。
+    remote: Option<(RemoteConnectionSpec, Vec<RemoteItem>)>,
+}
+
+/// 遠端連線管理員對話框狀態（FTP / FTPS / SFTP）。
+struct RemoteManagerDialog {
+    panel: usize,
+    profiles: Vec<RemoteProfile>,
+    selected: Option<usize>,
+    draft: RemoteProfile,
+    /// 埠號輸入緩衝（避免清空再輸入時被強制補 0）。
+    port_input: String,
+    /// 僅存於記憶體的密碼／私鑰口令，絕不寫入設定檔。
+    password: String,
+    connecting: bool,
+    error: Option<String>,
+    needs_save: bool,
+}
+
+/// 遠端傳輸方向與必要規格。
+enum RemoteTransferDirection {
+    Download {
+        spec: RemoteConnectionSpec,
+        items: Vec<RemoteItem>,
+        base_local_dir: PathBuf,
+    },
+    Upload {
+        spec: RemoteConnectionSpec,
+        sources: Vec<PathBuf>,
+        endpoint: String,
+    },
+}
+
+/// 遠端上傳／下載確認對話框（支援前景執行與 `Queue (F2)` 背景排隊）。
+struct RemoteTransferDialog {
+    panel: usize,
+    direction: RemoteTransferDirection,
+    target_input: String,
+    overwrite_existing: bool,
+    error: Option<String>,
+}
+
+/// 遠端單項改名對話框（Shift+F6）。
+struct RemoteRenameDialog {
+    panel: usize,
+    location: RemoteLocation,
+    original_name: String,
+    new_name: String,
+    error: Option<String>,
 }
 
 struct SelectMaskDialog {
@@ -7532,6 +8496,9 @@ enum Modal {
     Compare(CompareDialog),
     Sync(SyncDialog),
     Settings(Box<SettingsDialog>),
+    RemoteManager(RemoteManagerDialog),
+    RemoteTransfer(RemoteTransferDialog),
+    RemoteRename(RemoteRenameDialog),
 }
 
 enum Outcome {
@@ -7571,6 +8538,7 @@ enum Outcome {
         panel: usize,
         parent: PathBuf,
         name: String,
+        remote: Option<RemoteLocation>,
     },
     CreateFile {
         panel: usize,
@@ -7580,6 +8548,22 @@ enum Outcome {
     Delete {
         targets: Vec<PathBuf>,
         permanent: bool,
+        remote: Option<(RemoteConnectionSpec, Vec<RemoteItem>)>,
+    },
+    RemoteConnect {
+        panel: usize,
+        spec: RemoteConnectionSpec,
+    },
+    RemoteTransfer {
+        panel: usize,
+        spec: TransferSpec,
+        enqueue: bool,
+    },
+    RemoteRename {
+        panel: usize,
+        location: RemoteLocation,
+        old_name: String,
+        new_name: String,
     },
     Navigate {
         panel: usize,
@@ -7684,6 +8668,13 @@ fn build_quick_preview(
             QuickPreview::Folder(
                 tr!("Parent folder\nPress Enter or Backspace to go up.").to_string(),
             ),
+        );
+    }
+    if let Some(rem) = &tab.remote {
+        let url = format!("{}{}", rem.endpoint, entry.path.to_string_lossy());
+        return (
+            key,
+            QuickPreview::Folder(tr!("Remote item\n{}\nPress F3 to view.", url)),
         );
     }
     if entry.is_dir_like() {
@@ -7921,6 +8912,18 @@ fn format_job_success(kind: JobKind, report: &OpReport) -> String {
             format_size(report.copied_bytes),
             skipped
         ),
+        JobKind::Download => tr!(
+            "Downloaded {} file(s), {} bytes{}",
+            report.copied_files,
+            format_size(report.copied_bytes),
+            skipped
+        ),
+        JobKind::Upload => tr!(
+            "Uploaded {} file(s), {} bytes{}",
+            report.copied_files,
+            format_size(report.copied_bytes),
+            skipped
+        ),
         JobKind::Sync => tr!(
             "Synchronized: {} copied, {} deleted{}",
             report.copied_files,
@@ -7984,6 +8987,9 @@ fn render_modal(
         Modal::Compare(dialog) => render_compare_dialog(ctx, dialog),
         Modal::Sync(dialog) => render_sync_dialog(ctx, dialog),
         Modal::Settings(dialog) => render_settings_dialog(ctx, dialog, icons),
+        Modal::RemoteManager(dialog) => render_remote_manager_dialog(ctx, dialog),
+        Modal::RemoteTransfer(dialog) => render_remote_transfer_dialog(ctx, dialog),
+        Modal::RemoteRename(dialog) => render_remote_rename_dialog(ctx, dialog),
     }
 }
 
@@ -8422,19 +9428,35 @@ fn render_mkdir_dialog(ctx: &egui::Context, dialog: &mut MkdirDialog) -> Outcome
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if skin::button_tone(ui, tr!("Create"), Tone::Blue).clicked() {
-                    match ops::validate_item_name(&dialog.name) {
-                        Err(err) => dialog.error = Some(err),
-                        Ok(()) => {
-                            let path = dialog.parent.join(dialog.name.trim());
-                            if path.exists() {
-                                dialog.error =
-                                    Some(tr!("An item with this name already exists.").to_string());
-                            } else {
+                    if let Some(rem) = dialog.remote.clone() {
+                        match validate_remote_segment(&dialog.name) {
+                            Err(err) => dialog.error = Some(err.to_string()),
+                            Ok(valid) => {
                                 outcome = Outcome::CreateDir {
                                     panel: dialog.panel,
                                     parent: dialog.parent.clone(),
-                                    name: dialog.name.trim().to_string(),
+                                    name: valid.to_string(),
+                                    remote: Some(rem),
                                 };
+                            }
+                        }
+                    } else {
+                        match ops::validate_item_name(&dialog.name) {
+                            Err(err) => dialog.error = Some(err),
+                            Ok(()) => {
+                                let path = dialog.parent.join(dialog.name.trim());
+                                if path.exists() {
+                                    dialog.error = Some(
+                                        tr!("An item with this name already exists.").to_string(),
+                                    );
+                                } else {
+                                    outcome = Outcome::CreateDir {
+                                        panel: dialog.panel,
+                                        parent: dialog.parent.clone(),
+                                        name: dialog.name.trim().to_string(),
+                                        remote: None,
+                                    };
+                                }
                             }
                         }
                     }
@@ -8538,7 +9560,471 @@ fn render_delete_dialog(ctx: &egui::Context, dialog: &mut DeleteDialog) -> Outco
                     outcome = Outcome::Delete {
                         targets: dialog.targets.clone(),
                         permanent: dialog.permanent,
+                        remote: dialog.remote.clone(),
                     };
+                }
+                if skin::button(ui, tr!("Cancel")).clicked() {
+                    outcome = Outcome::Close;
+                }
+            });
+        });
+    outcome
+}
+
+/// 繪製遠端連線管理員（FTP / FTPS / SFTP）擬物化對話框。
+fn render_remote_manager_dialog(ctx: &egui::Context, dialog: &mut RemoteManagerDialog) -> Outcome {
+    let mut outcome = Outcome::Keep;
+    egui::Window::new(tr!("Remote Connections (FTP / SFTP)"))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(660.0)
+        .show(ctx, |ui| {
+            skin::dialog_header_strip(ui, tr!("Remote Connections"));
+            ui.label(
+                RichText::new(tr!(
+                    "Connect to SFTP, FTPS, or FTP servers. Passwords are kept in memory only."
+                ))
+                .small()
+                .color(text_gray()),
+            );
+            ui.add_space(6.0);
+            ui.horizontal_top(|ui| {
+                // 左側：已儲存連線清單與新增／刪除控制。
+                ui.vertical(|ui| {
+                    ui.set_width(190.0);
+                    ui.label(RichText::new(tr!("Saved connections")).strong());
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("remote_profiles_list")
+                        .max_height(190.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if dialog.profiles.is_empty() {
+                                ui.label(
+                                    RichText::new(tr!("No saved connections yet."))
+                                        .small()
+                                        .color(text_gray()),
+                                );
+                            }
+                            for idx in 0..dialog.profiles.len() {
+                                let p = &dialog.profiles[idx];
+                                let selected = dialog.selected == Some(idx);
+                                let label =
+                                    format!("[{}] {}", p.protocol.label(), p.display_name());
+                                if skin::selectable_row(ui, selected, &label).clicked()
+                                    && !dialog.connecting
+                                {
+                                    dialog.selected = Some(idx);
+                                    dialog.draft = dialog.profiles[idx].clone();
+                                    dialog.port_input = dialog.draft.port.to_string();
+                                    dialog.password.clear();
+                                    dialog.error = None;
+                                }
+                            }
+                        });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if skin::enabled_button(ui, !dialog.connecting, tr!("New"), Tone::Silver)
+                            .clicked()
+                        {
+                            dialog.selected = None;
+                            dialog.draft = RemoteProfile::default();
+                            dialog.port_input = dialog.draft.port.to_string();
+                            dialog.password.clear();
+                            dialog.error = None;
+                        }
+                        let can_delete = !dialog.connecting && dialog.selected.is_some();
+                        if skin::enabled_button(ui, can_delete, tr!("Delete"), Tone::Red).clicked()
+                            && let Some(idx) = dialog.selected
+                        {
+                            dialog.profiles.remove(idx);
+                            if dialog.profiles.is_empty() {
+                                dialog.selected = None;
+                                dialog.draft = RemoteProfile::default();
+                            } else {
+                                let next = idx.min(dialog.profiles.len() - 1);
+                                dialog.selected = Some(next);
+                                dialog.draft = dialog.profiles[next].clone();
+                            }
+                            dialog.port_input = dialog.draft.port.to_string();
+                            dialog.password.clear();
+                            dialog.error = None;
+                            dialog.needs_save = true;
+                        }
+                    });
+                });
+
+                ui.add_space(10.0);
+
+                // 右側：單一連線編輯表單。
+                ui.vertical(|ui| {
+                    ui.set_min_width(430.0);
+                    ui.add_enabled_ui(!dialog.connecting, |ui| {
+                        egui::Grid::new("remote_profile_grid")
+                            .num_columns(2)
+                            .spacing([8.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label(tr!("Name:"));
+                                skin::field(
+                                    ui,
+                                    egui::TextEdit::singleline(&mut dialog.draft.name)
+                                        .desired_width(310.0)
+                                        .hint_text(tr!("Optional display name")),
+                                );
+                                ui.end_row();
+
+                                ui.label(tr!("Protocol:"));
+                                let prev_proto = dialog.draft.protocol;
+                                egui::ComboBox::from_id_salt("remote_protocol_combo")
+                                    .selected_text(dialog.draft.protocol.label())
+                                    .width(120.0)
+                                    .show_ui(ui, |ui| {
+                                        for proto in RemoteProtocol::ALL {
+                                            ui.selectable_value(
+                                                &mut dialog.draft.protocol,
+                                                proto,
+                                                proto.label(),
+                                            );
+                                        }
+                                    });
+                                if dialog.draft.protocol != prev_proto
+                                    && dialog.port_input.trim()
+                                        == prev_proto.default_port().to_string()
+                                {
+                                    dialog.draft.port = dialog.draft.protocol.default_port();
+                                    dialog.port_input = dialog.draft.port.to_string();
+                                }
+                                ui.end_row();
+
+                                ui.label(tr!("Host:"));
+                                ui.horizontal(|ui| {
+                                    skin::field(
+                                        ui,
+                                        egui::TextEdit::singleline(&mut dialog.draft.host)
+                                            .desired_width(215.0)
+                                            .font(TextStyle::Monospace)
+                                            .hint_text("example.com"),
+                                    );
+                                    ui.label(tr!("Port:"));
+                                    skin::field(
+                                        ui,
+                                        egui::TextEdit::singleline(&mut dialog.port_input)
+                                            .desired_width(56.0)
+                                            .font(TextStyle::Monospace),
+                                    );
+                                });
+                                ui.end_row();
+
+                                ui.label(tr!("Username:"));
+                                skin::field(
+                                    ui,
+                                    egui::TextEdit::singleline(&mut dialog.draft.username)
+                                        .desired_width(310.0)
+                                        .font(TextStyle::Monospace),
+                                );
+                                ui.end_row();
+
+                                let pw_label = if dialog.draft.protocol == RemoteProtocol::Sftp
+                                    && !dialog.draft.key_path.trim().is_empty()
+                                {
+                                    tr!("Key passphrase:")
+                                } else {
+                                    tr!("Password:")
+                                };
+                                ui.label(pw_label);
+                                skin::field(
+                                    ui,
+                                    egui::TextEdit::singleline(&mut dialog.password)
+                                        .password(true)
+                                        .desired_width(310.0)
+                                        .hint_text(tr!("Not saved to disk")),
+                                );
+                                ui.end_row();
+
+                                ui.label(tr!("Remote folder:"));
+                                skin::field(
+                                    ui,
+                                    egui::TextEdit::singleline(&mut dialog.draft.remote_dir)
+                                        .desired_width(310.0)
+                                        .font(TextStyle::Monospace)
+                                        .hint_text("/"),
+                                );
+                                ui.end_row();
+
+                                if dialog.draft.protocol == RemoteProtocol::Sftp {
+                                    ui.label(tr!("Private key:"));
+                                    skin::field(
+                                        ui,
+                                        egui::TextEdit::singleline(&mut dialog.draft.key_path)
+                                            .desired_width(310.0)
+                                            .font(TextStyle::Monospace)
+                                            .hint_text(tr!("Optional SSH key path")),
+                                    );
+                                    ui.end_row();
+                                }
+
+                                if dialog.draft.protocol == RemoteProtocol::Ftps {
+                                    ui.label("");
+                                    skin::checkbox(
+                                        ui,
+                                        &mut dialog.draft.accept_invalid_certs,
+                                        tr!("Accept self-signed TLS certificate"),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                });
+            });
+
+            if dialog.connecting {
+                ui.add_space(4.0);
+                ui.colored_label(accent_blue(), tr!("Connecting..."));
+            }
+            if let Some(err) = &dialog.error {
+                ui.add_space(4.0);
+                ui.colored_label(error_red(), err);
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let save_clicked =
+                    skin::enabled_button(ui, !dialog.connecting, tr!("Save"), Tone::Silver)
+                        .clicked();
+                let connect_clicked =
+                    skin::enabled_button(ui, !dialog.connecting, tr!("Connect"), Tone::Blue)
+                        .clicked()
+                        || (!dialog.connecting
+                            && ctx.input(|i| i.key_pressed(Key::Enter) && i.modifiers.is_none()));
+                let close_clicked =
+                    skin::enabled_button(ui, !dialog.connecting, tr!("Close"), Tone::Silver)
+                        .clicked();
+
+                let parse_port = |text: &str| -> Result<u16, String> {
+                    text.trim()
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|p| *p > 0)
+                        .ok_or_else(|| tr!("Port must be between 1 and 65535.").to_string())
+                };
+                if save_clicked {
+                    match parse_port(&dialog.port_input).and_then(|p| {
+                        dialog.draft.port = p;
+                        dialog.draft.validate().map_err(|e| e.to_string())
+                    }) {
+                        Err(err) => dialog.error = Some(err),
+                        Ok(()) => {
+                            let mut saved = dialog.draft.clone();
+                            saved.host = saved.host.trim().to_string();
+                            if saved.name.trim().is_empty() {
+                                saved.name = saved.host.clone();
+                            }
+                            if let Some(idx) = dialog.selected {
+                                dialog.profiles[idx] = saved.clone();
+                            } else {
+                                dialog.profiles.push(saved.clone());
+                                dialog.selected = Some(dialog.profiles.len() - 1);
+                            }
+                            dialog.draft = saved;
+                            dialog.error = None;
+                            dialog.needs_save = true;
+                        }
+                    }
+                } else if connect_clicked {
+                    match parse_port(&dialog.port_input).and_then(|p| {
+                        dialog.draft.port = p;
+                        dialog.draft.validate().map_err(|e| e.to_string())
+                    }) {
+                        Err(err) => dialog.error = Some(err),
+                        Ok(()) => {
+                            let spec = RemoteConnectionSpec {
+                                profile: dialog.draft.clone(),
+                                credentials: RemoteCredentials {
+                                    password: dialog.password.clone(),
+                                },
+                            };
+                            outcome = Outcome::RemoteConnect {
+                                panel: dialog.panel,
+                                spec,
+                            };
+                        }
+                    }
+                } else if close_clicked {
+                    outcome = Outcome::Close;
+                }
+            });
+        });
+    outcome
+}
+
+/// 繪製遠端下載／上傳確認對話框（支援前景傳輸與 `Queue (F2)` 背景佇列）。
+fn render_remote_transfer_dialog(
+    ctx: &egui::Context,
+    dialog: &mut RemoteTransferDialog,
+) -> Outcome {
+    let mut outcome = Outcome::Keep;
+    let is_download = matches!(dialog.direction, RemoteTransferDirection::Download { .. });
+    let title = if is_download {
+        tr!("Download from remote")
+    } else {
+        tr!("Upload to remote")
+    };
+    egui::Window::new(title)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(500.0)
+        .show(ctx, |ui| {
+            match &dialog.direction {
+                RemoteTransferDirection::Download { items, .. } => {
+                    ui.label(tr!("Download {} item(s) to local folder:", items.len()));
+                    for item in items.iter().take(4) {
+                        ui.label(format!("  - {}", item.name));
+                    }
+                    if items.len() > 4 {
+                        ui.label(tr!("  ... and {} more", items.len() - 4));
+                    }
+                }
+                RemoteTransferDirection::Upload {
+                    sources, endpoint, ..
+                } => {
+                    ui.label(tr!("Upload {} item(s) to {}:", sources.len(), endpoint));
+                    for src in sources.iter().take(4) {
+                        let name = src
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| display_path(src));
+                        ui.label(format!("  - {}", name));
+                    }
+                    if sources.len() > 4 {
+                        ui.label(tr!("  ... and {} more", sources.len() - 4));
+                    }
+                }
+            }
+            ui.add_space(6.0);
+            skin::field(
+                ui,
+                egui::TextEdit::singleline(&mut dialog.target_input)
+                    .desired_width(460.0)
+                    .font(TextStyle::Monospace),
+            );
+            if is_download {
+                ui.add_space(4.0);
+                skin::checkbox(
+                    ui,
+                    &mut dialog.overwrite_existing,
+                    tr!("Overwrite existing local files"),
+                );
+            }
+            if let Some(err) = &dialog.error {
+                ui.add_space(4.0);
+                ui.colored_label(error_red(), err);
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let primary_label = if is_download {
+                    tr!("Download")
+                } else {
+                    tr!("Upload")
+                };
+                let go_fg = skin::button_tone(ui, primary_label, Tone::Blue).clicked()
+                    || ctx.input(|i| i.key_pressed(Key::Enter) && i.modifiers.is_none());
+                let go_bg =
+                    skin::button(ui, tr!("Queue (F2)")).clicked() || is_plain_f2_pressed(ctx);
+                if go_fg || go_bg {
+                    let enqueue = go_bg;
+                    match &dialog.direction {
+                        RemoteTransferDirection::Download {
+                            spec,
+                            items,
+                            base_local_dir,
+                        } => {
+                            let dest_dir =
+                                resolve_typed_path(base_local_dir, dialog.target_input.trim());
+                            if !dest_dir.is_dir() {
+                                dialog.error =
+                                    Some(tr!("Destination folder does not exist.").to_string());
+                            } else {
+                                let policy = if dialog.overwrite_existing {
+                                    ConflictPolicy::Overwrite
+                                } else {
+                                    ConflictPolicy::Skip
+                                };
+                                outcome = Outcome::RemoteTransfer {
+                                    panel: dialog.panel,
+                                    spec: TransferSpec::RemoteDownload {
+                                        spec: spec.clone(),
+                                        items: items.clone(),
+                                        dest_dir,
+                                        policy,
+                                    },
+                                    enqueue,
+                                };
+                            }
+                        }
+                        RemoteTransferDirection::Upload { spec, sources, .. } => {
+                            let remote_dir = normalize_remote_path(dialog.target_input.trim());
+                            outcome = Outcome::RemoteTransfer {
+                                panel: dialog.panel,
+                                spec: TransferSpec::RemoteUpload {
+                                    spec: spec.clone(),
+                                    sources: sources.clone(),
+                                    remote_dir,
+                                },
+                                enqueue,
+                            };
+                        }
+                    }
+                }
+                if skin::button(ui, tr!("Cancel")).clicked() {
+                    outcome = Outcome::Close;
+                }
+            });
+        });
+    outcome
+}
+
+/// 繪製遠端單項改名對話框（Shift+F6）。
+fn render_remote_rename_dialog(ctx: &egui::Context, dialog: &mut RemoteRenameDialog) -> Outcome {
+    let mut outcome = Outcome::Keep;
+    egui::Window::new(tr!("Rename on remote"))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(420.0)
+        .show(ctx, |ui| {
+            ui.label(tr!("Rename '{}' to:", dialog.original_name));
+            ui.add_space(4.0);
+            skin::field(
+                ui,
+                egui::TextEdit::singleline(&mut dialog.new_name)
+                    .desired_width(380.0)
+                    .font(TextStyle::Monospace),
+            );
+            if let Some(err) = &dialog.error {
+                ui.add_space(4.0);
+                ui.colored_label(error_red(), err);
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let go = skin::button_tone(ui, tr!("Rename"), Tone::Blue).clicked()
+                    || ctx.input(|i| i.key_pressed(Key::Enter) && i.modifiers.is_none());
+                if go {
+                    match validate_remote_segment(&dialog.new_name) {
+                        Err(err) => dialog.error = Some(err.to_string()),
+                        Ok(valid) if valid == dialog.original_name => {
+                            outcome = Outcome::Close;
+                        }
+                        Ok(valid) => {
+                            outcome = Outcome::RemoteRename {
+                                panel: dialog.panel,
+                                location: dialog.location.clone(),
+                                old_name: dialog.original_name.clone(),
+                                new_name: valid.to_string(),
+                            };
+                        }
+                    }
                 }
                 if skin::button(ui, tr!("Cancel")).clicked() {
                     outcome = Outcome::Close;
@@ -15223,13 +16709,13 @@ mod tests {
         harness.state_mut().job = Some(BackgroundJob {
             kind: JobKind::Copy,
             channel: JobChannel::Transfer {
-                item: QueuedTransfer {
+                item: Box::new(QueuedTransfer {
                     id: 0,
                     kind: TransferJobKind::Copy,
                     summary: "big.bin -> right".to_string(),
                     spec: None,
                     clear_cut_on_success: false,
-                },
+                }),
                 receiver: rx,
             },
             cancel: cancel.clone(),
@@ -15409,6 +16895,332 @@ mod tests {
         assert!(harness.state().transfer_queue.pending.is_empty());
 
         drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remote_manager_saves_profile_connects_browses_and_disconnects() {
+        use crate::core::remote::mock_ftp::MockFtpServer;
+
+        let root = temp_root("remote_ui_connect");
+        let srv_root = root.join("srv");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(srv_root.join("docs")).unwrap();
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(srv_root.join("readme.txt"), b"remote hello").unwrap();
+        std::fs::write(srv_root.join("docs/guide.txt"), b"nested guide").unwrap();
+
+        let server = MockFtpServer::start(srv_root.clone());
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+
+        // 按 Ctrl+F 開啟遠端連線管理員。
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::F);
+        harness.step();
+        harness.step();
+        assert!(matches!(
+            harness.state().modal,
+            Some(Modal::RemoteManager(_))
+        ));
+
+        // 填入模擬 FTP 伺服器設定與密碼（密碼絕不可寫入 INI）。
+        if let Some(Modal::RemoteManager(dialog)) = &mut harness.state_mut().modal {
+            dialog.draft = RemoteProfile {
+                name: "Lab FTP".to_string(),
+                protocol: RemoteProtocol::Ftp,
+                host: "127.0.0.1".to_string(),
+                port: server.port,
+                username: "user".to_string(),
+                remote_dir: String::new(),
+                key_path: String::new(),
+                accept_invalid_certs: false,
+            };
+            dialog.port_input = server.port.to_string();
+            dialog.password = "pass".to_string();
+        }
+        // 切換協定後視窗高度變化，多跑幾幀讓置中視窗版面穩定再點擊按鈕。
+        for _ in 0..4 {
+            harness.step();
+        }
+
+        // 點擊 Save 儲存連線設定至 test.ini，並確認不含密碼明文。
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Save")
+            .click();
+        harness.step();
+        harness.step();
+        assert_eq!(harness.state().remote_profiles.len(), 1);
+        let ini_text = std::fs::read_to_string(root.join("test.ini")).unwrap();
+        assert!(ini_text.contains("remote_name=Lab FTP"));
+        assert!(ini_text.contains("remote_host=127.0.0.1"));
+        assert!(!ini_text.contains("pass"));
+
+        // 點擊 Connect 連線至模擬 FTP 伺服器並等待非同步載入完成。
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Connect")
+            .click();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            harness.step();
+            if harness.state().panels[LEFT].active_tab().is_remote()
+                && harness.state().modal.is_none()
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(harness.state().panels[LEFT].active_tab().is_remote());
+        assert!(harness.state().modal.is_none());
+        assert!(
+            harness.state().panels[LEFT]
+                .active_tab()
+                .entries
+                .iter()
+                .any(|e| e.name == "readme.txt")
+        );
+
+        // 進入遠端 docs 子資料夾。
+        let docs_idx = harness.state().panels[LEFT]
+            .active_tab()
+            .entries
+            .iter()
+            .position(|e| e.name == "docs")
+            .unwrap();
+        harness.state_mut().activate_row(LEFT, docs_idx);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            harness.step();
+            if harness.state().panels[LEFT]
+                .active_tab()
+                .remote_location()
+                .is_some_and(|r| r.remote_dir == "/docs")
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            harness.state().panels[LEFT]
+                .active_tab()
+                .entries
+                .iter()
+                .any(|e| e.name == "guide.txt")
+        );
+
+        // 點擊路徑列的 Disconnect 按鈕返回本機資料夾。
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Disconnect")
+            .click();
+        harness.step();
+        harness.step();
+        assert!(!harness.state().panels[LEFT].active_tab().is_remote());
+        assert!(harness.state().remote_sessions.is_empty());
+
+        drop(harness);
+        drop(server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remote_panel_supports_download_upload_queue_mkdir_rename_and_delete() {
+        use crate::core::remote::mock_ftp::MockFtpServer;
+
+        let root = temp_root("remote_ui_ops");
+        let srv_root = root.join("srv");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&srv_root).unwrap();
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(srv_root.join("alpha.txt"), b"from remote").unwrap();
+        std::fs::write(right.join("local.txt"), b"from local").unwrap();
+
+        let server = MockFtpServer::start(srv_root.clone());
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+
+        // 直接以 spec 連線到左面板。
+        harness
+            .state_mut()
+            .spawn_remote_connect(LEFT, server.spec());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            harness.step();
+            if harness.state().panels[LEFT].active_tab().is_remote() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(harness.state().panels[LEFT].active_tab().is_remote());
+
+        // 1. 遠端 F7 建立資料夾。
+        harness.key_press(Key::F7);
+        harness.step();
+        harness.step();
+        if let Some(Modal::Mkdir(dialog)) = &mut harness.state_mut().modal {
+            dialog.name = "new_remote_dir".to_string();
+        }
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Create")
+            .click();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            harness.step();
+            if srv_root.join("new_remote_dir").is_dir() && harness.state().remote_tasks.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(srv_root.join("new_remote_dir").is_dir());
+
+        // 2. 遠端選取 alpha.txt 按 F5 → 按 Queue (F2) 透過背景佇列下載至右面板。
+        let alpha_idx = harness.state().panels[LEFT]
+            .active_tab()
+            .entries
+            .iter()
+            .position(|e| e.name == "alpha.txt")
+            .unwrap();
+        harness.state_mut().panels[LEFT]
+            .active_tab_mut()
+            .set_cursor(alpha_idx);
+        harness.key_press(Key::F5);
+        harness.step();
+        harness.step();
+        assert!(matches!(
+            harness.state().modal,
+            Some(Modal::RemoteTransfer(_))
+        ));
+        harness.key_press(Key::F2);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            harness.step();
+            if right.join("alpha.txt").exists() && !harness.state().transfer_queue.has_unfinished()
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(
+            std::fs::read(right.join("alpha.txt")).unwrap(),
+            b"from remote"
+        );
+
+        // 3. 切到右面板選取 local.txt 按 F5 → 前景 Upload 上傳至左面板遠端。
+        harness.state_mut().transfer_queue.open = false;
+        harness.state_mut().active = RIGHT;
+        let local_idx = harness.state().panels[RIGHT]
+            .active_tab()
+            .entries
+            .iter()
+            .position(|e| e.name == "local.txt")
+            .unwrap();
+        harness.state_mut().panels[RIGHT]
+            .active_tab_mut()
+            .set_cursor(local_idx);
+        harness.key_press(Key::F5);
+        harness.step();
+        harness.step();
+        assert!(matches!(
+            harness.state().modal,
+            Some(Modal::RemoteTransfer(_))
+        ));
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Upload")
+            .click();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            harness.step();
+            if srv_root.join("local.txt").exists()
+                && harness.state().job.is_none()
+                && harness.state().remote_tasks.is_empty()
+                && harness.state().panels[LEFT]
+                    .active_tab()
+                    .entries
+                    .iter()
+                    .any(|e| e.name == "local.txt")
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(
+            std::fs::read(srv_root.join("local.txt")).unwrap(),
+            b"from local"
+        );
+
+        // 4. 切回左面板遠端選取 local.txt 按 Shift+F6 改名為 renamed_remote.txt。
+        harness.state_mut().active = LEFT;
+        let uploaded_idx = harness.state().panels[LEFT]
+            .active_tab()
+            .entries
+            .iter()
+            .position(|e| e.name == "local.txt")
+            .unwrap();
+        harness.state_mut().panels[LEFT]
+            .active_tab_mut()
+            .set_cursor(uploaded_idx);
+        harness.key_press_modifiers(egui::Modifiers::SHIFT, Key::F6);
+        harness.step();
+        harness.step();
+        assert!(matches!(
+            harness.state().modal,
+            Some(Modal::RemoteRename(_))
+        ));
+        if let Some(Modal::RemoteRename(dialog)) = &mut harness.state_mut().modal {
+            dialog.new_name = "renamed_remote.txt".to_string();
+        }
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Rename")
+            .click();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            harness.step();
+            if srv_root.join("renamed_remote.txt").exists()
+                && harness.state().remote_tasks.is_empty()
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(srv_root.join("renamed_remote.txt").exists());
+        assert!(!srv_root.join("local.txt").exists());
+
+        // 5. 遠端 F8 永久刪除 renamed_remote.txt。
+        let ren_idx = harness.state().panels[LEFT]
+            .active_tab()
+            .entries
+            .iter()
+            .position(|e| e.name == "renamed_remote.txt")
+            .unwrap();
+        harness.state_mut().panels[LEFT]
+            .active_tab_mut()
+            .set_cursor(ren_idx);
+        harness.key_press(Key::F8);
+        harness.step();
+        harness.step();
+        assert!(matches!(harness.state().modal, Some(Modal::Delete(_))));
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Delete permanently")
+            .click();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            harness.step();
+            if !srv_root.join("renamed_remote.txt").exists()
+                && harness.state().job.is_none()
+                && harness.state().remote_tasks.is_empty()
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(!srv_root.join("renamed_remote.txt").exists());
+
+        drop(harness);
+        drop(server);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

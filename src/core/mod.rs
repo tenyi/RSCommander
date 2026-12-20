@@ -9,6 +9,7 @@ pub mod format;
 pub mod listing;
 pub mod ops;
 pub mod platform;
+pub mod remote;
 pub mod rename;
 pub mod search;
 pub mod split;

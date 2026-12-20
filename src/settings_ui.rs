@@ -1065,6 +1065,7 @@ fn toolbar_button_label(btn: ToolbarButton) -> &'static str {
         ToolbarButton::Checksum => tr!("Checksum"),
         ToolbarButton::Split => tr!("Split"),
         ToolbarButton::Queue => tr!("Queue"),
+        ToolbarButton::Remote => tr!("Remote"),
     }
 }
 
