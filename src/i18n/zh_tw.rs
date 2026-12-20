@@ -1511,6 +1511,39 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ),
     ("Running external rar...", "正在執行外部 rar…"),
     ("External rar failed: {}", "外部 rar 執行失敗：{}"),
+    // 目錄熱清單（Directory Hotlist）
+    ("Directory Hotlist", "目錄熱清單"),
+    ("Hotlist", "熱清單"),
+    ("Failed to save hotlist: {}", "儲存目錄熱清單失敗：{}"),
+    (
+        "Type to filter bookmarks (Enter to jump)...",
+        "輸入關鍵字篩選書籤（按 Enter 直接跳轉）…",
+    ),
+    (
+        "No bookmarked folders yet. Use '+ Add current folder' below.",
+        "尚未加入常用資料夾書籤，請點下方「+ 加入目前資料夾」。",
+    ),
+    ("No bookmarks match the filter.", "沒有符合篩選條件的書籤。"),
+    ("Edit Selected Bookmark", "編輯選取的書籤"),
+    ("Title:", "標題："),
+    ("Path:", "路徑："),
+    ("Target (optional):", "對面面板路徑（選填）："),
+    (
+        "Also open this folder in opposite panel",
+        "同時於對面面板開啟此資料夾",
+    ),
+    ("Save item", "儲存變更"),
+    ("Bookmark path cannot be empty.", "書籤路徑不可為空。"),
+    ("Move Up", "上移"),
+    ("Move Down", "下移"),
+    ("Remove", "移除"),
+    (
+        "Click a bookmark above to edit, reorder, or remove it.",
+        "點選上方書籤以進行編輯、調整順序或移除。",
+    ),
+    ("+ Add current folder", "+ 加入目前資料夾"),
+    ("+ Add both panels", "+ 加入雙面板"),
+    ("Manage...", "管理…"),
     (crate::keymap::FIXED_KEYS_HELP, FIXED_KEYS_HELP),
 ];
 
