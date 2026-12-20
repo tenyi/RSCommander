@@ -18,7 +18,7 @@
 ## 2. 目前狀態
 
 - 版本：`Cargo.toml` = **0.12.0**（edition 2024）；UI 狀態列顯示 `RSCommander 0.12`。
-- 測試：**184 passed, 0 failed**（macOS：`cargo test --offline`）。`cargo fmt --check` 與 `cargo clippy --all-targets --offline -- -D warnings` 零警告通過；`cargo build --release --offline` 通過；`./scripts/package_macos.sh` 與 `./scripts/install_macos.sh` 可建置並安裝 `RSCommander.app`。
+- 測試：**187 passed, 0 failed**（macOS：`cargo test --offline`）。`cargo fmt --check` 與 `cargo clippy --all-targets --offline -- -D warnings` 零警告通過；`cargo build --release --offline` 通過；`./scripts/package_macos.sh` 與 `./scripts/install_macos.sh` 可建置並安裝 `RSCommander.app`。
 - Git：功能分支 `feat/lister-window`（基於 `main` `f3951fc feat(select): 支援 Ctrl／Cmd 點擊非連續多選並修正列表底端空白感應區`）；本機尚未 push。
 - 未 commit（刻意）：`.gitignore` 排除的 `.projectmem/` 與 `.codegraph/` 資料夾。新工作請先開分支再改。
 
