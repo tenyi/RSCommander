@@ -198,3 +198,8 @@ src/
 - Find Files 不搜尋封存內部、不跟隨 symlink、不支援正則表達式。
 - Compare by content 文字逐行 diff 上限 4 MiB、不提供「忽略空白」選項；Compare file lists 僅比對目前層級一般檔案；Synchronize directories 略過空資料夾與 symlink，刪除為永久刪除無 undo。
 - 尚未實作：FTP / SFTP、WLX / WCX / WFX / WDX 外掛介面、`wincmd.ini` 相容匯入、原生 Shell 圖示。
+
+## 授權與貢獻
+
+- 授權：[MIT License](LICENSE)。
+- 貢獻：專案尚在早期階段，暫不接受外部 Pull Request（僅協作者可建立）；待專案成熟後再開放。歡迎透過 Issues 回報問題。
