@@ -1,0 +1,220 @@
+# RSCommander
+
+[繁體中文](README.md) | **English** | [简体中文](README.zh-CN.md)
+
+A **Rust** re-creation of a Total Commander-style dual-pane file manager (clean-room implementation; supports Windows, macOS and Linux). This repository contains only original source code and documentation. It does **not** contain any Total Commander binaries, icons, language files or help content.
+
+## Status: 0.13.0 (builds and runs on Windows / macOS / Linux; all 238 tests pass)
+
+### Core browsing and view modes
+- **Dual panes**: left / right panes, draggable divider, adjustable split ratio in Settings (20%–80%), highlighted active pane, `Tab` to switch.
+- **Directory browsing and Directory Hotlist**: drive buttons, path input (`Enter` to go, `Esc` to revert), up / back / forward history, `..` entry, refresh (`F2` / `Ctrl+R`), and the **Directory Hotlist (`Ctrl+D` / macOS `Cmd+B`, toolbar bookmark button or `*` in the path bar)** with live filtering, keyboard jumping, one-click add for the current pane or both panes, editing, sorting and persistence.
+- **Three panel view modes (switched and remembered per pane)**:
+  - **Full (`Ctrl+F2`)**: customizable columns (visibility, order and width of Ext / Size / Date / Attr), drag header edges to resize, click a header to sort.
+  - **Brief (`Ctrl+F1`)**: icon and file name only, maximizing list width.
+  - **Thumbnails (`Ctrl+Shift+F1`)**: virtualized card grid; images are decoded asynchronously in the background (96×96 LRU cache, zero blocking of the main thread); non-images show a large 3D icon. Supports click, multi-select, double-click to open and context menus.
+- **Directory memory**: leaving a folder or switching tabs remembers the cursor item, the selection set and the exact scroll position, and restores them on return.
+- **Selection and in-place rename**: `Insert` / `Space`, `Ctrl/Cmd` + click for non-contiguous selection, `Ctrl+A`, `+` / `-` by mask, `Alt+Plus` / `Alt+Minus` by same extension, context menu and the Total Commander right-click selection mode. **Slow double-click on a file name to rename in place** (files preselect the base name; can be toggled in Settings).
+- **Quick search / quick filter / tabs**: type a prefix to jump, `Ctrl+S` for a mask filter; `Ctrl+T` / `Ctrl+Shift+T` / `Ctrl+W` / `Ctrl+Tab` / `Ctrl+Up` for multi-tab management, plus a tab context menu. The close button is embedded in each tab, and middle-click closes a tab.
+
+### Background file operations
+- **Background threads + progress window + cancel + quit confirmation**: copy, move, delete (including per-item progress and cancel for Recycle Bin / Trash), archive extract / pack, checksum create / verify, and split / merge all run in the background. If operations are still running when the window is closed, a confirmation prompt appears first.
+- **F5 copy / extract** and **Shift+F5 copy-and-rename in the same directory**: the conflict list supports per-item checkboxes, Overwrite all, Skip all and Cancel.
+- **F6 move / rename**, **Shift+F6 rename in the same directory**, **F7 / Shift+F7 new folder**, **Shift+F4 new text file**, **F8 / Delete move to Trash / Recycle Bin**, **Shift+F8 delete permanently**.
+- **Multi-Rename Tool (`Ctrl+M`)**: `[N]` / `[E]` / `[C]` rules, search and replace, prefix / suffix, case conversion, live preview and two-phase swap rename.
+- **File clipboard (`Ctrl+C` / `Ctrl+X` / `Ctrl+V`)**: Windows `CF_HDROP`, macOS JXA / `NSPasteboard`, interoperable with the system file manager.
+
+### Background Transfer Manager (`Ctrl+Shift+B` / macOS `Cmd+Shift+B`)
+- **Non-blocking queueing**: the Copy, Move, Extract and Pack dialogs have a `Queue` button (`F2`) that adds the job to a FIFO background queue; a running foreground job can be sent to the background with one click (`Background`).
+- **Sequential execution**: only one heavy I/O job runs at a time, so jobs do not compete for disk bandwidth.
+- **Pause / resume**: the foreground progress window and the queue both offer `Pause` / `Resume`, taking effect at every file and every 64 KiB block boundary.
+- **Queue management**: reorder or remove pending items, cancel the current job, retry failed or cancelled jobs, and keep the last 50 history entries. The status bar shows a live badge, and closing the window asks for confirmation while jobs are still running.
+
+### Remote connections (FTP / FTPS / SFTP, `Ctrl+F` / macOS `Cmd+K`)
+- **Connection manager**: stores multiple connection profiles (host, port, user, protocol); open it from the toolbar `Remote` button or the menu. `Ctrl+Shift+F` (macOS `Cmd+Shift+K`) disconnects.
+- **Protocols**: FTP and Explicit FTPS (`suppaftp` + `rustls`); SFTP (`russh` + `russh-sftp`, with password and private-key authentication). For FTPS you can explicitly opt in to accepting self-signed certificates in the connection settings.
+- **Remote tabs**: browse remote directories in a virtual tab, with create folder, rename and in-place rename, recursive delete, and `F3` preview of the start of a remote file.
+- **Upload and download**: integrated with the background queue, streamed, and can be paused or cancelled.
+- **Security**: passwords and private-key passphrases are kept in memory only, are never written to `rscommander.ini`, and never appear in `Debug` logs. Every remote file name is checked before building a path: it must not contain `/`, `\`, `\0`, `..` or line-break characters, which prevents path traversal and FTP command injection.
+
+### Multi-format archives (ZIP / 7z / tar.zst / zst / RAR)
+- **Open formats built in with pure Rust**:
+  - **ZIP (`.zip`)**: `zip` crate (Stored / Deflate). Cross-platform file name encoding detection (UTF-8 / `chardetng` Big5 / GBK / Shift-JIS / CP437), Unicode NFC normalization and `__MACOSX` filtering.
+  - **7z (`.7z`)**: pure-Rust `sevenz-rust2` for browsing, single-file reading, extraction and packing (LZMA2 / COPY, with optional AES-256 password encryption).
+  - **tar.zst / zst (`.tar.zst` / `.tzst` / `.zst`)**: pure-Rust `zstd` + `tar` for browsing, single-file reading, extraction and packing.
+- **RAR (`.rar`) external tool strategy** (following Total Commander convention):
+  - **Packing and encryption**: run through the external `rar` program (supports `-hp` header and data encryption; set the path in "Settings > Archives" or let it auto-detect).
+  - **Browsing and extraction**: prefers the external `unrar` / `rar`; if none is installed, falls back to open-source extraction tools (detected in order: `unar`, `7z` / `7zz`, `bsdtar`).
+- **Safety**: every archive extraction enforces zip-slip path normalization, refuses to traverse existing symlinked parent directories, and checks declared size limits. Archives are written to a temporary file first and then atomically replaced, so cancelling or failing never damages existing files.
+
+### Standalone Lister window and Quick View (F3 / Ctrl+Q)
+- **Standalone Lister window (F3)**: opens a non-blocking viewer in a native window (up to 16; the same file refocuses and reloads). Switch live between **Preview** (images / Markdown + Mermaid diagrams, synced with light / dark theme), **Text** (virtualized word wrap, live search with `Find` / `Aa` / `Prev` / `Next`) and **Hex** (first 64 KiB). Includes Reload and "Follow cursor".
+- **Inline Quick View (`Ctrl+Q`)**: instantly previews text, images, Markdown + Mermaid, folders and archive summaries in the other pane. The `Pop out` button at the top turns it into a standalone follow-cursor window.
+
+### Search, compare, synchronize and tools
+- **Find Files (`Alt+F7`)**: name masks, content search, advanced conditions (date range / not older than / file size limits / attribute filters), background cancel, **Feed to listbox** to send results to a panel list, and viewing results directly in a standalone Lister window.
+- **Compare by content (`Alt+C`)**: full support for Total Commander's four selection pairing rules, side-by-side line diff with difference navigation, line-ending / encoding difference notices, and the offset of the first binary difference.
+- **Synchronize directories (`Alt+S`)**: background scan and execution (subfolders and content comparison supported), action cycling and mtime preservation.
+- **Compare file lists (`Shift+F2`)** and **Mark newer, hide same (`Ctrl+Shift+F2`)**.
+- **SHA-256 / MD5 checksum files (`Ctrl+Shift+H` / `Alt+Shift+H`)**: create a single file or one per file (recursive folders); verify GNU / BSD checksum files with an error-filtered report.
+- **Split and merge files (`Ctrl+Shift+S` / `Alt+Shift+S`)**: Total Commander `.001` / `.002`… + `.crc` format, CRC-32 computed with `flate2::Crc`; common presets, custom size, or equal split by part count.
+
+### Menu bar and system tray (cross-platform native menus)
+
+- **Unified menu tree (`src/menu.rs`)**: six top-level menus (File / Edit / View / Select / Tools / Options) covering all 65 commands, sharing the same `Command` set and i18n strings with the toolbar and shortcuts.
+- **In-window menu bar (Linux / Windows)**: drawn with the egui `MenuBar`, shows shortcut hints, automatically disables commands that need a selection depending on pane state, and checks the current view mode.
+- **macOS native menu bar**: `muda` builds an `NSMenu` attached to `NSApp`, so the system menu bar appears at the top of the screen (with the Apple application menu, ⌘, for Settings and ⌘Q to quit). All other shortcuts are still handled by egui, which prevents AppKit from swallowing keys and breaking copy / paste in text fields.
+- **Linux global menu (D-Bus, experimental)**: exports `com.canonical.dbusmenu` (`/MenuBar`), `org.gtk.Menus` (`/org/rscommander/MenuBar`) and `org.gtk.Actions` (`/org/rscommander`) on the session bus as `org.rscommander.RSCommander`; menu clicks return to the main loop to run the existing commands.
+  - **X11 (including XWayland)**: registers with the desktop environment automatically at startup by writing window properties (`_KDE_NET_WM_APPMENU_*` for KDE, `_GTK_*` read by the GNOME global menu extension) and calling `com.canonical.AppMenu.Registrar.RegisterWindow`. The desktop needs a component that supports global menus (such as KDE's "Global Menu" widget or a GNOME AppMenu extension).
+  - **Pure Wayland**: there is no universal registration method, so the desktop does not show the global menu automatically (KDE on Wayland uses its own protocol, which is not supported yet). Use the in-window menu bar instead.
+  - Not yet verified on real GNOME / KDE machines. Desktops without a global menu (such as Hyprland) are unaffected and keep using the in-window menu bar and the tray icon.
+- **System tray icon**: a menu bar icon (`NSStatusItem`) on macOS and a StatusNotifierItem (KSNI, no GTK required) on Linux. The menu has Show window / Hotlist / Search / Settings / Quit. "Show menu bar" and "Show tray icon" can be toggled in "Settings → General → Layout".
+
+### Skeuomorphic look, Traditional Chinese i18n and seven settings tabs (Alt+O / Cmd+,)
+- **3D skeuomorphic style (iOS 5 style)**: light / dark / follow-system appearance, four toolbar icon styles and sixteen App Icon styles (high-resolution transparent embedded PNGs with a CPU SDF rasterizer as fallback; the default is the tabbed-folder TabsRust), metallic gradient toolbar / header / dialog title bars and glossy buttons.
+- **Seven-tab macOS-style settings window**:
+  1. **General**: restore on startup, default paths, command history limit, UI element toggles and **toolbar button customization**.
+  2. **Display**: UI language (English / Traditional Chinese), font family / size / **bold / italic**, sort rules, size / date formats, row density, **custom columns (visibility / order / width)**, **per-pane view mode and split ratio**.
+  3. **Appearance**: light / dark mode, separate color schemes for each, zebra stripes, icon style and App Icon.
+  4. **Operation**: default delete and conflict policies, confirmation toggles, single-click open, slow double-click in-place rename, right-click selection mode.
+  5. **Tools & Viewer**: custom external editor / terminal, viewer and Quick View preferences.
+  6. **Archives**: archive opening behavior, default pack format, default compression, create a subfolder on extraction, external `rar` / `unrar` paths and live detection status.
+  7. **Shortcuts**: Total Commander / macOS dual shortcut schemes and a searchable custom editor.
+- **Packaging and installation**: on macOS, `scripts/package_macos.sh` and `scripts/install_macos.sh` (`.app`); on Linux, `scripts/install_linux.sh`.
+
+## Build and run
+
+macOS:
+
+```bash
+cargo test --offline
+cargo run --release -- ~/Desktop ~/Downloads
+# Package or install to /Applications/RSCommander.app:
+./scripts/package_macos.sh
+./scripts/install_macos.sh
+```
+
+Linux:
+
+```bash
+cargo run --release -- ~/Downloads ~/Documents
+# Install the binary, desktop entry and icons (--user installs to ~/.local):
+./scripts/install_linux.sh --user
+```
+
+Windows (requires Rust 1.95+, edition 2024, MSVC Build Tools):
+
+```powershell
+cargo test --offline
+cargo build --release --offline
+.\target\release\rscommander.exe
+# Specify start paths or Total Commander-style arguments:
+.\target\release\rscommander.exe /L=D:\Work /R=D:\Data
+```
+
+> The graphics backend is `wgpu`. Main third-party crates: `eframe` / `egui_extras`, `egui_commonmark`, `fermaid` / `resvg`, `zip`, `flate2`, `sevenz-rust2`, `zstd`, `tar`, `suppaftp`, `russh` / `russh-sftp`, `webpki-roots`, `image`, `encoding_rs`, `chardetng`, `unicode-normalization`, `sha2`, `md-5`; tests use `egui_kittest`.
+
+## Common shortcuts (Total Commander scheme; macOS also gets `Cmd` keys by default, switchable in Settings)
+
+| Key | Action |
+| --- | --- |
+| `Tab` | Switch active pane |
+| `Enter` | Open folder / browse archive / open file with the system default program |
+| `Backspace` | Go to parent folder / leave archive or search list |
+| `Alt+Left` / `Alt+Right` | Directory history back / forward (macOS: `Cmd+[` / `Cmd+]`) |
+| `Alt+F1` / `Alt+F2` | Drive selection for left / right pane (macOS: `Cmd+1` / `Cmd+2`) |
+| `Ctrl+D` (macOS: `Cmd+B`) | Open the Directory Hotlist |
+| `Ctrl+F1` / `Ctrl+F2` / `Ctrl+Shift+F1` | Switch panel view mode: Brief / Full / Thumbnails |
+| `Ctrl+F3` / `F4` / `F5` / `F6` | Sort by Name / Ext / Date / Size |
+| `Insert` / `Space` / `Ctrl(Cmd)+Click` | Select item / non-contiguous multi-select |
+| `+` / `-` / `Alt+Plus` / `Alt+Minus` | Select / deselect by mask or same extension |
+| `Ctrl+A` / `Ctrl+Minus` | Select all / deselect all |
+| `Ctrl+S` | Quick filter |
+| `F2` / `Ctrl+R` | Refresh |
+| `F3` / `Ctrl+Q` | Open standalone Lister window / toggle Quick View |
+| `F4` / `Shift+F4` | Edit with external editor / new text file |
+| `F5` / `Shift+F5` / `Alt+F5` | Copy or extract / copy-and-rename in same directory / pack into archive |
+| `F6` / `Shift+F6` | Move or rename / rename in same directory (slow double-click also renames in place) |
+| `F7` / `Shift+F7` | New folder (current pane / other pane) |
+| `F8` / `Delete` / `Shift+F8` | Move to Trash / Recycle Bin / delete permanently |
+| `Ctrl+M` | Multi-Rename Tool |
+| `Ctrl+F` (macOS: `Cmd+K`) / `Ctrl+Shift+F` (macOS: `Cmd+Shift+K`) | Remote connections (FTP / FTPS / SFTP) / disconnect remote session |
+| `Ctrl+Shift+B` (macOS: `Cmd+Shift+B`) | Background Transfer Manager |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / cut / paste files |
+| `Alt+F7` | Find Files advanced search (with Feed to listbox) |
+| `Alt+C` / `Alt+S` | Compare by content / Synchronize directories |
+| `Shift+F2` / `Ctrl+Shift+F2` | Compare file lists / Mark newer, hide same |
+| `Ctrl+Shift+H` / `Alt+Shift+H` | Create / verify SHA-256 or MD5 checksum files |
+| `Ctrl+Shift+S` / `Alt+Shift+S` | Split file / merge parts (`.001` / `.crc`) |
+| `Alt+O` (macOS: `Cmd+,`) | Open Settings |
+| `Alt+Enter` / `Ctrl+L` / `Alt+F8` / `F1` | Properties / calculate size / command history / help |
+
+## Testing
+
+```bash
+cargo fmt --check
+cargo test --offline
+cargo clippy --all-targets --offline -- -D warnings
+```
+
+Currently **all 238 tests pass**. They cover the core algorithms (listing, sorting, file operations, background queue, remote connections, multi-rename, ZIP / 7z / tar.zst / zst / RAR archives, checksums, split / merge, search, compare, sync, font parsing, config round-trip, Traditional Chinese i18n completeness, shortcut schemes, icons and skeuomorphic widgets) and headless `egui_kittest` end-to-end UI flows.
+
+## Project structure
+
+```
+src/
+  lib.rs            library entry point
+  main.rs           eframe entry point and command-line arguments
+  app.rs            egui dual-pane UI, view modes and thumbnail cache, dialogs, background jobs, directory hotlist, in-place rename
+  panel.rs          tab and panel state (archive browsing, history, scroll / cursor memory, compare and search result lists)
+  lister.rs         standalone Lister / Quick View windows (text search, Hex, image thumbnails and Markdown preview)
+  transfer_queue.rs background job queue (FIFO, pause / resume, reorder, cancel, retry, history)
+  viewer.rs         safe file reading, line index, Unicode-safe search and Hex loading
+  mdview.rs         Markdown rendering and Mermaid diagram rasterization
+  settings_ui.rs    macOS-style seven-tab settings UI and AppPrefs
+  context_menu.rs   context menus for file rows, path bar, tab bar and empty areas
+  keymap.rs         Command enum, Total Commander / macOS shortcut schemes and overrides
+  menu.rs           unified menu tree (six top-level menus covering all 65 commands) and compact tray menu
+  menubar.rs        in-window menu bar (egui MenuBar; Linux / Windows)
+  menu_macos.rs     macOS native menu bar (muda NSMenu, with ⌘Q quit and ⌘, Settings)
+  menu_dbus.rs      Linux global menu export (dbusmenu + org.gtk.Menus / org.gtk.Actions) and AppMenu registration
+  menu_x11.rs       X11 window ID and global menu window properties (KDE / GTK)
+  tray.rs           system tray icon (macOS NSStatusItem / Linux KSNI)
+  icons.rs          high-resolution embedded PNG icon themes, App Icon and CPU SDF rasterizer
+  skin.rs           iOS 5 skeuomorphic look (gradient toolbar, glossy buttons, dialog title bars, light / dark palettes)
+  i18n/             tr! macro and Traditional Chinese translation table (with completeness test)
+  core/
+    entry.rs        file entry model and attribute constants
+    listing.rs      directory listing, natural sort and filtering
+    wildcard.rs     wildcard mask matching
+    format.rs       size / date / attribute formatting
+    remote.rs       FTP / FTPS / SFTP remote connections (browse, create, rename, recursive delete, streamed upload / download, in-memory credentials)
+    ops.rs          background copy, move, delete, Recycle Bin, create folder / file (with progress / cancel)
+    rename.rs       multi-rename rules and two-phase execution
+    archive.rs      unified archive entry point and ZIP implementation (encoding detection, NFC normalization, zip-slip protection)
+    archive_ext.rs  7z (sevenz-rust2), tar.zst / zst (zstd + tar) and external RAR backends
+    checksum.rs     SHA-256 / MD5 creation and verification
+    split.rs        file split and merge (.001/.crc + CRC-32)
+    search.rs       recursive name / content / advanced-condition search
+    compare.rs      Compare by content and Compare file lists
+    sync.rs         directory synchronization scan and execution
+    platform.rs     Windows Win32 FFI and Unix / macOS platform layer
+    config.rs       rscommander.ini parsing and serialization
+    fonts.rs        system font scanning and sfnt name table parsing (Regular / Bold / Italic / Bold Italic)
+```
+
+## Known limitations
+
+- The background queue runs jobs one after another; jobs never run in parallel.
+- Remote connections: SFTP does not verify the server host key yet (there is no known_hosts confirmation dialog), so connect only to trusted hosts. Plain FTP is not encrypted.
+- Moving to Recycle Bin / Trash can be cancelled only per top-level item. On macOS, moving to Trash across volumes reports an error, and the file clipboard works through `osascript`.
+- Browsing inside archives is read-only (no direct delete / rename / add; extract first). RAR packing and encryption depend on the external `rar` program. Extracting encrypted ZIP files is not supported yet.
+- Quick View / Lister image support covers PNG / JPEG / GIF (first frame) / BMP / WebP. Video / audio / PDF are not supported.
+- Find Files does not search inside archives, does not follow symlinks and does not support regular expressions.
+- Compare by content: text line diff is capped at 4 MiB and has no "ignore whitespace" option. Compare file lists compares only regular files at the current level. Synchronize directories skips empty folders and symlinks, and deletion is permanent with no undo.
+- Not yet implemented: WLX / WCX / WFX / WDX plugin interfaces, `wincmd.ini` compatible import, native shell icons.
+
+## License and contributing
+
+- License: [MIT License](LICENSE).
+- Contributing: the project is at an early stage and does not accept external Pull Requests for now (only collaborators can open them); this will change once the project matures. Reporting problems through Issues is welcome.

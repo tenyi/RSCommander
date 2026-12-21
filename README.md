@@ -1,8 +1,10 @@
 # RSCommander
 
-以 **Rust** 重製 Total Commander 風格的雙面板檔案管理器（clean-room 實作，支援 Windows 與 macOS）。本儲存庫只包含自行編寫的原始碼與文件，**不包含** Total Commander 的二進位、圖示、語言檔或說明檔內容。
+**繁體中文** | [English](README.en.md) | [简体中文](README.zh-CN.md)
 
-## 目前狀態：0.13.0（Windows / macOS 可編譯、可啟動、200 個測試全數通過）
+以 **Rust** 重製 Total Commander 風格的雙面板檔案管理器（clean-room 實作，支援 Windows、macOS 與 Linux）。本儲存庫只包含自行編寫的原始碼與文件，**不包含** Total Commander 的二進位、圖示、語言檔或說明檔內容。
+
+## 目前狀態：0.13.0（Windows / macOS / Linux 可編譯、可啟動、238 個測試全數通過）
 
 ### 核心瀏覽與檢視模式
 - **雙面板**：左 / 右面板、可拖曳分隔線、可於設定調整分割比例（20%–80%）、作用中面板高亮、`Tab` 切換。
@@ -13,7 +15,7 @@
   - **Thumbnails（縮圖網格，`Ctrl+Shift+F1`）**：虛擬化卡片網格，圖片背景非同步解碼縮圖（96×96 LRU 快取，主執行緒零阻塞），非圖片顯示 3D 大圖示，支援單擊、多選、雙擊開啟與右鍵選單。
 - **目錄記憶**：離開資料夾或切換分頁時記住游標項目、選取集合與精確捲動位置，返回時自動還原。
 - **選取與就地改名**：`Insert` / `Space`、`Ctrl/Cmd` 點擊非連續多選、`Ctrl+A`、`+` / `-` 依遮罩、`Alt+Plus` / `Alt+Minus` 同副檔名、右鍵選單與 Total Commander 右鍵選取模式；支援**慢點兩下檔名就地編輯更名**（檔案預選主檔名，可於設定開關）。
-- **快速搜尋 / 快速篩選 / 分頁**：直接打字前綴跳轉、`Ctrl+S` 遮罩篩選；`Ctrl+T` / `Ctrl+Shift+T` / `Ctrl+W` / `Ctrl+Tab` / `Ctrl+Up` 多分頁管理與分頁右鍵選單。
+- **快速搜尋 / 快速篩選 / 分頁**：直接打字前綴跳轉、`Ctrl+S` 遮罩篩選；`Ctrl+T` / `Ctrl+Shift+T` / `Ctrl+W` / `Ctrl+Tab` / `Ctrl+Up` 多分頁管理與分頁右鍵選單；分頁關閉鈕內嵌於分頁，並支援中鍵關閉。
 
 ### 背景檔案操作
 - **背景執行緒 + 進度視窗 + 取消 + 離開確認**：複製、移動、刪除（含回收筒／垃圾桶逐項進度與取消）、封存解壓／壓縮、校驗檔建立／驗證、分割／合併皆在背景執行；視窗關閉時若仍有作業進行會先顯示確認提示。
@@ -21,6 +23,19 @@
 - **F6 移動 / 改名**、**Shift+F6 同目錄改名**、**F7 / Shift+F7 新資料夾**、**Shift+F4 新文字檔**、**F8 / Delete 移至垃圾桶／回收筒**、**Shift+F8 永久刪除**。
 - **多重改名工具（Ctrl+M）**：`[N]` / `[E]` / `[C]` 規則、搜尋取代、前後綴、大小寫轉換、即時預覽與兩階段交換改名。
 - **檔案剪貼簿（Ctrl+C / Ctrl+X / Ctrl+V）**：Windows `CF_HDROP`、macOS JXA / `NSPasteboard` 與系統檔案管理員互通。
+
+### 背景作業佇列（Background Transfer Manager，`Ctrl+Shift+B` / macOS `Cmd+Shift+B`）
+- **非阻斷入列**：複製、移動、封存解壓與封存打包對話框可按 `Queue`（`F2`）直接加入 FIFO 背景佇列；執行中的前景作業也可一鍵轉為 `Background`。
+- **循序執行**：同時只跑一個大量 I/O 作業，避免互搶磁碟頻寬。
+- **暫停／恢復**：前景進度視窗與佇列都提供 `Pause` / `Resume`，在每個檔案與每個 64 KiB 區塊邊界即時生效。
+- **佇列管理**：待執行項目可調整順序、移除；可取消目前作業；失敗或取消的作業可重試；保留最近 50 筆歷史紀錄。狀態列顯示動態徽章，關閉視窗時若仍有作業會先確認。
+
+### 遠端連線（FTP / FTPS / SFTP，`Ctrl+F` / macOS `Cmd+K`）
+- **連線管理員**：儲存多組連線設定（主機、連接埠、使用者、協定），工具列 `Remote` 鈕或選單開啟；`Ctrl+Shift+F`（macOS `Cmd+Shift+K`）中斷連線。
+- **協定**：FTP 與 Explicit FTPS（`suppaftp` + `rustls`）；SFTP（`russh` + `russh-sftp`，支援密碼與私鑰認證）。FTPS 可於連線設定明確勾選接受自簽憑證。
+- **遠端分頁**：以虛擬分頁瀏覽遠端目錄，支援建立資料夾、改名與就地改名、遞迴刪除，以及 `F3` 預覽遠端檔案前綴。
+- **上傳與下載**：整合背景作業佇列，串流傳輸並可暫停、取消。
+- **安全**：密碼與私鑰口令僅存於記憶體，絕不寫入 `rscommander.ini`，也不會出現在 `Debug` 日誌；所有遠端檔名在組成路徑前都會驗證不含 `/`、`\`、`\0`、`..` 與換行字元，防止路徑穿越與 FTP 指令注入。
 
 ### 多格式封存（ZIP / 7z / tar.zst / zst / RAR）
 - **純 Rust 內建開放格式**：
@@ -69,7 +84,7 @@
   可於「設定 → 一般 → 介面配置」切換「顯示選單列」與「顯示系統匣圖示」。
 
 ### 擬物化外觀、繁體中文 i18n 與七大分頁設定（Alt+O / Cmd,+）
-- **3D 擬物化風格（iOS 5 風格）**：支援淺色／深色／跟隨系統外觀、四種工具列圖示風格與四種 App Icon 樣式（高解析去背內嵌 PNG 搭配 CPU SDF 光柵器備援）、金屬漸層工具列／表頭／對話框標題條與光澤按鈕。
+- **3D 擬物化風格（iOS 5 風格）**：支援淺色／深色／跟隨系統外觀、四種工具列圖示風格與十六種 App Icon 樣式（高解析去背內嵌 PNG 搭配 CPU SDF 光柵器備援；預設為活頁資料夾 TabsRust）、金屬漸層工具列／表頭／對話框標題條與光澤按鈕。
 - **七大分頁 macOS 風格設定畫面**：
   1. **General**：啟動還原、預設路徑、指令歷史上限、介面元件開關與**工具列按鈕自訂**。
   2. **Display**：介面語言（English / 繁體中文）、字型家族／大小／**粗體／斜體**、排序規則、大小／日期格式、列高密度、**自訂欄位（顯示／順序／寬度）**、**各面板檢視模式與分割比例**。
@@ -78,7 +93,7 @@
   5. **Tools & Viewer**：自訂外部編輯器／終端機、檢視器與 Quick View 偏好。
   6. **Archives**：開啟封存行為、預設打包格式、預設壓縮、解壓建子資料夾、外部 `rar`/`unrar` 路徑與即時偵測狀態。
   7. **Shortcuts**：Total Commander / macOS 雙快速鍵配置方案與可搜尋自訂編輯器。
-- **macOS `.app` 打包與安裝**：提供 `scripts/package_macos.sh` 與 `scripts/install_macos.sh`。
+- **打包與安裝**：macOS 提供 `scripts/package_macos.sh` 與 `scripts/install_macos.sh`（`.app`）；Linux 提供 `scripts/install_linux.sh`。
 
 ## 建置與執行
 
@@ -92,6 +107,14 @@ cargo run --release -- ~/Desktop ~/Downloads
 ./scripts/install_macos.sh
 ```
 
+Linux：
+
+```bash
+cargo run --release -- ~/Downloads ~/Documents
+# 安裝執行檔、桌面啟動項目與圖示（--user 安裝至 ~/.local）：
+./scripts/install_linux.sh --user
+```
+
 Windows（需 Rust 1.95+、edition 2024、MSVC Build Tools）：
 
 ```powershell
@@ -102,7 +125,7 @@ cargo build --release --offline
 .\target\release\rscommander.exe /L=D:\Work /R=D:\Data
 ```
 
-> 圖形後端使用 `wgpu`。主要第三方套件：`eframe` / `egui_extras`、`egui_commonmark`、`fermaid` / `resvg`、`zip`、`flate2`、`sevenz-rust2`、`zstd`、`tar`、`image`、`encoding_rs`、`chardetng`、`unicode-normalization`、`sha2`、`md-5`；測試使用 `egui_kittest`。
+> 圖形後端使用 `wgpu`。主要第三方套件：`eframe` / `egui_extras`、`egui_commonmark`、`fermaid` / `resvg`、`zip`、`flate2`、`sevenz-rust2`、`zstd`、`tar`、`suppaftp`、`russh` / `russh-sftp`、`webpki-roots`、`image`、`encoding_rs`、`chardetng`、`unicode-normalization`、`sha2`、`md-5`；測試使用 `egui_kittest`。
 
 ## 常用快捷鍵（Total Commander 方案；macOS 預設另附 `Cmd` 鍵，可於設定切換）
 
@@ -128,6 +151,8 @@ cargo build --release --offline
 | `F7` / `Shift+F7` | 新建資料夾（目前面板 / 另一面板） |
 | `F8` / `Delete` / `Shift+F8` | 移至垃圾桶／回收筒 / 永久刪除 |
 | `Ctrl+M` | 多重改名工具 |
+| `Ctrl+F`（macOS：`Cmd+K`） / `Ctrl+Shift+F`（macOS：`Cmd+Shift+K`） | 遠端連線（FTP / FTPS / SFTP） / 中斷遠端連線 |
+| `Ctrl+Shift+B`（macOS：`Cmd+Shift+B`） | 背景作業佇列（Background Transfer Manager） |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | 複製 / 剪下 / 貼上檔案 |
 | `Alt+F7` | Find Files 進階搜尋（含 Feed to listbox） |
 | `Alt+C` / `Alt+S` | Compare by content / Synchronize directories |
@@ -145,7 +170,7 @@ cargo test --offline
 cargo clippy --all-targets --offline -- -D warnings
 ```
 
-目前 **200 個測試全數通過**，涵蓋核心演算法（列舉、排序、檔案操作、多重改名、ZIP/7z/tar.zst/zst/RAR 封存、雜湊校驗、分割合併、搜尋、比較、同步、字型解析、設定檔 round-trip、繁中 i18n 完整度、快速鍵方案、圖示與擬物化元件）與無頭 `egui_kittest` UI 端對端流程測試。
+目前 **238 個測試全數通過**，涵蓋核心演算法（列舉、排序、檔案操作、背景作業佇列、遠端連線、多重改名、ZIP/7z/tar.zst/zst/RAR 封存、雜湊校驗、分割合併、搜尋、比較、同步、字型解析、設定檔 round-trip、繁中 i18n 完整度、快速鍵方案、圖示與擬物化元件）與無頭 `egui_kittest` UI 端對端流程測試。
 
 ## 專案結構
 
@@ -156,6 +181,7 @@ src/
   app.rs            egui 雙面板 UI、檢視模式與縮圖快取、對話框、背景工作、目錄熱清單、就地改名
   panel.rs          分頁與面板狀態（封存瀏覽、歷史、捲動／游標記憶、比較與搜尋結果清單）
   lister.rs         獨立 Lister／Quick View 多視窗（文字搜尋、Hex、圖片縮圖與 Markdown 預覽）
+  transfer_queue.rs 背景作業佇列（FIFO、暫停／恢復、調序、取消、重試、歷史紀錄）
   viewer.rs         檔案安全讀取、行索引、Unicode 安全搜尋與 Hex 載入
   mdview.rs         Markdown 渲染與 Mermaid 圖表點陣化
   settings_ui.rs    macOS 風格七大分頁設定介面與 AppPrefs
@@ -175,6 +201,7 @@ src/
     listing.rs      目錄列舉、自然排序與篩選
     wildcard.rs     萬用字元遮罩比對
     format.rs       大小 / 日期 / 屬性格式化
+    remote.rs       FTP / FTPS / SFTP 遠端連線（瀏覽、建立、改名、遞迴刪除、串流上傳／下載、記憶體憑證）
     ops.rs          背景複製、移動、刪除、回收筒、建目錄／檔案（受控進度／取消）
     rename.rs       多重改名規則與兩階段執行
     archive.rs      統一封存入口與 ZIP 實作（編碼偵測、NFC 正規化、zip-slip 防護）
@@ -191,13 +218,14 @@ src/
 
 ## 已知限制
 
-- 背景作業一次只能執行一個（未實作多工佇列）。
+- 背景作業佇列為循序執行，不會同時並行多個作業。
+- 遠端連線：SFTP 尚未驗證伺服器主機金鑰（無 known_hosts 確認視窗），請僅連線至可信任的主機；純 FTP 不加密傳輸。
 - 移到回收筒／垃圾桶以頂層項目為單位取消；macOS 跨磁碟區移至垃圾桶會回報錯誤，檔案剪貼簿透過 `osascript` 運作。
 - 封存內瀏覽為唯讀（不支援直接刪除／改名／新增，須先解壓）；RAR 壓縮與加密依賴外部 `rar` 程式；暫不支援加密 ZIP 解壓。
 - Quick View / Lister 圖片支援 PNG / JPEG / GIF（首幀）/ BMP / WebP，不支援影片／音訊／PDF。
 - Find Files 不搜尋封存內部、不跟隨 symlink、不支援正則表達式。
 - Compare by content 文字逐行 diff 上限 4 MiB、不提供「忽略空白」選項；Compare file lists 僅比對目前層級一般檔案；Synchronize directories 略過空資料夾與 symlink，刪除為永久刪除無 undo。
-- 尚未實作：FTP / SFTP、WLX / WCX / WFX / WDX 外掛介面、`wincmd.ini` 相容匯入、原生 Shell 圖示。
+- 尚未實作：WLX / WCX / WFX / WDX 外掛介面、`wincmd.ini` 相容匯入、原生 Shell 圖示。
 
 ## 授權與貢獻
 

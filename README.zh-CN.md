@@ -1,0 +1,220 @@
+# RSCommander
+
+[繁體中文](README.md) | [English](README.en.md) | **简体中文**
+
+以 **Rust** 重制 Total Commander 风格的双面板文件管理器（clean-room 实现，支持 Windows、macOS 与 Linux）。本仓库只包含自行编写的源代码与文档，**不包含** Total Commander 的二进制文件、图标、语言文件或帮助文件内容。
+
+## 当前状态：0.13.0（Windows / macOS / Linux 可编译、可启动、238 个测试全部通过）
+
+### 核心浏览与查看模式
+- **双面板**：左 / 右面板、可拖动分隔线、可在设置中调整分割比例（20%–80%）、活动面板高亮、`Tab` 切换。
+- **目录浏览与目录热列表**：磁盘按钮、路径输入（`Enter` 前往、`Esc` 还原）、上级 / 上一页 / 下一页历史、`..` 项目、刷新（`F2` / `Ctrl+R`）、**目录热列表（`Ctrl+D` / macOS `Cmd+B`、工具栏书签按钮或路径栏 `*`）** 支持实时过滤、键盘跳转、单／双面板一键添加、编辑、排序与持久化。
+- **三种面板查看模式（各面板独立切换与记忆）**：
+  - **Full（完整详细，`Ctrl+F2`）**：支持自定义列显示、顺序调整与宽度（Ext / Size / Date / Attr），支持表头拖动调整宽度与点击标题排序。
+  - **Brief（精简，`Ctrl+F1`）**：仅显示图标与文件名，最大化列表宽度。
+  - **Thumbnails（缩略图网格，`Ctrl+Shift+F1`）**：虚拟化卡片网格，图片在后台异步解码缩略图（96×96 LRU 缓存，主线程零阻塞），非图片显示 3D 大图标，支持单击、多选、双击打开与右键菜单。
+- **目录记忆**：离开文件夹或切换标签页时记住光标项目、选择集合与精确滚动位置，返回时自动还原。
+- **选择与就地重命名**：`Insert` / `Space`、`Ctrl/Cmd` 点击非连续多选、`Ctrl+A`、`+` / `-` 按掩码、`Alt+Plus` / `Alt+Minus` 同扩展名、右键菜单与 Total Commander 右键选择模式；支持**慢速双击文件名就地编辑重命名**（文件预选主文件名，可在设置中开关）。
+- **快速搜索 / 快速筛选 / 标签页**：直接输入前缀跳转、`Ctrl+S` 掩码筛选；`Ctrl+T` / `Ctrl+Shift+T` / `Ctrl+W` / `Ctrl+Tab` / `Ctrl+Up` 多标签页管理与标签页右键菜单；标签页关闭按钮内嵌于标签页，并支持中键关闭。
+
+### 后台文件操作
+- **后台线程 + 进度窗口 + 取消 + 退出确认**：复制、移动、删除（含回收站／废纸篓逐项进度与取消）、压缩包解压／压缩、校验文件创建／验证、分割／合并均在后台执行；窗口关闭时若仍有作业进行，会先显示确认提示。
+- **F5 复制 / 解压**与 **Shift+F5 同目录复制重命名**：冲突列表支持逐项勾选 / Overwrite all / Skip all / Cancel。
+- **F6 移动 / 重命名**、**Shift+F6 同目录重命名**、**F7 / Shift+F7 新建文件夹**、**Shift+F4 新建文本文件**、**F8 / Delete 移至废纸篓／回收站**、**Shift+F8 永久删除**。
+- **批量重命名工具（`Ctrl+M`）**：`[N]` / `[E]` / `[C]` 规则、搜索替换、前后缀、大小写转换、实时预览与两阶段交换重命名。
+- **文件剪贴板（`Ctrl+C` / `Ctrl+X` / `Ctrl+V`）**：Windows `CF_HDROP`、macOS JXA / `NSPasteboard`，与系统文件管理器互通。
+
+### 后台作业队列（Background Transfer Manager，`Ctrl+Shift+B` / macOS `Cmd+Shift+B`）
+- **非阻塞入队**：复制、移动、压缩包解压与压缩包打包对话框可按 `Queue`（`F2`）直接加入 FIFO 后台队列；正在运行的前台作业也可一键转为 `Background`。
+- **顺序执行**：同一时间只运行一个大量 I/O 作业，避免互相抢占磁盘带宽。
+- **暂停／恢复**：前台进度窗口与队列都提供 `Pause` / `Resume`，在每个文件与每个 64 KiB 块边界即时生效。
+- **队列管理**：待执行项目可调整顺序、移除；可取消当前作业；失败或取消的作业可重试；保留最近 50 条历史记录。状态栏显示动态徽章，关闭窗口时若仍有作业会先确认。
+
+### 远程连接（FTP / FTPS / SFTP，`Ctrl+F` / macOS `Cmd+K`）
+- **连接管理器**：保存多组连接配置（主机、端口、用户、协议），通过工具栏 `Remote` 按钮或菜单打开；`Ctrl+Shift+F`（macOS `Cmd+Shift+K`）断开连接。
+- **协议**：FTP 与 Explicit FTPS（`suppaftp` + `rustls`）；SFTP（`russh` + `russh-sftp`，支持密码与私钥认证）。FTPS 可在连接设置中明确勾选接受自签名证书。
+- **远程标签页**：以虚拟标签页浏览远程目录，支持新建文件夹、重命名与就地重命名、递归删除，以及 `F3` 预览远程文件开头部分。
+- **上传与下载**：集成后台作业队列，流式传输并可暂停、取消。
+- **安全**：密码与私钥口令仅保存在内存中，绝不写入 `rscommander.ini`，也不会出现在 `Debug` 日志里；所有远程文件名在组成路径前都会验证不含 `/`、`\`、`\0`、`..` 与换行字符，防止路径穿越与 FTP 命令注入。
+
+### 多格式压缩包（ZIP / 7z / tar.zst / zst / RAR）
+- **纯 Rust 内置开放格式**：
+  - **ZIP（`.zip`）**：`zip` crate（Stored / Deflate），支持跨平台文件名编码检测（UTF-8 / `chardetng` Big5 / GBK / Shift-JIS / CP437）、Unicode NFC 规范化与 `__MACOSX` 过滤。
+  - **7z（`.7z`）**：`sevenz-rust2` 纯 Rust 支持浏览、单文件读取、解压与压缩（LZMA2 / COPY，支持可选 AES-256 密码加密）。
+  - **tar.zst / zst（`.tar.zst` / `.tzst` / `.zst`）**：`zstd` + `tar` 纯 Rust 支持压缩包浏览、单文件读取、解压与压缩。
+- **RAR（`.rar`）外部工具策略**（遵循 Total Commander 惯例）：
+  - **压缩与加密**：通过外部 `rar` 程序执行（支持 `-hp` 文件头与数据加密，可在「设置 > 压缩与归档」指定路径或自动检测）。
+  - **浏览与解压**：优先使用外部 `unrar` / `rar`，系统没有外部程序时自动回退到开源解压工具（依次检测 `unar`、`7z` / `7zz`、`bsdtar`）。
+- **安全防护**：所有压缩包解压均强制执行 zip-slip 路径规范化检查、禁止穿越已有 symlink 父目录并检查声明大小上限；写入压缩包时先写临时文件再原子替换，取消或失败不会破坏已有文件。
+
+### 独立 Lister 窗口与 Quick View（F3 / Ctrl+Q）
+- **独立 Lister 窗口（F3）**：以原生多窗口打开非阻塞查看器（最多 16 个，同一文件聚焦并重新加载），支持 **Preview**（图片／Markdown＋Mermaid 图表，深浅色同步）／**Text**（虚拟化换行、实时搜索 `Find` / `Aa` / `Prev` / `Next`）／**Hex**（前 64 KiB）实时切换、Reload 与「跟随光标（Follow cursor）」。
+- **内嵌 Quick View（`Ctrl+Q`）**：在另一面板实时预览文本、图片、Markdown＋Mermaid、文件夹与压缩包摘要，顶部提供 `Pop out` 一键弹出为独立跟随窗口。
+
+### 搜索、比较、同步与工具
+- **Find Files（`Alt+F7`）**：名称掩码、内容搜索、高级条件（日期区间 / 不早于 / 文件大小上下限 / 属性筛选）、后台取消、**Feed to listbox** 送至面板列表，并支持在搜索结果中直接用独立 Lister 窗口查看。
+- **Compare by content（`Alt+C`）**：完整支持 Total Commander 四条选择配对规则、并排逐行文本 diff 与差异跳转、换行／编码差异提示与二进制首个差异 offset。
+- **Synchronize directories（`Alt+S`）**：后台扫描与执行（支持子文件夹与内容比较），动作循环切换并保留 mtime。
+- **Compare file lists（`Shift+F2`）** 与 **Mark newer, hide same（`Ctrl+Shift+F2`）**。
+- **SHA-256 / MD5 校验文件（`Ctrl+Shift+H` / `Alt+Shift+H`）**：单个或每个文件独立创建（递归文件夹）、兼容 GNU / BSD 校验文件验证与错误筛选报告。
+- **文件分割与合并（`Ctrl+Shift+S` / `Alt+Shift+S`）**：Total Commander `.001` / `.002`… + `.crc` 格式，复用 `flate2::Crc` 计算 CRC-32，支持常用预设／自定义大小／按份数平均分割。
+
+### 菜单栏与系统托盘（跨平台原生菜单）
+
+- **统一菜单树（`src/menu.rs`）**：文件 / 编辑 / 查看 / 选择 / 工具 / 选项 六个顶层菜单，涵盖全部 65 个命令，与工具栏、快捷键共用同一套 `Command` 与 i18n 文案。
+- **窗口内菜单栏（Linux / Windows）**：以 egui `MenuBar` 绘制，显示快捷键提示，按面板状态自动停用需要选择的命令，并为当前查看模式打勾。
+- **macOS 原生菜单栏**：`muda` 创建 `NSMenu` 挂到 `NSApp`，屏幕最上方即出现系统菜单栏（含 Apple 应用程序菜单、⌘, 设置、⌘Q 退出）；其余快捷键仍由 egui 处理，避免 AppKit 吃掉按键后文本框无法复制粘贴。
+- **Linux 全局菜单（D-Bus，实验性）**：在 session bus 上以 `org.rscommander.RSCommander` 导出 `com.canonical.dbusmenu`（`/MenuBar`）、`org.gtk.Menus`（`/org/rscommander/MenuBar`）与 `org.gtk.Actions`（`/org/rscommander`）；菜单点击会回到主循环执行已有命令。
+  - **X11（含 XWayland）**：启动后自动向桌面环境注册——写入窗口属性（KDE 的 `_KDE_NET_WM_APPMENU_*`、GNOME 全局菜单扩展读取的 `_GTK_*`），并调用 `com.canonical.AppMenu.Registrar.RegisterWindow`。桌面端需要有支持全局菜单的组件（如 KDE 的「全局菜单」小部件，或 GNOME 的 AppMenu 扩展）。
+  - **纯 Wayland**：没有通用的注册方式，桌面环境不会自动显示全局菜单（KDE 的 Wayland 使用自有协议，尚未支持）；此时请使用窗口内菜单栏。
+  - 尚未在 GNOME / KDE 实机验证；没有全局菜单的桌面（如 Hyprland）不受影响，仍使用窗口内菜单栏与系统托盘图标。
+- **系统托盘图标**：macOS 为菜单栏图标（`NSStatusItem`），Linux 为 StatusNotifierItem（KSNI，不需要 GTK），菜单含显示窗口 / 热列表 / 搜索 / 设置 / 退出。可在「设置 → 常规 → 界面布局」切换「显示菜单栏」与「显示系统托盘图标」。
+
+### 拟物化外观、繁体中文 i18n 与七大标签页设置（Alt+O / Cmd+,）
+- **3D 拟物化风格（iOS 5 风格）**：支持浅色／深色／跟随系统外观、四种工具栏图标风格与十六种 App Icon 样式（高分辨率去背内嵌 PNG 搭配 CPU SDF 光栅器后备；默认为活页文件夹 TabsRust）、金属渐变工具栏／表头／对话框标题条与光泽按钮。
+- **七大标签页 macOS 风格设置界面**：
+  1. **General**：启动还原、默认路径、命令历史上限、界面组件开关与**工具栏按钮自定义**。
+  2. **Display**：界面语言（English / 繁体中文）、字体族／大小／**粗体／斜体**、排序规则、大小／日期格式、行高密度、**自定义列（显示／顺序／宽度）**、**各面板查看模式与分割比例**。
+  3. **Appearance**：深浅色模式、各自独立配色、斑马纹、图标风格与 App Icon。
+  4. **Operation**：删除与冲突默认策略、确认开关、单击打开、慢速双击就地重命名、右键选择模式。
+  5. **Tools & Viewer**：自定义外部编辑器／终端、查看器与 Quick View 偏好。
+  6. **Archives**：打开压缩包行为、默认打包格式、默认压缩、解压创建子文件夹、外部 `rar` / `unrar` 路径与实时检测状态。
+  7. **Shortcuts**：Total Commander / macOS 双快捷键方案与可搜索的自定义编辑器。
+- **打包与安装**：macOS 提供 `scripts/package_macos.sh` 与 `scripts/install_macos.sh`（`.app`）；Linux 提供 `scripts/install_linux.sh`。
+
+## 构建与运行
+
+macOS：
+
+```bash
+cargo test --offline
+cargo run --release -- ~/Desktop ~/Downloads
+# 打包或安装至 /Applications/RSCommander.app：
+./scripts/package_macos.sh
+./scripts/install_macos.sh
+```
+
+Linux：
+
+```bash
+cargo run --release -- ~/Downloads ~/Documents
+# 安装可执行文件、桌面启动项与图标（--user 安装到 ~/.local）：
+./scripts/install_linux.sh --user
+```
+
+Windows（需 Rust 1.95+、edition 2024、MSVC Build Tools）：
+
+```powershell
+cargo test --offline
+cargo build --release --offline
+.\target\release\rscommander.exe
+# 指定起始路径或 TC 风格参数：
+.\target\release\rscommander.exe /L=D:\Work /R=D:\Data
+```
+
+> 图形后端使用 `wgpu`。主要第三方库：`eframe` / `egui_extras`、`egui_commonmark`、`fermaid` / `resvg`、`zip`、`flate2`、`sevenz-rust2`、`zstd`、`tar`、`suppaftp`、`russh` / `russh-sftp`、`webpki-roots`、`image`、`encoding_rs`、`chardetng`、`unicode-normalization`、`sha2`、`md-5`；测试使用 `egui_kittest`。
+
+## 常用快捷键（Total Commander 方案；macOS 默认另附 `Cmd` 键，可在设置中切换）
+
+| 按键 | 功能 |
+| --- | --- |
+| `Tab` | 切换活动面板 |
+| `Enter` | 打开文件夹 / 浏览压缩包 / 用系统默认程序打开文件 |
+| `Backspace` | 返回上级文件夹 / 离开压缩包或搜索列表 |
+| `Alt+Left` / `Alt+Right` | 目录历史上一页 / 下一页（macOS：`Cmd+[` / `Cmd+]`） |
+| `Alt+F1` / `Alt+F2` | 左 / 右面板磁盘选择（macOS：`Cmd+1` / `Cmd+2`） |
+| `Ctrl+D`（macOS：`Cmd+B`） | 打开目录热列表（Directory Hotlist） |
+| `Ctrl+F1` / `Ctrl+F2` / `Ctrl+Shift+F1` | 切换面板查看模式：Brief / Full / Thumbnails |
+| `Ctrl+F3` / `F4` / `F5` / `F6` | 按 Name / Ext / Date / Size 排序 |
+| `Insert` / `Space` / `Ctrl(Cmd)+Click` | 选择项目 / 非连续多选 |
+| `+` / `-` / `Alt+Plus` / `Alt+Minus` | 按掩码或同扩展名选择 / 取消选择 |
+| `Ctrl+A` / `Ctrl+Minus` | 全选 / 全不选 |
+| `Ctrl+S` | 快速筛选 |
+| `F2` / `Ctrl+R` | 刷新 |
+| `F3` / `Ctrl+Q` | 打开独立 Lister 查看窗口 / 切换 Quick View |
+| `F4` / `Shift+F4` | 外部编辑器编辑 / 新建文本文件 |
+| `F5` / `Shift+F5` / `Alt+F5` | 复制或解压 / 同目录复制重命名 / 多格式打包压缩包 |
+| `F6` / `Shift+F6` | 移动或重命名 / 同目录重命名（另支持慢速双击就地重命名） |
+| `F7` / `Shift+F7` | 新建文件夹（当前面板 / 另一面板） |
+| `F8` / `Delete` / `Shift+F8` | 移至废纸篓／回收站 / 永久删除 |
+| `Ctrl+M` | 批量重命名工具 |
+| `Ctrl+F`（macOS：`Cmd+K`） / `Ctrl+Shift+F`（macOS：`Cmd+Shift+K`） | 远程连接（FTP / FTPS / SFTP） / 断开远程连接 |
+| `Ctrl+Shift+B`（macOS：`Cmd+Shift+B`） | 后台作业队列（Background Transfer Manager） |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | 复制 / 剪切 / 粘贴文件 |
+| `Alt+F7` | Find Files 高级搜索（含 Feed to listbox） |
+| `Alt+C` / `Alt+S` | Compare by content / Synchronize directories |
+| `Shift+F2` / `Ctrl+Shift+F2` | Compare file lists / Mark newer, hide same |
+| `Ctrl+Shift+H` / `Alt+Shift+H` | 创建 / 验证 SHA-256 或 MD5 校验文件 |
+| `Ctrl+Shift+S` / `Alt+Shift+S` | 分割文件 / 合并分片（`.001` / `.crc`） |
+| `Alt+O`（macOS：`Cmd+,`） | 打开设置界面 |
+| `Alt+Enter` / `Ctrl+L` / `Alt+F8` / `F1` | 属性 / 计算大小 / 命令历史 / 帮助 |
+
+## 测试
+
+```bash
+cargo fmt --check
+cargo test --offline
+cargo clippy --all-targets --offline -- -D warnings
+```
+
+目前 **238 个测试全部通过**，涵盖核心算法（枚举、排序、文件操作、后台作业队列、远程连接、批量重命名、ZIP / 7z / tar.zst / zst / RAR 压缩包、哈希校验、分割合并、搜索、比较、同步、字体解析、配置文件 round-trip、繁中 i18n 完整度、快捷键方案、图标与拟物化组件）与无头 `egui_kittest` UI 端到端流程测试。
+
+## 项目结构
+
+```
+src/
+  lib.rs            库入口
+  main.rs           eframe 入口点与命令行参数
+  app.rs            egui 双面板 UI、查看模式与缩略图缓存、对话框、后台任务、目录热列表、就地重命名
+  panel.rs          标签页与面板状态（压缩包浏览、历史、滚动／光标记忆、比较与搜索结果列表）
+  lister.rs         独立 Lister／Quick View 多窗口（文本搜索、Hex、图片缩略图与 Markdown 预览）
+  transfer_queue.rs 后台作业队列（FIFO、暂停／恢复、调序、取消、重试、历史记录）
+  viewer.rs         文件安全读取、行索引、Unicode 安全搜索与 Hex 加载
+  mdview.rs         Markdown 渲染与 Mermaid 图表栅格化
+  settings_ui.rs    macOS 风格七大标签页设置界面与 AppPrefs
+  context_menu.rs   文件行、路径栏、标签栏与空白区域右键菜单
+  keymap.rs         Command 枚举、Total Commander / macOS 快捷键配置方案与覆盖
+  menu.rs           统一菜单树（六个顶层菜单、涵盖全部 65 个命令）与系统托盘精简菜单
+  menubar.rs        窗口内菜单栏（egui MenuBar；Linux / Windows）
+  menu_macos.rs     macOS 原生菜单栏（muda NSMenu，含 ⌘Q 退出与 ⌘, 设置）
+  menu_dbus.rs      Linux 全局菜单导出（dbusmenu + org.gtk.Menus / org.gtk.Actions）与 AppMenu 注册
+  menu_x11.rs       X11 窗口 ID 与全局菜单窗口属性（KDE / GTK）
+  tray.rs           系统托盘图标（macOS NSStatusItem / Linux KSNI）
+  icons.rs          高分辨率内嵌 PNG 图标主题、App Icon 与 CPU SDF 光栅器
+  skin.rs           iOS 5 拟物化外观（渐变工具栏、光泽按钮、对话框标题条、深浅色配色）
+  i18n/             tr! 宏与繁体中文译表（含完整度测试）
+  core/
+    entry.rs        文件项目模型与属性常量
+    listing.rs      目录枚举、自然排序与筛选
+    wildcard.rs     通配符掩码匹配
+    format.rs       大小 / 日期 / 属性格式化
+    remote.rs       FTP / FTPS / SFTP 远程连接（浏览、新建、重命名、递归删除、流式上传／下载、内存凭据）
+    ops.rs          后台复制、移动、删除、回收站、新建目录／文件（可控进度／取消）
+    rename.rs       批量重命名规则与两阶段执行
+    archive.rs      统一压缩包入口与 ZIP 实现（编码检测、NFC 规范化、zip-slip 防护）
+    archive_ext.rs  7z（sevenz-rust2）、tar.zst / zst（zstd + tar）与外部 RAR 后端
+    checksum.rs     SHA-256 / MD5 创建与验证
+    split.rs        文件分割与合并（.001/.crc + CRC-32）
+    search.rs       递归文件名／内容／高级条件搜索
+    compare.rs      Compare by content 与 Compare file lists
+    sync.rs         目录同步扫描与执行
+    platform.rs     Windows Win32 FFI 与 Unix / macOS 平台层
+    config.rs       rscommander.ini 解析与序列化
+    fonts.rs        系统字体扫描与 sfnt name 表解析（Regular / Bold / Italic / Bold Italic）
+```
+
+## 已知限制
+
+- 后台作业队列按顺序执行，不会同时并行多个作业。
+- 远程连接：SFTP 尚未验证服务器主机密钥（没有 known_hosts 确认窗口），请只连接可信任的主机；纯 FTP 不加密传输。
+- 移到回收站／废纸篓以顶层项目为单位取消；macOS 跨磁盘卷移至废纸篓会报告错误，文件剪贴板通过 `osascript` 运作。
+- 压缩包内浏览为只读（不支持直接删除／重命名／添加，须先解压）；RAR 压缩与加密依赖外部 `rar` 程序；暂不支持加密 ZIP 解压。
+- Quick View / Lister 图片支持 PNG / JPEG / GIF（首帧）/ BMP / WebP，不支持视频／音频／PDF。
+- Find Files 不搜索压缩包内部、不跟随 symlink、不支持正则表达式。
+- Compare by content 文本逐行 diff 上限 4 MiB、不提供「忽略空白」选项；Compare file lists 仅比较当前层级普通文件；Synchronize directories 跳过空文件夹与 symlink，删除为永久删除且无 undo。
+- 尚未实现：WLX / WCX / WFX / WDX 插件接口、`wincmd.ini` 兼容导入、原生 Shell 图标。
+
+## 许可与贡献
+
+- 许可：[MIT License](LICENSE)。
+- 贡献：项目尚在早期阶段，暂不接受外部 Pull Request（仅协作者可创建）；待项目成熟后再开放。欢迎通过 Issues 反馈问题。
