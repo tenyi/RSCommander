@@ -244,17 +244,55 @@ pub fn bar_button(
     tone: Tone,
     a11y: &str,
 ) -> Response {
-    glossy_button(ui, icon.map(|icon| (icons, icon)), text, tone, a11y)
+    glossy_button(ui, icon.map(|icon| (icons, icon)), text, tone, a11y, false)
+}
+
+/// 分頁按鈕的關閉鈕寬度。
+const TAB_CLOSE_W: f32 = 14.0;
+
+/// 分頁內嵌關閉鈕的位置（按鈕右側、右邊界內 9px）。
+fn tab_close_rect(rect: Rect) -> Rect {
+    Rect::from_center_size(
+        Pos2::new(rect.right() - 9.0 - TAB_CLOSE_W * 0.5, rect.center().y),
+        Vec2::splat(TAB_CLOSE_W),
+    )
+}
+
+/// 資料夾分頁：`closable` 時右側內嵌 × 關閉鈕。
+/// 回傳 (回應, 是否要求關閉)；點 × 或中鍵點分頁都算關閉，點 × 不算點分頁本身。
+pub fn tab_button(
+    ui: &mut Ui,
+    icons: &IconSet,
+    icon: Icon,
+    text: &str,
+    tone: Tone,
+    closable: bool,
+    close_hint: &str,
+) -> (Response, bool) {
+    let response = glossy_button(ui, Some((icons, icon)), text, tone, text, closable);
+    if !closable {
+        return (response, false);
+    }
+    let close_rect = tab_close_rect(response.rect);
+    let over_close = |pos: Option<Pos2>| pos.is_some_and(|p| close_rect.contains(p));
+    let close = response.middle_clicked()
+        || (response.clicked() && over_close(response.interact_pointer_pos()));
+    let response = if over_close(response.hover_pos()) {
+        response.on_hover_text(close_hint)
+    } else {
+        response
+    };
+    (response, close)
 }
 
 /// 對話框用的銀色光澤按鈕；文字同時是無障礙標籤（取代 `ui.button`）。
 pub fn button(ui: &mut Ui, text: &str) -> Response {
-    glossy_button(ui, None, text, Tone::Silver, text)
+    glossy_button(ui, None, text, Tone::Silver, text, false)
 }
 
 /// 指定色調的對話框按鈕（主要動作用藍色、刪除用紅色）。
 pub fn button_tone(ui: &mut Ui, text: &str, tone: Tone) -> Response {
-    glossy_button(ui, None, text, tone, text)
+    glossy_button(ui, None, text, tone, text, false)
 }
 
 /// 可停用的對話框按鈕（取代 `ui.add_enabled(enabled, Button::new(..))`）。
@@ -269,6 +307,7 @@ fn glossy_button(
     text: &str,
     tone: Tone,
     a11y: &str,
+    closable: bool,
 ) -> Response {
     let font = TextStyle::Button.resolve(ui.style());
     let galley = ui
@@ -278,7 +317,8 @@ fn glossy_button(
     let icon_w = if icon.is_some() { icon_size + 4.0 } else { 0.0 };
     let pad = if text.is_empty() { 5.0 } else { 9.0 };
     let height = (galley.size().y + 8.0).max(22.0);
-    let size = Vec2::new(galley.size().x + icon_w + pad * 2.0, height);
+    let close_w = if closable { TAB_CLOSE_W + 4.0 } else { 0.0 };
+    let size = Vec2::new(galley.size().x + icon_w + close_w + pad * 2.0, height);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let enabled = ui.is_enabled();
     response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, a11y));
@@ -333,6 +373,16 @@ fn glossy_button(
         p.text_shadow,
     );
     painter.galley(pos, galley, text_color);
+    if closable {
+        let close_rect = tab_close_rect(rect);
+        if response.hover_pos().is_some_and(|p| close_rect.contains(p)) {
+            painter.rect_filled(close_rect, 3.0, text_color.gamma_multiply(0.25));
+        }
+        let c = close_rect.shrink(4.0);
+        let stroke = Stroke::new(1.5, text_color);
+        painter.line_segment([c.left_top(), c.right_bottom()], stroke);
+        painter.line_segment([c.right_top(), c.left_bottom()], stroke);
+    }
     response
 }
 
