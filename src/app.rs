@@ -5293,6 +5293,27 @@ impl App {
                 self.active = panel;
                 self.close_tab_panel(panel, idx);
             }
+            Action::MoveTab {
+                from,
+                to_panel,
+                to_idx,
+            } => {
+                self.active = to_panel;
+                if from.panel == to_panel {
+                    self.panels[to_panel].move_tab(from.idx, to_idx);
+                } else {
+                    // 跨面板拖放為移動；來源只剩一個分頁時改為複製。
+                    let source = &mut self.panels[from.panel];
+                    let tab = if source.tabs.len() > 1 {
+                        source.take_tab(from.idx)
+                    } else {
+                        source.tabs.get(from.idx).cloned()
+                    };
+                    if let Some(tab) = tab {
+                        self.panels[to_panel].insert_tab(to_idx, tab);
+                    }
+                }
+            }
             Action::NewTab { panel, activate } => {
                 self.new_tab_panel(panel, activate, None);
             }
@@ -6218,7 +6239,7 @@ impl App {
 
             // Folder tab bar（若設定僅單一分頁時隱藏則略過）
             if !prefs.hide_single_tab || panel.tabs.len() > 1 {
-                ui.horizontal_wrapped(|ui| {
+                let bar = ui.horizontal_wrapped(|ui| {
                     let tab_count = panel.tabs.len();
                     for (idx, tab) in panel.tabs.iter().enumerate() {
                         let mut title = tab.tab_title();
@@ -6244,6 +6265,37 @@ impl App {
                             tab_count > 1,
                             &close_tab_hint,
                         );
+                        let tab_resp = tab_resp.interact(egui::Sense::drag());
+                        tab_resp.dnd_set_drag_payload(TabDragPayload {
+                            panel: panel_idx,
+                            idx,
+                        });
+                        if tab_resp.dnd_hover_payload::<TabDragPayload>().is_some() {
+                            // 游標在分頁右半邊時插入到右側，並畫出插入線。
+                            let rect = tab_resp.rect;
+                            let after = ui
+                                .ctx()
+                                .pointer_latest_pos()
+                                .is_some_and(|p| p.x > rect.center().x);
+                            let gap = ui.spacing().item_spacing.x * 0.5;
+                            let x = if after {
+                                rect.right() + gap
+                            } else {
+                                rect.left() - gap
+                            };
+                            ui.painter().vline(
+                                x,
+                                rect.y_range(),
+                                egui::Stroke::new(2.0, ui.visuals().selection.stroke.color),
+                            );
+                            if let Some(from) = tab_resp.dnd_release_payload::<TabDragPayload>() {
+                                actions.push(Action::MoveTab {
+                                    from: *from,
+                                    to_panel: panel_idx,
+                                    to_idx: idx + usize::from(after),
+                                });
+                            }
+                        }
                         if close {
                             actions.push(Action::CloseTab {
                                 panel: panel_idx,
@@ -6283,6 +6335,14 @@ impl App {
                         });
                     }
                 });
+                // 放在分頁列空白處：移到最後。
+                if let Some(from) = bar.response.dnd_release_payload::<TabDragPayload>() {
+                    actions.push(Action::MoveTab {
+                        from: *from,
+                        to_panel: panel_idx,
+                        to_idx: panel.tabs.len(),
+                    });
+                }
             }
 
             // Drive buttons, history and path box
@@ -8220,6 +8280,13 @@ fn default_copy_name(source: &Path) -> String {
 // Actions, dialogs and modal renderer
 // ----------------------------------------------------------------------
 
+/// 拖曳中的分頁（egui drag-and-drop payload）。
+#[derive(Clone, Copy)]
+struct TabDragPayload {
+    panel: usize,
+    idx: usize,
+}
+
 enum Action {
     ActivatePanel(usize),
     ActivateTab {
@@ -8229,6 +8296,12 @@ enum Action {
     CloseTab {
         panel: usize,
         idx: usize,
+    },
+    /// 拖放分頁：`to_idx` 是目標面板中的插入位置（以移動前的索引計）。
+    MoveTab {
+        from: TabDragPayload,
+        to_panel: usize,
+        to_idx: usize,
     },
     NewTab {
         panel: usize,
@@ -17480,6 +17553,93 @@ mod tests {
             "檔案列從 y={file_top} 才開始，工具列佔用過多高度"
         );
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn drag_tab_reorders_and_moves_to_other_panel() {
+        let root = temp_root("tab_drag");
+        let left = root.join("lefttab");
+        let right = root.join("righttab");
+        let extra = root.join("extratab");
+        for d in [&left, &right, &extra] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let mut harness = build_harness(&root, &left, &right);
+        harness
+            .state_mut()
+            .new_tab_panel(LEFT, false, Some(extra.clone()));
+        harness.step();
+
+        let drag = |harness: &mut egui_kittest::Harness<'static, App>,
+                    from: egui::Pos2,
+                    to: egui::Pos2| {
+            let button = egui::PointerButton::Primary;
+            let modifiers = egui::Modifiers::NONE;
+            harness
+                .input_mut()
+                .events
+                .push(egui::Event::PointerMoved(from));
+            harness.input_mut().events.push(egui::Event::PointerButton {
+                pos: from,
+                button,
+                pressed: true,
+                modifiers,
+            });
+            harness.step();
+            for t in [0.25, 0.5, 0.75, 1.0] {
+                let pos = from.lerp(to, t);
+                harness
+                    .input_mut()
+                    .events
+                    .push(egui::Event::PointerMoved(pos));
+                harness.step();
+            }
+            harness.input_mut().events.push(egui::Event::PointerButton {
+                pos: to,
+                button,
+                pressed: false,
+                modifiers,
+            });
+            harness.step();
+            harness.step();
+        };
+        let tab_rect = |harness: &egui_kittest::Harness<'static, App>, label: &str| {
+            harness
+                .query_all_by_label(label)
+                .map(|n| n.rect())
+                .min_by(|a, b| a.left().total_cmp(&b.left()))
+                .unwrap()
+        };
+        let paths = |harness: &egui_kittest::Harness<'static, App>, panel: usize| -> Vec<PathBuf> {
+            harness.state().panels[panel]
+                .tabs
+                .iter()
+                .map(|t| t.path.clone())
+                .collect()
+        };
+
+        // 左面板：把 lefttab 拖到 extratab 右半邊，順序變成 extratab、lefttab。
+        let from = tab_rect(&harness, "lefttab").left_center() + egui::vec2(12.0, 0.0);
+        let to = tab_rect(&harness, "extratab").right_center() - egui::vec2(20.0, 0.0);
+        drag(&mut harness, from, to);
+        assert_eq!(paths(&harness, LEFT).len(), 2);
+        assert!(paths(&harness, LEFT)[0].ends_with("extratab"));
+        assert!(paths(&harness, LEFT)[1].ends_with("lefttab"));
+        assert_eq!(harness.state().panels[LEFT].active, 1);
+
+        // 把 extratab 拖到右面板 righttab 左半邊：從左面板移出，插到右面板最前面。
+        let from = tab_rect(&harness, "extratab").left_center() + egui::vec2(12.0, 0.0);
+        let to = tab_rect(&harness, "righttab").left_center() + egui::vec2(12.0, 0.0);
+        drag(&mut harness, from, to);
+        assert_eq!(paths(&harness, LEFT).len(), 1);
+        let right_paths = paths(&harness, RIGHT);
+        assert_eq!(right_paths.len(), 2);
+        assert!(right_paths[0].ends_with("extratab"));
+        assert_eq!(harness.state().panels[RIGHT].active, 0);
+        assert_eq!(harness.state().active, RIGHT);
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
