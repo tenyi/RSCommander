@@ -61,6 +61,7 @@ pub(crate) fn entry_attributes(
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
+        let _ = name;
         meta.map(|m| m.file_attributes()).unwrap_or_else(|| {
             let mut attr = 0;
             if is_dir {
@@ -309,6 +310,8 @@ mod tests {
         File::create(dir.join("b.txt")).unwrap();
         let mut f = File::create(dir.join("a.txt")).unwrap();
         writeln!(f, "hello").unwrap();
+        // Windows 的目錄列舉在檔案關閉前不會更新大小。
+        drop(f);
 
         let opts = ListOptions::default();
         let entries = list_directory(&dir, &opts).unwrap();
