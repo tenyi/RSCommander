@@ -6235,9 +6235,21 @@ impl App {
                         } else {
                             Icon::Folder
                         };
-                        let tab_resp =
-                            skin::bar_button(ui, icons, Some(tab_icon), &title, tone, &title);
-                        if tab_resp.clicked() {
+                        let (tab_resp, close) = skin::tab_button(
+                            ui,
+                            icons,
+                            tab_icon,
+                            &title,
+                            tone,
+                            tab_count > 1,
+                            &close_tab_hint,
+                        );
+                        if close {
+                            actions.push(Action::CloseTab {
+                                panel: panel_idx,
+                                idx,
+                            });
+                        } else if tab_resp.clicked() {
                             actions.push(Action::ActivateTab {
                                 panel: panel_idx,
                                 idx,
@@ -6260,16 +6272,6 @@ impl App {
                                 menu_actions.push(act);
                             }
                         });
-                        if tab_count > 1
-                            && skin::small_button(ui, "x")
-                                .on_hover_text(&close_tab_hint)
-                                .clicked()
-                        {
-                            actions.push(Action::CloseTab {
-                                panel: panel_idx,
-                                idx,
-                            });
-                        }
                     }
                     if skin::small_button(ui, "+")
                         .on_hover_text(&new_tab_hint)
@@ -17478,5 +17480,71 @@ mod tests {
             "檔案列從 y={file_top} 才開始，工具列佔用過多高度"
         );
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn tab_inline_close_button_and_middle_click_close_tab() {
+        let root = temp_root("tab_close");
+        let left = root.join("lefttab");
+        let right = root.join("righttab");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+
+        let click = |harness: &mut egui_kittest::Harness<'static, App>,
+                     pos: egui::Pos2,
+                     button: egui::PointerButton| {
+            let events = &mut harness.input_mut().events;
+            events.push(egui::Event::PointerMoved(pos));
+            for pressed in [true, false] {
+                events.push(egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            harness.step();
+            harness.step();
+        };
+        let first_tab_rect = |harness: &egui_kittest::Harness<'static, App>| {
+            harness
+                .query_all_by_label("lefttab")
+                .map(|n| n.rect())
+                .min_by(|a, b| a.left().total_cmp(&b.left()))
+                .unwrap()
+        };
+        let tab_count =
+            |harness: &egui_kittest::Harness<'static, App>| harness.state().panels[LEFT].tabs.len();
+
+        // 點分頁本體只切換分頁，不關閉。
+        harness.state_mut().new_tab_panel(LEFT, true, None);
+        harness.step();
+        assert_eq!(tab_count(&harness), 2);
+        let pos = first_tab_rect(&harness).left_center() + egui::vec2(12.0, 0.0);
+        click(&mut harness, pos, egui::PointerButton::Primary);
+        assert_eq!(tab_count(&harness), 2);
+        assert_eq!(harness.state().panels[LEFT].active, 0);
+
+        // 點分頁內的 × 關閉該分頁。
+        let rect = first_tab_rect(&harness);
+        click(
+            &mut harness,
+            egui::pos2(rect.right() - 16.0, rect.center().y),
+            egui::PointerButton::Primary,
+        );
+        assert_eq!(tab_count(&harness), 1);
+
+        // 中鍵點分頁也會關閉。
+        harness.state_mut().new_tab_panel(LEFT, true, None);
+        harness.step();
+        assert_eq!(tab_count(&harness), 2);
+        let pos = first_tab_rect(&harness).center();
+        click(&mut harness, pos, egui::PointerButton::Middle);
+        assert_eq!(tab_count(&harness), 1);
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
