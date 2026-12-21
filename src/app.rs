@@ -627,6 +627,8 @@ pub struct App {
     quick_search: String,
     quick_search_at: Option<Instant>,
     last_window_size: Vec2,
+    /// 上一幀的（可用總寬度, 目前左面板比例, 設定中的分割比例）；視窗寬度改變時用來維持左右比例。
+    split_layout: Option<(f32, f32, f32)>,
     job: Option<BackgroundJob>,
     /// 背景作業佇列管理器（非阻斷式 FIFO 佇列，支援暫停、調序與取消）。
     transfer_queue: TransferQueue,
@@ -933,6 +935,7 @@ impl App {
             quick_search: String::new(),
             quick_search_at: None,
             last_window_size: Vec2::new(cfg.window_width, cfg.window_height),
+            split_layout: None,
             job: None,
             transfer_queue: TransferQueue::new(),
             confirm_close_job: false,
@@ -6165,17 +6168,21 @@ impl App {
                 }
                 // 不使用巢狀 right_to_left layout：在換行 layout 中它會取得整塊剩餘高度，
                 // 視窗變窄時會把工具列撐滿。直接併入同一個換行流程。
-                ui.label(
-                    RichText::new(tr!(
-                        "{} free on active drive",
-                        self.panels[self.active]
-                            .active_tab()
-                            .free_bytes
-                            .map(format_size_short)
-                            .unwrap_or_else(|| "?".to_string())
-                    ))
-                    .small()
-                    .color(text_gray()),
+                // 不換行：放不下時整段移到下一列，避免文字逐字折行讓工具列逐幀長高。
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(tr!(
+                            "{} free on active drive",
+                            self.panels[self.active]
+                                .active_tab()
+                                .free_bytes
+                                .map(format_size_short)
+                                .unwrap_or_else(|| "?".to_string())
+                        ))
+                        .small()
+                        .color(text_gray()),
+                    )
+                    .extend(),
                 );
             });
         });
@@ -6346,8 +6353,9 @@ impl App {
             }
 
             // Drive buttons, history and path box
+            // 面板太窄時換行，避免整列的最小寬度撐寬左面板或被右側視窗邊緣裁掉。
             let tab = panel.active_tab_mut();
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if skin::bar_button(
                     ui,
                     icons,
@@ -6412,6 +6420,9 @@ impl App {
                 }
                 let is_remote_tab = tab.is_remote();
                 let reserve = if is_remote_tab { 152.0 } else { 66.0 };
+                if ui.available_width() - reserve < 120.0 {
+                    ui.end_row();
+                }
                 let avail = (ui.available_width() - reserve).max(90.0);
                 let in_archive_path = tab.is_archive();
                 let resp = skin::field_sized(
@@ -6800,14 +6811,27 @@ impl App {
                             .iter()
                             .map(|&c| (c, prefs.col_width(c).round() as u32))
                             .collect();
-                        let mut builder = TableBuilder::new(ui)
+                        // 表格畫在不向父層回報尺寸的子 Ui：欄寬加總超過面板時裁切，
+                        // 避免可調整寬度的左面板被內容撐寬、把右面板擠掉。
+                        let table_area = ui.available_rect_before_wrap();
+                        let mut table_ui =
+                            ui.new_child(egui::UiBuilder::new().max_rect(table_area));
+                        table_ui.shrink_clip_rect(table_area);
+                        let mut builder = TableBuilder::new(&mut table_ui)
                             .id_salt((table_id, view_mode, col_widths_key))
                             .striped(prefs.striped_rows)
                             .resizable(true)
                             .sense(egui::Sense::click())
                             .cell_layout(Layout::left_to_right(Align::Center))
                             .auto_shrink(egui::Vec2b::new(false, false))
-                            .column(Column::remainder().at_least(120.0).clip(true));
+                            // Name 欄不可拖曳：egui_extras 每幀會把非 resizable 的 remainder
+                            // 欄重算為剩餘寬度，面板變窄時由 Name 欄吸收，其他欄不會被擠出面板。
+                            .column(
+                                Column::remainder()
+                                    .at_least(120.0)
+                                    .clip(true)
+                                    .resizable(false),
+                            );
                         for &col in &active_cols {
                             builder =
                                 builder.column(Column::initial(prefs.col_width(col)).clip(true));
@@ -7143,6 +7167,7 @@ impl App {
                                     }
                                 });
                             });
+                        ui.advance_cursor_after_rect(table_area);
                         latest_scroll_y = scroll_out.state.clamped_offset().y;
                         // 列表資料列下方的空白區域支援右鍵背景選單，不遮擋任何檔案列。
                         let table_rect = ui.max_rect();
@@ -7946,30 +7971,51 @@ impl eframe::App for App {
             self.quick_view.as_ref(),
             Some(qv) if qv.target_panel == LEFT
         );
-        egui::Panel::left(format!(
+        let mut left_panel = egui::Panel::left(format!(
             "rscommander_left_{}",
             (ratio * 100.0).round() as u32
         ))
         .resizable(true)
         .default_size(half)
-        .size_range(240.0..=(total_width - 240.0).max(280.0))
-        .frame(
-            egui::Frame::new()
-                .fill(panel_bg(
-                    left_active || left_quick_view,
-                    ui.visuals().panel_fill,
-                ))
-                .stroke(panel_border(left_active, ui.visuals()))
-                .corner_radius(4)
-                .inner_margin(egui::Margin::same(4)),
-        )
-        .show(ui, |ui| {
-            if left_quick_view {
-                self.quick_view_ui(ui, LEFT);
-            } else {
-                self.panel_ui(ui, LEFT);
-            }
-        });
+        .size_range(240.0..=(total_width - 240.0).max(280.0));
+        // 視窗寬度改變時依目前比例重設左面板寬度，避免縮小後再放大仍卡在最小寬度。
+        // 設定中的分割比例改變時捨棄舊比例，改用新設定。
+        let prev_split = self
+            .split_layout
+            .filter(|&(_, _, prefs_ratio)| prefs_ratio == ratio);
+        if let Some((prev_total, live_ratio, _)) = prev_split
+            && (prev_total - total_width).abs() > 0.5
+        {
+            left_panel = left_panel.exact_size(
+                (total_width * live_ratio).clamp(240.0, (total_width - 240.0).max(280.0)),
+            );
+        }
+        let left_response = left_panel
+            .frame(
+                egui::Frame::new()
+                    .fill(panel_bg(
+                        left_active || left_quick_view,
+                        ui.visuals().panel_fill,
+                    ))
+                    .stroke(panel_border(left_active, ui.visuals()))
+                    .corner_radius(4)
+                    .inner_margin(egui::Margin::same(4)),
+            )
+            .show(ui, |ui| {
+                if left_quick_view {
+                    self.quick_view_ui(ui, LEFT);
+                } else {
+                    self.panel_ui(ui, LEFT);
+                }
+            });
+        // 只在使用者按住滑鼠（拖曳分隔線）時更新比例；
+        // 被上下限或內容最小寬度暫時撐開的寬度不會覆寫比例。
+        let live_ratio = match prev_split {
+            Some((_, live_ratio, _)) if !ui.input(|i| i.pointer.primary_down()) => live_ratio,
+            Some(_) => left_response.response.rect.width() / total_width.max(1.0),
+            None => ratio,
+        };
+        self.split_layout = Some((total_width, live_ratio, ratio));
 
         let right_active = self.active == RIGHT;
         let right_quick_view = matches!(
@@ -13574,6 +13620,171 @@ mod tests {
         egui_kittest::Harness::builder()
             .with_size(egui::Vec2::new(1200.0, 760.0))
             .build_eframe(move |cc| App::new_with_config(&cc.egui_ctx, startup, Some(config)))
+    }
+
+    /// 右面板 Name 表頭的左緣 x 座標，代表左右面板分界位置。
+    fn right_panel_x(h: &egui_kittest::Harness<'static, App>) -> f32 {
+        h.query_all_by_label_contains("Name")
+            .map(|n| n.rect().min.x)
+            .fold(0.0_f32, f32::max)
+    }
+
+    fn drag_horizontally(h: &mut egui_kittest::Harness<'static, App>, from: egui::Pos2, dx: f32) {
+        h.event(egui::Event::PointerMoved(from));
+        h.step();
+        h.event(egui::Event::PointerButton {
+            pos: from,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        });
+        h.step();
+        let to = from + egui::vec2(dx, 0.0);
+        for k in 1..=10 {
+            h.event(egui::Event::PointerMoved(
+                from + egui::vec2(dx * k as f32 / 10.0, 0.0),
+            ));
+            h.step();
+        }
+        h.event(egui::Event::PointerButton {
+            pos: to,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        });
+        for _ in 0..4 {
+            h.step();
+        }
+    }
+
+    #[test]
+    fn widening_columns_does_not_push_right_panel() {
+        let root = temp_root("column_widen_panel");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let mut harness = build_harness(&root, &left, &right);
+        for _ in 0..4 {
+            harness.step();
+        }
+        let before = right_panel_x(&harness);
+        // 左面板的 Size 表頭左側即 Ext 欄右緣分隔線，往右拖寬 400px。
+        let size_rect = harness
+            .query_all_by_label_contains("Size")
+            .map(|n| n.rect())
+            .min_by(|a, b| a.min.x.total_cmp(&b.min.x))
+            .unwrap();
+        drag_horizontally(
+            &mut harness,
+            egui::pos2(size_rect.min.x - 3.0, size_rect.center().y),
+            400.0,
+        );
+        assert_eq!(right_panel_x(&harness), before, "欄寬不應撐寬左面板");
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn split_ratio_survives_window_shrink_and_grow() {
+        let root = temp_root("split_ratio_resize");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let mut harness = build_harness(&root, &left, &right);
+        for _ in 0..4 {
+            harness.step();
+        }
+        // 把分隔線從 600 拖到約 720（比例約 0.6）。
+        let split = right_panel_x(&harness) - 6.0;
+        drag_horizontally(&mut harness, egui::pos2(split, 400.0), 120.0);
+        let dragged = right_panel_x(&harness);
+        assert!(dragged > 700.0, "分隔線應已移動，實際 {dragged}");
+        for width in [500.0, 1200.0] {
+            harness.set_size(egui::Vec2::new(width, 760.0));
+            for _ in 0..6 {
+                harness.step();
+            }
+        }
+        assert!(
+            (right_panel_x(&harness) - dragged).abs() <= 2.0,
+            "視窗縮小再放大後應回到原比例"
+        );
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn toolbar_height_is_stable_when_window_narrows() {
+        let root = temp_root("toolbar_height_narrow");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let mut harness = build_harness(&root, &left, &right);
+        for _ in 0..4 {
+            harness.step();
+        }
+        // 檔案清單表頭的 y 座標，代表頂部工具列的高度。
+        let list_top = |h: &egui_kittest::Harness<'static, App>| {
+            h.query_all_by_label_contains("Name")
+                .map(|n| n.rect().min.y)
+                .fold(f32::MAX, f32::min)
+        };
+        let wide = list_top(&harness);
+        for width in [1000.0, 700.0, 500.0] {
+            harness.set_size(egui::Vec2::new(width, 760.0));
+            for _ in 0..3 {
+                harness.step();
+            }
+            let settled = list_top(&harness);
+            for _ in 0..10 {
+                harness.step();
+            }
+            assert_eq!(
+                list_top(&harness),
+                settled,
+                "寬度 {width} 時工具列不應逐幀長高"
+            );
+        }
+        harness.set_size(egui::Vec2::new(1200.0, 760.0));
+        for _ in 0..4 {
+            harness.step();
+        }
+        assert_eq!(list_top(&harness), wide, "視窗放大後工具列應縮回");
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn narrow_window_keeps_right_panel_inside() {
+        let root = temp_root("narrow_window_right_panel");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let mut harness = build_harness(&root, &left, &right);
+        // 主視窗最小寬度為 760。
+        harness.set_size(egui::Vec2::new(760.0, 760.0));
+        for _ in 0..6 {
+            harness.step();
+        }
+        let max_right = |label: &str| {
+            harness
+                .query_all_by_label_contains(label)
+                .map(|n| n.rect().max.x)
+                .fold(0.0_f32, f32::max)
+        };
+        assert!(max_right("Date") <= 760.0, "右面板日期欄不應超出視窗");
+        assert!(max_right("View mode") <= 760.0, "右面板路徑列不應超出視窗");
+        let split = right_panel_x(&harness);
+        assert!(
+            (split - 386.0).abs() <= 2.0,
+            "左右面板應平分，實際分界 {split}"
+        );
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
