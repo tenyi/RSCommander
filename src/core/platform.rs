@@ -152,7 +152,7 @@ mod windows_impl {
     const GMEM_MOVEABLE: u32 = 0x0002;
 
     #[link(name = "kernel32")]
-    extern "system" {
+    unsafe extern "system" {
         fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
         fn GlobalLock(hmem: *mut c_void) -> *mut c_void;
         fn GlobalUnlock(hmem: *mut c_void) -> i32;
@@ -160,7 +160,7 @@ mod windows_impl {
     }
 
     #[link(name = "user32")]
-    extern "system" {
+    unsafe extern "system" {
         fn OpenClipboard(hwnd: *mut c_void) -> i32;
         fn EmptyClipboard() -> i32;
         fn CloseClipboard() -> i32;
@@ -171,7 +171,7 @@ mod windows_impl {
     }
 
     #[link(name = "shell32")]
-    extern "system" {
+    unsafe extern "system" {
         fn DragQueryFileW(
             hdrop: *mut c_void,
             file_index: u32,
@@ -181,7 +181,7 @@ mod windows_impl {
     }
 
     #[link(name = "kernel32")]
-    extern "system" {
+    unsafe extern "system" {
         fn FileTimeToLocalFileTime(ft: *const FileTimeRaw, out: *mut FileTimeRaw) -> i32;
         fn FileTimeToSystemTime(ft: *const FileTimeRaw, out: *mut WinSystemTime) -> i32;
         fn SystemTimeToFileTime(local: *const WinSystemTime, utc: *mut FileTimeRaw) -> i32;
@@ -197,7 +197,7 @@ mod windows_impl {
     }
 
     #[link(name = "shell32")]
-    extern "system" {
+    unsafe extern "system" {
         fn ShellExecuteW(
             hwnd: *mut c_void,
             op: *const u16,
@@ -1318,6 +1318,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn trashinfo_paths_are_percent_encoded() {
         let encoded = unix_impl::percent_encode_path(Path::new("/tmp/a b/中\n.txt"));

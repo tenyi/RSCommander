@@ -728,6 +728,7 @@ impl App {
         // 有顯式指定 config_path_override（例如測試隔離設定檔）時，不可 fallback 讀使用者真實的 user_path()。
         let config_fallback = config_path_override.is_none();
         // 測試使用隔離設定檔時不建立原生選單、系統匣圖示與 D-Bus 服務。
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let isolated_config = config_path_override.is_some();
         let (config_path, loaded) = match config_path_override {
             Some(path) => {
@@ -856,6 +857,7 @@ impl App {
         };
 
         // 原生選單與系統匣圖示只在真實執行時建立（測試用隔離設定檔時不建立）。
+        #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(unused_mut))]
         let mut native_menu_actions: HashMap<String, MenuEntry> = HashMap::new();
         #[cfg(target_os = "macos")]
         let native_menu = if isolated_config {
@@ -13481,7 +13483,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&root).unwrap();
         // macOS 的暫存目錄 /var 是 /private/var 的符號連結；面板會 canonicalize。
-        root.canonicalize().unwrap()
+        crate::panel::normalize_dir(&root).unwrap()
     }
 
     fn build_harness(
@@ -16682,7 +16684,7 @@ mod tests {
         harness.state_mut().navigate_panel(RIGHT, &right);
         assert_eq!(
             harness.state().panels[LEFT].active_tab().path,
-            std::fs::canonicalize(&left).unwrap()
+            crate::panel::normalize_dir(&left).unwrap()
         );
 
         harness.state_mut().start_hotlist(LEFT);
@@ -16694,11 +16696,11 @@ mod tests {
         assert!(harness.state().modal.is_none());
         assert_eq!(
             harness.state().panels[LEFT].active_tab().path,
-            std::fs::canonicalize(&fav_a).unwrap()
+            crate::panel::normalize_dir(&fav_a).unwrap()
         );
         assert_eq!(
             harness.state().panels[RIGHT].active_tab().path,
-            std::fs::canonicalize(&fav_b).unwrap()
+            crate::panel::normalize_dir(&fav_b).unwrap()
         );
 
         // 驗證確實持久化至測試設定檔

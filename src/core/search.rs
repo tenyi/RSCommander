@@ -975,6 +975,7 @@ mod tests {
         );
 
         // 排除資料夾與唯讀檔
+        #[cfg_attr(windows, allow(unused_mut))]
         let mut query_no_dir_no_ro = SearchQuery {
             root: root.clone(),
             attributes: AttrFilter {

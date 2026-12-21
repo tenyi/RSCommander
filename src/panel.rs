@@ -1354,7 +1354,7 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir_all(&dir).unwrap();
-        dir.canonicalize().unwrap()
+        normalize_dir(&dir).unwrap()
     }
 
     #[test]

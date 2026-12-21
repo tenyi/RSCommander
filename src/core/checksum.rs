@@ -536,6 +536,11 @@ pub fn create_checksums_controlled(
                 .unwrap_or_else(|| Path::new("."));
             let parent = fs::canonicalize(parent)
                 .map_err(|e| ChecksumError::Message(format!("{}: {e}", parent.display())))?;
+            // 去掉 Windows 的 `\\?\` 前綴，否則與選取檔案的路徑比對 strip_prefix 會失敗。
+            #[cfg(windows)]
+            let parent = PathBuf::from(crate::core::platform::strip_extended_prefix(
+                &parent.to_string_lossy(),
+            ));
             let name = dest.file_name().ok_or_else(|| {
                 ChecksumError::Message(format!("Invalid output file: {}", dest.display()))
             })?;
@@ -1052,7 +1057,7 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        fs::canonicalize(&dir).unwrap_or(dir)
+        crate::panel::normalize_dir(&dir).unwrap_or(dir)
     }
 
     #[test]
