@@ -1250,16 +1250,40 @@ impl Panel {
     }
 
     pub fn close_tab(&mut self, index: usize) {
+        let _ = self.take_tab(index);
+    }
+
+    /// 移出指定分頁並回傳；僅剩一個分頁時不動作。
+    pub fn take_tab(&mut self, index: usize) -> Option<Tab> {
         if self.tabs.len() <= 1 || index >= self.tabs.len() {
-            return;
+            return None;
         }
-        self.tabs.remove(index);
+        let tab = self.tabs.remove(index);
         if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
         } else if index < self.active {
             self.active -= 1;
         }
         self.active_tab_mut().restore_scroll_offset();
+        Some(tab)
+    }
+
+    /// 在 `at`（超出範圍時放到最後）插入分頁並切換過去。
+    pub fn insert_tab(&mut self, at: usize, tab: Tab) {
+        let at = at.min(self.tabs.len());
+        self.tabs.insert(at, tab);
+        self.active = at;
+        self.active_tab_mut().restore_scroll_offset();
+    }
+
+    /// 把分頁 `from` 移到插入位置 `to`（以移動前的索引計，0..=len），並切換過去。
+    pub fn move_tab(&mut self, from: usize, to: usize) {
+        if from >= self.tabs.len() {
+            return;
+        }
+        let tab = self.tabs.remove(from);
+        let to = if to > from { to - 1 } else { to };
+        self.insert_tab(to, tab);
     }
 
     pub fn next_tab(&mut self) {
@@ -1695,6 +1719,64 @@ mod tests {
         assert_eq!(panel.tabs.len(), 1);
         assert_eq!(panel.active, 0);
         assert_eq!(panel.tabs[0].path, dir_c);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn move_take_and_insert_tabs() {
+        let root = temp_dir("tab_move");
+        let dirs: Vec<PathBuf> = ["a", "b", "c"].iter().map(|n| root.join(n)).collect();
+        for d in &dirs {
+            fs::create_dir(d).unwrap();
+        }
+        let make = |p: &Path| {
+            Tab::new(
+                p,
+                SortColumn::Name,
+                SortOrder::Ascending,
+                String::new(),
+                true,
+                true,
+            )
+        };
+        let order =
+            |panel: &Panel| -> Vec<PathBuf> { panel.tabs.iter().map(|t| t.path.clone()).collect() };
+
+        let mut panel = Panel::new(make(&dirs[0]));
+        panel.new_tab(make(&dirs[1]), false);
+        panel.new_tab(make(&dirs[2]), false);
+
+        // a 拖到 c 之後：b c a，並切換到被移動的分頁。
+        panel.move_tab(0, 3);
+        assert_eq!(
+            order(&panel),
+            vec![dirs[1].clone(), dirs[2].clone(), dirs[0].clone()]
+        );
+        assert_eq!(panel.active, 2);
+
+        // a 拖回最前面：a b c。
+        panel.move_tab(2, 0);
+        assert_eq!(order(&panel), dirs);
+        assert_eq!(panel.active, 0);
+
+        // 放回原位不改變順序。
+        panel.move_tab(1, 2);
+        assert_eq!(order(&panel), dirs);
+        assert_eq!(panel.active, 1);
+
+        let taken = panel.take_tab(1).unwrap();
+        assert_eq!(taken.path, dirs[1]);
+        panel.insert_tab(99, taken);
+        assert_eq!(
+            order(&panel),
+            vec![dirs[0].clone(), dirs[2].clone(), dirs[1].clone()]
+        );
+        assert_eq!(panel.active, 2);
+
+        // 只剩一個分頁時不能移出。
+        let mut single = Panel::new(make(&dirs[0]));
+        assert!(single.take_tab(0).is_none());
 
         let _ = fs::remove_dir_all(&root);
     }
