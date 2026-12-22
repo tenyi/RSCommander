@@ -173,8 +173,8 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("(empty)", "（空）"),
     ("Close", "關閉"),
     (
-        "Compare by content is only available for filesystem files in both panels.",
-        "比對內容只能用在兩個面板中的一般檔案。",
+        "Compare by content is not available for remote panels.",
+        "比對內容不支援遠端面板。",
     ),
     ("Not a regular file: {}", "不是一般檔案：{}"),
     ("Compare failed: {}", "比對失敗：{}"),
@@ -572,6 +572,15 @@ pub const ENTRIES: &[(&str, &str)] = &[
         "文字內容相同，只有編碼或換行字元不同。",
     ),
     (
+        "Text content is the same; files differ only in whitespace, encoding or line endings.",
+        "文字內容相同，只有空白、編碼或換行字元不同。",
+    ),
+    ("Ignore whitespace", "忽略空白"),
+    (
+        "File is too large to compare with an archive entry (limit: {} MiB).",
+        "檔案太大，無法與封存檔內項目比對（上限 {} MiB）。",
+    ),
+    (
         "{} differing row(s) | left {} line(s), right {} line(s) | {} / {}",
         "{} 列不同 | 左 {} 行、右 {} 行 | {} / {}",
     ),
@@ -601,6 +610,10 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("Synchronize directories", "同步資料夾"),
     ("Include subdirectories", "包含子資料夾"),
     ("Compare file contents (slower)", "比對檔案內容（較慢）"),
+    (
+        "Delete to Recycle Bin / Trash",
+        "刪除時移至資源回收筒／垃圾桶",
+    ),
     ("Rescan", "重新掃描"),
     ("Cancel scan", "取消掃描"),
     (

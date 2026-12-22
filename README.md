@@ -53,8 +53,8 @@
 
 ### 搜尋、比較、同步與工具
 - **Find Files（Alt+F7）**：名稱遮罩、內容搜尋、進階條件（日期區間 / 不早於 / 檔案大小上下限 / 屬性篩選）、背景取消、**Feed to listbox** 送至面板清單，並支援在搜尋結果直接以獨立 Lister 視窗檢視。
-- **Compare by content（Alt+C）**：完整支援 Total Commander 四條選取配對規則、並排逐行文字 diff 與差異跳轉、換行／編碼差異提示與二進位首個差異 offset。
-- **Synchronize directories（Alt+S）**：背景掃描與執行（支援子資料夾與內容比對），動作循環切換與保留 mtime。
+- **Compare by content（Alt+C）**：完整支援 Total Commander 四條選取配對規則、並排逐行文字 diff 與差異跳轉、換行／編碼差異提示與二進位首個差異 offset；可忽略空白，也可比對封存檔內的檔案。
+- **Synchronize directories（Alt+S）**：背景掃描與執行（支援子資料夾與內容比對），動作循環切換與保留 mtime；可建立／刪除單側空資料夾，刪除預設移至資源回收筒／垃圾桶。
 - **Compare file lists（Shift+F2）** 與 **Mark newer, hide same（Ctrl+Shift+F2）**。
 - **SHA-256 / MD5 校驗檔（Ctrl+Shift+H / Alt+Shift+H）**：單一或每檔獨立建立（遞迴資料夾）、相容 GNU / BSD 校驗檔驗證與錯誤篩選報告。
 - **檔案分割與合併（Ctrl+Shift+S / Alt+Shift+S）**：Total Commander `.001`/`.002`… + `.crc` 格式，複用 `flate2::Crc` 計算 CRC-32，支援常用預設／自訂大小／依份數平均分割。
@@ -225,7 +225,7 @@ src/
 - 封存內瀏覽為唯讀（不支援直接刪除／改名／新增，須先解壓）；RAR 壓縮與加密依賴外部 `rar` 程式；暫不支援加密 ZIP 解壓。
 - Quick View / Lister 圖片支援 PNG / JPEG / GIF（首幀）/ BMP / WebP，不支援影片／音訊／PDF。
 - Find Files 不搜尋封存內部、不跟隨 symlink、不支援正則表達式。
-- Compare by content 文字逐行 diff 上限 4 MiB、不提供「忽略空白」選項；Compare file lists 僅比對目前層級一般檔案；Synchronize directories 略過空資料夾與 symlink，刪除為永久刪除無 undo。
+- Compare by content 文字逐行 diff 上限 4 MiB，與封存檔內項目比對時單檔上限 64 MiB；Compare file lists 僅比對目前層級一般檔案；Synchronize directories 略過 symlink，取消「移至資源回收筒／垃圾桶」選項時為永久刪除無 undo。
 - 尚未實作：WLX / WCX / WFX / WDX 外掛介面、`wincmd.ini` 相容匯入、原生 Shell 圖示。
 
 ## 授權與貢獻
