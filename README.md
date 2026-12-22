@@ -8,7 +8,7 @@
 
 ### 核心瀏覽與檢視模式
 - **雙面板**：左 / 右面板、可拖曳分隔線、可於設定調整分割比例（20%–80%）、作用中面板高亮、`Tab` 切換。
-- **目錄瀏覽與目錄熱清單**：磁碟按鈕、路徑輸入（`Enter` 前往、`Esc` 還原）、上層 / 上一頁 / 下一頁歷史、`..` 項目、重新整理（`F2` / `Ctrl+R`）、**目錄熱清單（`Ctrl+D` / macOS `Cmd+B`、工具列書籤鈕或路徑列 `*`）** 支援即時過濾、鍵盤跳轉、單／雙面板一鍵加入、編輯、排序與持久化。
+- **目錄瀏覽與目錄熱清單**：磁碟按鈕、路徑輸入（`Enter` 前往、`Esc` 還原）、上層 / 上一頁 / 下一頁歷史、`..` 項目、重新整理（`F2` / `Ctrl+R`）、**目錄熱清單（`Ctrl+D` / macOS `Cmd+B`、工具列書籤鈕或路徑列 `*`）** 支援即時過濾、鍵盤跳轉、單／雙面板一鍵加入、編輯、排序與持久化；「管理」中可匯入 Total Commander `wincmd.ini` 的目錄熱清單。
 - **三種面板檢視模式（各面板獨立切換與記憶）**：
   - **Full（完整詳細，`Ctrl+F2`）**：支援自訂欄位顯示、順序調整與寬度（Ext / Size / Date / Attr），支援表頭拖曳調整寬度與點標題排序。
   - **Brief（精簡，`Ctrl+F1`）**：僅顯示圖示與檔名，最大化清單寬度。
@@ -213,6 +213,7 @@ src/
     search.rs       遞迴檔名／內容／進階條件搜尋
     compare.rs      Compare by content 與 Compare file lists
     sync.rs         目錄同步掃描與執行
+    wincmd.rs       匯入 `wincmd.ini` 目錄熱清單
     platform.rs     Windows Win32 FFI 與 Unix / macOS 平台層
     config.rs       rscommander.ini 解析與序列化
     fonts.rs        系統字型掃描與 sfnt name 表解析（Regular / Bold / Italic / Bold Italic）
@@ -227,7 +228,7 @@ src/
 - Quick View / Lister 圖片支援 PNG / JPEG / GIF（首幀）/ BMP / WebP，不支援影片／音訊／PDF。
 - Find Files 不搜尋封存內部、不跟隨 symlink、不支援正則表達式。
 - Compare by content 文字逐行 diff 上限 4 MiB，與封存檔內項目比對時單檔上限 64 MiB；Compare file lists 只看檔案大小與修改時間並略過 symlink，含子資料夾時標記整個資料夾，複製時請留意衝突清單；Synchronize directories 略過 symlink，取消「移至資源回收筒／垃圾桶」選項時為永久刪除無 undo。
-- 尚未實作：WLX / WCX / WFX / WDX 外掛介面、`wincmd.ini` 相容匯入、原生 Shell 圖示。
+- 尚未實作：WLX / WCX / WFX / WDX 外掛介面、`wincmd.ini` 其他設定匯入（目前只支援目錄熱清單）、原生 Shell 圖示。
 
 ## 授權與貢獻
 

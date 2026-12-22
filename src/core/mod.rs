@@ -15,6 +15,7 @@ pub mod search;
 pub mod split;
 pub mod sync;
 pub mod wildcard;
+pub mod wincmd;
 
 pub use entry::{EntryKind, FileEntry};
 pub use listing::{ListOptions, SortColumn, SortOrder, list_directory};

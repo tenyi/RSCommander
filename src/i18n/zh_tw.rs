@@ -1582,6 +1582,19 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("+ Add current folder", "+ 加入目前資料夾"),
     ("+ Add both panels", "+ 加入雙面板"),
     ("Manage...", "管理…"),
+    ("Import from wincmd.ini:", "從 wincmd.ini 匯入："),
+    ("Path to wincmd.ini", "wincmd.ini 的路徑"),
+    ("Import", "匯入"),
+    ("Import failed: {}", "匯入失敗：{}"),
+    (
+        "Imported {} bookmark(s), skipped {} duplicate(s) and {} unsupported item(s)",
+        "已匯入 {} 個書籤，略過 {} 個重複與 {} 個不支援的項目",
+    ),
+    ("The ini file is too large.", "ini 檔案太大。"),
+    (
+        "No directory hotlist ([DirMenu]) found in {}",
+        "在 {} 中找不到目錄熱清單（[DirMenu]）",
+    ),
     // 自訂欄位與檢視模式（Full / Brief / Thumbnails）
     ("View mode", "檢視模式"),
     ("View mode: {}", "檢視模式：{}"),
