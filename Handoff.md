@@ -18,7 +18,7 @@
 ## 2. 目前狀態
 
 - 版本：`Cargo.toml` = **0.13.0**（edition 2024）；UI 狀態列顯示 `RSCommander 0.13`。
-- 測試：**258 passed, 0 failed**（Linux：`cargo test --lib`，約 50 秒；`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告）。macOS 於 2026-12-22 實測為 252 passed（部分測試僅限 Linux）；`./scripts/package_macos.sh` 與 `./scripts/install_macos.sh` 可建置並安裝 `RSCommander.app`。**選單 / 系統匣 / 大小寫相關測試修改尚未在 Windows 上重跑**。
+- 測試：**258 passed, 0 failed**（Linux：`cargo test --lib`，約 50 秒；`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告）。macOS 於 2026-12-22 實測為 257 passed（部分測試僅限 Linux）；`./scripts/package_macos.sh` 與 `./scripts/install_macos.sh` 可建置並安裝 `RSCommander.app`。**選單 / 系統匣 / 大小寫相關測試修改尚未在 Windows 上重跑**。
 - Git：工作都在 `main` 上，且已全部 push 到 `origin/main`（最新 `90c8946`）。先前已合併 `feat/remote-ftp-sftp`、`feat/background-transfer-manager`、0.13.0 四大主題分支與 `chore/release-0.13.0`。
 - 未 commit（刻意）：`.gitignore` 排除的 `.projectmem/` 與 `.codegraph/` 資料夾。新工作請先開分支再改。
 
@@ -30,6 +30,7 @@
 - **Compare by content**：對話框新增 `Ignore whitespace`；以 `CompareSource`（磁碟檔案／封存項目）支援封存檔內比對，封存項目整個載入記憶體，單檔上限 64 MiB。
 - **Synchronize directories**：列出單側空資料夾（`SyncItem::is_dir`），掃描後若又有內容則拒絕刪除；新增 `Delete to Recycle Bin / Trash`，預設沿用 `delete_to_trash`，移動失敗不會退回永久刪除。
 - **Compare file lists 含子資料夾**：`Command::CompareListsRecursive`（`Alt+Shift+F2`）在背景遞迴掃描（可暫停／取消），標記有差異的整個資料夾；無法讀取的子資料夾視為不同並在狀態列提示。指令總數 67。
+- **`wincmd.ini` 目錄熱清單匯入（`src/core/wincmd.rs`）**：熱清單「管理」中輸入路徑匯入；支援子選單（以 `群組 / 名稱` 攤平）、對面路徑、環境變數、`RedirectSection` 與 ANSI／UTF-8 混用，略過非 `cd` 指令與虛擬資料夾，重複項目不重複加入。
 - 測試以 `execute_sync_with` 注入假回收動作；UI 測試需關閉 `use_trash`，避免動到使用者真正的垃圾桶。
 
 ### 系統 menubar：原生選單列 / 視窗內選單列 / 系統匣 / Linux 全域選單
@@ -345,7 +346,7 @@
 
 ## 4. 後續待辦（建議順序）
 
-1. **外掛與設定匯入**：`wincmd.ini` 匯入或外掛介面。
+1. **外掛與設定匯入**：`wincmd.ini` 其他設定（目錄熱清單已完成）或外掛介面。
 2. **封存與系統整合補強**：加密 ZIP 解壓、原生 Shell icon。
 3. **遠端連線進階補強**：SFTP 互動式 `known_hosts` 主機指紋驗證、書籤拖曳排序與斷點續傳（`REST`）。
 4. **選單 / 系統匣驗證與補強**：在 macOS 編譯並實測 `menu_macos.rs` / `tray.rs`（並重跑完整測試確認大小寫修改）；在 GNOME（AppMenu 擴充套件）與 KDE（X11）實測全域選單註冊；KDE Wayland 的 `org_kde_kwin_appmenu` 協定尚未支援。
@@ -473,7 +474,7 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 
 ## 9. 其他已知限制 / 下一階段可選
 
-- 尚未做：原生 Shell icon、WLX/WCX/WFX/WDX 外掛 ABI、`wincmd.ini` 匯入、加密 ZIP 解壓、Compare file lists 差異對話框、Sync symlink。
+- 尚未做：原生 Shell icon、WLX/WCX/WFX/WDX 外掛 ABI、`wincmd.ini` 熱清單以外的設定匯入、加密 ZIP 解壓、Compare file lists 差異對話框、Sync symlink。
 - Compare by content 現況：原版四條選取規則均已支援（`pick_compare_pair`）；一次只顯示一組配對；同名比對沿用 `eq_ignore_ascii_case`。
 - Shift+F5 限制：單選才可改名（多選沿用目標資料夾模式）；不支援封存內使用。
 - 設定畫面限制：已完整提供七大分頁（含斜體、工具列自訂、自訂欄位與各面板檢視／分割比例）；只影響比例字型（等寬字型維持內建）；粗體／斜體依賴同家族有安裝對應字型檔，找不到時優雅退回並提示。

@@ -67,6 +67,7 @@ use crate::core::sync::{
     SyncAction, SyncItem, SyncOptions, SyncPlan, SyncProgress, SyncStatus, SyncTask,
     execute_sync_controlled, scan_sync, validate_sync_roots,
 };
+use crate::core::wincmd;
 use crate::i18n::{self, Language};
 use crate::icons::{self, Icon, IconSet, icon_for_extension};
 use crate::keymap::{Command, Keymap, Shortcut};
@@ -2697,6 +2698,10 @@ impl App {
             edit_title: String::new(),
             edit_path: String::new(),
             edit_target: String::new(),
+            import_path: wincmd::default_ini_path()
+                .map(|path| display_path(&path))
+                .unwrap_or_default(),
+            notice: None,
             error: None,
             focus_filter: true,
             needs_save: false,
@@ -8942,6 +8947,10 @@ struct HotlistDialog {
     edit_title: String,
     edit_path: String,
     edit_target: String,
+    /// 要匯入的 `wincmd.ini` 路徑。
+    import_path: String,
+    /// 匯入結果摘要。
+    notice: Option<String>,
     error: Option<String>,
     /// 開啟對話框的首幀將焦點移至篩選輸入欄。
     focus_filter: bool,
@@ -10970,6 +10979,41 @@ fn render_command_history_dialog(
     outcome
 }
 
+/// 將 `wincmd.ini` 的目錄熱清單附加到書籤清單；路徑與對面路徑皆相同者視為重複。
+fn import_wincmd_hotlist(dialog: &mut HotlistDialog) {
+    let ini = resolve_typed_path(Path::new(&dialog.current_path), &dialog.import_path);
+    dialog.notice = None;
+    dialog.error = None;
+    let import = match wincmd::load_hotlist(&ini) {
+        Ok(import) => import,
+        Err(err) => {
+            dialog.error = Some(tr!("Import failed: {}", err));
+            return;
+        }
+    };
+    let (mut added, mut duplicates) = (0usize, 0usize);
+    for item in import.items {
+        if dialog
+            .items
+            .iter()
+            .any(|old| old.path == item.path && old.target_path == item.target_path)
+        {
+            duplicates += 1;
+            continue;
+        }
+        dialog.missing_flags.push(!Path::new(&item.path).is_dir());
+        dialog.items.push(item);
+        added += 1;
+    }
+    dialog.needs_save = added > 0;
+    dialog.notice = Some(tr!(
+        "Imported {} bookmark(s), skipped {} duplicate(s) and {} unsupported item(s)",
+        added,
+        duplicates,
+        import.unsupported
+    ));
+}
+
 /// 由路徑推導預設書籤標題（取最後一段資料夾名稱，若為根目錄則沿用原路徑）。
 fn default_hotlist_title(path: &str) -> String {
     Path::new(path)
@@ -11226,6 +11270,24 @@ fn render_hotlist_dialog(ctx: &egui::Context, dialog: &mut HotlistDialog) -> Out
                         .small()
                         .color(text_gray()),
                     );
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(tr!("Import from wincmd.ini:"));
+                    skin::field(
+                        ui,
+                        egui::TextEdit::singleline(&mut dialog.import_path)
+                            .desired_width(300.0)
+                            .font(TextStyle::Monospace)
+                            .hint_text(tr!("Path to wincmd.ini")),
+                    );
+                    let can_import = !dialog.import_path.trim().is_empty();
+                    if skin::enabled_button(ui, can_import, tr!("Import"), Tone::Silver).clicked() {
+                        import_wincmd_hotlist(dialog);
+                    }
+                });
+                if let Some(notice) = &dialog.notice {
+                    ui.label(notice);
                 }
             }
 
@@ -17315,6 +17377,62 @@ mod tests {
         let saved = Config::try_load(&root.join("test.ini")).unwrap();
         assert_eq!(saved.hotlist.len(), 1);
 
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hotlist_imports_wincmd_ini_without_duplicates_and_persists() {
+        let root = temp_root("hotlist_import");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let ini = root.join("wincmd.ini");
+        std::fs::write(
+            &ini,
+            format!(
+                "[DirMenu]\nmenu1=&Right\ncmd1=cd {}\nmenu2=Gone\ncmd2=cd {}\nmenu3=Cfg\ncmd3=cm_Config\n",
+                right.display(),
+                root.join("gone").display()
+            ),
+        )
+        .unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        harness.state_mut().start_hotlist(LEFT);
+        let Some(Modal::Hotlist(dialog)) = &mut harness.state_mut().modal else {
+            panic!("expected hotlist dialog");
+        };
+        dialog.managing = true;
+        dialog.import_path = ini.display().to_string();
+        for (added, duplicates) in [(2, 0), (0, 2)] {
+            for _ in 0..4 {
+                harness.step();
+            }
+            harness
+                .get_by_role_and_label(egui::Role::Button, "Import")
+                .click();
+            harness.step();
+            harness.step();
+            let Some(Modal::Hotlist(dialog)) = &harness.state().modal else {
+                panic!("expected hotlist dialog");
+            };
+            assert_eq!(dialog.missing_flags, [false, true]);
+            assert_eq!(
+                dialog.notice.as_deref(),
+                Some(
+                    format!(
+                        "Imported {added} bookmark(s), skipped {duplicates} duplicate(s) and 1 unsupported item(s)"
+                    )
+                    .as_str()
+                )
+            );
+        }
+        let saved = Config::try_load(&root.join("test.ini")).unwrap();
+        assert_eq!(saved.hotlist.len(), 2);
+        assert_eq!(saved.hotlist[0].title, "Right");
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
     }

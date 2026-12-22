@@ -200,6 +200,7 @@ src/
     search.rs       递归文件名／内容／高级条件搜索
     compare.rs      Compare by content 与 Compare file lists
     sync.rs         目录同步扫描与执行
+    wincmd.rs       导入 `wincmd.ini` 目录热列表
     platform.rs     Windows Win32 FFI 与 Unix / macOS 平台层
     config.rs       rscommander.ini 解析与序列化
     fonts.rs        系统字体扫描与 sfnt name 表解析（Regular / Bold / Italic / Bold Italic）
@@ -214,7 +215,7 @@ src/
 - Quick View / Lister 图片支持 PNG / JPEG / GIF（首帧）/ BMP / WebP，不支持视频／音频／PDF。
 - Find Files 不搜索压缩包内部、不跟随 symlink、不支持正则表达式。
 - Compare by content 文本逐行 diff 上限 4 MiB，与压缩包内项目比较时单文件上限 64 MiB；Compare file lists 只看文件大小与修改时间并跳过 symlink，含子文件夹时标记整个文件夹，复制时请留意冲突列表；Synchronize directories 跳过 symlink，取消「移至回收站／废纸篓」选项时为永久删除且无 undo。
-- 尚未实现：WLX / WCX / WFX / WDX 插件接口、`wincmd.ini` 兼容导入、原生 Shell 图标。
+- 尚未实现：WLX / WCX / WFX / WDX 插件接口、`wincmd.ini` 其他设置导入（目前仅支持目录热列表，位于「管理」）、原生 Shell 图标。
 
 ## 许可与贡献
 
