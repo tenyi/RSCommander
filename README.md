@@ -62,7 +62,7 @@
 ### 選單列與系統匣（跨平台原生選單）
 
 - **統一選單樹（`src/menu.rs`）**：檔案 / 編輯 / 檢視 / 選取 / 工具 / 選項 六個頂層選單，
-  涵蓋全部 65 個指令，與工具列、快速鍵共用同一套 `Command` 與 i18n 文案。
+  涵蓋全部 66 個指令，與工具列、快速鍵共用同一套 `Command` 與 i18n 文案。
 - **視窗內選單列（Linux / Windows）**：以 egui `MenuBar` 繪製，顯示快捷鍵提示、
   依面板狀態自動停用需要選取的指令，並為目前的檢視模式打勾。
 - **macOS 原生選單列**：`muda` 建立 `NSMenu` 掛到 `NSApp`，螢幕最上方即出現系統選單列
@@ -145,6 +145,7 @@ cargo build --release --offline
 | `Ctrl+S` | 快速篩選 |
 | `F2` / `Ctrl+R` | 重新整理 |
 | `F3` / `Ctrl+Q` | 開啟獨立 Lister 檢視視窗 / 切換 Quick View |
+| `Ctrl+Shift+Q` | 在獨立視窗開啟 Quick View（開啟時按 `Ctrl+Q` 關閉） |
 | `F4` / `Shift+F4` | 外部編輯器編輯 / 新建文字檔 |
 | `F5` / `Shift+F5` / `Alt+F5` | 複製或解壓 / 同目錄複製改名 / 多格式打包封存 |
 | `F6` / `Shift+F6` | 移動或改名 / 同目錄改名（另支援慢點兩下就地改名） |
@@ -187,7 +188,7 @@ src/
   settings_ui.rs    macOS 風格七大分頁設定介面與 AppPrefs
   context_menu.rs   檔案列、路徑列、分頁列與空白區域右鍵選單
   keymap.rs         Command 列舉、Total Commander / macOS 快速鍵配置方案與覆寫
-  menu.rs           統一選單樹（六個頂層選單、涵蓋全部 65 個指令）與系統匣精簡選單
+  menu.rs           統一選單樹（六個頂層選單、涵蓋全部 66 個指令）與系統匣精簡選單
   menubar.rs        視窗內選單列（egui MenuBar；Linux / Windows）
   menu_macos.rs     macOS 原生選單列（muda NSMenu，含 ⌘Q 結束與 ⌘, 設定）
   menu_dbus.rs      Linux 全域選單匯出（dbusmenu + org.gtk.Menus / org.gtk.Actions）與 AppMenu 註冊

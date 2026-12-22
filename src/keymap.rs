@@ -100,6 +100,7 @@ pub enum Command {
     SortSize,
     Refresh,
     QuickView,
+    QuickViewWindow,
     CompareLists,
     HideSame,
     CopyPathToCommandLine,
@@ -170,7 +171,7 @@ impl Category {
 
 impl Command {
     /// 所有指令（說明畫面依此順序列出）。
-    pub const ALL: [Command; 65] = [
+    pub const ALL: [Command; 66] = [
         Command::DrivesLeft,
         Command::DrivesRight,
         Command::Back,
@@ -199,6 +200,7 @@ impl Command {
         Command::SortSize,
         Command::Refresh,
         Command::QuickView,
+        Command::QuickViewWindow,
         Command::CompareLists,
         Command::HideSame,
         Command::CopyPathToCommandLine,
@@ -269,6 +271,7 @@ impl Command {
             Command::SortSize => tr!("Sort by size"),
             Command::Refresh => tr!("Refresh"),
             Command::QuickView => tr!("Quick View"),
+            Command::QuickViewWindow => tr!("Quick View in separate window"),
             Command::CompareLists => tr!("Compare Lists"),
             Command::HideSame => tr!("Hide Same"),
             Command::CopyPathToCommandLine => tr!("Copy path to command line"),
@@ -337,6 +340,7 @@ impl Command {
             | SortSize
             | Refresh
             | QuickView
+            | QuickViewWindow
             | CompareLists
             | HideSame
             | CopyPathToCommandLine
@@ -614,6 +618,7 @@ impl Keymap {
             (k(Key::F2), Refresh),
             (k(Key::R).ctrl(), Refresh),
             (k(Key::Q).ctrl(), QuickView),
+            (k(Key::Q).ctrl().shift(), QuickViewWindow),
             (k(Key::F2).shift(), CompareLists),
             (k(Key::F2).ctrl().shift(), HideSame),
             (k(Key::P).ctrl(), CopyPathToCommandLine),
@@ -675,6 +680,7 @@ impl Keymap {
             (k(Key::A).cmd(), SelectAll),
             (k(Key::R).cmd(), Refresh),
             (k(Key::Y).cmd(), QuickView),
+            (k(Key::Y).cmd().shift(), QuickViewWindow),
             (k(Key::D).cmd(), CopyInPlace),
             (k(Key::N).cmd().shift(), NewFolder),
             (k(Key::Backspace).cmd(), Delete),
@@ -755,7 +761,9 @@ impl Keymap {
             (k(Key::R).cmd(), Refresh),
             (k(Key::R).ctrl(), Refresh),
             (k(Key::Y).cmd(), QuickView),
+            (k(Key::Y).cmd().shift(), QuickViewWindow),
             (k(Key::Q).ctrl(), QuickView),
+            (k(Key::Q).ctrl().shift(), QuickViewWindow),
             (k(Key::F2).shift(), CompareLists),
             (k(Key::F2).ctrl().shift(), HideSame),
             (k(Key::P).ctrl(), CopyPathToCommandLine),

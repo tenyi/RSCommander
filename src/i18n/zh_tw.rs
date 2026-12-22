@@ -169,6 +169,7 @@ pub const ENTRIES: &[(&str, &str)] = &[
         "快速檢視：在另一個面板顯示游標所在的檔案",
     ),
     ("Quick View", "快速檢視"),
+    ("Quick View in separate window", "在獨立視窗快速檢視"),
     ("(empty)", "（空）"),
     ("Close", "關閉"),
     (
