@@ -346,7 +346,7 @@
 
 ## 4. 後續待辦（建議順序）
 
-1. **外掛與設定匯入**：`wincmd.ini` 其他設定（目錄熱清單已完成）。不做原版外掛 ABI（只適用 Windows，且會在程式內執行第三方程式碼）。
+1. **外掛與設定匯入**：`wincmd.ini` 目錄熱清單匯入已完成；其他設定（含 FTP 連線）暫不做，目前沒有使用需求。不做原版外掛 ABI（只適用 Windows，且會在程式內執行第三方程式碼）。
 2. **封存與系統整合補強**：加密 ZIP / 7z 的建立、開啟與解壓已完成（見 `check_archive_password`）。維持擬物化圖示，不做原生 Shell icon。
 3. **遠端連線進階補強**：`known_hosts` 主機金鑰驗證、下載續傳與上傳續傳皆已完成（見 `verify_host_key`、`PartialDownload`、`UploadMode`）。上傳的已知限制：唯讀檔、符號連結，以及不允許建立暫存檔或改名的伺服器仍為直接覆寫，中斷會損壞遠端檔案；取代後擁有者可能改為登入帳號，FTP 權限靠 `SITE CHMOD` 盡力還原；中斷後未再上傳的 `rscmd-part-*` 會留在伺服器上。
 4. **選單 / 系統匣驗證與補強**：在 macOS 編譯並實測 `menu_macos.rs` / `tray.rs`（並重跑完整測試確認大小寫修改）；在 GNOME（AppMenu 擴充套件）與 KDE（X11）實測全域選單註冊；KDE Wayland 的 `org_kde_kwin_appmenu` 協定尚未支援。
