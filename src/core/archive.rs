@@ -1617,6 +1617,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn packed_encrypted_7z_uses_strong_key_derivation() {
+        let dir = temp_dir("packed_7z_kdf");
+        let src = dir.join("a.txt");
+        fs::write(&src, b"secret content").unwrap();
+        let path = dir.join("a.7z");
+        let opts = PackOptions {
+            format: PackFormat::SevenZ,
+            password: "secret".to_string(),
+            ..Default::default()
+        };
+        create_archive(&path, &[src], &opts).unwrap();
+
+        // 檔尾明文的 AES coder：方法 ID、屬性長度 34、旗標 0xC0 加上次數指數 19。
+        let coder = [0x06, 0xF1, 0x07, 0x01, 34, 0xC0 | 19];
+        let bytes = fs::read(&path).unwrap();
+        assert!(bytes.windows(coder.len()).any(|w| w == coder));
+
+        let all = ["a.txt".to_string()];
+        let check = |pw| check_archive_password(&path, &all, pw).unwrap();
+        assert_eq!(check(None), PasswordStatus::Required);
+        assert_eq!(check(Some("nope")), PasswordStatus::Wrong);
+        assert_eq!(check(Some("secret")), PasswordStatus::Ready);
+        let data = read_archive_entry(&path, "a.txt", None).unwrap();
+        assert_eq!(data.bytes, b"secret content");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn damaged_7z_and_zst_keep_existing_file_on_overwrite() {
         for (format, name) in [
             (PackFormat::SevenZ, "bad.7z"),

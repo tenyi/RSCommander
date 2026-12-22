@@ -603,6 +603,9 @@ pub(super) fn extract_7z_controlled(
     Ok(report)
 }
 
+/// 金鑰衍生做 2^19 次 SHA-256，與 7-Zip 相同；套件預設的 2^8 次太容易被暴力破解。
+const SEVENZ_KDF_CYCLES_POWER: u8 = 19;
+
 /// 將 `items` 打包成 7z 封存檔（支援 LZMA2 / COPY 與可選 AES-256 密碼加密）。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn write_7z_items(
@@ -623,7 +626,9 @@ pub(super) fn write_7z_items(
         methods.push(EncoderConfiguration::new(EncoderMethod::COPY));
     }
     if !password.is_empty() {
-        methods.push(AesEncoderOptions::new(Password::from(password)).into());
+        let mut aes = AesEncoderOptions::new(Password::from(password));
+        aes.num_cycles_power = SEVENZ_KDF_CYCLES_POWER;
+        methods.push(aes.into());
         writer.set_encrypt_header(true);
     }
     writer.set_content_methods(methods);
