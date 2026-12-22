@@ -1795,6 +1795,19 @@ pub const ENTRIES: &[(&str, &str)] = &[
         "遠端檔案已變更，請重新下載：{}",
     ),
     ("{} (Download again to resume.)", "{}（再次下載即可續傳。）"),
+    (
+        "This file is already being uploaded: {}",
+        "此檔案正在上傳中：{}",
+    ),
+    (
+        "The uploaded file is incomplete. Upload it again: {}",
+        "上傳的檔案不完整，請重新上傳：{}",
+    ),
+    ("{} (Upload again to resume.)", "{}（再次上傳即可續傳。）"),
+    (
+        "{} (The original file was kept as {})",
+        "{}（原檔保留為 {}）",
+    ),
     ("Destination folder does not exist.", "目標資料夾不存在。"),
     ("Rename on remote", "遠端重新命名"),
     ("Rename '{}' to:", "將「{}」重新命名為："),

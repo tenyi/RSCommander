@@ -4,7 +4,7 @@
 
 A **Rust** re-creation of a Total Commander-style dual-pane file manager (clean-room implementation; supports Windows, macOS and Linux). This repository contains only original source code and documentation. It does **not** contain any Total Commander binaries, icons, language files or help content.
 
-## Status: 0.13.0 (builds and runs on Windows / macOS / Linux; all 238 tests pass)
+## Status: 0.13.0 (builds and runs on Windows / macOS / Linux; all tests pass on the three platforms in CI)
 
 ### Core browsing and view modes
 - **Dual panes**: left / right panes, draggable divider, adjustable split ratio in Settings (20%–80%), highlighted active pane, `Tab` to switch.
@@ -34,7 +34,7 @@ A **Rust** re-creation of a Total Commander-style dual-pane file manager (clean-
 - **Connection manager**: stores multiple connection profiles (host, port, user, protocol); open it from the toolbar `Remote` button or the menu. `Ctrl+Shift+F` (macOS `Cmd+Shift+K`) disconnects.
 - **Protocols**: FTP and Explicit FTPS (`suppaftp` + `rustls`); SFTP (`russh` + `russh-sftp`, with password and private-key authentication). For FTPS you can explicitly opt in to accepting self-signed certificates in the connection settings. An interrupted download resumes when you download the same file again, and an existing local file is untouched until the download completes.
 - **Remote tabs**: browse remote directories in a virtual tab, with create folder, rename and in-place rename, recursive delete, and `F3` preview of the start of a remote file.
-- **Upload and download**: integrated with the background queue, streamed, and can be paused or cancelled.
+- **Upload and download**: integrated with the background queue, streamed, and can be paused or cancelled. An upload goes to a temporary remote file (`rscmd-part-*`) and replaces the original only when complete; upload the same file again after an interruption to resume.
 - **Security**: passwords and private-key passphrases are kept in memory only, are never written to `rscommander.ini`, and never appear in `Debug` logs. Every remote file name is checked before building a path: it must not contain `/`, `\`, `\0`, `..` or line-break characters, which prevents path traversal and FTP command injection.
 
 ### Multi-format archives (ZIP / 7z / tar.zst / zst / RAR)
@@ -159,7 +159,7 @@ cargo test --offline
 cargo clippy --all-targets --offline -- -D warnings
 ```
 
-Currently **all 238 tests pass**. They cover the core algorithms (listing, sorting, file operations, background queue, remote connections, multi-rename, ZIP / 7z / tar.zst / zst / RAR archives, checksums, split / merge, search, compare, sync, font parsing, config round-trip, Traditional Chinese i18n completeness, shortcut schemes, icons and skeuomorphic widgets) and headless `egui_kittest` end-to-end UI flows.
+**All tests pass** on Linux, Windows and macOS in CI. They cover the core algorithms (listing, sorting, file operations, background queue, remote connections, multi-rename, ZIP / 7z / tar.zst / zst / RAR archives, checksums, split / merge, search, compare, sync, font parsing, config round-trip, Traditional Chinese i18n completeness, shortcut schemes, icons and skeuomorphic widgets) and headless `egui_kittest` end-to-end UI flows.
 
 ## Project structure
 
