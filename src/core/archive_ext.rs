@@ -619,19 +619,25 @@ pub(super) fn write_7z_items(
     report: &mut OpReport,
 ) -> Result<(), OpError> {
     let mut writer = SevenZWriter::create(temp_path).map_err(|e| OpError::Io(sevenz_err(e)))?;
-    let mut methods = Vec::new();
-    if compress {
-        methods.push(EncoderConfiguration::new(EncoderMethod::LZMA2));
-    } else {
-        methods.push(EncoderConfiguration::new(EncoderMethod::COPY));
-    }
-    if !password.is_empty() {
-        let mut aes = AesEncoderOptions::new(Password::from(password));
-        aes.num_cycles_power = SEVENZ_KDF_CYCLES_POWER;
-        methods.push(aes.into());
-        writer.set_encrypt_header(true);
-    }
-    writer.set_content_methods(methods);
+    let aes = (!password.is_empty()).then(|| AesEncoderOptions {
+        num_cycles_power: SEVENZ_KDF_CYCLES_POWER,
+        ..AesEncoderOptions::new(Password::from(password))
+    });
+    writer.set_encrypt_header(aes.is_some());
+    // 每個檔案與檔頭各用新的隨機 IV，否則相同開頭會產生相同密文；
+    // salt 共用，金鑰只需衍生一次。
+    let methods = || {
+        let mut methods = vec![EncoderConfiguration::new(if compress {
+            EncoderMethod::LZMA2
+        } else {
+            EncoderMethod::COPY
+        })];
+        if let Some(aes) = &aes {
+            let iv = AesEncoderOptions::new(Password::empty()).iv;
+            methods.push(AesEncoderOptions { iv, ..aes.clone() }.into());
+        }
+        methods
+    };
 
     for item in items {
         if cancel.load(Ordering::Relaxed) {
@@ -680,6 +686,7 @@ pub(super) fn write_7z_items(
             display: entry_name.to_string(),
             cancelled: &mut cancelled,
         };
+        writer.set_content_methods(methods());
         let push_res = writer.push_archive_entry(file_entry, Some(reader));
         if cancelled {
             return Err(OpError::Cancelled(report.clone()));
@@ -691,6 +698,7 @@ pub(super) fn write_7z_items(
         emit(progress, state, entry_name);
     }
 
+    writer.set_content_methods(methods());
     writer.finish().map_err(OpError::Io)?;
     Ok(())
 }
