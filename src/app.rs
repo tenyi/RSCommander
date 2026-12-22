@@ -323,6 +323,8 @@ enum RemoteTaskEvent {
         entries: Vec<FileEntry>,
     },
     ConnectFailed(String),
+    /// SFTP 主機金鑰尚未受信任，需使用者確認指紋。
+    UnknownHostKey(Box<PendingHostKey>),
     Listed {
         panel: usize,
         location: RemoteLocation,
@@ -342,6 +344,12 @@ enum RemoteTaskEvent {
         bytes: Vec<u8>,
         total_size: u64,
     },
+}
+
+/// 等待使用者確認的主機金鑰，以及確認後要重試的連線。
+struct PendingHostKey {
+    key: remote::UnknownHostKey,
+    spec: RemoteConnectionSpec,
 }
 
 /// 進行中的單一非同步遠端控制工作（連線／瀏覽／改名／檢視）。
@@ -3411,6 +3419,7 @@ impl App {
             port_input,
             password: String::new(),
             connecting: false,
+            host_key: None,
             error: None,
             needs_save: false,
         }));
@@ -3464,7 +3473,7 @@ impl App {
         self.remote_tasks.push(PendingRemoteTask { receiver: rx });
         self.set_status(tr!("Connecting to {}...", spec.profile.endpoint_label()));
         thread::spawn(move || {
-            let event = match RemoteSession::connect(spec) {
+            let event = match RemoteSession::connect(spec.clone()) {
                 Ok((session, initial_dir)) => match session.list_dir(&initial_dir) {
                     Ok(entries) => RemoteTaskEvent::Connected {
                         panel,
@@ -3477,7 +3486,13 @@ impl App {
                         RemoteTaskEvent::ConnectFailed(err.to_string())
                     }
                 },
-                Err(err) => RemoteTaskEvent::ConnectFailed(err.to_string()),
+                Err(err) => match remote::unknown_host_key(&err) {
+                    Some(key) => RemoteTaskEvent::UnknownHostKey(Box::new(PendingHostKey {
+                        key: key.clone(),
+                        spec,
+                    })),
+                    None => RemoteTaskEvent::ConnectFailed(err.to_string()),
+                },
             };
             let _ = tx.send(event);
             if let Some(ctx) = repaint {
@@ -3762,6 +3777,15 @@ impl App {
                         "Connected to {}",
                         format_remote_url(&profile, &remote_dir)
                     ));
+                }
+                RemoteTaskEvent::UnknownHostKey(pending) => {
+                    if let Some(Modal::RemoteManager(dialog)) = &mut self.modal {
+                        dialog.connecting = false;
+                        dialog.host_key = Some(pending);
+                        self.set_status(tr!("Confirm the server host key to continue."));
+                    } else {
+                        self.set_error(tr!("Connection failed: {}", pending.key));
+                    }
                 }
                 RemoteTaskEvent::ConnectFailed(err) => {
                     if let Some(Modal::RemoteManager(dialog)) = &mut self.modal {
@@ -8981,8 +9005,71 @@ struct RemoteManagerDialog {
     /// 僅存於記憶體的密碼／私鑰口令，絕不寫入設定檔。
     password: String,
     connecting: bool,
+    /// 等待使用者確認的主機金鑰；確認前鎖定其他欄位。
+    host_key: Option<Box<PendingHostKey>>,
     error: Option<String>,
     needs_save: bool,
+}
+
+impl RemoteManagerDialog {
+    fn busy(&self) -> bool {
+        self.connecting || self.host_key.is_some()
+    }
+}
+
+/// 顯示未知主機的指紋，回傳使用者同意後要重試的連線。預設（Enter）不會信任。
+fn render_host_key_prompt(ui: &mut egui::Ui, dialog: &mut RemoteManagerDialog) -> Outcome {
+    let Some(pending) = &dialog.host_key else {
+        return Outcome::Keep;
+    };
+    ui.label(tr!(
+        "First connection to {}. Check that this fingerprint matches the server:",
+        pending.spec.profile.endpoint_label()
+    ));
+    ui.label(
+        RichText::new(format!(
+            "{} {}",
+            pending.key.algorithm(),
+            pending.key.fingerprint()
+        ))
+        .monospace(),
+    );
+    if pending.key.other_key_recorded {
+        ui.colored_label(
+            error_red(),
+            tr!(
+                "WARNING: a different type of key is recorded for this host. Continue only if you know the server changed."
+            ),
+        );
+    }
+    ui.add_space(8.0);
+    let (trust, cancel) = ui
+        .horizontal(|ui| {
+            (
+                skin::button_tone(ui, tr!("Trust and Connect"), Tone::Blue).clicked(),
+                skin::button(ui, tr!("Cancel")).clicked(),
+            )
+        })
+        .inner;
+    if cancel {
+        dialog.host_key = None;
+    } else if trust {
+        match remote::trust_host_key(&pending.key) {
+            Ok(()) => {
+                let spec = pending.spec.clone();
+                dialog.host_key = None;
+                return Outcome::RemoteConnect {
+                    panel: dialog.panel,
+                    spec,
+                };
+            }
+            Err(err) => {
+                dialog.error = Some(tr!("Cannot save the host key: {}", err));
+                dialog.host_key = None;
+            }
+        }
+    }
+    Outcome::Keep
 }
 
 /// 遠端傳輸方向與必要規格。
@@ -10223,7 +10310,7 @@ fn render_remote_manager_dialog(ctx: &egui::Context, dialog: &mut RemoteManagerD
                                 let label =
                                     format!("[{}] {}", p.protocol.label(), p.display_name());
                                 if skin::selectable_row(ui, selected, &label).clicked()
-                                    && !dialog.connecting
+                                    && !dialog.busy()
                                 {
                                     dialog.selected = Some(idx);
                                     dialog.draft = dialog.profiles[idx].clone();
@@ -10235,7 +10322,7 @@ fn render_remote_manager_dialog(ctx: &egui::Context, dialog: &mut RemoteManagerD
                         });
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if skin::enabled_button(ui, !dialog.connecting, tr!("New"), Tone::Silver)
+                        if skin::enabled_button(ui, !dialog.busy(), tr!("New"), Tone::Silver)
                             .clicked()
                         {
                             dialog.selected = None;
@@ -10244,7 +10331,7 @@ fn render_remote_manager_dialog(ctx: &egui::Context, dialog: &mut RemoteManagerD
                             dialog.password.clear();
                             dialog.error = None;
                         }
-                        let can_delete = !dialog.connecting && dialog.selected.is_some();
+                        let can_delete = !dialog.busy() && dialog.selected.is_some();
                         if skin::enabled_button(ui, can_delete, tr!("Delete"), Tone::Red).clicked()
                             && let Some(idx) = dialog.selected
                         {
@@ -10270,7 +10357,7 @@ fn render_remote_manager_dialog(ctx: &egui::Context, dialog: &mut RemoteManagerD
                 // 右側：單一連線編輯表單。
                 ui.vertical(|ui| {
                     ui.set_min_width(430.0);
-                    ui.add_enabled_ui(!dialog.connecting, |ui| {
+                    ui.add_enabled_ui(!dialog.busy(), |ui| {
                         egui::Grid::new("remote_profile_grid")
                             .num_columns(2)
                             .spacing([8.0, 6.0])
@@ -10398,18 +10485,19 @@ fn render_remote_manager_dialog(ctx: &egui::Context, dialog: &mut RemoteManagerD
             }
 
             ui.add_space(8.0);
+            if dialog.host_key.is_some() {
+                outcome = render_host_key_prompt(ui, dialog);
+                return;
+            }
             ui.horizontal(|ui| {
                 let save_clicked =
-                    skin::enabled_button(ui, !dialog.connecting, tr!("Save"), Tone::Silver)
-                        .clicked();
+                    skin::enabled_button(ui, !dialog.busy(), tr!("Save"), Tone::Silver).clicked();
                 let connect_clicked =
-                    skin::enabled_button(ui, !dialog.connecting, tr!("Connect"), Tone::Blue)
-                        .clicked()
-                        || (!dialog.connecting
+                    skin::enabled_button(ui, !dialog.busy(), tr!("Connect"), Tone::Blue).clicked()
+                        || (!dialog.busy()
                             && ctx.input(|i| i.key_pressed(Key::Enter) && i.modifiers.is_none()));
                 let close_clicked =
-                    skin::enabled_button(ui, !dialog.connecting, tr!("Close"), Tone::Silver)
-                        .clicked();
+                    skin::enabled_button(ui, !dialog.busy(), tr!("Close"), Tone::Silver).clicked();
 
                 let parse_port = |text: &str| -> Result<u16, String> {
                     text.trim()
@@ -18280,6 +18368,74 @@ mod tests {
         assert!(harness.state().transfer_queue.pending.is_empty());
 
         drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sftp_unknown_host_key_needs_confirmation() {
+        let root = temp_root("sftp_host_key");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let spec = crate::core::remote::mock_ssh::start(7);
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::F);
+        harness.step();
+        fn dialog(app: &mut App) -> &mut RemoteManagerDialog {
+            match &mut app.modal {
+                Some(Modal::RemoteManager(dialog)) => dialog,
+                _ => panic!("remote manager expected"),
+            }
+        }
+        let wait_idle = |harness: &mut egui_kittest::Harness<'static, App>| {
+            for _ in 0..500 {
+                harness.step();
+                if !dialog(harness.state_mut()).connecting {
+                    // 讓置中視窗的版面穩定後再點擊按鈕。
+                    for _ in 0..4 {
+                        harness.step();
+                    }
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            panic!("connection attempt did not finish");
+        };
+        let d = dialog(harness.state_mut());
+        d.draft = spec.profile.clone();
+        d.port_input = spec.profile.port.to_string();
+        d.password = "pass".to_string();
+        for _ in 0..4 {
+            harness.step();
+        }
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Connect")
+            .click();
+        harness.step();
+        wait_idle(&mut harness);
+        harness.get_by_label_contains("SHA256:");
+
+        // Enter 不會信任；必須按下按鈕。
+        harness.key_press(Key::Enter);
+        harness.step();
+        harness.step();
+        assert!(dialog(harness.state_mut()).host_key.is_some());
+        assert!(!dialog(harness.state_mut()).connecting);
+
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Trust and Connect")
+            .click();
+        harness.step();
+        harness.step();
+        assert!(dialog(harness.state_mut()).host_key.is_none());
+        wait_idle(&mut harness);
+        // 金鑰已受信任，模擬伺服器接著拒絕登入。
+        assert_eq!(
+            dialog(harness.state_mut()).error.as_deref(),
+            Some(tr!("SFTP authentication failed."))
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

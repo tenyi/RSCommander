@@ -209,7 +209,7 @@ src/
 ## Known limitations
 
 - The background queue runs jobs one after another; jobs never run in parallel.
-- Remote connections: SFTP does not verify the server host key yet (there is no known_hosts confirmation dialog), so connect only to trusted hosts. Plain FTP is not encrypted.
+- Remote connections: SFTP checks the server host key against `~/.ssh/known_hosts`: you confirm the fingerprint on first connection, and a changed key is rejected (host certificates and wildcard entries are not supported). Plain FTP is not encrypted.
 - Moving to Recycle Bin / Trash can be cancelled only per top-level item. On macOS, moving to Trash across volumes reports an error, and the file clipboard works through `osascript`.
 - Browsing inside archives is read-only (no direct delete / rename / add; extract first). RAR packing and encryption depend on the external `rar` program.
 - Quick View / Lister image support covers PNG / JPEG / GIF (first frame) / BMP / WebP. Video / audio / PDF are not supported.

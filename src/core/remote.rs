@@ -8,6 +8,8 @@
 //! 安全原則：
 //! - 密碼與私鑰口令僅存於記憶體 [`RemoteCredentials`]，絕不寫入設定檔，
 //!   且自訂 `Debug` 遮蔽內容避免誤洩至日誌。
+//! - SFTP 主機金鑰以 `~/.ssh/known_hosts` 核對：未知主機須由使用者確認指紋
+//!   （[`UnknownHostKey`]），金鑰與紀錄不符則一律拒絕，且都在送出密碼之前。
 //! - 所有遠端檔名區段在組裝本機或遠端路徑前均驗證不含 `/`、`\`、`\0`、
 //!   `..` 與 CR/LF，防止路徑穿越與 FTP 指令注入。
 
@@ -20,7 +22,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate, load_secret_key};
+use russh::keys::known_hosts::{known_host_keys_path, learn_known_hosts_path};
+use russh::keys::{
+    HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate, load_secret_key,
+};
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::FileType as SftpFileType;
 use suppaftp::list::File as FtpListFile;
@@ -726,18 +731,126 @@ impl FtpBackend {
     }
 }
 
-/// `russh` 客戶端事件處理器。
-struct SshClientHandler;
+/// 尚未記錄在 `known_hosts` 的主機金鑰。包在連線錯誤的 `io::Error` 內，
+/// 供 UI 顯示指紋並在使用者同意後呼叫 [`trust_host_key`]。
+#[derive(Clone, Debug)]
+pub struct UnknownHostKey {
+    host: String,
+    port: u16,
+    key: PublicKey,
+    /// 此主機已有其他類型的金鑰紀錄；伺服器卻沒有出示該金鑰，需提高警覺。
+    pub other_key_recorded: bool,
+}
+
+impl UnknownHostKey {
+    /// OpenSSH 格式的 SHA-256 指紋（`SHA256:...`）。
+    pub fn fingerprint(&self) -> String {
+        self.key.fingerprint(HashAlg::Sha256).to_string()
+    }
+
+    /// 金鑰類型，例如 `ssh-ed25519`。
+    pub fn algorithm(&self) -> String {
+        self.key.algorithm().to_string()
+    }
+}
+
+impl fmt::Display for UnknownHostKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&tr!(
+            "The host key of {} is not trusted yet: {}",
+            self.host,
+            self.fingerprint()
+        ))
+    }
+}
+
+impl std::error::Error for UnknownHostKey {}
+
+/// 從連線錯誤取出待確認的主機金鑰。
+pub fn unknown_host_key(err: &io::Error) -> Option<&UnknownHostKey> {
+    err.get_ref()?.downcast_ref()
+}
+
+/// 將使用者確認過的主機金鑰寫入 `known_hosts`。
+pub fn trust_host_key(host_key: &UnknownHostKey) -> io::Result<()> {
+    let path = known_hosts_path()?;
+    #[cfg(unix)]
+    if let Some(dir) = path.parent()
+        && !dir.exists()
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(dir)?;
+    }
+    learn_known_hosts_path(&host_key.host, host_key.port, &host_key.key, path)
+        .map_err(|e| io::Error::other(e.to_string()))
+}
+
+/// 與 OpenSSH 共用的 `known_hosts`；測試改用暫存檔，不碰使用者的檔案。
+fn known_hosts_path() -> io::Result<PathBuf> {
+    if cfg!(test) {
+        return Ok(
+            std::env::temp_dir().join(format!("rscommander_known_hosts_{}", std::process::id()))
+        );
+    }
+    std::env::home_dir()
+        .map(|home| home.join(".ssh").join("known_hosts"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, tr!("Home folder not found.")))
+}
+
+/// 比對伺服器出示的金鑰與 `known_hosts` 中該主機的紀錄。
+fn verify_host_key(host: &str, port: u16, key: &PublicKey, known: &[PublicKey]) -> io::Result<()> {
+    if known.iter().any(|k| k.key_data() == key.key_data()) {
+        return Ok(());
+    }
+    if known.iter().any(|k| k.algorithm() == key.algorithm()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            tr!(
+                "WARNING: the host key of {} has changed. Someone may be intercepting the connection. New key: {}. If the change is expected, remove the old entry from {} and connect again.",
+                host,
+                key.fingerprint(HashAlg::Sha256),
+                known_hosts_path()?.display()
+            ),
+        ));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        UnknownHostKey {
+            host: host.to_string(),
+            port,
+            key: key.clone(),
+            other_key_recorded: !known.is_empty(),
+        },
+    ))
+}
+
+/// `russh` 客戶端事件處理器：核對主機金鑰。
+struct SshClientHandler {
+    host: String,
+    port: u16,
+    known: Vec<PublicKey>,
+    /// 拒絕原因；`russh` 只會回報籠統的 `UnknownKey`。
+    rejection: Arc<Mutex<Option<io::Error>>>,
+}
 
 impl russh::client::Handler for SshClientHandler {
     type Error = russh::Error;
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &PublicKeyOrCertificate,
+        server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        // 目前尚未實作互動式 known_hosts 視窗，先允許連線並於後續版本補上指紋確認。
-        Ok(true)
+        // 沒有向伺服器要求憑證，因此只接受一般公鑰。
+        let PublicKeyOrCertificate::PublicKey { key, .. } = server_public_key else {
+            return Ok(false);
+        };
+        match verify_host_key(&self.host, self.port, key, &self.known) {
+            Ok(()) => Ok(true),
+            Err(err) => {
+                *self.rejection.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                Ok(false)
+            }
+        }
     }
 }
 
@@ -756,8 +869,31 @@ impl SftpBackend {
             .enable_all()
             .build()?;
 
+        // OpenSSH 以小寫記錄主機名稱。
+        let host = profile.host.trim().to_ascii_lowercase();
+        let known: Vec<PublicKey> = known_host_keys_path(&host, profile.port, known_hosts_path()?)
+            .map_err(|e| io::Error::other(tr!("Cannot read known_hosts: {}", e)))?
+            .into_iter()
+            .map(|(_, key)| key)
+            .collect();
+        // 優先協商已有紀錄的金鑰類型，避免同一台主機因換了類型而被當成未知主機。
+        let mut preferred = russh::Preferred::default();
+        preferred.key.to_mut().sort_by_key(|alg| {
+            !known
+                .iter()
+                .any(|k| std::mem::discriminant(&k.algorithm()) == std::mem::discriminant(alg))
+        });
+        let rejection = Arc::new(Mutex::new(None));
+        let handler = SshClientHandler {
+            host,
+            port: profile.port,
+            known,
+            rejection: rejection.clone(),
+        };
+
         let (ssh, sftp, initial_dir) = runtime.block_on(async {
             let ssh_cfg = russh::client::Config {
+                preferred,
                 inactivity_timeout: Some(Duration::from_secs(300)),
                 keepalive_interval: Some(Duration::from_secs(30)),
                 ..Default::default()
@@ -765,7 +901,7 @@ impl SftpBackend {
             let addr = (profile.host.trim(), profile.port);
             let mut handle = tokio::time::timeout(
                 CONNECT_TIMEOUT,
-                russh::client::connect(Arc::new(ssh_cfg), addr, SshClientHandler),
+                russh::client::connect(Arc::new(ssh_cfg), addr, handler),
             )
             .await
             .map_err(|_| {
@@ -774,7 +910,10 @@ impl SftpBackend {
                     tr!("Connection timed out while connecting to SFTP server."),
                 )
             })?
-            .map_err(|e| io::Error::other(format!("SSH connect failed: {}", e)))?;
+            .map_err(|e| {
+                let rejected = rejection.lock().unwrap_or_else(|e| e.into_inner()).take();
+                rejected.unwrap_or_else(|| io::Error::other(format!("SSH connect failed: {}", e)))
+            })?;
 
             let user = profile.username.trim();
             let key_path = profile.key_path.trim();
@@ -1738,6 +1877,71 @@ fn delete_remote_dir_recursive(
     Ok(())
 }
 
+/// 只完成金鑰交換、拒絕所有登入的本機 SSH 伺服器，用來測試主機金鑰核對。
+#[cfg(test)]
+pub(crate) mod mock_ssh {
+    use std::sync::Arc;
+
+    use russh::keys::PrivateKey;
+    use russh::keys::ssh_key::private::Ed25519Keypair;
+
+    use super::{RemoteConnectionSpec, RemoteCredentials, RemoteProfile, RemoteProtocol};
+
+    struct RejectAll;
+
+    impl russh::server::Handler for RejectAll {
+        type Error = russh::Error;
+    }
+
+    /// 由 `seed` 產生固定的主機金鑰。
+    pub fn host_key(seed: u8) -> PrivateKey {
+        PrivateKey::from(Ed25519Keypair::from_seed(&[seed; 32]))
+    }
+
+    /// 啟動伺服器並回傳連線規格；執行緒隨測試行程結束。
+    pub fn start(seed: u8) -> RemoteConnectionSpec {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let config = Arc::new(russh::server::Config {
+                keys: vec![host_key(seed)],
+                auth_rejection_time: std::time::Duration::ZERO,
+                ..Default::default()
+            });
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                while let Ok((stream, _)) = listener.accept().await {
+                    if let Ok(session) =
+                        russh::server::run_stream(config.clone(), stream, RejectAll).await
+                    {
+                        let _ = session.await;
+                    }
+                }
+            });
+        });
+        RemoteConnectionSpec {
+            profile: RemoteProfile {
+                name: "Mock SSH".to_string(),
+                protocol: RemoteProtocol::Sftp,
+                host: "127.0.0.1".to_string(),
+                port,
+                username: "user".to_string(),
+                remote_dir: String::new(),
+                key_path: String::new(),
+                accept_invalid_certs: false,
+            },
+            credentials: RemoteCredentials {
+                password: "pass".to_string(),
+            },
+        }
+    }
+}
+
 /// 供離線單元測試與 `egui_kittest` 端對端測試使用的本機 loopback FTP 模擬伺服器。
 #[cfg(test)]
 pub(crate) mod mock_ftp {
@@ -2098,6 +2302,58 @@ mod tests {
         let rendered = format!("{:?}", creds);
         assert!(!rendered.contains("super-secret-value"));
         assert!(rendered.contains("redacted"));
+    }
+
+    #[test]
+    fn sftp_requires_trusted_host_key_before_login() {
+        let connect = |spec: &RemoteConnectionSpec| match RemoteSession::connect(spec.clone()) {
+            Ok(_) => panic!("mock server rejects every login"),
+            Err(err) => err,
+        };
+        let spec = mock_ssh::start(1);
+        let err = connect(&spec);
+        let unknown = unknown_host_key(&err).expect("unknown host key").clone();
+        assert!(!unknown.other_key_recorded);
+        assert_eq!(
+            unknown.fingerprint(),
+            mock_ssh::host_key(1)
+                .public_key()
+                .fingerprint(HashAlg::Sha256)
+                .to_string()
+        );
+
+        // 信任後通過金鑰核對，進展到登入階段才被拒絕。
+        trust_host_key(&unknown).unwrap();
+        let err = connect(&spec);
+        assert!(unknown_host_key(&err).is_none());
+        assert_eq!(err.to_string(), tr!("SFTP authentication failed."));
+
+        // 紀錄的是別把金鑰：拒絕，且不提供信任選項。
+        let spec = mock_ssh::start(2);
+        trust_host_key(&UnknownHostKey {
+            port: spec.profile.port,
+            ..unknown
+        })
+        .unwrap();
+        let err = connect(&spec);
+        assert!(unknown_host_key(&err).is_none());
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("SHA256:"), "{err}");
+    }
+
+    #[test]
+    fn host_key_accepts_any_recorded_match_and_flags_other_types() {
+        let keys = [1, 2, 3].map(|seed| mock_ssh::host_key(seed).public_key().clone());
+        assert!(verify_host_key("h", 22, &keys[1], &keys[..2]).is_ok());
+        let err = verify_host_key("h", 22, &keys[2], &keys[..2]).unwrap_err();
+        assert!(unknown_host_key(&err).is_none());
+
+        let ecdsa = russh::keys::parse_public_key_base64(
+            "AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBGsX0fLhLEJH+Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT+NC4v4af5uO5+tKfA+eFivOM1drMV7Oy7ZAaDe/UfU=",
+        )
+        .unwrap();
+        let err = verify_host_key("h", 22, &keys[0], &[ecdsa]).unwrap_err();
+        assert!(unknown_host_key(&err).unwrap().other_key_recorded);
     }
 
     #[test]
