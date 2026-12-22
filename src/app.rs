@@ -10355,6 +10355,24 @@ fn render_remote_manager_dialog(ctx: &egui::Context, dialog: &mut RemoteManagerD
                             dialog.needs_save = true;
                         }
                     });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let position = dialog.selected.filter(|_| !dialog.busy());
+                        let up = position.and_then(|idx| idx.checked_sub(1));
+                        let down = position
+                            .map(|idx| idx + 1)
+                            .filter(|next| *next < dialog.profiles.len());
+                        for (label, target) in [(tr!("Move Up"), up), (tr!("Move Down"), down)] {
+                            if skin::enabled_button(ui, target.is_some(), label, Tone::Silver)
+                                .clicked()
+                                && let (Some(from), Some(to)) = (position, target)
+                            {
+                                dialog.profiles.swap(from, to);
+                                dialog.selected = Some(to);
+                                dialog.needs_save = true;
+                            }
+                        }
+                    });
                 });
 
                 ui.add_space(10.0);
@@ -18376,6 +18394,49 @@ mod tests {
         assert!(harness.state().transfer_queue.pending.is_empty());
 
         drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remote_manager_reorders_saved_connections() {
+        let root = temp_root("remote_order");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let mut harness = build_harness(&root, &left, &right);
+        harness.state_mut().remote_profiles = ["one", "two", "three"]
+            .map(|name| RemoteProfile {
+                name: name.to_string(),
+                host: "example.invalid".to_string(),
+                ..RemoteProfile::default()
+            })
+            .into();
+        harness.step();
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::F);
+        for _ in 0..4 {
+            harness.step();
+        }
+        let press = |harness: &mut egui_kittest::Harness<'static, App>, label: &str| {
+            harness
+                .get_by_role_and_label(egui::Role::Button, label)
+                .click();
+            harness.step();
+            harness.step();
+            harness
+                .state()
+                .remote_profiles
+                .iter()
+                .map(|p| p.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(press(&mut harness, "Move Up"), ["one", "two", "three"]);
+        assert_eq!(press(&mut harness, "Move Down"), ["two", "one", "three"]);
+        assert_eq!(press(&mut harness, "Move Down"), ["two", "three", "one"]);
+        assert_eq!(press(&mut harness, "Move Down"), ["two", "three", "one"]);
+        let ini = std::fs::read_to_string(root.join("test.ini")).unwrap();
+        let pos = |name: &str| ini.find(&format!("remote_name={name}")).unwrap();
+        assert!(pos("two") < pos("three") && pos("three") < pos("one"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
