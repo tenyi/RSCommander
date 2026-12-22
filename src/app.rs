@@ -13733,6 +13733,8 @@ fn render_sync_dialog(ctx: &egui::Context, dialog: &mut SyncDialog) -> Outcome {
                     dirs_scanned: dialog.scanned_dirs,
                     files_scanned: dialog.scanned_files,
                     differences: dialog.items.len() as u64,
+                    skipped_links: plan.skipped_links,
+                    unreadable_dirs: plan.unreadable_dirs,
                 };
             }
             Err(err) => {
@@ -13855,6 +13857,20 @@ fn render_sync_dialog(ctx: &egui::Context, dialog: &mut SyncDialog) -> Outcome {
                     ));
                 }
             });
+            let (links, unreadable) = (
+                dialog.progress.skipped_links,
+                dialog.progress.unreadable_dirs,
+            );
+            if dialog.finished && links + unreadable > 0 {
+                ui.colored_label(
+                    Color32::from_rgb(180, 100, 0),
+                    tr!(
+                        "Skipped: {} symbolic link(s), {} unreadable folder(s)",
+                        links,
+                        unreadable
+                    ),
+                );
+            }
             if let Some(err) = &dialog.error {
                 ui.colored_label(error_red(), err);
             }

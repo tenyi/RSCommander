@@ -658,6 +658,10 @@ pub const ENTRIES: &[(&str, &str)] = &[
         "掃描已取消 - 沒有比對結果。",
     ),
     ("No differences found.", "沒有發現差異。"),
+    (
+        "Skipped: {} symbolic link(s), {} unreadable folder(s)",
+        "已略過：{} 個符號連結、{} 個無法讀取的資料夾",
+    ),
     ("Scan failed.", "掃描失敗。"),
     ("Scanning folders...", "正在掃描資料夾..."),
     ("Relative path", "相對路徑"),
