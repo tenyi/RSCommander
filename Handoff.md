@@ -1,7 +1,7 @@
 # RSCommander Handoff
 
-> 更新時間：2026-12-20，在 **0.13.0** 基礎上已完成 **遠端連線（FTP / FTPS / SFTP）**（`suppaftp` + `russh` + `russh-sftp`，含連線管理員、記憶體憑證不落盤、虛擬遠端面板瀏覽、背景佇列上傳下載、遠端建資料夾／改名／就地改名／遞迴刪除與 F3 遠端檔案預覽）以及 **Background Transfer Manager（背景作業佇列）**（含 `Queue (F2)` 非阻斷入列、前景進度視窗 `Pause`/`Resume` 與一鍵轉 `Background`、FIFO 循序排隊／調序／移除／取消／失敗重試、狀態列動態徽章與關閉確認）；加上既有之多格式封存（7z / `tar.zst` / `.zst` / 外部 RAR）、目錄熱清單、自訂欄位與三種面板檢視模式、七大分頁設定、獨立 Lister 視窗、繁體中文 i18n、TC / macOS 雙快速鍵方案、SHA-256 / MD5 校驗、檔案分割合併與慢點兩下就地編輯檔名。加上 **系統選單列 / 系統匣 / Linux 全域選單**（見第 3 節首段）。下一個任務建議見第 4 節。
-> 專案根目錄：macOS `/Users/tenyi/Projects/RSCommander`；最近一個 session 在 Linux（Omarchy / Hyprland）`/home/tenyi/Projects/RSCommander`（git repo，main 分支）；早期 session 在 Windows `D:\Git\RSCommander` 開發。
+> 更新時間：2026-12-23，在 **0.13.0** 基礎上已完成 **遠端連線（FTP / FTPS / SFTP）**（`suppaftp` + `russh` + `russh-sftp`，含連線管理員、記憶體憑證不落盤、虛擬遠端面板瀏覽、背景佇列上傳下載、遠端建資料夾／改名／就地改名／遞迴刪除與 F3 遠端檔案預覽）以及 **Background Transfer Manager（背景作業佇列）**（含 `Queue (F2)` 非阻斷入列、前景進度視窗 `Pause`/`Resume` 與一鍵轉 `Background`、FIFO 循序排隊／調序／移除／取消／失敗重試、狀態列動態徽章與關閉確認）；加上既有之多格式封存（7z / `tar.zst` / `.zst` / 外部 RAR）、目錄熱清單、自訂欄位與三種面板檢視模式、七大分頁設定、獨立 Lister 視窗、繁體中文 i18n、TC / macOS 雙快速鍵方案、SHA-256 / MD5 校驗、檔案分割合併與慢點兩下就地編輯檔名。加上 **系統選單列 / 系統匣 / Linux 全域選單**（見第 3 節首段）。下一個任務建議見第 4 節。
+> 專案根目錄：macOS `/Users/tenyi/Projects/RSCommander`；最近一個 session 在 Windows `D:\Git\RSCommander`（git repo，main 分支）；Linux（Omarchy / Hyprland）為 `/home/tenyi/Projects/RSCommander`。
 > 使用者語言：繁體中文；文件與回覆用繁中，UI 原始字串用英文（同時是翻譯 key）且避免非 ASCII 裝飾字元；繁中譯文在 `src/i18n/zh_tw.rs`。
 
 ## 1. 專案目標與限制
@@ -18,11 +18,22 @@
 ## 2. 目前狀態
 
 - 版本：`Cargo.toml` = **0.13.0**（edition 2024）；UI 狀態列顯示 `RSCommander 0.13`。
-- 測試：**258 passed, 0 failed**（Linux：`cargo test --lib`，約 50 秒；`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告）。macOS 於 2026-12-22 實測為 257 passed（部分測試僅限 Linux）；`./scripts/package_macos.sh` 與 `./scripts/install_macos.sh` 可建置並安裝 `RSCommander.app`。**選單 / 系統匣 / 大小寫相關測試修改尚未在 Windows 上重跑**。
-- Git：工作都在 `main` 上，且已全部 push 到 `origin/main`（最新 `90c8946`）。先前已合併 `feat/remote-ftp-sftp`、`feat/background-transfer-manager`、0.13.0 四大主題分支與 `chore/release-0.13.0`。
+- 測試：`16487ef` 的 CI 三平台全數通過（Linux **297**、macOS **275**、Windows **266** passed；部分測試僅限特定平台）。Windows 本機也是 266 passed，`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告。
+- CI（`.github/workflows/ci.yml`）：push 後在三平台執行 clippy 與測試；macOS 執行機有時分配不到而顯示失敗（`The job was not acquired by Runner`），不是程式錯誤，重跑即可。
+- 打包：`./scripts/package_macos.sh` 與 `./scripts/install_macos.sh` 可建置並安裝 `RSCommander.app`。
+- Git：工作都在 `main` 上，且已全部 push 到 `origin/main`（程式碼最新 `16487ef`）。先前已合併 `feat/remote-ftp-sftp`、`feat/background-transfer-manager`、0.13.0 四大主題分支與 `chore/release-0.13.0`。
 - 未 commit（刻意）：`.gitignore` 排除的 `.projectmem/` 與 `.codegraph/` 資料夾。新工作請先開分支再改。
 
 ## 3. 近期已完成
+
+### 分頁滑鼠拖放（2026-12-23，`2a5274c`、`7b9166d`、`16487ef`，Windows）
+
+- **行為**：同面板拖曳為重新排序（游標在目標分頁左／右半邊決定插入側，並畫出插入線）；拖到另一面板的分頁列為**移動**，來源只剩一個分頁時改為**複製**；放在分頁列空白處移到最後。放下後切換到該分頁並啟用該面板。只接受左鍵。
+- **實作**：`panel.rs` 的 `take_tab` / `insert_tab` / `move_tab`；`app.rs` 的 `TabDragPayload`（egui drag-and-drop payload）與 `Action::MoveTab`。`to_idx` 以移動前的索引計。
+- **注意**：`horizontal_wrapped` 回傳的 response 範圍只包到內容，不含右側空白，所以空白處的放下判定另外延伸到面板右緣；egui 的 `drag_started()` 不分按鍵，需用 `drag_started_by`。
+- **限制**：設定隱藏單一分頁列時，只有一個分頁的面板沒有可放下的位置。跨面板採移動或複製尚未與原版 Total Commander 對照。
+- **測試**：`move_take_and_insert_tabs`、`drag_tab_reorders_and_moves_to_other_panel`；只用 `egui_kittest` 驗證，未以實機手動拖曳確認。
+- 另修正 `toolbar_does_not_swallow_window_at_half_width`：路徑列會依磁碟機按鈕數量換行，本機有 4 台以上時失敗，改為在測試中固定 1 台。
 
 ### Quick View 獨立視窗指令、Compare / Sync 進階（2026-12-22，macOS）
 
@@ -420,9 +431,9 @@ cargo build --release --offline
 
 - macOS 上要用桌面自動化截圖時，未打包的執行檔不會出現在應用程式清單；可臨時建一個 `.app`（`Contents/MacOS/rscommander` + 含 `CFBundleIdentifier` 的 `Info.plist`）再用 `open -n` 啟動。
 
-Windows（早期 session）：
+Windows：
 
-Git Bash 必須先把 MSVC `link.exe` 放到 PATH 最前面，否則會找到 Git 的 `/usr/bin/link.exe`：
+用 PowerShell 可直接執行 cargo。Git Bash 必須先把 MSVC `link.exe` 放到 PATH 最前面，否則會找到 Git 的 `/usr/bin/link.exe`：
 
 ```bash
 export PATH="/c/Program Files/Microsoft Visual Studio/18/Professional/VC/Tools/MSVC/14.52.37025/bin/HostX64/x64:$PATH"
@@ -451,6 +462,7 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 
 - 選單列測試：`Button::shortcut_text` 會讓無障礙 label 變成 `名稱 快捷鍵`；選取狀態用 `accesskit_node().toggled()` 讀取（需 `use egui_kittest::kittest::NodeT`）；停用狀態用 `accesskit_node().is_disabled()`。
 - 測試要避免依賴檔名大小寫行為，改用 `CASE_INSENSITIVE_FS` 分平台。
+- 測試版面位置時不要依賴本機磁碟機數量（`App::drives` 讀的是真實磁碟機，數量會影響路徑列換行），先固定 `harness.state_mut().drives`。
 
 - `harness.get_by_role_and_label(egui::Role::Button, "...").click()` 一般可用。
 - 新建立的 `egui::Window` 常需要多 `harness.step()` 一次，AccessKit tree 才會有該視窗節點；若 query 找不到剛出現的 modal，先加一步 `step()`。
@@ -464,8 +476,9 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 - （Windows）桌面自動化（Computer Use）注意：`computer_app_state` 的視窗截圖與實際畫面有約 17–20 px 的垂直偏移（視窗含標題列），用視窗截圖座標點擊會偏高而點不到按鈕；改用 `computer_desktop_state` 的整個桌面截圖（1920x1080，與實際螢幕 1:1）以 `scope: "desktop"` 點擊才準確。
 - （Windows）同一點：`SendInput` 送出的按鍵會遺失 Alt/Ctrl 修飾鍵（Alt+O 變成純字元 o，觸發 quick search）；要驗證快捷鍵得改用程式內狀態或改由按鈕點擊驗證。
 
-## 8. 目前測試分佈（258）
+## 8. 目前測試分佈（Linux 297 / macOS 275 / Windows 266）
 
+- 分頁拖放新增 2 個：分頁移動／移出／插入（`panel`）與滑鼠拖放（`app`）。
 - 選單功能新增約 43 個：選單樹結構（`menu`，含分隔線與系統匣）、視窗內選單列（`menubar`，kittest 實際開選單）、D-Bus 選單（`menu_dbus`：dbusmenu / GMenuModel / Actions 簽章與內容、事件與喚醒）、X11 註冊（`menu_x11`：視窗 ID 與屬性）、半寬視窗工具列回歸測試與大小寫平台測試。
 
 - Background Transfer Manager 新增 8 個：暫停閘門阻塞／喚醒、FIFO 排隊／上下調序／移除、失敗重試、取消自動推進下一筆（`transfer_queue` 4 個），以及多筆非阻斷入列、前景暫停與轉背景移交、佇列未完成關閉確認、狀態列徽章可視範圍與修飾鍵／長檔名回歸（`app` 4 個）。
@@ -484,6 +497,6 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 ## 10. 建議給下一個 session 的開場
 
 > 請接手 `/Users/tenyi/Projects/RSCommander`（Rust 乾淨室重製 Total Commander 風格檔案管理器，git repo，macOS；回覆、思考與文件一律用繁體中文，UI 字串只用 ASCII）。
-> 目前版本 0.13.0（edition 2024）、`cargo test --lib` 258 passed（Linux）；新工作請先開分支。先讀 `Handoff.md`（第 4 節待辦、第 7 節 egui_kittest 注意事項）與 `src/icons.rs`。
+> 目前版本 0.13.0（edition 2024）、`cargo test --lib` 通過數 Linux 297 / macOS 275 / Windows 266；新工作請先開分支。先讀 `Handoff.md`（第 4 節待辦、第 7 節 egui_kittest 注意事項）與 `src/icons.rs`。
 > 使用者偏好 3D 寫實 / iOS 5 擬物化風格；背景作業佇列（Background Transfer Manager）、多格式封存（ZIP/7z/tar.zst/zst/RAR）、目錄熱清單、自訂欄位與檢視模式、獨立 Lister 視窗與七大分頁設定均已完成。
 > 完成後更新 README、`Handoff.md` 與版本號；驗證 `cargo fmt --check`、`cargo test --offline`、`cargo clippy --all-targets --offline -- -D warnings`、`cargo build --release --offline`。
