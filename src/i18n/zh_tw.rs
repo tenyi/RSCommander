@@ -511,6 +511,10 @@ pub const ENTRIES: &[(&str, &str)] = &[
         "此項目已加密。請以檢視（F3）或解壓縮輸入密碼。",
     ),
     (
+        "The file list is encrypted. Open the archive to enter the password.",
+        "檔名清單已加密。請開啟壓縮檔以輸入密碼。",
+    ),
+    (
         "The password is kept in memory only until the program exits.",
         "密碼只保存在記憶體，程式結束即清除。",
     ),
