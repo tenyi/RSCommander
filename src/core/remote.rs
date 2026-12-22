@@ -13,7 +13,7 @@
 //! - 所有遠端檔名區段在組裝本機或遠端路徑前均驗證不含 `/`、`\`、`\0`、
 //!   `..` 與 CR/LF，防止路徑穿越與 FTP 指令注入。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -28,7 +28,8 @@ use russh::keys::{
     HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate, load_secret_key,
 };
 use russh_sftp::client::SftpSession;
-use russh_sftp::protocol::FileType as SftpFileType;
+use russh_sftp::client::error::Error as SftpError;
+use russh_sftp::protocol::{FileAttributes, FileType as SftpFileType, OpenFlags, StatusCode};
 use sha2::{Digest, Sha256};
 use suppaftp::list::File as FtpListFile;
 use suppaftp::rustls::client::danger::{
@@ -466,7 +467,75 @@ fn build_ftps_tls_config(accept_invalid_certs: bool) -> io::Result<Arc<ClientCon
 fn map_ftp_err(err: FtpError) -> io::Error {
     match err {
         FtpError::ConnectionError(io_err) => io_err,
+        // 5xx 是伺服器明確拒絕；552 是空間不足，不算拒絕。
+        FtpError::UnexpectedResponse(ref response)
+            if (500..600).contains(&response.status.code()) && response.status.code() != 552 =>
+        {
+            io::Error::new(io::ErrorKind::PermissionDenied, err.to_string())
+        }
         other => io::Error::other(other.to_string()),
+    }
+}
+
+/// 將 `russh_sftp` 的錯誤轉換為 `io::Error`，區分伺服器拒絕與連線問題。
+fn map_sftp_err(err: SftpError) -> io::Error {
+    let kind = match &err {
+        SftpError::Status(status)
+            if matches!(
+                status.status_code,
+                StatusCode::PermissionDenied | StatusCode::OpUnsupported
+            ) =>
+        {
+            io::ErrorKind::PermissionDenied
+        }
+        SftpError::IO(_) => io::ErrorKind::ConnectionAborted,
+        SftpError::Timeout => io::ErrorKind::TimedOut,
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(kind, err.to_string())
+}
+
+/// 遠端檔案的權限與擁有者，用來在取代檔案後還原。
+#[derive(Clone, Copy)]
+struct RemoteAttributes {
+    mode: u32,
+    /// 只有 SFTP 提供。
+    owner: Option<(u32, u32)>,
+}
+
+/// 上傳單一檔案失敗的原因。
+enum UploadError {
+    /// 伺服器不接受建立檔案，尚未寫入任何內容。
+    Refused(io::Error),
+    Failed(OpError),
+}
+
+impl From<OpError> for UploadError {
+    fn from(err: OpError) -> Self {
+        UploadError::Failed(err)
+    }
+}
+
+impl From<io::Error> for UploadError {
+    fn from(err: io::Error) -> Self {
+        UploadError::Failed(OpError::Io(err))
+    }
+}
+
+impl UploadError {
+    fn from_open(err: io::Error) -> Self {
+        if err.kind() == io::ErrorKind::PermissionDenied {
+            UploadError::Refused(err)
+        } else {
+            err.into()
+        }
+    }
+
+    fn into_op(self) -> OpError {
+        match self {
+            UploadError::Refused(err) => OpError::Io(err),
+            UploadError::Failed(err) => err,
+        }
     }
 }
 
@@ -693,45 +762,84 @@ impl FtpBackend {
         Err(failure)
     }
 
+    fn file_size(&mut self, remote_path: &str) -> io::Result<u64> {
+        let path = normalize_remote_path(remote_path);
+        let _ = self.stream.transfer_type(FtpTransferType::Binary);
+        let size = self.stream.size(&path).map_err(map_ftp_err)?;
+        Ok(size as u64)
+    }
+
+    /// 由 `LIST` 取得權限；伺服器不支援或格式不明時回傳 `None`。
+    fn attributes(&mut self, remote_path: &str) -> Option<RemoteAttributes> {
+        use suppaftp::list::PosixPexQuery::{Group, Others, Owner};
+        let path = normalize_remote_path(remote_path);
+        let lines = self.stream.list(Some(&path)).ok()?;
+        let line = lines.iter().find(|line| line.starts_with('-'))?;
+        let file = FtpListFile::try_from(line.as_str()).ok()?;
+        let mut mode = 0;
+        for who in [Owner, Group, Others] {
+            mode = mode << 3
+                | u32::from(file.can_read(who)) << 2
+                | u32::from(file.can_write(who)) << 1
+                | u32::from(file.can_execute(who));
+        }
+        Some(RemoteAttributes { mode, owner: None })
+    }
+
+    fn set_attributes(&mut self, remote_path: &str, attributes: RemoteAttributes) {
+        let path = normalize_remote_path(remote_path);
+        let _ = self
+            .stream
+            .site(format!("CHMOD {:o} {path}", attributes.mode));
+    }
+
     fn upload_file(
         &mut self,
-        local_src: &Path,
+        input: &mut File,
         remote_dest: &str,
+        offset: u64,
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(u64),
-    ) -> Result<u64, OpError> {
+    ) -> Result<(), UploadError> {
         let path = normalize_remote_path(remote_dest);
         let _ = self.stream.transfer_type(FtpTransferType::Binary);
-        let mut input = File::open(local_src).map_err(OpError::Io)?;
-        let mut writer = self
-            .stream
-            .put_with_stream(&path)
-            .map_err(|e| OpError::Io(map_ftp_err(e)))?;
+        let mut resumed = None;
+        if offset > 0 {
+            let _ = self.stream.resume_transfer(offset as usize);
+            // 伺服器不支援 REST 時改為從頭上傳。
+            resumed = self.stream.put_with_stream(&path).ok();
+        }
+        let start = if resumed.is_some() { offset } else { 0 };
+        input.seek(SeekFrom::Start(start))?;
+        let mut writer = match resumed {
+            Some(writer) => writer,
+            None => self
+                .stream
+                .put_with_stream(&path)
+                .map_err(|e| UploadError::from_open(map_ftp_err(e)))?,
+        };
+        progress(start);
         let mut buf = vec![0u8; STREAM_BUF_SIZE];
-        let mut copied = 0u64;
-        loop {
+        let failure = loop {
             if cancel.load(Ordering::Relaxed) {
-                let _ = self.stream.abort(writer);
-                return Err(OpError::Cancelled(OpReport::default()));
+                break OpError::Cancelled(OpReport::default());
             }
             let n = match input.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(err) => {
-                    let _ = self.stream.abort(writer);
-                    return Err(OpError::Io(err));
+                Ok(0) => {
+                    writer.flush()?;
+                    writer.finish().map_err(map_ftp_err)?;
+                    return Ok(());
                 }
+                Ok(n) => n,
+                Err(err) => break OpError::Io(err),
             };
             if let Err(err) = writer.write_all(&buf[..n]) {
-                let _ = self.stream.abort(writer);
-                return Err(OpError::Io(err));
+                break OpError::Io(err);
             }
-            copied += n as u64;
             progress(n as u64);
-        }
-        writer.flush().map_err(OpError::Io)?;
-        writer.finish().map_err(|e| OpError::Io(map_ftp_err(e)))?;
-        Ok(copied)
+        };
+        let _ = self.stream.abort(writer);
+        Err(failure.into())
     }
 
     fn disconnect(&mut self) {
@@ -1071,8 +1179,8 @@ impl SftpBackend {
                     .sftp
                     .rename(old_path.as_str(), new_path.as_str())
                     .await
-                    .map_err(|e| io::Error::other(e.to_string())),
-                Err(err) => Err(io::Error::other(err.to_string())),
+                    .map_err(map_sftp_err),
+                Err(err) => Err(map_sftp_err(err)),
             }
         })
     }
@@ -1083,7 +1191,7 @@ impl SftpBackend {
             self.sftp
                 .remove_file(path.as_str())
                 .await
-                .map_err(|e| io::Error::other(e.to_string()))
+                .map_err(map_sftp_err)
         })
     }
 
@@ -1162,46 +1270,103 @@ impl SftpBackend {
         })
     }
 
+    fn file_size(&mut self, remote_path: &str) -> io::Result<u64> {
+        let path = normalize_remote_path(remote_path);
+        let meta = self
+            .runtime
+            .block_on(self.sftp.metadata(path.as_str()))
+            .map_err(map_sftp_err)?;
+        meta.size
+            .ok_or_else(|| io::Error::other("The server did not report the file size"))
+    }
+
+    fn attributes(&mut self, remote_path: &str) -> Option<RemoteAttributes> {
+        let path = normalize_remote_path(remote_path);
+        let meta = self
+            .runtime
+            .block_on(self.sftp.metadata(path.as_str()))
+            .ok()?;
+        Some(RemoteAttributes {
+            mode: meta.permissions? & 0o7777,
+            owner: meta.uid.zip(meta.gid),
+        })
+    }
+
+    fn set_attributes(&mut self, remote_path: &str, attributes: RemoteAttributes) {
+        let path = normalize_remote_path(remote_path);
+        self.runtime.block_on(async {
+            // 變更擁有者會清除 setuid，所以先做；失敗時不保留 setuid / setgid。
+            let mut mode = attributes.mode & 0o777;
+            if let Some((uid, gid)) = attributes.owner {
+                let owner = FileAttributes {
+                    uid: Some(uid),
+                    gid: Some(gid),
+                    ..FileAttributes::empty()
+                };
+                if self.sftp.set_metadata(path.as_str(), owner).await.is_ok() {
+                    mode = attributes.mode;
+                }
+            }
+            let permissions = FileAttributes {
+                permissions: Some(mode),
+                ..FileAttributes::empty()
+            };
+            let _ = self.sftp.set_metadata(path.as_str(), permissions).await;
+        });
+    }
+
     fn upload_file(
         &mut self,
-        local_src: &Path,
+        input: &mut File,
         remote_dest: &str,
+        offset: u64,
+        // 新檔案的權限；取代既有檔案時沿用原權限，內容不會短暫對外開放。
+        mode: Option<u32>,
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(u64),
-    ) -> Result<u64, OpError> {
+    ) -> Result<(), UploadError> {
         let path = normalize_remote_path(remote_dest);
+        input.seek(SeekFrom::Start(offset))?;
         self.runtime.block_on(async {
-            let mut input = File::open(local_src).map_err(OpError::Io)?;
+            let flags = if offset > 0 {
+                OpenFlags::WRITE
+            } else {
+                OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE
+            };
+            let attributes = FileAttributes {
+                permissions: mode.map(|mode| mode & 0o777),
+                ..FileAttributes::empty()
+            };
             let mut remote = self
                 .sftp
-                .create(path.as_str())
+                .open_with_flags_and_attributes(path.as_str(), flags, attributes)
                 .await
-                .map_err(|e| OpError::Io(io::Error::other(e.to_string())))?;
+                .map_err(|e| UploadError::from_open(map_sftp_err(e)))?;
+            if offset > 0 {
+                remote.seek(SeekFrom::Start(offset)).await?;
+            }
+            progress(offset);
             let mut buf = vec![0u8; STREAM_BUF_SIZE];
-            let mut copied = 0u64;
-            loop {
+            let failure = loop {
                 if cancel.load(Ordering::Relaxed) {
-                    let _ = remote.shutdown().await;
-                    return Err(OpError::Cancelled(OpReport::default()));
+                    break OpError::Cancelled(OpReport::default());
                 }
                 let n = match input.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => n,
-                    Err(err) => {
-                        let _ = remote.shutdown().await;
-                        return Err(OpError::Io(err));
+                    Ok(0) => {
+                        remote.flush().await?;
+                        remote.shutdown().await?;
+                        return Ok(());
                     }
+                    Ok(n) => n,
+                    Err(err) => break OpError::Io(err),
                 };
                 if let Err(err) = remote.write_all(&buf[..n]).await {
-                    let _ = remote.shutdown().await;
-                    return Err(OpError::Io(err));
+                    break OpError::Io(err);
                 }
-                copied += n as u64;
                 progress(n as u64);
-            }
-            remote.flush().await.map_err(OpError::Io)?;
-            remote.shutdown().await.map_err(OpError::Io)?;
-            Ok(copied)
+            };
+            let _ = remote.shutdown().await;
+            Err(failure.into())
         })
     }
 
@@ -1293,16 +1458,43 @@ impl RemoteBackend {
         }
     }
 
+    fn file_size(&mut self, remote_path: &str) -> io::Result<u64> {
+        match self {
+            RemoteBackend::Ftp(b) => b.file_size(remote_path),
+            RemoteBackend::Sftp(b) => b.file_size(remote_path),
+        }
+    }
+
+    fn attributes(&mut self, remote_path: &str) -> Option<RemoteAttributes> {
+        match self {
+            RemoteBackend::Ftp(b) => b.attributes(remote_path),
+            RemoteBackend::Sftp(b) => b.attributes(remote_path),
+        }
+    }
+
+    /// 盡力還原權限與擁有者；伺服器不允許時維持新檔案的設定。
+    fn set_attributes(&mut self, remote_path: &str, attributes: RemoteAttributes) {
+        match self {
+            RemoteBackend::Ftp(b) => b.set_attributes(remote_path, attributes),
+            RemoteBackend::Sftp(b) => b.set_attributes(remote_path, attributes),
+        }
+    }
+
+    /// 從 `offset` 起將 `input` 寫入遠端檔案；伺服器不支援續傳時從頭寫入。
     fn upload_file(
         &mut self,
-        local_src: &Path,
+        input: &mut File,
         remote_dest: &str,
+        offset: u64,
+        mode: Option<u32>,
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(u64),
-    ) -> Result<u64, OpError> {
+    ) -> Result<(), UploadError> {
         match self {
-            RemoteBackend::Ftp(b) => b.upload_file(local_src, remote_dest, cancel, progress),
-            RemoteBackend::Sftp(b) => b.upload_file(local_src, remote_dest, cancel, progress),
+            RemoteBackend::Ftp(b) => b.upload_file(input, remote_dest, offset, cancel, progress),
+            RemoteBackend::Sftp(b) => {
+                b.upload_file(input, remote_dest, offset, mode, cancel, progress)
+            }
         }
     }
 
@@ -1495,6 +1687,12 @@ pub fn download_controlled(
     Ok(report)
 }
 
+/// 用於暫存檔名的短雜湊。
+fn short_hash(text: &str) -> String {
+    let digest = Sha256::digest(text);
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// 未完成下載的暫存檔。檔名由遠端位置、大小與修改時間決定，
 /// 遠端檔案有變動時就不會接續到舊的內容。
 struct PartialDownload {
@@ -1504,8 +1702,7 @@ struct PartialDownload {
 
 impl PartialDownload {
     fn new(endpoint: &str, remote_path: &str, size: u64, modified: Option<SystemTime>) -> Self {
-        let digest = Sha256::digest(format!("{endpoint}\n{remote_path}\n{size}\n{modified:?}"));
-        let tag: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+        let tag = short_hash(&format!("{endpoint}\n{remote_path}\n{size}\n{modified:?}"));
         Self {
             file_name: format!(".rscmd-part-{tag}"),
             size,
@@ -1728,10 +1925,240 @@ fn scan_local_upload_totals(sources: &[PathBuf]) -> (usize, u64) {
     (items, bytes)
 }
 
-/// 遠端資料夾內的名稱，用來略過已存在的檔案。
-fn remote_names(backend: &mut RemoteBackend, dir: &str) -> Result<HashSet<String>, OpError> {
-    let entries = backend.list_dir(dir).map_err(OpError::Io)?;
-    Ok(entries.into_iter().map(|entry| entry.name).collect())
+/// 遠端資料夾內的項目，以名稱查詢。
+type RemoteListing = HashMap<String, FileEntry>;
+
+/// 列出上傳目的地。必須略過既有檔案時，列不出來就是錯誤；
+/// 否則回傳 `None`，改為直接寫入目標檔案。
+fn upload_listing(
+    backend: &mut RemoteBackend,
+    dir: &str,
+    overwrite: bool,
+) -> Result<Option<RemoteListing>, OpError> {
+    match backend.list_dir(dir) {
+        Ok(entries) => Ok(Some(
+            entries.into_iter().map(|e| (e.name.clone(), e)).collect(),
+        )),
+        Err(_) if overwrite => Ok(None),
+        Err(err) => Err(OpError::Io(err)),
+    }
+}
+
+/// 目前行程正在寫入的遠端暫存檔。
+static ACTIVE_UPLOADS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+/// 持有期間，同一個檔案不能重複上傳到同一個位置。
+struct ActiveUpload(String);
+
+impl ActiveUpload {
+    fn begin(name: &str) -> Option<Self> {
+        let mut active = ACTIVE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        active
+            .get_or_insert_default()
+            .insert(name.to_string())
+            .then(|| Self(name.to_string()))
+    }
+}
+
+impl Drop for ActiveUpload {
+    fn drop(&mut self) {
+        let mut active = ACTIVE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        active.get_or_insert_default().remove(&self.0);
+    }
+}
+
+/// 一次上傳作業的共用設定。
+struct UploadMode {
+    endpoint: String,
+    /// 為 `false` 時略過遠端已存在的檔案。
+    overwrite: bool,
+    /// 伺服器不允許改名，之後的檔案都直接寫入目標。
+    direct: bool,
+}
+
+impl UploadMode {
+    /// 上傳到暫存檔，完成後才取代 `remote_target`；回傳檔案大小。
+    ///
+    /// 傳輸中斷時保留暫存檔供下次接續，使用者取消時刪除。暫存檔名由來源與目的地決定，
+    /// 本機檔案有變動時就不會接續到舊的內容；檔名不以 `.` 開頭，因為 FTP 列表常隱藏這類檔案。
+    #[allow(clippy::too_many_arguments)]
+    fn upload(
+        &mut self,
+        backend: &mut RemoteBackend,
+        local_path: &Path,
+        meta: &fs::Metadata,
+        remote_target: &str,
+        listing: Option<&RemoteListing>,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<u64, OpError> {
+        let mut input = File::open(local_path).map_err(OpError::Io)?;
+        let existing = listing.and_then(|names| names.get(remote_file_name(remote_target)));
+        if existing.is_some_and(FileEntry::is_dir) {
+            return Err(OpError::Io(io::Error::new(
+                io::ErrorKind::IsADirectory,
+                tr!("A folder with the same name exists: {}", remote_target),
+            )));
+        }
+        // 改名會取代符號連結本身，也會繞過唯讀權限，這些檔案交由伺服器決定能否寫入。
+        let replaceable = existing.is_none_or(|entry| {
+            entry.kind == EntryKind::File && entry.attributes & FILE_ATTRIBUTE_READONLY == 0
+        });
+        if let Some(listing) = listing
+            && replaceable
+            && !self.direct
+        {
+            let done = self.upload_via_partial(
+                backend,
+                &mut input,
+                local_path,
+                meta,
+                remote_target,
+                existing.is_some(),
+                listing,
+                cancel,
+                progress,
+            )?;
+            if done {
+                return Ok(meta.len());
+            }
+        }
+        backend
+            .upload_file(&mut input, remote_target, 0, None, cancel, progress)
+            .map_err(UploadError::into_op)?;
+        input.stream_position().map_err(OpError::Io)
+    }
+
+    /// 回傳 `false` 表示伺服器不允許建立暫存檔或改名，目標檔案未變動。
+    #[allow(clippy::too_many_arguments)]
+    fn upload_via_partial(
+        &mut self,
+        backend: &mut RemoteBackend,
+        input: &mut File,
+        local_path: &Path,
+        meta: &fs::Metadata,
+        remote_target: &str,
+        target_exists: bool,
+        listing: &RemoteListing,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<bool, OpError> {
+        let size = meta.len();
+        let name = format!(
+            "rscmd-part-{}",
+            short_hash(&format!(
+                "{}\n{remote_target}\n{}\n{size}\n{:?}",
+                self.endpoint,
+                local_path.display(),
+                meta.modified().ok()
+            ))
+        );
+        let Some(_active) = ActiveUpload::begin(&name) else {
+            return Err(OpError::Io(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                tr!("This file is already being uploaded: {}", remote_target),
+            )));
+        };
+        let dir = parent_remote_path(remote_target).unwrap_or_else(|| "/".to_string());
+        let partial = join_remote_path(&dir, &name);
+        let offset = if listing.contains_key(&name) {
+            backend
+                .file_size(&partial)
+                .ok()
+                .filter(|kept| *kept <= size)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let attributes = if target_exists {
+            backend.attributes(remote_target)
+        } else {
+            None
+        };
+
+        let mut sent = 0;
+        let mut count = |delta: u64| {
+            sent += delta;
+            progress(delta);
+        };
+        let mode = attributes.map(|a| a.mode);
+        match backend.upload_file(input, &partial, offset, mode, cancel, &mut count) {
+            Ok(()) => {}
+            Err(UploadError::Refused(_)) => return Ok(false),
+            Err(UploadError::Failed(OpError::Io(err))) if sent > 0 => {
+                return Err(OpError::Io(io::Error::new(
+                    err.kind(),
+                    tr!("{} (Upload again to resume.)", err),
+                )));
+            }
+            Err(UploadError::Failed(err)) => {
+                let _ = backend.remove_file(&partial);
+                return Err(err);
+            }
+        }
+        // 接續的位置若與伺服器實際寫入的不同，大小就會不符。
+        if offset > 0 && backend.file_size(&partial).map_err(OpError::Io)? != size {
+            let _ = backend.remove_file(&partial);
+            return Err(OpError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                tr!(
+                    "The uploaded file is incomplete. Upload it again: {}",
+                    remote_target
+                ),
+            )));
+        }
+        if let Some(attributes) = attributes {
+            backend.set_attributes(&partial, attributes);
+        }
+        match replace_remote_file(backend, &partial, remote_target, target_exists) {
+            Ok(()) => Ok(true),
+            Err(err) if rename_refused(&err) => {
+                // 有些伺服器只允許上傳；記住結果，避免每個檔案都傳兩次。
+                self.direct = true;
+                let _ = backend.remove_file(&partial);
+                Ok(false)
+            }
+            Err(err) => Err(OpError::Io(err)),
+        }
+    }
+}
+
+/// 伺服器有回應但不接受改名，而不是連線中斷。
+fn rename_refused(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::Other
+    )
+}
+
+/// 以 `partial` 取代 `target`。伺服器不允許改名到既有檔案時，先將原檔改名保留，失敗則還原。
+fn replace_remote_file(
+    backend: &mut RemoteBackend,
+    partial: &str,
+    target: &str,
+    target_exists: bool,
+) -> io::Result<()> {
+    let err = match backend.rename(partial, target) {
+        Ok(()) => return Ok(()),
+        Err(err) => err,
+    };
+    if !target_exists || !rename_refused(&err) {
+        return Err(err);
+    }
+    let backup = format!("{partial}-old");
+    backend.rename(target, &backup)?;
+    if let Err(err) = backend.rename(partial, target) {
+        return Err(match backend.rename(&backup, target) {
+            Ok(()) => err,
+            // 不可再直接寫入目標，因此不回報為「拒絕改名」。
+            Err(_) => io::Error::new(
+                io::ErrorKind::NotFound,
+                tr!("{} (The original file was kept as {})", err, backup),
+            ),
+        });
+    }
+    let _ = backend.remove_file(&backup);
+    Ok(())
 }
 
 /// 開啟獨立遠端連線並執行上傳（支援單／多檔與資料夾遞迴、暫停與取消）。
@@ -1757,11 +2184,12 @@ pub fn upload_controlled(
 
     let (mut backend, _) = RemoteBackend::connect(spec).map_err(OpError::Io)?;
     let dest_root = normalize_remote_path(remote_dest_dir);
-    let existing = if overwrite {
-        None
-    } else {
-        Some(remote_names(&mut backend, &dest_root)?)
+    let mut mode = UploadMode {
+        endpoint: spec.profile.endpoint_label(),
+        overwrite,
+        direct: false,
     };
+    let listing = upload_listing(&mut backend, &dest_root, overwrite)?;
     let mut report = OpReport::default();
 
     for src in local_sources {
@@ -1785,7 +2213,8 @@ pub fn upload_controlled(
             &mut backend,
             src,
             &remote_target,
-            existing.as_ref(),
+            &mut mode,
+            listing.as_ref(),
             cancel,
             &mut state,
             &mut report,
@@ -1810,8 +2239,9 @@ fn upload_path_recursive(
     backend: &mut RemoteBackend,
     local_path: &Path,
     remote_target: &str,
-    // 遠端同一層已存在的名稱；`None` 表示一律覆寫。
-    existing: Option<&HashSet<String>>,
+    mode: &mut UploadMode,
+    // 遠端同一層的項目；`None` 表示無法列出。
+    listing: Option<&RemoteListing>,
     cancel: &AtomicBool,
     state: &mut JobProgress,
     report: &mut OpReport,
@@ -1840,10 +2270,7 @@ fn upload_path_recursive(
         state.items_done += 1;
         progress(state);
 
-        let child_existing = match existing {
-            Some(_) => Some(remote_names(backend, remote_target)?),
-            None => None,
-        };
+        let child_listing = upload_listing(backend, remote_target, mode.overwrite)?;
 
         let mut children: Vec<PathBuf> = fs::read_dir(local_path)
             .map_err(OpError::Io)?
@@ -1861,7 +2288,8 @@ fn upload_path_recursive(
                 backend,
                 &child,
                 &child_remote,
-                child_existing.as_ref(),
+                mode,
+                child_listing.as_ref(),
                 cancel,
                 state,
                 report,
@@ -1870,19 +2298,29 @@ fn upload_path_recursive(
             )?;
         }
     } else if meta.is_file() {
-        let name = remote_target.rsplit('/').next().unwrap_or_default();
-        if existing.is_some_and(|names| names.contains(name)) {
+        let name = remote_file_name(remote_target);
+        if !mode.overwrite && listing.is_some_and(|names| names.contains_key(name)) {
             report.skipped += 1;
             state.items_done += 1;
             state.bytes_done += meta.len();
             progress(state);
             return Ok(());
         }
+        let bytes_after = state.bytes_done + meta.len();
         let mut chunk_cb = |delta: u64| {
-            state.bytes_done += delta;
+            // 改為直接寫入時會重傳，進度不超過檔案大小。
+            state.bytes_done = (state.bytes_done + delta).min(bytes_after);
             progress(state);
         };
-        let copied = backend.upload_file(local_path, remote_target, cancel, &mut chunk_cb)?;
+        let copied = mode.upload(
+            backend,
+            local_path,
+            &meta,
+            remote_target,
+            listing,
+            cancel,
+            &mut chunk_cb,
+        )?;
         report.copied_files += 1;
         report.copied_bytes += copied;
         state.items_done += 1;
@@ -2169,6 +2607,26 @@ pub(crate) mod mock_ftp {
         }
     }
 
+    /// `ls -l` 形式的檔案權限。
+    fn file_perms(meta: &fs::Metadata) -> String {
+        #[cfg(unix)]
+        let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions());
+        #[cfg(not(unix))]
+        let mode = if meta.permissions().readonly() {
+            0o444
+        } else {
+            0o644
+        };
+        let bits = (0..9).map(|i| {
+            if mode & (0o400 >> i) == 0 {
+                '-'
+            } else {
+                ['r', 'w', 'x'][i % 3]
+            }
+        });
+        std::iter::once('-').chain(bits).collect()
+    }
+
     fn handle_client(mut control: TcpStream, root: &Path) -> std::io::Result<()> {
         let mut reader = BufReader::new(control.try_clone()?);
         control.write_all(b"220 Mock FTP ready\r\n")?;
@@ -2254,6 +2712,16 @@ pub(crate) mod mock_ftp {
                     };
                     control.write_all(b"150 Opening ASCII mode data connection\r\n")?;
                     let (mut data, _) = dl.accept()?;
+                    if let Ok(meta) = fs::metadata(&dir_path)
+                        && meta.is_file()
+                    {
+                        let row = format!(
+                            "{} 1 user group {:>10} Jan 01 00:00 {arg}\r\n",
+                            file_perms(&meta),
+                            meta.len()
+                        );
+                        let _ = data.write_all(row.as_bytes());
+                    }
                     if let Ok(rd) = fs::read_dir(&dir_path) {
                         let mut entries: Vec<_> = rd.flatten().collect();
                         entries.sort_by_key(|e| e.file_name());
@@ -2263,9 +2731,9 @@ pub(crate) mod mock_ftp {
                                 Err(_) => continue,
                             };
                             let perms = if meta.is_dir() {
-                                "drwxr-xr-x"
+                                "drwxr-xr-x".to_string()
                             } else {
-                                "-rw-r--r--"
+                                file_perms(&meta)
                             };
                             let size = if meta.is_dir() { 0 } else { meta.len() };
                             let name = e.file_name().to_string_lossy().into_owned();
@@ -2327,29 +2795,56 @@ pub(crate) mod mock_ftp {
                         Err(_) => control.write_all(b"550 File not found\r\n")?,
                     }
                 }
+                "SIZE" => match fs::metadata(resolve_under_root(root, &cwd, arg)) {
+                    Ok(meta) => {
+                        control.write_all(format!("213 {}\r\n", meta.len()).as_bytes())?;
+                    }
+                    Err(_) => control.write_all(b"550 File not found\r\n")?,
+                },
+                #[cfg(unix)]
+                "SITE" => {
+                    let mut parts = arg.splitn(3, ' ').skip(1);
+                    let mode = u32::from_str_radix(parts.next().unwrap_or(""), 8).unwrap();
+                    let target = resolve_under_root(root, &cwd, parts.next().unwrap_or(""));
+                    let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+                    fs::set_permissions(target, mode)?;
+                    control.write_all(b"200 CHMOD ok\r\n")?;
+                }
+                // 路徑含 `flaky`：從頭上傳時只收 150000 位元組就斷線；含 `norest`：拒絕續傳；
+                // 含 `nocreate`：不允許建立新檔案。
                 "STOR" => {
+                    let offset = std::mem::take(&mut restart);
+                    if offset > 0 && arg.contains("norest") {
+                        control.write_all(b"554 Restart not supported\r\n")?;
+                        continue;
+                    }
                     let Some(dl) = pasv_listener.take() else {
                         control.write_all(b"425 Use PASV first\r\n")?;
                         continue;
                     };
                     let target = resolve_under_root(root, &cwd, arg);
-                    if let Some(parent) = target.parent() {
-                        let _ = fs::create_dir_all(parent);
+                    if arg.contains("nocreate") && !target.exists() {
+                        control.write_all(b"553 Cannot create file\r\n")?;
+                        continue;
                     }
-                    match File::create(&target) {
+                    let opened = File::options()
+                        .write(true)
+                        .create(true)
+                        .truncate(offset == 0)
+                        .open(&target);
+                    match opened {
                         Ok(mut f) => {
+                            f.seek(SeekFrom::Start(offset))?;
                             control.write_all(b"150 Opening BINARY data connection\r\n")?;
-                            let (mut data, _) = dl.accept()?;
-                            let mut buf = [0u8; 8192];
-                            loop {
-                                let n = data.read(&mut buf)?;
-                                if n == 0 {
-                                    break;
-                                }
-                                f.write_all(&buf[..n])?;
-                            }
-                            drop(data);
-                            control.write_all(b"226 Transfer complete\r\n")?;
+                            let (data, _) = dl.accept()?;
+                            let flaky = offset == 0 && arg.contains("flaky");
+                            let limit = if flaky { 150_000 } else { u64::MAX };
+                            std::io::copy(&mut data.take(limit), &mut f)?;
+                            control.write_all(if flaky {
+                                b"426 Connection closed\r\n"
+                            } else {
+                                b"226 Transfer complete\r\n"
+                            })?;
                         }
                         Err(_) => control.write_all(b"550 Cannot create file\r\n")?,
                     }
@@ -2380,7 +2875,7 @@ pub(crate) mod mock_ftp {
                 }
                 "RNFR" => {
                     let target = resolve_under_root(root, &cwd, arg);
-                    if target.exists() {
+                    if target.exists() && !arg.contains("norename") {
                         rename_from = Some(target);
                         control.write_all(b"350 Ready for RNTO\r\n")?;
                     } else {
@@ -2389,7 +2884,9 @@ pub(crate) mod mock_ftp {
                 }
                 "RNTO" => {
                     let target = resolve_under_root(root, &cwd, arg);
+                    // 路徑含 `noreplace`：不允許改名到既有檔案。
                     if let Some(src) = rename_from.take()
+                        && !(arg.contains("noreplace") && target.exists())
                         && fs::rename(&src, &target).is_ok()
                     {
                         control.write_all(b"250 Renamed\r\n")?;
@@ -2592,6 +3089,93 @@ mod tests {
         assert!(matches!(result, Err(OpError::Cancelled(_))));
         assert_eq!(fs::read(local_root.join("norest.bin")).unwrap(), b"keep me");
         assert_eq!(fs::read_dir(&local_root).unwrap().count(), 2);
+        let _ = fs::remove_dir_all(&remote_root);
+        let _ = fs::remove_dir_all(&local_root);
+    }
+
+    #[test]
+    fn interrupted_upload_resumes_and_keeps_remote_file() {
+        let remote_root = temp_dir("ftp_upload_srv");
+        let local_root = temp_dir("ftp_upload_local");
+        let source = local_root.join("app.bin");
+        let body: Vec<u8> = (0..300_000u32).map(|n| (n % 251) as u8).collect();
+        fs::write(&source, &body).unwrap();
+        let dirs = [
+            "flaky",
+            "flakynorest",
+            "nocreate",
+            "norename",
+            "noreplace",
+            "cancel",
+        ];
+        for dir in dirs {
+            fs::create_dir(remote_root.join(dir)).unwrap();
+            fs::write(remote_root.join(dir).join("app.bin"), b"keep me").unwrap();
+        }
+        let server = mock_ftp::MockFtpServer::start(remote_root.clone());
+        let spec = server.spec();
+        let upload = |dir: &str, cancel: &AtomicBool, cancel_midway: bool| {
+            let mut last = 0;
+            let result = upload_controlled(
+                &spec,
+                std::slice::from_ref(&source),
+                &format!("/{dir}"),
+                true,
+                cancel,
+                |p| {
+                    last = p.bytes_done;
+                    if cancel_midway && last > 0 {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                },
+            );
+            (result, last)
+        };
+        let remote = |dir: &str| fs::read(remote_root.join(dir).join("app.bin")).unwrap();
+        let files = |dir: &str| fs::read_dir(remote_root.join(dir)).unwrap().count();
+        let run = AtomicBool::new(false);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let target = remote_root.join("flaky/app.bin");
+            fs::set_permissions(target, fs::Permissions::from_mode(0o750)).unwrap();
+        }
+        // 中斷：遠端原檔不變；再次上傳時接續（伺服器只有在 REST 後才會收完）。
+        let err = upload("flaky", &run, false).0.unwrap_err().into_io();
+        assert!(err.to_string().contains("resume"), "{err}");
+        assert_eq!((remote("flaky"), files("flaky")), (b"keep me".to_vec(), 2));
+        let (result, bytes_done) = upload("flaky", &run, false);
+        assert_eq!(result.unwrap().copied_bytes, body.len() as u64);
+        assert_eq!(bytes_done, body.len() as u64);
+        assert!(remote("flaky") == body && files("flaky") == 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = fs::metadata(remote_root.join("flaky/app.bin")).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o777, 0o750);
+        }
+
+        // 拒絕續傳的伺服器：從頭上傳，不會把後半段寫到開頭。
+        assert!(upload("flakynorest", &run, false).0.is_err());
+        assert!(upload("flakynorest", &run, false).0.is_err());
+        assert_eq!(remote("flakynorest"), b"keep me");
+
+        // 不允許建立暫存檔、改名或改名覆寫的伺服器仍可上傳，且不留下暫存檔。
+        for dir in ["nocreate", "norename", "noreplace"] {
+            let (result, bytes_done) = upload(dir, &run, false);
+            assert_eq!(result.unwrap().copied_files, 1, "{dir}");
+            assert_eq!(bytes_done, body.len() as u64, "{dir}");
+            assert!(remote(dir) == body && files(dir) == 1, "{dir}");
+        }
+
+        // 取消：刪除暫存檔並保留原檔。
+        let result = upload("cancel", &AtomicBool::new(false), true).0;
+        assert!(matches!(result, Err(OpError::Cancelled(_))));
+        assert_eq!(
+            (remote("cancel"), files("cancel")),
+            (b"keep me".to_vec(), 1)
+        );
         let _ = fs::remove_dir_all(&remote_root);
         let _ = fs::remove_dir_all(&local_root);
     }
