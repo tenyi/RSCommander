@@ -127,6 +127,7 @@ pub const TOP_MENUS: &[TopMenu] = &[
             MenuEntry::Command(Command::SortSize),
             MenuEntry::Separator,
             MenuEntry::Command(Command::QuickView),
+            MenuEntry::Command(Command::QuickViewWindow),
             MenuEntry::Command(Command::Refresh),
             MenuEntry::Command(Command::CalculateSpace),
             MenuEntry::Command(Command::CopyPathToCommandLine),

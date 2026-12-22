@@ -61,7 +61,7 @@
 
 ### 菜单栏与系统托盘（跨平台原生菜单）
 
-- **统一菜单树（`src/menu.rs`）**：文件 / 编辑 / 查看 / 选择 / 工具 / 选项 六个顶层菜单，涵盖全部 65 个命令，与工具栏、快捷键共用同一套 `Command` 与 i18n 文案。
+- **统一菜单树（`src/menu.rs`）**：文件 / 编辑 / 查看 / 选择 / 工具 / 选项 六个顶层菜单，涵盖全部 66 个命令，与工具栏、快捷键共用同一套 `Command` 与 i18n 文案。
 - **窗口内菜单栏（Linux / Windows）**：以 egui `MenuBar` 绘制，显示快捷键提示，按面板状态自动停用需要选择的命令，并为当前查看模式打勾。
 - **macOS 原生菜单栏**：`muda` 创建 `NSMenu` 挂到 `NSApp`，屏幕最上方即出现系统菜单栏（含 Apple 应用程序菜单、⌘, 设置、⌘Q 退出）；其余快捷键仍由 egui 处理，避免 AppKit 吃掉按键后文本框无法复制粘贴。
 - **Linux 全局菜单（D-Bus，实验性）**：在 session bus 上以 `org.rscommander.RSCommander` 导出 `com.canonical.dbusmenu`（`/MenuBar`）、`org.gtk.Menus`（`/org/rscommander/MenuBar`）与 `org.gtk.Actions`（`/org/rscommander`）；菜单点击会回到主循环执行已有命令。
@@ -132,6 +132,7 @@ cargo build --release --offline
 | `Ctrl+S` | 快速筛选 |
 | `F2` / `Ctrl+R` | 刷新 |
 | `F3` / `Ctrl+Q` | 打开独立 Lister 查看窗口 / 切换 Quick View |
+| `Ctrl+Shift+Q` | 在独立窗口打开 Quick View（打开时按 `Ctrl+Q` 关闭） |
 | `F4` / `Shift+F4` | 外部编辑器编辑 / 新建文本文件 |
 | `F5` / `Shift+F5` / `Alt+F5` | 复制或解压 / 同目录复制重命名 / 多格式打包压缩包 |
 | `F6` / `Shift+F6` | 移动或重命名 / 同目录重命名（另支持慢速双击就地重命名） |
@@ -174,7 +175,7 @@ src/
   settings_ui.rs    macOS 风格七大标签页设置界面与 AppPrefs
   context_menu.rs   文件行、路径栏、标签栏与空白区域右键菜单
   keymap.rs         Command 枚举、Total Commander / macOS 快捷键配置方案与覆盖
-  menu.rs           统一菜单树（六个顶层菜单、涵盖全部 65 个命令）与系统托盘精简菜单
+  menu.rs           统一菜单树（六个顶层菜单、涵盖全部 66 个命令）与系统托盘精简菜单
   menubar.rs        窗口内菜单栏（egui MenuBar；Linux / Windows）
   menu_macos.rs     macOS 原生菜单栏（muda NSMenu，含 ⌘Q 退出与 ⌘, 设置）
   menu_dbus.rs      Linux 全局菜单导出（dbusmenu + org.gtk.Menus / org.gtk.Actions）与 AppMenu 注册

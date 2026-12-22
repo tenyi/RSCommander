@@ -2839,9 +2839,13 @@ impl App {
         }));
     }
 
+    /// 切換 Quick View；已彈出為獨立視窗時改為關閉該視窗，不另開內嵌預覽。
     fn toggle_quick_view(&mut self) {
         if self.quick_view.is_some() {
             self.quick_view = None;
+            self.set_status(tr!("Quick View closed"));
+        } else if self.lister_windows.iter().any(|w| w.follow_cursor) {
+            self.lister_windows.retain(|w| !w.follow_cursor);
             self.set_status(tr!("Quick View closed"));
         } else {
             let source = self.active;
@@ -5085,6 +5089,7 @@ impl App {
             Command::SortSize => self.sort_active(SortColumn::Size),
             Command::Refresh => self.refresh_active_panel(),
             Command::QuickView => self.toggle_quick_view(),
+            Command::QuickViewWindow => self.pop_out_quick_view(),
             Command::CompareLists => self.start_compare_lists(false),
             Command::HideSame => self.start_compare_lists(true),
             Command::CopyPathToCommandLine => {
@@ -14881,6 +14886,46 @@ mod tests {
             .click();
         harness.step();
         assert!(harness.state().lister_windows.is_empty());
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quick_view_window_shortcut_opens_once_and_ctrl_q_closes_it() {
+        let root = temp_root("quick_view_window");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("note.txt"), b"text").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        let ctrl_shift = egui::Modifiers::CTRL | egui::Modifiers::SHIFT;
+
+        // 不經內嵌 Quick View 直接開啟；重按只聚焦，不會開第二個。
+        for _ in 0..2 {
+            harness.key_press_modifiers(ctrl_shift, Key::Q);
+            harness.step();
+            harness.step();
+            assert!(harness.state().quick_view.is_none());
+            assert_eq!(harness.state().lister_windows.len(), 1);
+            assert!(harness.state().lister_windows[0].follow_cursor);
+        }
+
+        // 鎖定檔案的 F3 視窗不受 Ctrl+Q 影響。
+        harness.state_mut().open_lister_file(left.join("note.txt"));
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::Q);
+        harness.step();
+        assert!(harness.state().quick_view.is_none());
+        assert_eq!(harness.state().lister_windows.len(), 1);
+        assert!(!harness.state().lister_windows[0].follow_cursor);
+
+        // 獨立視窗關閉後，Ctrl+Q 恢復為開啟內嵌 Quick View。
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::Q);
+        harness.step();
+        assert!(harness.state().quick_view.is_some());
 
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
