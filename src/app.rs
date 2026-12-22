@@ -32,8 +32,8 @@ use crate::core::checksum::{
     replace_checksum_ext, validate_checksum_output, verify_checksum_file_controlled,
 };
 use crate::core::compare::{
-    CompareKind, CompareResult, CompareSource, DiffRow, RowKind, compare_file_lists,
-    compare_sources, pick_compare_pair,
+    CompareKind, CompareResult, CompareSource, DiffRow, FileListComparison, RowKind,
+    compare_file_lists, compare_file_lists_recursive, compare_sources, pick_compare_pair,
 };
 use crate::core::config::{
     AppIconStyle, ArchiveOpenAction, ColumnKind, Config, DefaultConflictPolicy, HotlistItem,
@@ -284,6 +284,7 @@ enum JobKind {
     Download,
     Upload,
     Sync,
+    CompareLists,
     CreateChecksum,
     VerifyChecksum,
     Split,
@@ -302,6 +303,7 @@ impl JobKind {
             JobKind::Download => tr!("Download"),
             JobKind::Upload => tr!("Upload"),
             JobKind::Sync => tr!("Synchronize"),
+            JobKind::CompareLists => tr!("Compare Lists"),
             JobKind::CreateChecksum => tr!("Create Checksum"),
             JobKind::VerifyChecksum => tr!("Verify Checksums"),
             JobKind::Split => tr!("Split File"),
@@ -345,7 +347,15 @@ struct PendingRemoteTask {
     receiver: Receiver<RemoteTaskEvent>,
 }
 
+/// 遞迴比對清單的結果；附上比較時的左右資料夾，供套用前確認面板未切換。
+struct ListsCompared {
+    left_root: PathBuf,
+    right_root: PathBuf,
+    comparison: FileListComparison,
+}
+
 enum JobEvent {
+    ListsCompared(Box<ListsCompared>),
     Progress(JobProgress),
     Finished(Result<OpReport, JobFailure>),
     ChecksumCreated(Result<ChecksumCreateReport, ChecksumError>),
@@ -3155,8 +3165,63 @@ impl App {
     /// 直接以選取標記「只在該側存在」「該側較新」「同時間但大小不同」的檔案。
     /// 不開對話框，結果摘要寫入狀態列。
     fn start_compare_lists(&mut self, hide_same: bool) {
-        if !self.ensure_not_busy() {
+        let Some((left_root, right_root)) = self.prepare_compare_lists() else {
             return;
+        };
+        match compare_file_lists(&left_root, &right_root, self.show_hidden) {
+            Ok(comparison) => self.apply_list_comparison(&comparison, hide_same),
+            Err(err) => self.set_error(tr!("Compare file lists failed: {}", err)),
+        }
+    }
+
+    /// Compare file lists 含子資料夾：在背景遞迴掃描，完成後標記檔案與有差異的資料夾。
+    fn spawn_compare_lists_job(&mut self, ctx: &egui::Context) {
+        let Some((left_root, right_root)) = self.prepare_compare_lists() else {
+            return;
+        };
+        let show_hidden = self.show_hidden;
+        let (tx, cancel, pause_gate) =
+            self.begin_job(JobKind::CompareLists, false, tr!("Scanning"), 0, 0);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let mut last_emit = Instant::now() - Duration::from_secs(1);
+            let mut on_dir = |dir: &Path| {
+                pause_gate.wait_if_paused(&cancel);
+                if last_emit.elapsed() >= Duration::from_millis(50) {
+                    last_emit = Instant::now();
+                    let _ = tx.send(JobEvent::Progress(JobProgress {
+                        phase: tr!("Scanning").to_string(),
+                        current: display_path(dir),
+                        ..Default::default()
+                    }));
+                    ctx.request_repaint();
+                }
+            };
+            let result = compare_file_lists_recursive(
+                &left_root,
+                &right_root,
+                show_hidden,
+                &cancel,
+                &mut on_dir,
+            );
+            let event = match result {
+                Ok(Some(comparison)) => JobEvent::ListsCompared(Box::new(ListsCompared {
+                    left_root,
+                    right_root,
+                    comparison,
+                })),
+                Ok(None) => JobEvent::Finished(Err(JobFailure::Cancelled(OpReport::default()))),
+                Err(err) => JobEvent::Finished(Err(JobFailure::Message(err.to_string()))),
+            };
+            let _ = tx.send(event);
+            ctx.request_repaint();
+        });
+    }
+
+    /// 檢查並重新讀取兩側面板，回傳要比較的左右資料夾；無法比較時顯示錯誤並回傳 `None`。
+    fn prepare_compare_lists(&mut self) -> Option<(PathBuf, PathBuf)> {
+        if !self.ensure_not_busy() {
+            return None;
         }
         if self.panels[LEFT].active_tab().is_archive()
             || self.panels[RIGHT].active_tab().is_archive()
@@ -3166,7 +3231,7 @@ impl App {
             self.set_error(tr!(
                 "Compare file lists is only available for filesystem folders in both panels."
             ));
-            return;
+            return None;
         }
         // 先結束先前的比較檢視並重新讀取兩邊目前資料夾，確保標記的項目與磁碟現況一致。
         for panel in [LEFT, RIGHT] {
@@ -3174,23 +3239,28 @@ impl App {
         }
         self.refresh_panel(LEFT);
         self.refresh_panel(RIGHT);
-        let left_root = self.panels[LEFT].active_tab().path.clone();
-        let right_root = self.panels[RIGHT].active_tab().path.clone();
-        let comparison = match compare_file_lists(&left_root, &right_root, self.show_hidden) {
-            Ok(comparison) => comparison,
-            Err(err) => {
-                self.set_error(tr!("Compare file lists failed: {}", err));
-                return;
-            }
-        };
+        Some((
+            self.panels[LEFT].active_tab().path.clone(),
+            self.panels[RIGHT].active_tab().path.clone(),
+        ))
+    }
+
+    /// 依比較結果標記兩側面板並更新狀態列；`hide_same` 時另外隱藏相同檔案。
+    fn apply_list_comparison(&mut self, comparison: &FileListComparison, hide_same: bool) {
         let left_names = comparison.left_selection_names();
         let right_names = comparison.right_selection_names();
         let left_marked = self.panels[LEFT]
             .active_tab_mut()
-            .select_files_by_names(&left_names);
+            .select_files_by_names(&left_names)
+            + self.panels[LEFT]
+                .active_tab_mut()
+                .add_dirs_to_selection(&comparison.left_dirs);
         let right_marked = self.panels[RIGHT]
             .active_tab_mut()
-            .select_files_by_names(&right_names);
+            .select_files_by_names(&right_names)
+            + self.panels[RIGHT]
+                .active_tab_mut()
+                .add_dirs_to_selection(&comparison.right_dirs);
         if hide_same {
             for panel in [LEFT, RIGHT] {
                 self.panels[panel]
@@ -3205,18 +3275,27 @@ impl App {
             ));
             return;
         }
-        if left_marked == 0 && right_marked == 0 {
-            self.set_status(tr!(
+        let summary = if left_marked == 0 && right_marked == 0 {
+            tr!(
                 "Compare lists: no differences ({} identical)",
                 comparison.same_files
-            ));
+            )
         } else {
-            self.set_status(tr!(
+            tr!(
                 "Compare lists: marked {} left, {} right ({} identical)",
                 left_marked,
                 right_marked,
                 comparison.same_files
+            )
+        };
+        if comparison.unreadable_dirs > 0 {
+            self.set_error(tr!(
+                "{}; {} unreadable subfolder(s) treated as different",
+                summary,
+                comparison.unreadable_dirs
             ));
+        } else {
+            self.set_status(summary);
         }
     }
 
@@ -4095,6 +4174,7 @@ impl App {
 
     fn poll_job(&mut self) {
         enum JobDone {
+            ListsCompared(Box<ListsCompared>),
             Standard(Result<OpReport, JobFailure>),
             ChecksumCreated(Result<ChecksumCreateReport, ChecksumError>),
             ChecksumVerified(Result<ChecksumVerifyReport, ChecksumError>),
@@ -4139,6 +4219,14 @@ impl App {
                             finished = Some((
                                 job.kind,
                                 JobDone::Standard(result),
+                                job.clear_cut_on_success,
+                            ));
+                            break;
+                        }
+                        Ok(JobEvent::ListsCompared(result)) => {
+                            finished = Some((
+                                job.kind,
+                                JobDone::ListsCompared(result),
                                 job.clear_cut_on_success,
                             ));
                             break;
@@ -4219,6 +4307,17 @@ impl App {
             }
             JobDone::Standard(Err(JobFailure::Message(message))) => {
                 self.fail(tr!("{} failed", kind.title()), message);
+            }
+            JobDone::ListsCompared(result) => {
+                if self.panels[LEFT].active_tab().path == result.left_root
+                    && self.panels[RIGHT].active_tab().path == result.right_root
+                {
+                    self.apply_list_comparison(&result.comparison, false);
+                } else {
+                    self.set_status(tr!(
+                        "Compare lists: panel folders changed, result discarded"
+                    ));
+                }
             }
             JobDone::ChecksumCreated(Ok(report)) => {
                 if report.entries.len() == 1 && report.files_written == 1 {
@@ -5113,6 +5212,7 @@ impl App {
             Command::QuickView => self.toggle_quick_view(),
             Command::QuickViewWindow => self.pop_out_quick_view(),
             Command::CompareLists => self.start_compare_lists(false),
+            Command::CompareListsRecursive => self.spawn_compare_lists_job(ctx),
             Command::HideSame => self.start_compare_lists(true),
             Command::CopyPathToCommandLine => {
                 self.cmdline = self.active_path().display().to_string();
@@ -9307,9 +9407,11 @@ fn format_job_success(kind: JobKind, report: &OpReport) -> String {
             report.removed,
             skipped
         ),
-        JobKind::CreateChecksum | JobKind::VerifyChecksum | JobKind::Split | JobKind::Combine => {
-            String::new()
-        }
+        JobKind::CompareLists
+        | JobKind::CreateChecksum
+        | JobKind::VerifyChecksum
+        | JobKind::Split
+        | JobKind::Combine => String::new(),
     }
 }
 
@@ -15607,6 +15709,36 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(left.join("older.txt")).unwrap(),
             "old left"
+        );
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compare_lists_with_subfolders_marks_folders_in_background() {
+        let root = temp_root("comparelists_recursive");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(left.join("diff/deep")).unwrap();
+        std::fs::create_dir_all(right.join("diff/deep")).unwrap();
+        std::fs::create_dir_all(left.join("equal")).unwrap();
+        std::fs::create_dir_all(right.join("equal")).unwrap();
+        std::fs::write(left.join("diff/deep/new.txt"), b"new").unwrap();
+        std::fs::write(right.join("only.txt"), b"r").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        harness.key_press_modifiers(egui::Modifiers::ALT | egui::Modifiers::SHIFT, Key::F2);
+        harness.step();
+        wait_for_job(&mut harness);
+        harness.step();
+        let app = harness.state();
+        let selected = |panel: usize| app.panels[panel].active_tab().selected.clone();
+        assert_eq!(selected(LEFT), HashSet::from([left.join("diff")]));
+        assert_eq!(selected(RIGHT), HashSet::from([right.join("only.txt")]));
+        assert!(
+            app.status
+                .starts_with("Compare lists: marked 1 left, 1 right")
         );
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);

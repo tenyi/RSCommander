@@ -102,6 +102,7 @@ pub enum Command {
     QuickView,
     QuickViewWindow,
     CompareLists,
+    CompareListsRecursive,
     HideSame,
     CopyPathToCommandLine,
     CalculateSpace,
@@ -171,7 +172,7 @@ impl Category {
 
 impl Command {
     /// 所有指令（說明畫面依此順序列出）。
-    pub const ALL: [Command; 66] = [
+    pub const ALL: [Command; 67] = [
         Command::DrivesLeft,
         Command::DrivesRight,
         Command::Back,
@@ -202,6 +203,7 @@ impl Command {
         Command::QuickView,
         Command::QuickViewWindow,
         Command::CompareLists,
+        Command::CompareListsRecursive,
         Command::HideSame,
         Command::CopyPathToCommandLine,
         Command::CalculateSpace,
@@ -273,6 +275,7 @@ impl Command {
             Command::QuickView => tr!("Quick View"),
             Command::QuickViewWindow => tr!("Quick View in separate window"),
             Command::CompareLists => tr!("Compare Lists"),
+            Command::CompareListsRecursive => tr!("Compare Lists with subfolders"),
             Command::HideSame => tr!("Hide Same"),
             Command::CopyPathToCommandLine => tr!("Copy path to command line"),
             Command::CalculateSpace => tr!("Calculate occupied space"),
@@ -342,6 +345,7 @@ impl Command {
             | QuickView
             | QuickViewWindow
             | CompareLists
+            | CompareListsRecursive
             | HideSame
             | CopyPathToCommandLine
             | CalculateSpace
@@ -620,6 +624,7 @@ impl Keymap {
             (k(Key::Q).ctrl(), QuickView),
             (k(Key::Q).ctrl().shift(), QuickViewWindow),
             (k(Key::F2).shift(), CompareLists),
+            (k(Key::F2).alt().shift(), CompareListsRecursive),
             (k(Key::F2).ctrl().shift(), HideSame),
             (k(Key::P).ctrl(), CopyPathToCommandLine),
             (k(Key::L).ctrl(), CalculateSpace),
@@ -765,6 +770,7 @@ impl Keymap {
             (k(Key::Q).ctrl(), QuickView),
             (k(Key::Q).ctrl().shift(), QuickViewWindow),
             (k(Key::F2).shift(), CompareLists),
+            (k(Key::F2).alt().shift(), CompareListsRecursive),
             (k(Key::F2).ctrl().shift(), HideSame),
             (k(Key::P).ctrl(), CopyPathToCommandLine),
             (k(Key::L).ctrl(), CalculateSpace),

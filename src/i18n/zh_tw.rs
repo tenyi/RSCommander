@@ -188,6 +188,14 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ),
     ("Compare file lists failed: {}", "比對檔案清單失敗：{}"),
     (
+        "Compare lists: panel folders changed, result discarded",
+        "比對清單：面板資料夾已變更，捨棄結果",
+    ),
+    (
+        "{}; {} unreadable subfolder(s) treated as different",
+        "{}；{} 個無法讀取的子資料夾視為不同",
+    ),
+    (
         "Comparison: marked {} left, {} right, hid {} identical (F2 to restore)",
         "比對：左側標記 {} 個、右側標記 {} 個，隱藏 {} 個相同檔案（按 F2 還原）",
     ),
@@ -254,6 +262,7 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("Compare", "比對"),
     ("Sync", "同步"),
     ("Compare Lists", "比對清單"),
+    ("Compare Lists with subfolders", "比對清單（含子資料夾）"),
     ("Hide Same", "隱藏相同"),
     ("{} free on active drive", "作用中磁碟機剩餘 {}"),
     ("Up", "上層"),

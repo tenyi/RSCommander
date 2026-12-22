@@ -1076,6 +1076,21 @@ impl Tab {
         count
     }
 
+    /// 將名單中的資料夾加入目前選取（不分大小寫），回傳加入的項目數。
+    pub fn add_dirs_to_selection(&mut self, names: &[String]) -> usize {
+        let wanted: HashSet<String> = names.iter().map(|name| name.to_lowercase()).collect();
+        let before = self.selected.len();
+        for entry in &self.entries {
+            if entry.is_selectable()
+                && entry.is_dir_like()
+                && wanted.contains(&entry.name.to_lowercase())
+            {
+                self.selected.insert(entry.path.clone());
+            }
+        }
+        self.selected.len() - before
+    }
+
     pub fn invert_selection(&mut self) {
         for entry in &self.entries {
             if !entry.is_selectable() {
