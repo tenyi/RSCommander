@@ -32,8 +32,8 @@ use crate::core::checksum::{
     replace_checksum_ext, validate_checksum_output, verify_checksum_file_controlled,
 };
 use crate::core::compare::{
-    CompareKind, CompareResult, DiffRow, RowKind, compare_file_lists, compare_files,
-    pick_compare_pair,
+    CompareKind, CompareResult, CompareSource, DiffRow, RowKind, compare_file_lists,
+    compare_sources, pick_compare_pair,
 };
 use crate::core::config::{
     AppIconStyle, ArchiveOpenAction, ColumnKind, Config, DefaultConflictPolicy, HotlistItem,
@@ -3033,13 +3033,10 @@ impl App {
         if !self.ensure_not_busy() {
             return;
         }
-        if self.panels[LEFT].active_tab().is_archive()
-            || self.panels[RIGHT].active_tab().is_archive()
-            || self.panels[LEFT].active_tab().is_remote()
-            || self.panels[RIGHT].active_tab().is_remote()
+        if self.panels[LEFT].active_tab().is_remote() || self.panels[RIGHT].active_tab().is_remote()
         {
             self.set_error(tr!(
-                "Compare by content is only available for filesystem files in both panels."
+                "Compare by content is not available for remote panels."
             ));
             return;
         }
@@ -3058,7 +3055,12 @@ impl App {
             }
         };
         let (left_path, right_path) = (pair.left.path, pair.right.path);
-        for path in [&left_path, &right_path] {
+        let left_source = self.compare_source(&left_path);
+        let right_source = self.compare_source(&right_path);
+        for source in [&left_source, &right_source] {
+            let CompareSource::File(path) = source else {
+                continue;
+            };
             match std::fs::metadata(path) {
                 Ok(meta) if meta.is_file() => {}
                 Ok(_) => {
@@ -3071,29 +3073,41 @@ impl App {
                 }
             }
         }
-        match compare_files(&left_path, &right_path) {
+        match compare_sources(&left_source, &right_source, false) {
             Ok(result) => {
-                let diff_rows = match &result.kind {
-                    CompareKind::Text { rows, .. } => rows
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, row)| row.kind != RowKind::Equal)
-                        .map(|(idx, _)| idx)
-                        .collect::<Vec<_>>(),
-                    _ => Vec::new(),
-                };
-                let scroll_to = diff_rows.first().copied();
-                self.modal = Some(Modal::Compare(CompareDialog {
+                let mut dialog = CompareDialog {
                     left_path,
                     right_path,
+                    left_source,
+                    right_source,
+                    ignore_whitespace: false,
+                    error: None,
                     result,
-                    diff_rows,
+                    diff_rows: Vec::new(),
                     current_diff: 0,
-                    scroll_to,
-                }));
+                    scroll_to: None,
+                };
+                dialog.refresh_diff_rows();
+                self.modal = Some(Modal::Compare(dialog));
             }
             Err(err) => self.set_error(tr!("Compare failed: {}", err)),
         }
+    }
+
+    /// 封存面板的項目路徑為「封存檔路徑/內部路徑」，據此判斷要從磁碟或封存檔讀取。
+    fn compare_source(&self, path: &Path) -> CompareSource {
+        self.panels
+            .iter()
+            .filter_map(|panel| panel.active_tab().archive.as_ref())
+            .find_map(|arch| {
+                inner_path_from_entry(&arch.zip_path, path)
+                    .filter(|inner| !inner.is_empty())
+                    .map(|inner| CompareSource::ArchiveEntry {
+                        archive: arch.zip_path.clone(),
+                        inner,
+                    })
+            })
+            .unwrap_or_else(|| CompareSource::File(path.to_path_buf()))
     }
 
     fn start_sync_dirs(&mut self) {
@@ -3123,6 +3137,7 @@ impl App {
             right_root,
             include_subdirs: true,
             compare_content: false,
+            use_trash: self.prefs.delete_to_trash,
             running: None,
             items: Vec::new(),
             actions: Vec::new(),
@@ -3811,6 +3826,7 @@ impl App {
         left_root: PathBuf,
         right_root: PathBuf,
         tasks: Vec<SyncTask>,
+        use_trash: bool,
     ) {
         if !self.ensure_not_busy() {
             return;
@@ -3845,9 +3861,15 @@ impl App {
                     repaint_ctx.request_repaint();
                 }
             };
-            let result =
-                execute_sync_controlled(&left_root, &right_root, &tasks, &cancel, &mut callback)
-                    .map_err(map_op_error);
+            let result = execute_sync_controlled(
+                &left_root,
+                &right_root,
+                &tasks,
+                use_trash,
+                &cancel,
+                &mut callback,
+            )
+            .map_err(map_op_error);
             let _ = tx.send(JobEvent::Finished(result));
             ctx.request_repaint();
         });
@@ -7845,6 +7867,7 @@ impl App {
                 left_root,
                 right_root,
                 tasks,
+                use_trash,
             } => {
                 let tasks: Vec<SyncTask> = tasks
                     .into_iter()
@@ -7853,7 +7876,7 @@ impl App {
                 if tasks.is_empty() {
                     self.set_status(tr!("No synchronization actions selected."));
                 } else {
-                    self.spawn_sync_job(ctx, left_root, right_root, tasks);
+                    self.spawn_sync_job(ctx, left_root, right_root, tasks, use_trash);
                 }
             }
             Outcome::Settings(save) => {
@@ -8606,6 +8629,11 @@ enum FinderEvent {
 struct CompareDialog {
     left_path: PathBuf,
     right_path: PathBuf,
+    left_source: CompareSource,
+    right_source: CompareSource,
+    ignore_whitespace: bool,
+    /// 切換選項後重新比較失敗的訊息（保留上一次結果）。
+    error: Option<String>,
     result: CompareResult,
     diff_rows: Vec<usize>,
     current_diff: usize,
@@ -8613,6 +8641,37 @@ struct CompareDialog {
 }
 
 impl CompareDialog {
+    /// 依目前選項重新讀取並比較兩側內容。
+    fn recompare(&mut self) {
+        match compare_sources(
+            &self.left_source,
+            &self.right_source,
+            self.ignore_whitespace,
+        ) {
+            Ok(result) => {
+                self.result = result;
+                self.error = None;
+                self.refresh_diff_rows();
+            }
+            Err(err) => self.error = Some(tr!("Compare failed: {}", err)),
+        }
+    }
+
+    /// 由比較結果重建差異列索引，並捲動到第一個差異。
+    fn refresh_diff_rows(&mut self) {
+        self.diff_rows = match &self.result.kind {
+            CompareKind::Text { rows, .. } => rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.kind != RowKind::Equal)
+                .map(|(idx, _)| idx)
+                .collect(),
+            _ => Vec::new(),
+        };
+        self.current_diff = 0;
+        self.scroll_to = self.diff_rows.first().copied();
+    }
+
     fn current_diff_row(&self) -> Option<usize> {
         self.diff_rows.get(self.current_diff).copied()
     }
@@ -8633,6 +8692,8 @@ struct SyncDialog {
     right_root: PathBuf,
     include_subdirs: bool,
     compare_content: bool,
+    /// 刪除動作移至資源回收筒／垃圾桶（預設值沿用一般刪除設定）。
+    use_trash: bool,
     running: Option<SyncScanRunning>,
     items: Vec<SyncItem>,
     actions: Vec<SyncAction>,
@@ -8958,6 +9019,7 @@ enum Outcome {
         left_root: PathBuf,
         right_root: PathBuf,
         tasks: Vec<SyncTask>,
+        use_trash: bool,
     },
     /// 設定畫面確定：字型（家族 / 大小 / 粗體）與配色。
     Settings(Box<SettingsSave>),
@@ -12766,6 +12828,7 @@ fn render_compare_dialog(ctx: &egui::Context, dialog: &mut CompareDialog) -> Out
     let mut outcome = Outcome::Keep;
     let mut prev_clicked = false;
     let mut next_clicked = false;
+    let mut options_changed = false;
     let scroll_to = dialog.scroll_to.take();
     let current_row = dialog.current_diff_row();
     let left_name = file_display_label(&dialog.left_path);
@@ -12810,8 +12873,20 @@ fn render_compare_dialog(ctx: &egui::Context, dialog: &mut CompareDialog) -> Out
                     .truncate(),
                 );
             });
+            if skin::checkbox(
+                ui,
+                &mut dialog.ignore_whitespace,
+                tr!("Ignore whitespace"),
+            )
+            .changed()
+            {
+                options_changed = true;
+            }
+            if let Some(err) = &dialog.error {
+                ui.colored_label(error_red(), err);
+            }
             ui.separator();
-            let table_height = 400.0;
+            let table_height = 380.0;
             match &dialog.result.kind {
                 CompareKind::Identical => {
                     ui.colored_label(
@@ -12837,9 +12912,11 @@ fn render_compare_dialog(ctx: &egui::Context, dialog: &mut CompareDialog) -> Out
                     right_line_count,
                 } => {
                     if *format_only {
-                        ui.label(
-                            tr!("Text content is the same; files differ only in encoding or line endings."),
-                        );
+                        ui.label(if dialog.ignore_whitespace {
+                            tr!("Text content is the same; files differ only in whitespace, encoding or line endings.")
+                        } else {
+                            tr!("Text content is the same; files differ only in encoding or line endings.")
+                        });
                     } else {
                         ui.label(tr!(
                             "{} differing row(s) | left {} line(s), right {} line(s) | {} / {}", diff_count, left_line_count, right_line_count, left_encoding, right_encoding));
@@ -13013,7 +13090,9 @@ fn render_compare_dialog(ctx: &egui::Context, dialog: &mut CompareDialog) -> Out
             });
         });
 
-    if prev_clicked {
+    if options_changed {
+        dialog.recompare();
+    } else if prev_clicked {
         dialog.move_diff(-1);
     } else if next_clicked {
         dialog.move_diff(1);
@@ -13021,7 +13100,14 @@ fn render_compare_dialog(ctx: &egui::Context, dialog: &mut CompareDialog) -> Out
     outcome
 }
 
-fn sync_side_text(size: Option<u64>, modified: Option<std::time::SystemTime>) -> String {
+fn sync_side_text(
+    is_dir: bool,
+    size: Option<u64>,
+    modified: Option<std::time::SystemTime>,
+) -> String {
+    if is_dir {
+        return tr!("Folder").to_string();
+    }
     match size {
         Some(bytes) => match modified {
             Some(time) => {
@@ -13197,6 +13283,11 @@ fn render_sync_dialog(ctx: &egui::Context, dialog: &mut SyncDialog) -> Outcome {
                     {
                         rescan_requested = true;
                     }
+                    skin::checkbox(
+                        ui,
+                        &mut dialog.use_trash,
+                        tr!("Delete to Recycle Bin / Trash"),
+                    );
                 });
             });
             ui.horizontal(|ui| {
@@ -13308,9 +13399,13 @@ fn render_sync_dialog(ctx: &egui::Context, dialog: &mut SyncDialog) -> Outcome {
                                     row.col(|ui| {
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(&item.relative_path)
-                                                    .monospace()
-                                                    .size(12.0),
+                                                RichText::new(if item.is_dir {
+                                                    format!("{}/", item.relative_path)
+                                                } else {
+                                                    item.relative_path.clone()
+                                                })
+                                                .monospace()
+                                                .size(12.0),
                                             )
                                             .truncate(),
                                         );
@@ -13319,6 +13414,7 @@ fn render_sync_dialog(ctx: &egui::Context, dialog: &mut SyncDialog) -> Outcome {
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(sync_side_text(
+                                                    item.is_dir && item.left_path.is_some(),
                                                     item.left_size,
                                                     item.left_modified,
                                                 ))
@@ -13331,6 +13427,7 @@ fn render_sync_dialog(ctx: &egui::Context, dialog: &mut SyncDialog) -> Outcome {
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(sync_side_text(
+                                                    item.is_dir && item.right_path.is_some(),
                                                     item.right_size,
                                                     item.right_modified,
                                                 ))
@@ -13387,6 +13484,7 @@ fn render_sync_dialog(ctx: &egui::Context, dialog: &mut SyncDialog) -> Outcome {
                 left_root: dialog.left_root.clone(),
                 right_root: dialog.right_root.clone(),
                 tasks,
+                use_trash: dialog.use_trash,
             };
         }
     }
@@ -15172,6 +15270,50 @@ mod tests {
     }
 
     #[test]
+    fn compare_by_content_reads_archive_entry_and_ignores_whitespace() {
+        use std::io::Write;
+
+        let root = temp_root("compare_zip");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let zip_path = left.join("bundle.zip");
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        writer
+            .start_file("a.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"alpha\n  beta\n").unwrap();
+        writer.finish().unwrap();
+        std::fs::write(right.join("a.txt"), b"alpha\nbeta\n").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        harness.state_mut().open_archive_panel(LEFT, &zip_path, "");
+        harness.step();
+        let tab = harness.state_mut().panels[LEFT].active_tab_mut();
+        let idx = tab.entries.iter().position(|e| e.name == "a.txt").unwrap();
+        tab.set_cursor(idx);
+        harness.state_mut().active = LEFT;
+        harness.state_mut().start_compare();
+        harness.step();
+        harness.step();
+        let diff_rows = |app: &App| match &app.modal {
+            Some(Modal::Compare(dialog)) => dialog.diff_rows.len(),
+            _ => panic!("expected compare dialog"),
+        };
+        assert_eq!(diff_rows(harness.state()), 1);
+        harness
+            .get_by_role_and_label(egui::Role::CheckBox, "Ignore whitespace")
+            .click();
+        harness.step();
+        harness.step();
+        assert_eq!(diff_rows(harness.state()), 0);
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn compare_by_content_multiple_selection_uses_first_two() {
         let root = temp_root("compare_multi");
         let left = root.join("left");
@@ -15315,6 +15457,9 @@ mod tests {
                     assert!(dialog.error.is_none());
                     assert!(!dialog.cancelled);
                     assert_eq!(dialog.items.len(), 5);
+                    // 預設沿用一般刪除設定；測試不可碰使用者真正的垃圾桶。
+                    assert!(dialog.use_trash);
+                    dialog.use_trash = false;
                     assert_eq!(dialog.same_files, 1);
                     for (idx, item) in dialog.items.iter().enumerate() {
                         match item.relative_path.as_str() {

@@ -53,8 +53,8 @@
 
 ### 搜索、比较、同步与工具
 - **Find Files（`Alt+F7`）**：名称掩码、内容搜索、高级条件（日期区间 / 不早于 / 文件大小上下限 / 属性筛选）、后台取消、**Feed to listbox** 送至面板列表，并支持在搜索结果中直接用独立 Lister 窗口查看。
-- **Compare by content（`Alt+C`）**：完整支持 Total Commander 四条选择配对规则、并排逐行文本 diff 与差异跳转、换行／编码差异提示与二进制首个差异 offset。
-- **Synchronize directories（`Alt+S`）**：后台扫描与执行（支持子文件夹与内容比较），动作循环切换并保留 mtime。
+- **Compare by content（`Alt+C`）**：完整支持 Total Commander 四条选择配对规则、并排逐行文本 diff 与差异跳转、换行／编码差异提示与二进制首个差异 offset；可忽略空白，也可比较压缩包内的文件。
+- **Synchronize directories（`Alt+S`）**：后台扫描与执行（支持子文件夹与内容比较），动作循环切换并保留 mtime；可创建／删除单侧空文件夹，删除默认移至回收站／废纸篓。
 - **Compare file lists（`Shift+F2`）** 与 **Mark newer, hide same（`Ctrl+Shift+F2`）**。
 - **SHA-256 / MD5 校验文件（`Ctrl+Shift+H` / `Alt+Shift+H`）**：单个或每个文件独立创建（递归文件夹）、兼容 GNU / BSD 校验文件验证与错误筛选报告。
 - **文件分割与合并（`Ctrl+Shift+S` / `Alt+Shift+S`）**：Total Commander `.001` / `.002`… + `.crc` 格式，复用 `flate2::Crc` 计算 CRC-32，支持常用预设／自定义大小／按份数平均分割。
@@ -212,7 +212,7 @@ src/
 - 压缩包内浏览为只读（不支持直接删除／重命名／添加，须先解压）；RAR 压缩与加密依赖外部 `rar` 程序；暂不支持加密 ZIP 解压。
 - Quick View / Lister 图片支持 PNG / JPEG / GIF（首帧）/ BMP / WebP，不支持视频／音频／PDF。
 - Find Files 不搜索压缩包内部、不跟随 symlink、不支持正则表达式。
-- Compare by content 文本逐行 diff 上限 4 MiB、不提供「忽略空白」选项；Compare file lists 仅比较当前层级普通文件；Synchronize directories 跳过空文件夹与 symlink，删除为永久删除且无 undo。
+- Compare by content 文本逐行 diff 上限 4 MiB，与压缩包内项目比较时单文件上限 64 MiB；Compare file lists 仅比较当前层级普通文件；Synchronize directories 跳过 symlink，取消「移至回收站／废纸篓」选项时为永久删除且无 undo。
 - 尚未实现：WLX / WCX / WFX / WDX 插件接口、`wincmd.ini` 兼容导入、原生 Shell 图标。
 
 ## 许可与贡献

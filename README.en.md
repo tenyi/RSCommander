@@ -53,8 +53,8 @@ A **Rust** re-creation of a Total Commander-style dual-pane file manager (clean-
 
 ### Search, compare, synchronize and tools
 - **Find Files (`Alt+F7`)**: name masks, content search, advanced conditions (date range / not older than / file size limits / attribute filters), background cancel, **Feed to listbox** to send results to a panel list, and viewing results directly in a standalone Lister window.
-- **Compare by content (`Alt+C`)**: full support for Total Commander's four selection pairing rules, side-by-side line diff with difference navigation, line-ending / encoding difference notices, and the offset of the first binary difference.
-- **Synchronize directories (`Alt+S`)**: background scan and execution (subfolders and content comparison supported), action cycling and mtime preservation.
+- **Compare by content (`Alt+C`)**: full support for Total Commander's four selection pairing rules, side-by-side line diff with difference navigation, line-ending / encoding difference notices, and the offset of the first binary difference. Whitespace can be ignored, and files inside archives can be compared.
+- **Synchronize directories (`Alt+S`)**: background scan and execution (subfolders and content comparison supported), action cycling and mtime preservation. One-sided empty folders can be created or deleted, and deletions go to the Recycle Bin / Trash by default.
 - **Compare file lists (`Shift+F2`)** and **Mark newer, hide same (`Ctrl+Shift+F2`)**.
 - **SHA-256 / MD5 checksum files (`Ctrl+Shift+H` / `Alt+Shift+H`)**: create a single file or one per file (recursive folders); verify GNU / BSD checksum files with an error-filtered report.
 - **Split and merge files (`Ctrl+Shift+S` / `Alt+Shift+S`)**: Total Commander `.001` / `.002`… + `.crc` format, CRC-32 computed with `flate2::Crc`; common presets, custom size, or equal split by part count.
@@ -212,7 +212,7 @@ src/
 - Browsing inside archives is read-only (no direct delete / rename / add; extract first). RAR packing and encryption depend on the external `rar` program. Extracting encrypted ZIP files is not supported yet.
 - Quick View / Lister image support covers PNG / JPEG / GIF (first frame) / BMP / WebP. Video / audio / PDF are not supported.
 - Find Files does not search inside archives, does not follow symlinks and does not support regular expressions.
-- Compare by content: text line diff is capped at 4 MiB and has no "ignore whitespace" option. Compare file lists compares only regular files at the current level. Synchronize directories skips empty folders and symlinks, and deletion is permanent with no undo.
+- Compare by content: text line diff is capped at 4 MiB; comparisons involving an archive entry are limited to 64 MiB per file. Compare file lists compares only regular files at the current level. Synchronize directories skips symlinks, and deletion is permanent with no undo when the Recycle Bin / Trash option is off.
 - Not yet implemented: WLX / WCX / WFX / WDX plugin interfaces, `wincmd.ini` compatible import, native shell icons.
 
 ## License and contributing

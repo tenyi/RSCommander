@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use super::ops::{self, JobProgress, OpError, OpReport};
-use super::platform::{is_same_or_inside, same_path};
+use super::platform::{TrashBin, is_same_or_inside, same_path};
 
 const COPY_BUFFER_BYTES: usize = 64 * 1024;
 /// Tolerance when comparing modification times (FAT vs NTFS rounding).
@@ -65,6 +65,8 @@ pub struct SyncItem {
     pub left_modified: Option<SystemTime>,
     pub right_modified: Option<SystemTime>,
     pub status: SyncStatus,
+    /// 只存在於單側的空資料夾（有內容的資料夾由其中的檔案代表）。
+    pub is_dir: bool,
 }
 
 impl SyncItem {
@@ -129,6 +131,7 @@ impl SyncItem {
             relative_path: self.relative_path.clone(),
             action,
             size,
+            is_dir: self.is_dir,
         }
     }
 }
@@ -171,6 +174,7 @@ pub struct SyncTask {
     pub relative_path: String,
     pub action: SyncAction,
     pub size: u64,
+    pub is_dir: bool,
 }
 
 impl SyncTask {
@@ -257,6 +261,7 @@ fn collect_files(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(&SyncProgress),
     files: &mut BTreeMap<String, FileInfo>,
+    empty_dirs: &mut Vec<(String, PathBuf)>,
     stats: &mut SyncProgress,
 ) -> io::Result<bool> {
     if cancel.load(Ordering::Relaxed) {
@@ -270,8 +275,12 @@ fn collect_files(
         Ok(reader) => reader,
         Err(_) => return Ok(true), // unreadable subfolder: skip
     };
-    let entries: Vec<fs::DirEntry> = reader.flatten().collect();
-    for entry in entries {
+    let entries: Vec<io::Result<fs::DirEntry>> = reader.collect();
+    // 讀取失敗的項目也算「有內容」，避免把不完整的清單誤判為空資料夾。
+    if entries.is_empty() && !prefix.is_empty() {
+        empty_dirs.push((prefix.to_string(), dir.to_path_buf()));
+    }
+    for entry in entries.into_iter().flatten() {
         if cancel.load(Ordering::Relaxed) {
             return Ok(false);
         }
@@ -298,6 +307,7 @@ fn collect_files(
                 cancel,
                 progress,
                 files,
+                empty_dirs,
                 stats,
             )? {
                 return Ok(false);
@@ -390,6 +400,8 @@ pub fn scan_sync(
     };
     let mut left_files = BTreeMap::new();
     let mut right_files = BTreeMap::new();
+    let mut left_empty = Vec::new();
+    let mut right_empty = Vec::new();
 
     let completed = collect_files(
         left_root,
@@ -399,6 +411,7 @@ pub fn scan_sync(
         cancel,
         progress,
         &mut left_files,
+        &mut left_empty,
         &mut stats,
     )?;
     if !completed {
@@ -418,6 +431,7 @@ pub fn scan_sync(
         cancel,
         progress,
         &mut right_files,
+        &mut right_empty,
         &mut stats,
     )?;
     if !completed {
@@ -480,6 +494,7 @@ pub fn scan_sync(
                 left_modified: left.and_then(|f| f.modified),
                 right_modified: right.and_then(|f| f.modified),
                 status,
+                is_dir: false,
             });
             stats.differences = plan.items.len() as u64;
         } else {
@@ -487,6 +502,36 @@ pub fn scan_sync(
         }
         progress(&stats);
     }
+    for (empty_dirs, other_root, status) in [
+        (left_empty, right_root, SyncStatus::LeftOnly),
+        (right_empty, left_root, SyncStatus::RightOnly),
+    ] {
+        for (rel, path) in empty_dirs {
+            // 另一側同名位置已有任何項目（資料夾、檔案或 symlink）時不列出。
+            if fs::symlink_metadata(other_root.join(&rel)).is_ok() {
+                continue;
+            }
+            let (left_path, right_path) = if status == SyncStatus::LeftOnly {
+                (Some(path), None)
+            } else {
+                (None, Some(path))
+            };
+            plan.items.push(SyncItem {
+                relative_path: rel,
+                left_path,
+                right_path,
+                left_size: None,
+                right_size: None,
+                left_modified: None,
+                right_modified: None,
+                status,
+                is_dir: true,
+            });
+        }
+    }
+    plan.items
+        .sort_by_cached_key(|item| match_key(&item.relative_path));
+    stats.differences = plan.items.len() as u64;
     plan.scanned_dirs = stats.dirs_scanned;
     plan.scanned_files = stats.files_scanned;
     stats.phase = tr!("Done").to_string();
@@ -595,10 +640,65 @@ fn copy_with_progress(
 
 /// Execute the selected sync tasks. Returns an operation report; cancellation
 /// stops before the next task and removes any partially copied file.
+///
+/// `use_trash` 為 `true` 時刪除動作改為移至資源回收筒／垃圾桶；移動失敗即回報錯誤，
+/// 不會退回永久刪除。
 pub fn execute_sync_controlled(
     left_root: &Path,
     right_root: &Path,
     tasks: &[SyncTask],
+    use_trash: bool,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&JobProgress),
+) -> Result<OpReport, OpError> {
+    let has_delete = tasks.iter().any(|task| {
+        matches!(
+            task.action,
+            SyncAction::DeleteLeft | SyncAction::DeleteRight
+        )
+    });
+    if use_trash && has_delete {
+        let bin = TrashBin::open()?;
+        let mut recycle = |path: &Path| bin.recycle(&[path.to_path_buf()]);
+        execute_sync_with(
+            left_root,
+            right_root,
+            tasks,
+            Some(&mut recycle),
+            cancel,
+            progress,
+        )
+    } else {
+        execute_sync_with(left_root, right_root, tasks, None, cancel, progress)
+    }
+}
+
+/// 將單一路徑移至資源回收筒的動作（測試以假實作取代，不碰真正的垃圾桶）。
+type RecycleFn<'a> = dyn FnMut(&Path) -> io::Result<()> + 'a;
+
+/// 刪除單側項目。空資料夾若在掃描後又有內容就回報錯誤，不連同新內容刪除。
+fn delete_target(
+    target: &Path,
+    is_dir: bool,
+    recycle: Option<&mut RecycleFn<'_>>,
+) -> io::Result<()> {
+    match recycle {
+        Some(recycle) => {
+            if is_dir && fs::read_dir(target)?.next().is_some() {
+                return Err(io::Error::from(io::ErrorKind::DirectoryNotEmpty));
+            }
+            recycle(target)
+        }
+        None if is_dir => fs::remove_dir(target),
+        None => ops::remove_path(target),
+    }
+}
+
+fn execute_sync_with(
+    left_root: &Path,
+    right_root: &Path,
+    tasks: &[SyncTask],
+    mut recycle: Option<&mut RecycleFn<'_>>,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(&JobProgress),
 ) -> Result<OpReport, OpError> {
@@ -635,16 +735,20 @@ pub fn execute_sync_controlled(
                 };
                 let src = src_root.join(&rel_path);
                 let dest = dst_root.join(&rel_path);
-                copy_with_progress(
-                    &src,
-                    &dest,
-                    cancel,
-                    &mut state,
-                    &report,
-                    progress,
-                    &task.relative_path,
-                )
-                .map_err(|err| match err {
+                let copied = if task.is_dir {
+                    fs::create_dir_all(&dest).map_err(OpError::Io)
+                } else {
+                    copy_with_progress(
+                        &src,
+                        &dest,
+                        cancel,
+                        &mut state,
+                        &report,
+                        progress,
+                        &task.relative_path,
+                    )
+                };
+                copied.map_err(|err| match err {
                     OpError::Io(io_err) => OpError::Io(io::Error::new(
                         io_err.kind(),
                         format!("{}: {}", task.relative_path, io_err),
@@ -664,7 +768,7 @@ pub fn execute_sync_controlled(
                 };
                 let target = root.join(&rel_path);
                 if fs::symlink_metadata(&target).is_ok() {
-                    ops::remove_path(&target).map_err(|err| {
+                    delete_target(&target, task.is_dir, recycle.as_deref_mut()).map_err(|err| {
                         OpError::Io(io::Error::new(
                             err.kind(),
                             format!("{}: {}", task.relative_path, err),
@@ -724,9 +828,12 @@ mod tests {
             relative_path: "a.txt".into(),
             action: SyncAction::CopyLeftToRight,
             size: 0,
+            is_dir: false,
         }];
         let cancel = AtomicBool::new(false);
-        assert!(execute_sync_controlled(&left, &right, &tasks, &cancel, &mut |_| {}).is_err());
+        assert!(
+            execute_sync_controlled(&left, &right, &tasks, false, &cancel, &mut |_| {}).is_err()
+        );
         assert_eq!(fs::read_to_string(right.join("a.txt")).unwrap(), "original");
         assert_eq!(fs::read_dir(&right).unwrap().count(), 1);
         let _ = fs::remove_dir_all(&root);
@@ -873,38 +980,45 @@ mod tests {
                 relative_path: "dir/new.txt".to_string(),
                 action: SyncAction::CopyLeftToRight,
                 size: 0,
+                is_dir: false,
             },
             SyncTask {
                 relative_path: "copy_lr.txt".to_string(),
                 action: SyncAction::CopyLeftToRight,
                 size: 13,
+                is_dir: false,
             },
             SyncTask {
                 relative_path: "copy_rl.txt".to_string(),
                 action: SyncAction::CopyRightToLeft,
                 size: 13,
+                is_dir: false,
             },
             SyncTask {
                 relative_path: "delete_left.txt".to_string(),
                 action: SyncAction::DeleteLeft,
                 size: 4,
+                is_dir: false,
             },
             SyncTask {
                 relative_path: "delete_right.txt".to_string(),
                 action: SyncAction::DeleteRight,
                 size: 4,
+                is_dir: false,
             },
             SyncTask {
                 relative_path: "skipped.txt".to_string(),
                 action: SyncAction::Skip,
                 size: 0,
+                is_dir: false,
             },
         ];
         // The first task intentionally refers to a missing source to confirm
         // execution errors are reported with the relative path.
         let cancel = AtomicBool::new(false);
         let mut sink = |_p: &JobProgress| {};
-        let err = execute_sync_controlled(&left, &right, &tasks, &cancel, &mut sink).unwrap_err();
+        let err =
+            execute_sync_controlled(&left, &right, &tasks, false, &cancel, &mut sink).unwrap_err();
         assert!(err.to_string().contains("dir/new.txt"));
 
         // Remove the missing task and run the rest.
@@ -912,7 +1026,7 @@ mod tests {
         let mut updates = Vec::new();
         let report = {
             let mut sink = |p: &JobProgress| updates.push(p.clone());
-            execute_sync_controlled(&left, &right, &tasks, &cancel, &mut sink).unwrap()
+            execute_sync_controlled(&left, &right, &tasks, false, &cancel, &mut sink).unwrap()
         };
         assert_eq!(report.copied_files, 2);
         assert_eq!(report.removed, 2);
@@ -953,13 +1067,121 @@ mod tests {
                 left_modified: None,
                 right_modified: None,
                 status: SyncStatus::LeftOnly,
+                is_dir: false,
             }
             .to_task(SyncAction::CopyLeftToRight),
         ];
         let mut sink = |_p: &JobProgress| {};
-        let err = execute_sync_controlled(&left, &right, &task, &cancel, &mut sink).unwrap_err();
+        let err =
+            execute_sync_controlled(&left, &right, &task, false, &cancel, &mut sink).unwrap_err();
         assert!(err.is_cancelled());
         assert!(!right.join("cancel.txt").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_folders_are_listed_created_and_deleted_only_while_empty() {
+        let root = temp_dir("emptydirs");
+        let left = root.join("left");
+        let right = root.join("right");
+        fs::create_dir_all(left.join("a/new")).unwrap();
+        fs::create_dir_all(left.join("both")).unwrap();
+        fs::create_dir_all(left.join("used")).unwrap();
+        fs::create_dir_all(right.join("both")).unwrap();
+        fs::create_dir_all(right.join("used")).unwrap();
+        fs::create_dir_all(right.join("old")).unwrap();
+        fs::write(right.join("used/file.txt"), "x").unwrap();
+        let cancel = AtomicBool::new(false);
+        let scan = |include_subdirs| {
+            let options = SyncOptions {
+                include_subdirs,
+                compare_content: false,
+            };
+            scan_sync(&left, &right, options, &cancel, &mut |_| {}).unwrap()
+        };
+        let plan = scan(true);
+        let listed: Vec<_> = plan
+            .items
+            .iter()
+            .map(|i| (i.relative_path.as_str(), i.is_dir, i.status))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("a/new", true, SyncStatus::LeftOnly),
+                ("old", true, SyncStatus::RightOnly),
+                ("used/file.txt", false, SyncStatus::RightOnly),
+            ]
+        );
+        assert!(scan(false).items.is_empty());
+
+        let tasks = [
+            plan.items[0].to_task(SyncAction::CopyLeftToRight),
+            plan.items[1].to_task(SyncAction::DeleteRight),
+        ];
+        // 掃描後資料夾又有新檔案：不可刪除，永久刪除與回收筒皆同。
+        fs::write(right.join("old/late.txt"), "keep").unwrap();
+        let mut recycle = |_: &Path| -> io::Result<()> { panic!("must not recycle") };
+        assert!(
+            execute_sync_with(
+                &left,
+                &right,
+                &tasks,
+                Some(&mut recycle),
+                &cancel,
+                &mut |_| {}
+            )
+            .is_err()
+        );
+        assert!(
+            execute_sync_controlled(&left, &right, &tasks, false, &cancel, &mut |_| {}).is_err()
+        );
+        assert!(right.join("a/new").is_dir());
+        assert!(right.join("old/late.txt").exists());
+
+        fs::remove_file(right.join("old/late.txt")).unwrap();
+        execute_sync_controlled(&left, &right, &tasks, false, &cancel, &mut |_| {}).unwrap();
+        assert!(!right.join("old").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recycling_never_falls_back_to_permanent_delete() {
+        let root = temp_dir("trash");
+        let left = root.join("left");
+        let right = root.join("right");
+        let trash = root.join("trash");
+        for dir in [&left, &right, &trash] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(left.join("a.txt"), "a").unwrap();
+        let tasks = [SyncTask {
+            relative_path: "a.txt".to_string(),
+            action: SyncAction::DeleteLeft,
+            size: 1,
+            is_dir: false,
+        }];
+        let cancel = AtomicBool::new(false);
+        let mut fail = |_: &Path| Err(io::Error::other("no trash"));
+        assert!(
+            execute_sync_with(&left, &right, &tasks, Some(&mut fail), &cancel, &mut |_| {})
+                .is_err()
+        );
+        assert!(left.join("a.txt").exists());
+
+        let mut recycle = |path: &Path| fs::rename(path, trash.join("a.txt"));
+        let report = execute_sync_with(
+            &left,
+            &right,
+            &tasks,
+            Some(&mut recycle),
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(report.removed, 1);
+        assert!(!left.join("a.txt").exists());
+        assert_eq!(fs::read_to_string(trash.join("a.txt")).unwrap(), "a");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -974,6 +1196,7 @@ mod tests {
             left_modified: None,
             right_modified: None,
             status: SyncStatus::LeftOnly,
+            is_dir: false,
         };
         assert_eq!(item.suggested_action(), SyncAction::CopyLeftToRight);
         assert_eq!(
