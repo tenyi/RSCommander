@@ -18877,6 +18877,8 @@ mod tests {
             .with_size(egui::Vec2::new(604.0, height))
             .build_eframe(move |cc| App::new_with_config(&cc.egui_ctx, startup, Some(config)));
         harness.state_mut().prefs.show_menubar = false;
+        // 磁碟機按鈕多時路徑列會多換一行；固定數量，結果才不受本機磁碟機影響。
+        harness.state_mut().drives.truncate(1);
         harness.step();
         harness.step();
 
