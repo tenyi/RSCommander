@@ -39,7 +39,7 @@
 
 ### 多格式压缩包（ZIP / 7z / tar.zst / zst / RAR）
 - **纯 Rust 内置开放格式**：
-  - **ZIP（`.zip`）**：`zip` crate（Stored / Deflate），支持跨平台文件名编码检测（UTF-8 / `chardetng` Big5 / GBK / Shift-JIS / CP437）、Unicode NFC 规范化与 `__MACOSX` 过滤。
+  - **ZIP（`.zip`）**：`zip` crate（Stored / Deflate），支持跨平台文件名编码检测（UTF-8 / `chardetng` Big5 / GBK / Shift-JIS / CP437）、Unicode NFC 规范化与 `__MACOSX` 过滤；可浏览、查看与解压加密 ZIP（AES / ZipCrypto，密码只存于内存）。
   - **7z（`.7z`）**：`sevenz-rust2` 纯 Rust 支持浏览、单文件读取、解压与压缩（LZMA2 / COPY，支持可选 AES-256 密码加密）。
   - **tar.zst / zst（`.tar.zst` / `.tzst` / `.zst`）**：`zstd` + `tar` 纯 Rust 支持压缩包浏览、单文件读取、解压与压缩。
 - **RAR（`.rar`）外部工具策略**（遵循 Total Commander 惯例）：
@@ -211,7 +211,7 @@ src/
 - 后台作业队列按顺序执行，不会同时并行多个作业。
 - 远程连接：SFTP 尚未验证服务器主机密钥（没有 known_hosts 确认窗口），请只连接可信任的主机；纯 FTP 不加密传输。
 - 移到回收站／废纸篓以顶层项目为单位取消；macOS 跨磁盘卷移至废纸篓会报告错误，文件剪贴板通过 `osascript` 运作。
-- 压缩包内浏览为只读（不支持直接删除／重命名／添加，须先解压）；RAR 压缩与加密依赖外部 `rar` 程序；暂不支持加密 ZIP 解压。
+- 压缩包内浏览为只读（不支持直接删除／重命名／添加，须先解压）；RAR 压缩与加密依赖外部 `rar` 程序；ZIP 只支持解密，尚不能创建加密 ZIP；加密的 7z 尚不能在程序内打开或解压。
 - Quick View / Lister 图片支持 PNG / JPEG / GIF（首帧）/ BMP / WebP，不支持视频／音频／PDF。
 - Find Files 不搜索压缩包内部、不跟随 symlink、不支持正则表达式。
 - Compare by content 文本逐行 diff 上限 4 MiB，与压缩包内项目比较时单文件上限 64 MiB；Compare file lists 只看文件大小与修改时间并跳过 symlink，含子文件夹时标记整个文件夹，复制时请留意冲突列表；Synchronize directories 跳过 symlink，取消「移至回收站／废纸篓」选项时为永久删除且无 undo。

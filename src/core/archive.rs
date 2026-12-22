@@ -1,17 +1,19 @@
 //! 內建封存支援：純 Rust 實作 ZIP（`zip`）、7z（`sevenz-rust2`）、`tar.zst` / `.zst`（`zstd` + `tar`），
 //! 以及遵循 Total Commander 策略的 RAR（壓縮／加密透過外部 `rar`，瀏覽／解壓無外部程式時退回開源工具）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{LazyLock, RwLock};
 use std::time::SystemTime;
 
 use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
 use encoding_rs::Encoding;
 use unicode_normalization::UnicodeNormalization;
-use zip::read::ZipArchive;
+use zip::read::{ZipArchive, ZipReadOptions};
+use zip::result::ZipError;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
@@ -143,8 +145,132 @@ pub(super) struct RawArchiveEntry {
     pub modified: Option<SystemTime>,
 }
 
-fn zip_err(err: zip::result::ZipError) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, err.to_string())
+fn zip_err(err: ZipError) -> io::Error {
+    match err {
+        ZipError::UnsupportedArchive(ZipError::PASSWORD_REQUIRED) => io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            tr!("The entry is encrypted. View (F3) or extract it to enter the password."),
+        ),
+        ZipError::InvalidPassword => io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            tr!("Wrong password, or the archive is damaged."),
+        ),
+        err => io::Error::new(io::ErrorKind::InvalidData, err.to_string()),
+    }
+}
+
+/// 使用者本次執行期間輸入過的 ZIP 密碼，以封存檔路徑為鍵。只存於記憶體，不寫入設定或日誌。
+static ARCHIVE_PASSWORDS: LazyLock<RwLock<HashMap<PathBuf, String>>> =
+    LazyLock::new(RwLock::default);
+
+fn password_key(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn archive_password(path: &Path) -> Option<String> {
+    let guard = ARCHIVE_PASSWORDS.read().ok()?;
+    guard.get(&password_key(path)).cloned()
+}
+
+/// ZIP 選取項目的密碼狀態。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasswordStatus {
+    /// 沒有加密項目，或密碼正確。
+    Ready,
+    /// 有加密項目，但尚未提供密碼。
+    Required,
+    /// 密碼錯誤（或項目損毀）。
+    Wrong,
+}
+
+/// 驗證密碼時最多完整解密的大小；更大的項目只檢查加密檔頭。
+const MAX_PASSWORD_PROBE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// 檢查選取的 ZIP 項目能否解密。`candidate` 為使用者新輸入的密碼，驗證成功即記住；
+/// `None` 或空字串則檢查先前記住的密碼。
+///
+/// ZipCrypto 檔頭只有 1 byte 可驗證（1/256 誤判），因此挑最小的加密項目完整讀一次以核對 CRC。
+pub fn check_archive_password(
+    zip_path: &Path,
+    selections: &[String],
+    candidate: Option<&str>,
+) -> io::Result<PasswordStatus> {
+    if detect_archive_format(zip_path).unwrap_or(ArchiveFormat::Zip) != ArchiveFormat::Zip {
+        return Ok(PasswordStatus::Ready);
+    }
+    let mut archive = ZipArchive::new(File::open(zip_path)?).map_err(zip_err)?;
+    let legacy_enc = detect_archive_encoding(&mut archive);
+    let mut probe: Option<(bool, u64, usize)> = None;
+    for idx in 0..archive.len() {
+        let Ok(zf) = archive.by_index_raw(idx) else {
+            continue;
+        };
+        if !zf.encrypted() || zf.is_dir() {
+            continue;
+        }
+        let inner = normalized_archive_name(&entry_name(&zf, legacy_enc));
+        if is_macos_metadata_entry(&inner) || !selection_matches(selections, &inner, false) {
+            continue;
+        }
+        // 空檔案沒有內容可核對 CRC，只在沒有其他選擇時使用。
+        let key = (zf.size() == 0, zf.size(), idx);
+        if probe.is_none_or(|best| key < best) {
+            probe = Some(key);
+        }
+    }
+    let Some((_, size, idx)) = probe else {
+        return Ok(PasswordStatus::Ready);
+    };
+    let candidate = candidate.filter(|text| !text.is_empty());
+    let Some(password) = candidate
+        .map(str::to_string)
+        .or_else(|| archive_password(zip_path))
+    else {
+        return Ok(PasswordStatus::Required);
+    };
+    let mut zf = match archive.by_index_decrypt(idx, password.as_bytes()) {
+        Ok(zf) => zf,
+        Err(ZipError::InvalidPassword) => return Ok(PasswordStatus::Wrong),
+        Err(err) => return Err(zip_err(err)),
+    };
+    if size <= MAX_PASSWORD_PROBE_BYTES
+        && io::copy(&mut (&mut zf).take(size + 1), &mut io::sink()).is_err()
+    {
+        return Ok(PasswordStatus::Wrong);
+    }
+    if candidate.is_some()
+        && let Ok(mut guard) = ARCHIVE_PASSWORDS.write()
+    {
+        guard.insert(password_key(zip_path), password);
+    }
+    Ok(PasswordStatus::Ready)
+}
+
+/// 開啟 ZIP 項目供讀取；未加密的項目會忽略密碼。
+fn open_zip_entry<'a>(
+    archive: &'a mut ZipArchive<File>,
+    idx: usize,
+    password: Option<&str>,
+) -> io::Result<zip::read::ZipFile<'a, File>> {
+    let options = ZipReadOptions::new().password(password.map(str::as_bytes));
+    archive.by_index_with_options(idx, options).map_err(zip_err)
+}
+
+/// 在 `dest` 旁建立暫存檔；解壓成功後才取代 `dest`，失敗時不影響既有檔案。
+fn create_extract_temp(dest: &Path) -> io::Result<(File, PathBuf)> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let temp = dest.with_file_name(format!(
+            ".rscmd-extract-{}-{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match File::create_new(&temp) {
+            Ok(file) => return Ok((file, temp)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 /// 依副檔名與檔頭魔術位元組偵測檔案的封存格式（僅限一般檔案）。
@@ -414,7 +540,8 @@ fn list_raw_archive_entries(archive_path: &Path) -> io::Result<Vec<RawArchiveEnt
             let legacy_enc = detect_archive_encoding(&mut archive);
             let mut out = Vec::new();
             for idx in 0..archive.len() {
-                let Ok(zf) = archive.by_index(idx) else {
+                // 只需要中繼資料；by_index 會讓加密項目從清單中消失。
+                let Ok(zf) = archive.by_index_raw(idx) else {
                     continue;
                 };
                 let raw_name = entry_name(&zf, legacy_enc);
@@ -564,10 +691,12 @@ fn read_zip_entry(
     let mut archive = ZipArchive::new(file).map_err(zip_err)?;
     let legacy_enc = detect_archive_encoding(&mut archive);
     for idx in 0..archive.len() {
-        let mut zf = archive.by_index(idx).map_err(zip_err)?;
-        if normalized_archive_name(&entry_name(&zf, legacy_enc)) != target {
+        let raw = archive.by_index_raw(idx).map_err(zip_err)?;
+        if normalized_archive_name(&entry_name(&raw, legacy_enc)) != target {
             continue;
         }
+        drop(raw);
+        let mut zf = open_zip_entry(&mut archive, idx, archive_password(zip_path).as_deref())?;
         let size = zf.size();
         return archive_ext::read_limited(&mut zf, size, max_bytes);
     }
@@ -634,7 +763,7 @@ fn expand_selection_in(
     let mut matches = Vec::new();
     let mut seen: BTreeMap<String, ()> = BTreeMap::new();
     for idx in 0..archive.len() {
-        let zf = match archive.by_index(idx) {
+        let zf = match archive.by_index_raw(idx) {
             Ok(zf) => zf,
             Err(_) => continue,
         };
@@ -786,6 +915,7 @@ fn extract_zip_selection_controlled(
     let mut archive = ZipArchive::new(file).map_err(|e| OpError::Io(zip_err(e)))?;
     let legacy_enc = detect_archive_encoding(&mut archive);
     let matches = expand_selection_in(&mut archive, legacy_enc, selections);
+    let password = archive_password(zip_path);
     let mut total_entries = 0u64;
     let mut total_bytes = 0u64;
     for item in &matches {
@@ -815,7 +945,7 @@ fn extract_zip_selection_controlled(
             return Err(OpError::Cancelled(report));
         }
         let (inner, is_dir, size) = {
-            let Ok(zf) = archive.by_index(idx) else {
+            let Ok(zf) = archive.by_index_raw(idx) else {
                 continue;
             };
             let raw_name = entry_name(&zf, legacy_enc);
@@ -856,27 +986,24 @@ fn extract_zip_selection_controlled(
             continue;
         }
 
-        if fs::symlink_metadata(&dest).is_ok() {
-            if policy.should_overwrite(&dest) {
-                super::ops::remove_path(&dest).map_err(OpError::Io)?;
-            } else {
-                report.skipped += 1;
-                state.items_done += 1;
-                state.bytes_done += size;
-                emit(progress, &state, &display_name);
-                continue;
-            }
+        let replace = fs::symlink_metadata(&dest).is_ok();
+        if replace && !policy.should_overwrite(&dest) {
+            report.skipped += 1;
+            state.items_done += 1;
+            state.bytes_done += size;
+            emit(progress, &state, &display_name);
+            continue;
         }
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(OpError::Io)?;
         }
-        let mut zf = archive.by_index(idx).map_err(|e| OpError::Io(zip_err(e)))?;
+        let mut zf = open_zip_entry(&mut archive, idx, password.as_deref()).map_err(OpError::Io)?;
         #[cfg(unix)]
         let mode = zf.unix_mode();
-        let mut out = File::create(&dest).map_err(OpError::Io)?;
+        let (mut out, temp) = create_extract_temp(&dest).map_err(OpError::Io)?;
         let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
         let mut written = 0u64;
-        let result = loop {
+        let mut result = loop {
             if cancel.load(Ordering::Relaxed) {
                 break Err(OpError::Cancelled(report.clone()));
             }
@@ -902,8 +1029,11 @@ fn extract_zip_selection_controlled(
             emit(progress, &state, &display_name);
         };
         drop(out);
-        if let Err(err) = result {
-            let _ = fs::remove_file(&dest);
+        if result.is_ok() && replace {
+            result = super::ops::remove_path(&dest).map_err(OpError::Io);
+        }
+        if let Err(err) = result.and_then(|()| fs::rename(&temp, &dest).map_err(OpError::Io)) {
+            let _ = fs::remove_file(&temp);
             return Err(err);
         }
         #[cfg(unix)]
@@ -1276,7 +1406,7 @@ pub fn create_zip(zip_path: &Path, sources: &[PathBuf], compress: bool) -> io::R
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
 
@@ -1292,6 +1422,113 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// 建立一個含明文、AES-256 與 ZipCrypto 項目的 ZIP；加密項目的密碼都是 `secret`。
+    pub(crate) fn write_encrypted_zip(path: &Path) {
+        use zip::unstable::write::FileOptionsExt;
+        let mut zip = ZipWriter::new(File::create(path).unwrap());
+        let plain = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zip.start_file("plain.txt", plain).unwrap();
+        zip.write_all(b"plain").unwrap();
+        zip.start_file(
+            "aes.txt",
+            plain.with_aes_encryption(zip::AesMode::Aes256, "secret"),
+        )
+        .unwrap();
+        zip.write_all(b"aes content").unwrap();
+        zip.start_file(
+            "old/crypto.txt",
+            plain.with_deprecated_encryption(b"secret").unwrap(),
+        )
+        .unwrap();
+        zip.write_all(b"zipcrypto content").unwrap();
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn encrypted_zip_lists_and_extracts_with_password() {
+        let dir = temp_dir("encrypted_zip");
+        let zip_path = dir.join("enc.zip");
+        let dest = dir.join("out");
+        fs::create_dir_all(&dest).unwrap();
+        write_encrypted_zip(&zip_path);
+
+        let names: Vec<String> = list_archive_directory(&zip_path, "")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        for name in ["plain.txt", "aes.txt", "old"] {
+            assert!(names.iter().any(|n| n == name), "{name} missing: {names:?}");
+        }
+
+        // 未提供密碼：明文可讀，加密項目回報錯誤而非略過。
+        let plain = ["plain.txt".to_string()];
+        let all: Vec<String> = ["plain.txt", "aes.txt", "old/"].map(String::from).into();
+        let check = |sel: &[String], pw| check_archive_password(&zip_path, sel, pw).unwrap();
+        assert_eq!(check(&plain, None), PasswordStatus::Ready);
+        assert_eq!(check(&all, None), PasswordStatus::Required);
+        assert!(read_archive_entry(&zip_path, "plain.txt", None).is_ok());
+        let err = read_archive_entry(&zip_path, "aes.txt", None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // 沒有密碼時覆寫解壓失敗，既有檔案必須保留且不留暫存檔。
+        fs::write(dest.join("aes.txt"), b"keep me").unwrap();
+        let aes = ["aes.txt".to_string()];
+        assert!(
+            extract_archive_selection(&zip_path, &aes, &dest, ConflictPolicy::Overwrite).is_err()
+        );
+        assert_eq!(fs::read(dest.join("aes.txt")).unwrap(), b"keep me");
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 1);
+
+        // 錯誤密碼不會被記住；ZipCrypto 1/256 的檔頭誤判要靠 CRC 擋下。
+        for n in 0..600 {
+            let wrong = format!("wrong{n}");
+            let status = check_archive_password(&zip_path, &["old/".into()], Some(&wrong));
+            assert_eq!(status.unwrap(), PasswordStatus::Wrong, "{wrong}");
+        }
+        assert_eq!(check(&all, None), PasswordStatus::Required);
+
+        assert_eq!(check(&all, Some("secret")), PasswordStatus::Ready);
+        assert_eq!(check(&all, None), PasswordStatus::Ready);
+        let data = read_archive_entry(&zip_path, "old/crypto.txt", None).unwrap();
+        assert_eq!(data.bytes, b"zipcrypto content");
+        let report =
+            extract_archive_selection(&zip_path, &all, &dest, ConflictPolicy::Overwrite).unwrap();
+        assert_eq!(report.copied_files, 3);
+        assert_eq!(fs::read(dest.join("aes.txt")).unwrap(), b"aes content");
+        assert_eq!(
+            fs::read(dest.join("old/crypto.txt")).unwrap(),
+            b"zipcrypto content"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn damaged_entry_keeps_existing_file_on_overwrite() {
+        let dir = temp_dir("damaged_zip");
+        let zip_path = dir.join("bad.zip");
+        let dest = dir.join("out");
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dir.join("a.txt"), b"UNIQUE-PAYLOAD").unwrap();
+        create_zip(&zip_path, &[dir.join("a.txt")], false).unwrap();
+        let mut bytes = fs::read(&zip_path).unwrap();
+        let pos = bytes
+            .windows(14)
+            .position(|w| w == b"UNIQUE-PAYLOAD")
+            .unwrap();
+        bytes[pos] = b'X';
+        fs::write(&zip_path, bytes).unwrap();
+        fs::write(dest.join("a.txt"), b"keep me").unwrap();
+        let selection = ["a.txt".to_string()];
+        assert!(
+            extract_archive_selection(&zip_path, &selection, &dest, ConflictPolicy::Overwrite)
+                .is_err()
+        );
+        assert_eq!(fs::read(dest.join("a.txt")).unwrap(), b"keep me");
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

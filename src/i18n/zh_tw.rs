@@ -499,6 +499,21 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("Target folder not found: {}", "找不到目標資料夾：{}"),
     ("The target is not a folder.", "目標不是資料夾。"),
     ("Extract from ZIP", "從 ZIP 解壓縮"),
+    ("Archive password", "壓縮檔密碼"),
+    ("Encrypted entry: {}", "加密項目：{}"),
+    ("Enter the archive password.", "請輸入壓縮檔密碼。"),
+    (
+        "Wrong password, or the archive is damaged.",
+        "密碼錯誤，或壓縮檔已損毀。",
+    ),
+    (
+        "The entry is encrypted. View (F3) or extract it to enter the password.",
+        "此項目已加密。請以檢視（F3）或解壓縮輸入密碼。",
+    ),
+    (
+        "The password is kept in memory only until the program exits.",
+        "密碼只保存在記憶體，程式結束即清除。",
+    ),
     (
         "{} selected item(s) to extract:",
         "選取了 {} 個要解壓縮的項目：",
