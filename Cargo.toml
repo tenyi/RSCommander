@@ -28,7 +28,7 @@ egui_commonmark = { version = "=0.26.0", default-features = false, features = ["
 # Mermaid diagrams in the Markdown Quick View
 fermaid = "0.5.2"
 resvg = "0.45"
-zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "8.6.0", default-features = false, features = ["aes-crypto", "deflate-flate2"] }
 flate2 = "1.1"
 sevenz-rust2 = { version = "0.25.0", default-features = false, features = ["compress", "bzip2", "deflate", "ppmd", "zstd", "aes256", "util"] }
 zstd = "0.14.3"

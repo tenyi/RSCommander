@@ -467,6 +467,11 @@ impl ListerWindow {
             )
     }
 
+    /// 標記於下一幀重新載入（不搶焦點）。
+    pub(crate) fn request_reload(&mut self) {
+        self.needs_load = true;
+    }
+
     /// 標記於下一幀重新載入並將視窗帶至前景。
     pub(crate) fn request_reload_and_focus(&mut self) {
         self.needs_load = true;

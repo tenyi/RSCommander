@@ -39,7 +39,7 @@
 
 ### 多格式封存（ZIP / 7z / tar.zst / zst / RAR）
 - **純 Rust 內建開放格式**：
-  - **ZIP（`.zip`）**：`zip` crate（Stored / Deflate），支援跨平台檔名編碼偵測（UTF-8 / `chardetng` Big5/GBK/Shift-JIS / CP437）、Unicode NFC 正規化與 `__MACOSX` 過濾。
+  - **ZIP（`.zip`）**：`zip` crate（Stored / Deflate），支援跨平台檔名編碼偵測（UTF-8 / `chardetng` Big5/GBK/Shift-JIS / CP437）、Unicode NFC 正規化與 `__MACOSX` 過濾；可瀏覽、檢視與解壓加密 ZIP（AES / ZipCrypto，密碼只存於記憶體）。
   - **7z（`.7z`）**：`sevenz-rust2` 純 Rust 支援瀏覽、單檔讀取、解壓與壓縮（LZMA2 / COPY，支援選填 AES-256 密碼加密）。
   - **tar.zst / zst（`.tar.zst` / `.tzst` / `.zst`）**：`zstd` + `tar` 純 Rust 支援封存瀏覽、單檔讀取、解壓與壓縮。
 - **RAR（`.rar`）外部工具策略**（遵循 Total Commander 慣例）：
@@ -224,7 +224,7 @@ src/
 - 背景作業佇列為循序執行，不會同時並行多個作業。
 - 遠端連線：SFTP 尚未驗證伺服器主機金鑰（無 known_hosts 確認視窗），請僅連線至可信任的主機；純 FTP 不加密傳輸。
 - 移到回收筒／垃圾桶以頂層項目為單位取消；macOS 跨磁碟區移至垃圾桶會回報錯誤，檔案剪貼簿透過 `osascript` 運作。
-- 封存內瀏覽為唯讀（不支援直接刪除／改名／新增，須先解壓）；RAR 壓縮與加密依賴外部 `rar` 程式；暫不支援加密 ZIP 解壓。
+- 封存內瀏覽為唯讀（不支援直接刪除／改名／新增，須先解壓）；RAR 壓縮與加密依賴外部 `rar` 程式；ZIP 只支援解密，尚不能建立加密 ZIP；加密的 7z 尚不能在程式內開啟或解壓。
 - Quick View / Lister 圖片支援 PNG / JPEG / GIF（首幀）/ BMP / WebP，不支援影片／音訊／PDF。
 - Find Files 不搜尋封存內部、不跟隨 symlink、不支援正則表達式。
 - Compare by content 文字逐行 diff 上限 4 MiB，與封存檔內項目比對時單檔上限 64 MiB；Compare file lists 只看檔案大小與修改時間並略過 symlink，含子資料夾時標記整個資料夾，複製時請留意衝突清單；Synchronize directories 略過 symlink，取消「移至資源回收筒／垃圾桶」選項時為永久刪除無 undo。

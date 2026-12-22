@@ -22,9 +22,10 @@ use crate::context_menu::{
     render_background_menu, render_entry_menu, render_path_menu, render_tab_menu,
 };
 use crate::core::archive::{
-    ArchiveFormat, ExternalArchiveTools, PackFormat, PackOptions, archive_selection_stats,
-    collect_archive_conflicts, detect_archive_format, inner_path_from_entry, is_archive_file,
-    list_archive_directory, read_archive_entry, set_external_archive_tools,
+    ArchiveFormat, ExternalArchiveTools, PackFormat, PackOptions, PasswordStatus,
+    archive_selection_stats, check_archive_password, collect_archive_conflicts,
+    detect_archive_format, inner_path_from_entry, is_archive_file, list_archive_directory,
+    read_archive_entry, set_external_archive_tools,
 };
 use crate::core::checksum::{
     ChecksumAlgo, ChecksumCreateReport, ChecksumError, ChecksumOutput, ChecksumVerifyReport,
@@ -1421,6 +1422,17 @@ impl App {
         if inner.is_empty() {
             return;
         }
+        if needs_archive_password(zip_path, std::slice::from_ref(&inner)) {
+            self.modal = Some(Modal::ArchivePassword(ArchivePasswordDialog {
+                zip_path: zip_path.to_path_buf(),
+                inner_path: inner,
+                display_name: entry.name.clone(),
+                password: String::new(),
+                error: None,
+                focus: true,
+            }));
+            return;
+        }
         self.open_lister_archive_entry(zip_path.to_path_buf(), inner, entry.name.clone());
     }
 
@@ -1954,6 +1966,7 @@ impl App {
             {
                 dest = dest.join(stem);
             }
+            let ask_password = needs_archive_password(&arch.zip_path, &selections);
             self.modal = Some(Modal::Extract(ExtractDialog {
                 panel: active,
                 zip_path: arch.zip_path,
@@ -1964,6 +1977,8 @@ impl App {
                 overwrite_flags: Vec::new(),
                 error: None,
                 queue_in_background: false,
+                ask_password,
+                password: String::new(),
             }));
             return;
         }
@@ -6022,6 +6037,7 @@ impl App {
         } else {
             self.panels[1 - active].active_tab().path.clone()
         };
+        let ask_password = needs_archive_password(&entry.path, &selections);
         self.modal = Some(Modal::Extract(ExtractDialog {
             panel: active,
             zip_path: entry.path,
@@ -6032,6 +6048,8 @@ impl App {
             overwrite_flags: Vec::new(),
             error: None,
             queue_in_background: false,
+            ask_password,
+            password: String::new(),
         }));
     }
 
@@ -7782,6 +7800,20 @@ impl App {
                     self.spawn_delete_job(ctx, targets, permanent);
                 }
             }
+            Outcome::ViewArchiveEntry {
+                zip_path,
+                inner_path,
+                display_name,
+            } => {
+                // Quick View 先前顯示「需要密碼」，現在可以重新載入。
+                if let Some(qv) = &mut self.quick_view {
+                    qv.identity.clear();
+                }
+                for window in self.lister_windows.iter_mut().filter(|w| w.follow_cursor) {
+                    window.request_reload();
+                }
+                self.open_lister_archive_entry(zip_path, inner_path, display_name);
+            }
             Outcome::RemoteConnect { panel, spec } => {
                 self.spawn_remote_connect(panel, spec);
             }
@@ -8572,6 +8604,20 @@ struct ExtractDialog {
     error: Option<String>,
     /// 衝突確認後是否送入背景作業佇列而非前景執行。
     queue_in_background: bool,
+    /// 選取含加密項目，需要顯示密碼欄位。
+    ask_password: bool,
+    password: String,
+}
+
+/// 檢視加密 ZIP 項目前詢問密碼的對話框狀態。
+struct ArchivePasswordDialog {
+    zip_path: PathBuf,
+    inner_path: String,
+    display_name: String,
+    password: String,
+    error: Option<String>,
+    /// 首次顯示時讓密碼欄位取得焦點。
+    focus: bool,
 }
 
 struct PackDialog {
@@ -8972,6 +9018,7 @@ enum Modal {
     CommandHistory(CommandHistoryDialog),
     Hotlist(HotlistDialog),
     Extract(ExtractDialog),
+    ArchivePassword(ArchivePasswordDialog),
     Pack(PackDialog),
     CreateChecksum(CreateChecksumDialog),
     VerifyChecksum(VerifyChecksumDialog),
@@ -8989,6 +9036,12 @@ enum Modal {
 enum Outcome {
     Keep,
     Close,
+    /// 密碼已驗證並記住，接著開啟檢視視窗。
+    ViewArchiveEntry {
+        zip_path: PathBuf,
+        inner_path: String,
+        display_name: String,
+    },
     Transfer {
         kind: TransferKind,
         panel: usize,
@@ -9466,6 +9519,7 @@ fn render_modal(
         Modal::CommandHistory(dialog) => render_command_history_dialog(ctx, dialog),
         Modal::Hotlist(dialog) => render_hotlist_dialog(ctx, dialog),
         Modal::Extract(dialog) => render_extract_dialog(ctx, dialog),
+        Modal::ArchivePassword(dialog) => render_archive_password_dialog(ctx, dialog),
         Modal::Pack(dialog) => render_pack_dialog(ctx, dialog),
         Modal::CreateChecksum(dialog) => render_create_checksum_dialog(ctx, dialog),
         Modal::VerifyChecksum(dialog) => render_verify_checksum_dialog(ctx, dialog),
@@ -11376,6 +11430,93 @@ fn render_hotlist_dialog(ctx: &egui::Context, dialog: &mut HotlistDialog) -> Out
     outcome
 }
 
+/// 選取是否含有尚無有效密碼的加密項目；讀取失敗時交由後續動作回報錯誤。
+fn needs_archive_password(zip_path: &Path, selections: &[String]) -> bool {
+    matches!(
+        check_archive_password(zip_path, selections, None),
+        Ok(PasswordStatus::Required | PasswordStatus::Wrong)
+    )
+}
+
+/// 驗證輸入的密碼並記住；失敗時回傳要顯示的錯誤訊息。
+fn accept_archive_password(
+    zip_path: &Path,
+    selections: &[String],
+    password: &str,
+) -> Result<(), String> {
+    match check_archive_password(zip_path, selections, Some(password)) {
+        Ok(PasswordStatus::Ready) => Ok(()),
+        Ok(PasswordStatus::Required) => Err(tr!("Enter the archive password.").to_string()),
+        Ok(PasswordStatus::Wrong) => {
+            Err(tr!("Wrong password, or the archive is damaged.").to_string())
+        }
+        Err(err) => Err(tr!("Cannot read archive: {}", err)),
+    }
+}
+
+fn render_archive_password_dialog(
+    ctx: &egui::Context,
+    dialog: &mut ArchivePasswordDialog,
+) -> Outcome {
+    let mut outcome = Outcome::Keep;
+    egui::Window::new(tr!("Archive password"))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(420.0)
+        .show(ctx, |ui| {
+            ui.label(tr!("Archive: {}", display_path(&dialog.zip_path)));
+            ui.label(tr!("Encrypted entry: {}", dialog.inner_path));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(tr!("Password:"));
+                let field = skin::field(
+                    ui,
+                    egui::TextEdit::singleline(&mut dialog.password)
+                        .password(true)
+                        .desired_width(260.0),
+                );
+                if std::mem::take(&mut dialog.focus) {
+                    field.request_focus();
+                }
+            });
+            if let Some(err) = &dialog.error {
+                ui.colored_label(error_red(), err);
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let go = skin::button_tone(ui, tr!("OK"), Tone::Blue).clicked()
+                    || ctx.input(|i| i.key_pressed(Key::Enter) && i.modifiers.is_none());
+                if skin::button(ui, tr!("Cancel")).clicked() {
+                    outcome = Outcome::Close;
+                } else if go {
+                    match accept_archive_password(
+                        &dialog.zip_path,
+                        std::slice::from_ref(&dialog.inner_path),
+                        &dialog.password,
+                    ) {
+                        Err(err) => dialog.error = Some(err),
+                        Ok(()) => {
+                            outcome = Outcome::ViewArchiveEntry {
+                                zip_path: dialog.zip_path.clone(),
+                                inner_path: dialog.inner_path.clone(),
+                                display_name: dialog.display_name.clone(),
+                            };
+                        }
+                    }
+                }
+            });
+            ui.label(
+                RichText::new(tr!(
+                    "The password is kept in memory only until the program exits."
+                ))
+                .small()
+                .color(text_gray()),
+            );
+        });
+    outcome
+}
+
 fn validate_extract_target(dialog: &ExtractDialog) -> Result<PathBuf, String> {
     let dest = resolve_typed_path(&dialog.base_dir, &dialog.dest_dir);
     let meta = std::fs::metadata(&dest)
@@ -11415,6 +11556,20 @@ fn render_extract_dialog(ctx: &egui::Context, dialog: &mut ExtractDialog) -> Out
             if dialog.dest_dir != dest_before {
                 dialog.conflicts = None;
                 dialog.error = None;
+            }
+            let mut password_enter = false;
+            if dialog.ask_password && dialog.conflicts.is_none() {
+                ui.horizontal(|ui| {
+                    ui.label(tr!("Password:"));
+                    let field = skin::field(
+                        ui,
+                        egui::TextEdit::singleline(&mut dialog.password)
+                            .password(true)
+                            .desired_width(260.0),
+                    );
+                    password_enter =
+                        field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                });
             }
             if let Some(err) = &dialog.error {
                 ui.colored_label(error_red(), err);
@@ -11496,12 +11651,23 @@ fn render_extract_dialog(ctx: &egui::Context, dialog: &mut ExtractDialog) -> Out
                 ui.add_space(6.0);
                 let queue_hotkey = is_plain_f2_pressed(ctx);
                 ui.horizontal(|ui| {
-                    let fg_clicked = skin::button_tone(ui, tr!("Extract"), Tone::Blue).clicked();
+                    let fg_clicked = skin::button_tone(ui, tr!("Extract"), Tone::Blue).clicked()
+                        || password_enter;
                     let queue_clicked =
                         skin::button(ui, tr!("Queue (F2)")).clicked() || queue_hotkey;
                     if fg_clicked || queue_clicked {
                         let enqueue = queue_clicked && !fg_clicked;
-                        match validate_extract_target(dialog) {
+                        let target = validate_extract_target(dialog).and_then(|dest| {
+                            if dialog.ask_password {
+                                accept_archive_password(
+                                    &dialog.zip_path,
+                                    &dialog.selections,
+                                    &dialog.password,
+                                )?;
+                            }
+                            Ok(dest)
+                        });
+                        match target {
                             Err(err) => dialog.error = Some(err),
                             Ok(dest_path) => {
                                 match collect_archive_conflicts(
@@ -14076,6 +14242,91 @@ mod tests {
         }
         assert_eq!(right_x(&harness), before, "左面板寬度不應逐幀增長");
         drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn encrypted_zip_asks_password_for_view_and_extract() {
+        let root = temp_root("encrypted_zip_ui");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        crate::core::archive::tests::write_encrypted_zip(&left.join("enc.zip"));
+        // 解壓走另一個檔案，密碼不會因檢視時輸入過而直接沿用。
+        std::fs::copy(left.join("enc.zip"), left.join("enc2.zip")).unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        let open = |harness: &mut egui_kittest::Harness<'static, App>, zip: &str| {
+            let app = harness.state_mut();
+            app.active = LEFT;
+            app.open_archive_panel(LEFT, &left.join(zip), "");
+            let tab = app.panels[LEFT].active_tab_mut();
+            let idx = tab.entries.iter().position(|e| e.name == "aes.txt");
+            tab.set_cursor(idx.expect("encrypted entry is listed"));
+            harness.step();
+        };
+
+        open(&mut harness, "enc.zip");
+        harness.key_press(Key::F3);
+        harness.step();
+        harness.step();
+        assert!(harness.state().lister_windows.is_empty());
+        let set_password =
+            |harness: &mut egui_kittest::Harness<'static, App>, text: &str| match harness
+                .state_mut()
+                .modal
+                .as_mut()
+            {
+                Some(Modal::ArchivePassword(dialog)) => dialog.password = text.into(),
+                Some(Modal::Extract(dialog)) => {
+                    assert!(dialog.ask_password);
+                    dialog.password = text.into();
+                }
+                _ => panic!("password dialog expected"),
+            };
+        set_password(&mut harness, "nope");
+        harness.key_press(Key::Enter);
+        harness.step();
+        harness.step();
+        assert!(matches!(
+            &harness.state().modal,
+            Some(Modal::ArchivePassword(d)) if d.error.is_some()
+        ));
+        set_password(&mut harness, "secret");
+        harness.key_press(Key::Enter);
+        harness.step();
+        harness.step();
+        assert!(harness.state().modal.is_none());
+        assert_eq!(harness.state().lister_windows.len(), 1);
+        harness.state_mut().lister_windows.clear();
+
+        open(&mut harness, "enc2.zip");
+        harness.key_press(Key::F5);
+        harness.step();
+        harness.step();
+        for (password, accepted) in [("", false), ("nope", false), ("secret", true)] {
+            set_password(&mut harness, password);
+            for _ in 0..3 {
+                harness.step();
+            }
+            harness
+                .get_by_role_and_label(egui::Role::Button, "Extract")
+                .click();
+            harness.step();
+            harness.step();
+            assert_eq!(
+                !matches!(harness.state().modal, Some(Modal::Extract(_))),
+                accepted,
+                "{password}"
+            );
+        }
+        wait_for_job(&mut harness);
+        assert_eq!(
+            std::fs::read(right.join("aes.txt")).unwrap(),
+            b"aes content"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
