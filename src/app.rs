@@ -1375,6 +1375,17 @@ impl App {
         inner_dir: &str,
         activate: bool,
     ) {
+        if needs_archive_password(zip_path, &[]) {
+            self.ask_archive_password(
+                zip_path,
+                AfterPassword::Open {
+                    panel,
+                    inner_dir: inner_dir.to_string(),
+                    new_tab: Some(activate),
+                },
+            );
+            return;
+        }
         let show_hidden = self.show_hidden;
         let dirs_first = self.dirs_first;
         let (col, order, filter) = {
@@ -1410,8 +1421,31 @@ impl App {
                 "Archive: {}",
                 self.panels[panel].active_tab().display_path()
             )),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::PermissionDenied
+                    && needs_archive_password(zip_path, &[]) =>
+            {
+                self.ask_archive_password(
+                    zip_path,
+                    AfterPassword::Open {
+                        panel,
+                        inner_dir: inner_dir.to_string(),
+                        new_tab: None,
+                    },
+                );
+            }
             Err(err) => self.set_error(tr!("Cannot open archive: {}", err)),
         }
+    }
+
+    fn ask_archive_password(&mut self, zip_path: &Path, next: AfterPassword) {
+        self.modal = Some(Modal::ArchivePassword(ArchivePasswordDialog {
+            zip_path: zip_path.to_path_buf(),
+            next,
+            password: String::new(),
+            error: None,
+            focus: true,
+        }));
     }
 
     fn view_archive_entry(&mut self, zip_path: &Path, entry: &FileEntry) {
@@ -1423,14 +1457,13 @@ impl App {
             return;
         }
         if needs_archive_password(zip_path, std::slice::from_ref(&inner)) {
-            self.modal = Some(Modal::ArchivePassword(ArchivePasswordDialog {
-                zip_path: zip_path.to_path_buf(),
-                inner_path: inner,
-                display_name: entry.name.clone(),
-                password: String::new(),
-                error: None,
-                focus: true,
-            }));
+            self.ask_archive_password(
+                zip_path,
+                AfterPassword::View {
+                    inner_path: inner,
+                    display_name: entry.name.clone(),
+                },
+            );
             return;
         }
         self.open_lister_archive_entry(zip_path.to_path_buf(), inner, entry.name.clone());
@@ -6010,6 +6043,13 @@ impl App {
         }
         let entries = match list_archive_directory(&entry.path, "") {
             Ok(list) => list,
+            Err(err)
+                if err.kind() == std::io::ErrorKind::PermissionDenied
+                    && needs_archive_password(&entry.path, &[]) =>
+            {
+                self.ask_archive_password(&entry.path, AfterPassword::Extract { into_subfolder });
+                return;
+            }
             Err(err) => {
                 self.set_error(tr!("Cannot open archive {}: {}", entry.name, err));
                 return;
@@ -7800,11 +7840,7 @@ impl App {
                     self.spawn_delete_job(ctx, targets, permanent);
                 }
             }
-            Outcome::ViewArchiveEntry {
-                zip_path,
-                inner_path,
-                display_name,
-            } => {
+            Outcome::ArchivePasswordAccepted { zip_path, next } => {
                 // Quick View 先前顯示「需要密碼」，現在可以重新載入。
                 if let Some(qv) = &mut self.quick_view {
                     qv.identity.clear();
@@ -7812,7 +7848,23 @@ impl App {
                 for window in self.lister_windows.iter_mut().filter(|w| w.follow_cursor) {
                     window.request_reload();
                 }
-                self.open_lister_archive_entry(zip_path, inner_path, display_name);
+                match next {
+                    AfterPassword::View {
+                        inner_path,
+                        display_name,
+                    } => self.open_lister_archive_entry(zip_path, inner_path, display_name),
+                    AfterPassword::Open {
+                        panel,
+                        inner_dir,
+                        new_tab: Some(activate),
+                    } => self.new_archive_tab_panel(panel, &zip_path, &inner_dir, activate),
+                    AfterPassword::Open {
+                        panel, inner_dir, ..
+                    } => self.open_archive_panel(panel, &zip_path, &inner_dir),
+                    AfterPassword::Extract { into_subfolder } => {
+                        self.start_extract_zip_file(into_subfolder);
+                    }
+                }
             }
             Outcome::RemoteConnect { panel, spec } => {
                 self.spawn_remote_connect(panel, spec);
@@ -8609,11 +8661,28 @@ struct ExtractDialog {
     password: String,
 }
 
-/// 檢視加密 ZIP 項目前詢問密碼的對話框狀態。
+/// 封存檔密碼驗證成功後要繼續的動作。
+#[derive(Clone)]
+enum AfterPassword {
+    /// 檢視加密項目。
+    View {
+        inner_path: String,
+        display_name: String,
+    },
+    /// 瀏覽檔名清單已加密的封存檔；`new_tab` 為 `Some(是否切換過去)` 時開新分頁。
+    Open {
+        panel: usize,
+        inner_dir: String,
+        new_tab: Option<bool>,
+    },
+    /// 對游標所在、檔名清單已加密的封存檔開啟解壓對話框。
+    Extract { into_subfolder: bool },
+}
+
+/// 詢問加密封存檔密碼的對話框狀態。
 struct ArchivePasswordDialog {
     zip_path: PathBuf,
-    inner_path: String,
-    display_name: String,
+    next: AfterPassword,
     password: String,
     error: Option<String>,
     /// 首次顯示時讓密碼欄位取得焦點。
@@ -9036,11 +9105,10 @@ enum Modal {
 enum Outcome {
     Keep,
     Close,
-    /// 密碼已驗證並記住，接著開啟檢視視窗。
-    ViewArchiveEntry {
+    /// 密碼已驗證並記住，接著執行 `next`。
+    ArchivePasswordAccepted {
         zip_path: PathBuf,
-        inner_path: String,
-        display_name: String,
+        next: AfterPassword,
     },
     Transfer {
         kind: TransferKind,
@@ -11466,7 +11534,9 @@ fn render_archive_password_dialog(
         .default_width(420.0)
         .show(ctx, |ui| {
             ui.label(tr!("Archive: {}", display_path(&dialog.zip_path)));
-            ui.label(tr!("Encrypted entry: {}", dialog.inner_path));
+            if let AfterPassword::View { inner_path, .. } = &dialog.next {
+                ui.label(tr!("Encrypted entry: {}", inner_path));
+            }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(tr!("Password:"));
@@ -11490,17 +11560,16 @@ fn render_archive_password_dialog(
                 if skin::button(ui, tr!("Cancel")).clicked() {
                     outcome = Outcome::Close;
                 } else if go {
-                    match accept_archive_password(
-                        &dialog.zip_path,
-                        std::slice::from_ref(&dialog.inner_path),
-                        &dialog.password,
-                    ) {
+                    let selections = match &dialog.next {
+                        AfterPassword::View { inner_path, .. } => std::slice::from_ref(inner_path),
+                        _ => &[],
+                    };
+                    match accept_archive_password(&dialog.zip_path, selections, &dialog.password) {
                         Err(err) => dialog.error = Some(err),
                         Ok(()) => {
-                            outcome = Outcome::ViewArchiveEntry {
+                            outcome = Outcome::ArchivePasswordAccepted {
                                 zip_path: dialog.zip_path.clone(),
-                                inner_path: dialog.inner_path.clone(),
-                                display_name: dialog.display_name.clone(),
+                                next: dialog.next.clone(),
                             };
                         }
                     }
@@ -14327,6 +14396,73 @@ mod tests {
             std::fs::read(right.join("aes.txt")).unwrap(),
             b"aes content"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn encrypted_7z_list_asks_password_before_browse_and_extract() {
+        let root = temp_root("encrypted_7z_ui");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        for name in ["a.7z", "b.7z", "c.7z"] {
+            crate::core::archive::tests::write_encrypted_7z(&left.join(name), true);
+        }
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        let answer = |harness: &mut egui_kittest::Harness<'static, App>, text: &str| {
+            match &mut harness.state_mut().modal {
+                Some(Modal::ArchivePassword(dialog)) => dialog.password = text.into(),
+                _ => panic!("password dialog expected"),
+            }
+            harness.key_press(Key::Enter);
+            harness.step();
+            harness.step();
+        };
+
+        // 直接瀏覽：錯誤密碼留在對話框，正確密碼進入封存。
+        harness
+            .state_mut()
+            .open_archive_panel(LEFT, &left.join("a.7z"), "");
+        harness.step();
+        answer(&mut harness, "nope");
+        assert!(matches!(
+            &harness.state().modal,
+            Some(Modal::ArchivePassword(d)) if d.error.is_some()
+        ));
+        assert!(harness.state().panels[LEFT].active_tab().archive.is_none());
+        answer(&mut harness, "secret");
+        assert!(harness.state().modal.is_none());
+        let tab = harness.state().panels[LEFT].active_tab();
+        assert!(tab.archive.is_some());
+        assert!(tab.entries.iter().any(|e| e.name == "aes.txt"));
+
+        // 新分頁：輸入密碼前不建立分頁。
+        let tabs = harness.state().panels[RIGHT].tabs.len();
+        harness
+            .state_mut()
+            .new_archive_tab_panel(RIGHT, &left.join("b.7z"), "", true);
+        assert_eq!(harness.state().panels[RIGHT].tabs.len(), tabs);
+        harness.step();
+        answer(&mut harness, "secret");
+        assert_eq!(harness.state().panels[RIGHT].tabs.len(), tabs + 1);
+        assert!(harness.state().panels[RIGHT].active_tab().archive.is_some());
+
+        // 解壓整個封存檔：先問密碼，再開解壓對話框，且不重複詢問。
+        let app = harness.state_mut();
+        app.active = LEFT;
+        app.navigate_panel(LEFT, &left);
+        let tab = app.panels[LEFT].active_tab_mut();
+        let idx = tab.entries.iter().position(|e| e.name == "c.7z").unwrap();
+        tab.set_cursor(idx);
+        app.start_extract_zip_file(true);
+        harness.step();
+        answer(&mut harness, "secret");
+        assert!(matches!(
+            &harness.state().modal,
+            Some(Modal::Extract(d)) if !d.ask_password && d.selections.len() == 3
+        ));
         let _ = std::fs::remove_dir_all(&root);
     }
 

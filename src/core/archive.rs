@@ -151,15 +151,19 @@ fn zip_err(err: ZipError) -> io::Error {
             io::ErrorKind::PermissionDenied,
             tr!("The entry is encrypted. View (F3) or extract it to enter the password."),
         ),
-        ZipError::InvalidPassword => io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            tr!("Wrong password, or the archive is damaged."),
-        ),
+        ZipError::InvalidPassword => wrong_password_error(),
         err => io::Error::new(io::ErrorKind::InvalidData, err.to_string()),
     }
 }
 
-/// 使用者本次執行期間輸入過的 ZIP 密碼，以封存檔路徑為鍵。只存於記憶體，不寫入設定或日誌。
+pub(super) fn wrong_password_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        tr!("Wrong password, or the archive is damaged."),
+    )
+}
+
+/// 使用者本次執行期間輸入過的 ZIP / 7z 密碼，以封存檔路徑為鍵。只存於記憶體，不寫入設定或日誌。
 static ARCHIVE_PASSWORDS: LazyLock<RwLock<HashMap<PathBuf, String>>> =
     LazyLock::new(RwLock::default);
 
@@ -167,12 +171,24 @@ fn password_key(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn archive_password(path: &Path) -> Option<String> {
+pub(super) fn archive_password(path: &Path) -> Option<String> {
     let guard = ARCHIVE_PASSWORDS.read().ok()?;
     guard.get(&password_key(path)).cloned()
 }
 
-/// ZIP 選取項目的密碼狀態。
+pub(super) fn remember_archive_password(path: &Path, password: &str) {
+    if let Ok(mut guard) = ARCHIVE_PASSWORDS.write() {
+        guard.insert(password_key(path), password.to_string());
+    }
+}
+
+pub(super) fn forget_archive_password(path: &Path) {
+    if let Ok(mut guard) = ARCHIVE_PASSWORDS.write() {
+        guard.remove(&password_key(path));
+    }
+}
+
+/// 封存檔選取項目的密碼狀態。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PasswordStatus {
     /// 沒有加密項目，或密碼正確。
@@ -184,10 +200,10 @@ pub enum PasswordStatus {
 }
 
 /// 驗證密碼時最多完整解密的大小；更大的項目只檢查加密檔頭。
-const MAX_PASSWORD_PROBE_BYTES: u64 = 4 * 1024 * 1024;
+pub(super) const MAX_PASSWORD_PROBE_BYTES: u64 = 4 * 1024 * 1024;
 
-/// 檢查選取的 ZIP 項目能否解密。`candidate` 為使用者新輸入的密碼，驗證成功即記住；
-/// `None` 或空字串則檢查先前記住的密碼。
+/// 檢查選取的 ZIP / 7z 項目能否解密。`candidate` 為使用者新輸入的密碼，驗證成功即記住；
+/// `None` 或空字串則檢查先前記住的密碼。`selections` 為空時只檢查能否列出檔名（7z 可加密檔名）。
 ///
 /// ZipCrypto 檔頭只有 1 byte 可驗證（1/256 誤判），因此挑最小的加密項目完整讀一次以核對 CRC。
 pub fn check_archive_password(
@@ -195,8 +211,13 @@ pub fn check_archive_password(
     selections: &[String],
     candidate: Option<&str>,
 ) -> io::Result<PasswordStatus> {
-    if detect_archive_format(zip_path).unwrap_or(ArchiveFormat::Zip) != ArchiveFormat::Zip {
-        return Ok(PasswordStatus::Ready);
+    let candidate = candidate.filter(|text| !text.is_empty());
+    match detect_archive_format(zip_path).unwrap_or(ArchiveFormat::Zip) {
+        ArchiveFormat::SevenZ => {
+            return archive_ext::check_7z_password(zip_path, selections, candidate);
+        }
+        ArchiveFormat::Zip if !selections.is_empty() => {}
+        _ => return Ok(PasswordStatus::Ready),
     }
     let mut archive = ZipArchive::new(File::open(zip_path)?).map_err(zip_err)?;
     let legacy_enc = detect_archive_encoding(&mut archive);
@@ -221,7 +242,6 @@ pub fn check_archive_password(
     let Some((_, size, idx)) = probe else {
         return Ok(PasswordStatus::Ready);
     };
-    let candidate = candidate.filter(|text| !text.is_empty());
     let Some(password) = candidate
         .map(str::to_string)
         .or_else(|| archive_password(zip_path))
@@ -238,10 +258,8 @@ pub fn check_archive_password(
     {
         return Ok(PasswordStatus::Wrong);
     }
-    if candidate.is_some()
-        && let Ok(mut guard) = ARCHIVE_PASSWORDS.write()
-    {
-        guard.insert(password_key(zip_path), password);
+    if let Some(candidate) = candidate {
+        remember_archive_password(zip_path, candidate);
     }
     Ok(PasswordStatus::Ready)
 }
@@ -257,7 +275,7 @@ fn open_zip_entry<'a>(
 }
 
 /// 在 `dest` 旁建立暫存檔；解壓成功後才取代 `dest`，失敗時不影響既有檔案。
-fn create_extract_temp(dest: &Path) -> io::Result<(File, PathBuf)> {
+pub(super) fn create_extract_temp(dest: &Path) -> io::Result<(File, PathBuf)> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     loop {
         let temp = dest.with_file_name(format!(
@@ -271,6 +289,14 @@ fn create_extract_temp(dest: &Path) -> io::Result<(File, PathBuf)> {
             Err(err) => return Err(err),
         }
     }
+}
+
+/// 以解壓完成的暫存檔取代 `dest`。
+pub(super) fn commit_extract_temp(temp: &Path, dest: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(dest).is_ok() {
+        super::ops::remove_path(dest)?;
+    }
+    fs::rename(temp, dest)
 }
 
 /// 依副檔名與檔頭魔術位元組偵測檔案的封存格式（僅限一般檔案）。
@@ -986,8 +1012,7 @@ fn extract_zip_selection_controlled(
             continue;
         }
 
-        let replace = fs::symlink_metadata(&dest).is_ok();
-        if replace && !policy.should_overwrite(&dest) {
+        if fs::symlink_metadata(&dest).is_ok() && !policy.should_overwrite(&dest) {
             report.skipped += 1;
             state.items_done += 1;
             state.bytes_done += size;
@@ -1003,7 +1028,7 @@ fn extract_zip_selection_controlled(
         let (mut out, temp) = create_extract_temp(&dest).map_err(OpError::Io)?;
         let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
         let mut written = 0u64;
-        let mut result = loop {
+        let result = loop {
             if cancel.load(Ordering::Relaxed) {
                 break Err(OpError::Cancelled(report.clone()));
             }
@@ -1029,10 +1054,9 @@ fn extract_zip_selection_controlled(
             emit(progress, &state, &display_name);
         };
         drop(out);
-        if result.is_ok() && replace {
-            result = super::ops::remove_path(&dest).map_err(OpError::Io);
-        }
-        if let Err(err) = result.and_then(|()| fs::rename(&temp, &dest).map_err(OpError::Io)) {
+        if let Err(err) =
+            result.and_then(|()| commit_extract_temp(&temp, &dest).map_err(OpError::Io))
+        {
             let _ = fs::remove_file(&temp);
             return Err(err);
         }
@@ -1503,6 +1527,137 @@ pub(crate) mod tests {
             b"zipcrypto content"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 建立含明文與加密項目的 7z，密碼為 `secret`；`encrypt_list` 決定是否連檔名清單一起加密。
+    pub(crate) fn write_encrypted_7z(path: &Path, encrypt_list: bool) {
+        use sevenz_rust2::encoder_options::AesEncoderOptions;
+        use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod};
+        let mut writer = ArchiveWriter::create(path).unwrap();
+        writer.set_encrypt_header(encrypt_list);
+        let lzma = || EncoderConfiguration::new(EncoderMethod::LZMA2);
+        let aes = || AesEncoderOptions::new("secret".into()).into();
+        let stored = EncoderConfiguration::new(EncoderMethod::COPY);
+        for (name, body, methods) in [
+            ("plain.txt", "plain", vec![lzma()]),
+            ("dir/stored.txt", "stored content", vec![stored, aes()]),
+            ("aes.txt", "aes content", vec![lzma(), aes()]),
+        ] {
+            writer.set_content_methods(methods);
+            writer
+                .push_archive_entry(ArchiveEntry::new_file(name), Some(body.as_bytes()))
+                .unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn encrypted_7z_lists_and_extracts_with_password() {
+        for encrypt_list in [false, true] {
+            let dir = temp_dir("encrypted_7z");
+            let path = dir.join("enc.7z");
+            let dest = dir.join("out");
+            fs::create_dir_all(&dest).unwrap();
+            write_encrypted_7z(&path, encrypt_list);
+            let check = |sel: &[&str], pw| {
+                let sel: Vec<String> = sel.iter().map(|s| s.to_string()).collect();
+                check_archive_password(&path, &sel, pw).unwrap()
+            };
+            let all = ["plain.txt", "aes.txt", "dir/"];
+
+            if encrypt_list {
+                assert_eq!(check(&[], None), PasswordStatus::Required);
+                assert_eq!(check(&[], Some("nope")), PasswordStatus::Wrong);
+                let err = list_archive_directory(&path, "").unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            } else {
+                // 明文項目不受加密區塊影響。
+                assert_eq!(check(&[], None), PasswordStatus::Ready);
+                assert_eq!(check(&["plain.txt"], None), PasswordStatus::Ready);
+                let data = read_archive_entry(&path, "plain.txt", None).unwrap();
+                assert_eq!(data.bytes, b"plain");
+                let plain = ["plain.txt".to_string()];
+                extract_archive_selection(&path, &plain, &dest, ConflictPolicy::Overwrite).unwrap();
+                let err = read_archive_entry(&path, "aes.txt", None).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            }
+            assert_eq!(check(&all, None), PasswordStatus::Required);
+            for item in ["aes.txt", "dir/"] {
+                assert_eq!(
+                    check(&[item], Some("nope")),
+                    PasswordStatus::Wrong,
+                    "{item}"
+                );
+            }
+            assert_eq!(check(&all, None), PasswordStatus::Required);
+
+            // 記住的密碼錯誤時（例如檔案被換掉）：保留既有檔案，並重新詢問密碼。
+            fs::write(dest.join("aes.txt"), b"keep me").unwrap();
+            let selections = all.map(String::from);
+            let extract =
+                || extract_archive_selection(&path, &selections, &dest, ConflictPolicy::Overwrite);
+            remember_archive_password(&path, "nope");
+            assert!(extract().is_err());
+            assert_eq!(fs::read(dest.join("aes.txt")).unwrap(), b"keep me");
+            assert!(matches!(
+                check(&all, None),
+                PasswordStatus::Required | PasswordStatus::Wrong
+            ));
+
+            assert_eq!(check(&all, Some("secret")), PasswordStatus::Ready);
+            assert_eq!(check(&all, None), PasswordStatus::Ready);
+            assert_eq!(list_archive_directory(&path, "").unwrap().len(), 4);
+            let data = read_archive_entry(&path, "dir/stored.txt", None).unwrap();
+            assert_eq!(data.bytes, b"stored content");
+            assert_eq!(extract().unwrap().copied_files, 3);
+            assert_eq!(fs::read(dest.join("aes.txt")).unwrap(), b"aes content");
+            assert_eq!(fs::read_dir(&dest).unwrap().count(), 3);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn damaged_7z_and_zst_keep_existing_file_on_overwrite() {
+        for (format, name) in [
+            (PackFormat::SevenZ, "bad.7z"),
+            (PackFormat::TarZst, "bad.tar.zst"),
+            (PackFormat::Zst, "a.txt.zst"),
+        ] {
+            let dir = temp_dir("damaged_other");
+            let dest = dir.join("out");
+            fs::create_dir_all(&dest).unwrap();
+            // 不可壓縮的內容，確保壞掉的位置落在檔案資料而非標頭。
+            let mut seed = 1u32;
+            let body: Vec<u8> = std::iter::repeat_with(|| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            })
+            .take(600_000)
+            .collect();
+            fs::write(dir.join("a.txt"), &body).unwrap();
+            let path = dir.join(name);
+            let opts = PackOptions {
+                format,
+                compress: false,
+                ..Default::default()
+            };
+            create_archive(&path, &[dir.join("a.txt")], &opts).unwrap();
+            let mut bytes = fs::read(&path).unwrap();
+            if format == PackFormat::SevenZ {
+                bytes[300_000] ^= 0xFF;
+            } else {
+                bytes.truncate(300_000);
+            }
+            fs::write(&path, bytes).unwrap();
+            fs::write(dest.join("a.txt"), b"keep me").unwrap();
+            let selection = ["a.txt".to_string()];
+            let result =
+                extract_archive_selection(&path, &selection, &dest, ConflictPolicy::Overwrite);
+            assert!(result.is_err(), "{name}");
+            assert_eq!(fs::read(dest.join("a.txt")).unwrap(), b"keep me", "{name}");
+            assert_eq!(fs::read_dir(&dest).unwrap().count(), 1, "{name}");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

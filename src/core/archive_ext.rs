@@ -13,14 +13,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sevenz_rust2::encoder_options::AesEncoderOptions;
 use sevenz_rust2::{
-    ArchiveEntry as SevenZEntry, ArchiveReader as SevenZReader, ArchiveWriter as SevenZWriter,
-    EncoderConfiguration, EncoderMethod, EntryDecision, NtTime, Password,
+    Archive as SevenZArchive, ArchiveEntry as SevenZEntry, ArchiveWriter as SevenZWriter,
+    BlockDecoder, EncoderConfiguration, EncoderMethod, NtTime, Password,
 };
 
 use super::archive::{
-    ArchiveEntryData, COPY_BUFFER_BYTES, PackItem, RawArchiveEntry, emit,
-    ensure_no_symlink_ancestor, is_macos_metadata_entry, normalize_nfc, normalized_archive_name,
-    safe_relative_path, selection_matches,
+    ArchiveEntryData, COPY_BUFFER_BYTES, MAX_PASSWORD_PROBE_BYTES, PackItem, PasswordStatus,
+    RawArchiveEntry, archive_password, commit_extract_temp, create_extract_temp, emit,
+    ensure_no_symlink_ancestor, forget_archive_password, is_macos_metadata_entry, normalize_nfc,
+    normalized_archive_name, remember_archive_password, safe_relative_path, selection_matches,
+    wrong_password_error,
 };
 use super::ops::{ConflictPolicy, JobProgress, OpError, OpReport, ProgressFn};
 use super::platform::local_datetime_to_system_time;
@@ -131,6 +133,7 @@ pub(super) fn read_limited(
 }
 
 /// 將封存項目串流寫入目標檔案，支援取消、`EINTR` 重試與可選宣告大小上限檢查。
+/// 先寫入暫存檔，成功後才取代既有目標；失敗或取消時保留原檔。
 #[allow(clippy::too_many_arguments)]
 fn stream_extract_file(
     reader: &mut dyn Read,
@@ -145,7 +148,7 @@ fn stream_extract_file(
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(OpError::Io)?;
     }
-    let mut out = File::create(dest).map_err(OpError::Io)?;
+    let (mut out, temp) = create_extract_temp(dest).map_err(OpError::Io)?;
     let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
     let mut written = 0u64;
     let result = loop {
@@ -175,8 +178,13 @@ fn stream_extract_file(
         emit(progress, state, display_name);
     };
     drop(out);
+    let result = result.and_then(|written| {
+        commit_extract_temp(&temp, dest)
+            .map(|()| written)
+            .map_err(OpError::Io)
+    });
     if result.is_err() {
-        let _ = fs::remove_file(dest);
+        let _ = fs::remove_file(&temp);
     }
     result
 }
@@ -211,7 +219,189 @@ impl Read for ProgressReader<'_> {
 // =========================================================================
 
 fn sevenz_err(err: sevenz_rust2::Error) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, err.to_string())
+    match err {
+        sevenz_rust2::Error::PasswordRequired => io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            tr!("The entry is encrypted. View (F3) or extract it to enter the password."),
+        ),
+        sevenz_rust2::Error::MaybeBadPassword(_) => wrong_password_error(),
+        err => io::Error::new(io::ErrorKind::InvalidData, err.to_string()),
+    }
+}
+
+/// 錯誤是否與密碼無關（格式不支援或超出記憶體上限）。
+fn sevenz_unsupported(err: &sevenz_rust2::Error) -> bool {
+    use sevenz_rust2::Error;
+    matches!(
+        err,
+        Error::UnsupportedCompressionMethod(_)
+            | Error::Unsupported(_)
+            | Error::ExternalUnsupported
+            | Error::MaxMemLimited { .. }
+    )
+}
+
+/// 已開啟的 7z；`password` 為本次執行期間記住的密碼，沒有則為空密碼。
+struct OpenSevenZ {
+    archive: SevenZArchive,
+    source: File,
+    password: Password,
+}
+
+impl OpenSevenZ {
+    fn open(path: &Path, password: Option<&str>) -> Result<Self, sevenz_rust2::Error> {
+        let password = password.map_or_else(Password::empty, Password::from);
+        let mut source = File::open(path)?;
+        let archive = SevenZArchive::read(&mut source, &password)?;
+        Ok(Self {
+            archive,
+            source,
+            password,
+        })
+    }
+
+    /// 依序解碼含有 `wanted` 項目的區塊；`each` 回傳 `false` 即停止。
+    /// 不需要的區塊完全不解碼，因此明文項目不受其他加密區塊影響。
+    fn for_each_entry(
+        &mut self,
+        wanted: impl Fn(&SevenZEntry) -> bool,
+        mut each: impl FnMut(&SevenZEntry, &mut dyn Read) -> Result<bool, sevenz_rust2::Error>,
+    ) -> Result<(), sevenz_rust2::Error> {
+        let files = &self.archive.files;
+        let block_of = &self.archive.stream_map.file_block_index;
+        let mut blocks = vec![false; self.archive.blocks.len()];
+        for (file, block) in files.iter().zip(block_of) {
+            if let Some(block) = *block
+                && wanted(file)
+            {
+                blocks[block] = true;
+            }
+        }
+        for (block, _) in blocks.iter().enumerate().filter(|(_, needed)| **needed) {
+            if !self.block(block).for_each_entries(&mut each)? {
+                return Ok(());
+            }
+        }
+        // 空檔與資料夾不屬於任何區塊。
+        for (file, block) in self
+            .archive
+            .files
+            .iter()
+            .zip(&self.archive.stream_map.file_block_index)
+        {
+            if block.is_none() && !each(file, &mut io::empty())? {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    fn block(&mut self, index: usize) -> BlockDecoder<'_, File> {
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(256) as u32);
+        BlockDecoder::new(
+            threads,
+            index,
+            &self.archive,
+            &self.password,
+            &mut self.source,
+        )
+    }
+}
+
+/// 正規化後的項目名稱與是否為資料夾。
+fn sevenz_name(entry: &SevenZEntry) -> (String, bool) {
+    let raw_name = normalize_nfc(entry.name());
+    let is_dir = entry.is_directory() || raw_name.ends_with('/') || raw_name.ends_with('\\');
+    (normalized_archive_name(&raw_name), is_dir)
+}
+
+/// 檢查選取的 7z 項目能否解密，`selections` 為空則只檢查檔名清單。規則同 `check_archive_password`。
+///
+/// 7z 沒有密碼驗證欄位，只能解碼內容核對 CRC；挑選起始項目最小的加密區塊以減少解碼量。
+/// 超過 `MAX_PASSWORD_PROBE_BYTES` 且未壓縮的項目無法在此確認，留待解壓時由 CRC 擋下。
+pub(super) fn check_7z_password(
+    path: &Path,
+    selections: &[String],
+    candidate: Option<&str>,
+) -> io::Result<PasswordStatus> {
+    let password = candidate
+        .map(str::to_string)
+        .or_else(|| archive_password(path));
+    let (mut opened, list_encrypted) = match OpenSevenZ::open(path, None) {
+        Ok(opened) => (opened, false),
+        Err(sevenz_rust2::Error::PasswordRequired) => {
+            let Some(password) = password.as_deref() else {
+                return Ok(PasswordStatus::Required);
+            };
+            match OpenSevenZ::open(path, Some(password)) {
+                Ok(opened) => (opened, true),
+                Err(err) if sevenz_unsupported(&err) => return Err(sevenz_err(err)),
+                Err(_) => return Ok(PasswordStatus::Wrong),
+            }
+        }
+        Err(err) => return Err(sevenz_err(err)),
+    };
+
+    let archive = &opened.archive;
+    let block_of = &archive.stream_map.file_block_index;
+    let probe = archive
+        .files
+        .iter()
+        .enumerate()
+        .filter(|(idx, entry)| {
+            let (inner, is_dir) = sevenz_name(entry);
+            entry.has_stream()
+                && archive.is_file_encrypted(*idx)
+                && !is_macos_metadata_entry(&inner)
+                && selection_matches(selections, &inner, is_dir)
+        })
+        .filter_map(|(idx, _)| {
+            let block = block_of[idx]?;
+            let first = block_of.iter().position(|b| *b == Some(block))?;
+            Some((archive.files[first].size(), block))
+        })
+        .min();
+    if let Some((_, block)) = probe {
+        let Some(password) = password.as_deref() else {
+            return Ok(PasswordStatus::Required);
+        };
+        opened.password = Password::from(password);
+        let result = opened.block(block).for_each_entries(&mut |entry, stream| {
+            if !entry.has_stream() {
+                return Ok(true);
+            }
+            // 多讀 1 byte 才會讀到結尾並觸發 CRC 核對。
+            io::copy(
+                &mut stream.take(MAX_PASSWORD_PROBE_BYTES + 1),
+                &mut io::sink(),
+            )?;
+            Ok(false)
+        });
+        match result {
+            Ok(_) => {}
+            Err(err) if sevenz_unsupported(&err) => return Err(sevenz_err(err)),
+            Err(_) => return Ok(PasswordStatus::Wrong),
+        }
+    }
+    if (list_encrypted || probe.is_some())
+        && let Some(candidate) = candidate
+    {
+        remember_archive_password(path, candidate);
+    }
+    Ok(PasswordStatus::Ready)
+}
+
+/// 使用密碼解碼時的 CRC 錯誤代表密碼可能錯誤：忘記該密碼，下次重新詢問。
+fn sevenz_data_err(path: &Path, password: Option<&str>, err: io::Error) -> io::Error {
+    let bad_data = err.kind() == io::ErrorKind::PermissionDenied
+        || err
+            .get_ref()
+            .is_some_and(|inner| inner.is::<sevenz_rust2::Error>());
+    if password.is_some() && bad_data {
+        forget_archive_password(path);
+        return wrong_password_error();
+    }
+    err
 }
 
 fn sevenz_modified(entry: &SevenZEntry) -> Option<SystemTime> {
@@ -224,15 +414,20 @@ fn sevenz_modified(entry: &SevenZEntry) -> Option<SystemTime> {
 
 /// 列出 7z 封存檔內的所有有效項目。
 pub(super) fn list_7z_entries(path: &Path) -> io::Result<Vec<RawArchiveEntry>> {
-    let reader = SevenZReader::open(path, Password::empty()).map_err(sevenz_err)?;
+    let opened =
+        OpenSevenZ::open(path, archive_password(path).as_deref()).map_err(|err| match err {
+            sevenz_rust2::Error::PasswordRequired => io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                tr!("The file list is encrypted. Open the archive to enter the password."),
+            ),
+            err => sevenz_err(err),
+        })?;
     let mut out = Vec::new();
-    for entry in &reader.archive().files {
+    for entry in &opened.archive.files {
         if entry.is_anti_item() {
             continue;
         }
-        let raw_name = normalize_nfc(entry.name());
-        let is_dir = entry.is_directory() || raw_name.ends_with('/') || raw_name.ends_with('\\');
-        let inner = normalized_archive_name(&raw_name);
+        let (inner, is_dir) = sevenz_name(entry);
         if inner.is_empty() || is_macos_metadata_entry(&inner) {
             continue;
         }
@@ -253,23 +448,23 @@ pub(super) fn read_7z_entry(
     max_bytes: Option<u64>,
 ) -> io::Result<ArchiveEntryData> {
     let target = normalize_nfc(&normalized_archive_name(name));
-    let mut reader = SevenZReader::open(path, Password::empty()).map_err(sevenz_err)?;
+    let password = archive_password(path);
+    let mut opened = OpenSevenZ::open(path, password.as_deref()).map_err(sevenz_err)?;
     let mut found: Option<io::Result<ArchiveEntryData>> = None;
-    let iter_res = reader.for_each_entries_with_decision(|entry, stream| {
-        if entry.is_anti_item() || entry.is_directory() {
-            return Ok(EntryDecision::Continue);
-        }
-        let inner = normalized_archive_name(&normalize_nfc(entry.name()));
-        if inner != target {
-            return Ok(EntryDecision::Continue);
+    let is_target = |entry: &SevenZEntry| {
+        !entry.is_anti_item() && !entry.is_directory() && sevenz_name(entry).0 == target
+    };
+    let iter_res = opened.for_each_entry(is_target, |entry, stream| {
+        if !is_target(entry) {
+            return Ok(true);
         }
         found = Some(read_limited(stream, entry.size(), max_bytes));
-        Ok(EntryDecision::Stop)
+        Ok(false)
     });
     if let Some(res) = found {
-        return res;
+        return res.map_err(|err| sevenz_data_err(path, password.as_deref(), err));
     }
-    iter_res.map_err(sevenz_err)?;
+    iter_res.map_err(|err| sevenz_data_err(path, password.as_deref(), sevenz_err(err)))?;
     Err(io::Error::new(
         io::ErrorKind::NotFound,
         tr!("Entry not found in archive: {}", name),
@@ -310,31 +505,34 @@ pub(super) fn extract_7z_controlled(
 
     let mut report = OpReport::default();
     let mut op_error: Option<OpError> = None;
-    let mut reader = SevenZReader::open(archive_path, Password::empty())
+    let password = archive_password(archive_path);
+    let mut opened = OpenSevenZ::open(archive_path, password.as_deref())
         .map_err(|e| OpError::Io(sevenz_err(e)))?;
+    let wanted = |entry: &SevenZEntry| {
+        let (inner, is_dir) = sevenz_name(entry);
+        !entry.is_anti_item() && selection_matches(selections, &inner, is_dir)
+    };
 
-    let iter_res = reader.for_each_entries_with_decision(|entry, stream| {
+    let iter_res = opened.for_each_entry(wanted, |entry, stream| {
         if cancel.load(Ordering::Relaxed) {
             op_error = Some(OpError::Cancelled(report.clone()));
-            return Ok(EntryDecision::Stop);
+            return Ok(false);
         }
         if entry.is_anti_item() {
-            return Ok(EntryDecision::Continue);
+            return Ok(true);
         }
-        let raw_name = normalize_nfc(entry.name());
-        let is_dir = entry.is_directory() || raw_name.ends_with('/') || raw_name.ends_with('\\');
-        let inner = normalized_archive_name(&raw_name);
+        let (inner, is_dir) = sevenz_name(entry);
         if inner.is_empty() || is_macos_metadata_entry(&inner) || !selected_names.remove(&inner) {
-            return Ok(EntryDecision::Continue);
+            return Ok(true);
         }
         let Some(rel) = safe_relative_path(&inner) else {
-            return Ok(EntryDecision::Continue);
+            return Ok(true);
         };
         let dest = dest_dir.join(&rel);
         let display_name = rel.to_string_lossy().into_owned();
         if let Err(err) = ensure_no_symlink_ancestor(dest_dir, &rel) {
             op_error = Some(OpError::Io(err));
-            return Ok(EntryDecision::Stop);
+            return Ok(false);
         }
 
         if is_dir {
@@ -344,41 +542,30 @@ pub(super) fn extract_7z_controlled(
                 if policy.should_overwrite(&dest) {
                     if let Err(err) = super::ops::remove_path(&dest) {
                         op_error = Some(OpError::Io(err));
-                        return Ok(EntryDecision::Stop);
+                        return Ok(false);
                     }
                 } else {
                     report.skipped += 1;
                     state.items_done += 1;
                     emit(progress, &state, &display_name);
-                    return Ok(EntryDecision::Continue);
+                    return Ok(true);
                 }
             }
             if let Err(err) = fs::create_dir_all(&dest) {
                 op_error = Some(OpError::Io(err));
-                return Ok(EntryDecision::Stop);
+                return Ok(false);
             }
             state.items_done += 1;
             emit(progress, &state, &display_name);
-            return Ok(if selected_names.is_empty() {
-                EntryDecision::Stop
-            } else {
-                EntryDecision::Continue
-            });
+            return Ok(!selected_names.is_empty());
         }
 
-        if fs::symlink_metadata(&dest).is_ok() {
-            if policy.should_overwrite(&dest) {
-                if let Err(err) = super::ops::remove_path(&dest) {
-                    op_error = Some(OpError::Io(err));
-                    return Ok(EntryDecision::Stop);
-                }
-            } else {
-                report.skipped += 1;
-                state.items_done += 1;
-                state.bytes_done = state.bytes_done.saturating_add(entry.size());
-                emit(progress, &state, &display_name);
-                return Ok(EntryDecision::Continue);
-            }
+        if fs::symlink_metadata(&dest).is_ok() && !policy.should_overwrite(&dest) {
+            report.skipped += 1;
+            state.items_done += 1;
+            state.bytes_done = state.bytes_done.saturating_add(entry.size());
+            emit(progress, &state, &display_name);
+            return Ok(true);
         }
 
         match stream_extract_file(
@@ -396,23 +583,22 @@ pub(super) fn extract_7z_controlled(
                 report.copied_bytes = report.copied_bytes.saturating_add(written);
                 state.items_done += 1;
                 emit(progress, &state, &display_name);
-                if selected_names.is_empty() {
-                    Ok(EntryDecision::Stop)
-                } else {
-                    Ok(EntryDecision::Continue)
-                }
+                Ok(!selected_names.is_empty())
             }
             Err(err) => {
                 op_error = Some(err);
-                Ok(EntryDecision::Stop)
+                Ok(false)
             }
         }
     });
 
-    if let Some(err) = op_error {
-        return Err(err);
+    let data_err = |err| OpError::Io(sevenz_data_err(archive_path, password.as_deref(), err));
+    match op_error {
+        Some(OpError::Io(err)) => return Err(data_err(err)),
+        Some(err) => return Err(err),
+        None => {}
     }
-    iter_res.map_err(|e| OpError::Io(sevenz_err(e)))?;
+    iter_res.map_err(|e| data_err(sevenz_err(e)))?;
     emit(progress, &state, "");
     Ok(report)
 }
@@ -655,16 +841,12 @@ pub(super) fn extract_tar_zst_controlled(
         }
 
         let size = entry.size();
-        if fs::symlink_metadata(&dest).is_ok() {
-            if policy.should_overwrite(&dest) {
-                super::ops::remove_path(&dest).map_err(OpError::Io)?;
-            } else {
-                report.skipped += 1;
-                state.items_done += 1;
-                state.bytes_done = state.bytes_done.saturating_add(size);
-                emit(progress, &state, &display_name);
-                continue;
-            }
+        if fs::symlink_metadata(&dest).is_ok() && !policy.should_overwrite(&dest) {
+            report.skipped += 1;
+            state.items_done += 1;
+            state.bytes_done = state.bytes_done.saturating_add(size);
+            emit(progress, &state, &display_name);
+            continue;
         }
 
         #[cfg(unix)]
@@ -892,15 +1074,11 @@ pub(super) fn extract_zst_controlled(
     emit(progress, &state, &display_name);
 
     let mut report = OpReport::default();
-    if fs::symlink_metadata(&dest).is_ok() {
-        if policy.should_overwrite(&dest) {
-            super::ops::remove_path(&dest).map_err(OpError::Io)?;
-        } else {
-            report.skipped += 1;
-            state.items_done = 1;
-            emit(progress, &state, &display_name);
-            return Ok(report);
-        }
+    if fs::symlink_metadata(&dest).is_ok() && !policy.should_overwrite(&dest) {
+        report.skipped += 1;
+        state.items_done = 1;
+        emit(progress, &state, &display_name);
+        return Ok(report);
     }
 
     let file = File::open(archive_path).map_err(OpError::Io)?;
@@ -1732,19 +1910,12 @@ pub(super) fn extract_rar_controlled(
             emit(progress, &state, &display_name);
             continue;
         }
-        if fs::symlink_metadata(&dest).is_ok() {
-            if policy.should_overwrite(&dest) {
-                if let Err(err) = super::ops::remove_path(&dest) {
-                    let _ = fs::remove_dir_all(&stage);
-                    return Err(OpError::Io(err));
-                }
-            } else {
-                report.skipped += 1;
-                state.items_done += 1;
-                state.bytes_done = state.bytes_done.saturating_add(size);
-                emit(progress, &state, &display_name);
-                continue;
-            }
+        if fs::symlink_metadata(&dest).is_ok() && !policy.should_overwrite(&dest) {
+            report.skipped += 1;
+            state.items_done += 1;
+            state.bytes_done = state.bytes_done.saturating_add(size);
+            emit(progress, &state, &display_name);
+            continue;
         }
         if let Some(parent) = dest.parent()
             && let Err(err) = fs::create_dir_all(parent)
@@ -1752,10 +1923,17 @@ pub(super) fn extract_rar_controlled(
             let _ = fs::remove_dir_all(&stage);
             return Err(OpError::Io(err));
         }
-        // 同磁碟區直接 rename，跨磁碟區退回 copy。
-        if fs::rename(&src, &dest).is_err()
-            && let Err(err) = fs::copy(&src, &dest)
-        {
+        // 同磁碟區直接 rename，跨磁碟區退回 copy；完成後才取代既有檔案。
+        let placed = create_extract_temp(&dest).and_then(|(file, temp)| {
+            drop(file);
+            fs::rename(&src, &temp)
+                .or_else(|_| fs::copy(&src, &temp).map(|_| ()))
+                .and_then(|()| commit_extract_temp(&temp, &dest))
+                .inspect_err(|_| {
+                    let _ = fs::remove_file(&temp);
+                })
+        });
+        if let Err(err) = placed {
             let _ = fs::remove_dir_all(&stage);
             return Err(OpError::Io(err));
         }

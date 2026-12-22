@@ -347,7 +347,7 @@
 ## 4. 後續待辦（建議順序）
 
 1. **外掛與設定匯入**：`wincmd.ini` 其他設定（目錄熱清單已完成）或外掛介面。
-2. **封存與系統整合補強**：原生 Shell icon、加密 7z 的開啟與解壓（加密 ZIP 解壓已完成，見 `check_archive_password`）、建立加密 ZIP。
+2. **封存與系統整合補強**：原生 Shell icon、建立加密 ZIP（加密 ZIP / 7z 的開啟與解壓已完成，見 `check_archive_password`）；提高建立加密 7z 時的金鑰衍生次數（`sevenz-rust2` 預設 2^8，7-Zip 為 2^19）。
 3. **遠端連線進階補強**：SFTP 互動式 `known_hosts` 主機指紋驗證、書籤拖曳排序與斷點續傳（`REST`）。
 4. **選單 / 系統匣驗證與補強**：在 macOS 編譯並實測 `menu_macos.rs` / `tray.rs`（並重跑完整測試確認大小寫修改）；在 GNOME（AppMenu 擴充套件）與 KDE（X11）實測全域選單註冊；KDE Wayland 的 `org_kde_kwin_appmenu` 協定尚未支援。
 
@@ -474,7 +474,7 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 
 ## 9. 其他已知限制 / 下一階段可選
 
-- 尚未做：原生 Shell icon、WLX/WCX/WFX/WDX 外掛 ABI、`wincmd.ini` 熱清單以外的設定匯入、加密 7z 開啟／解壓、建立加密 ZIP、Compare file lists 差異對話框、Sync symlink。
+- 尚未做：原生 Shell icon、WLX/WCX/WFX/WDX 外掛 ABI、`wincmd.ini` 熱清單以外的設定匯入、建立加密 ZIP、Compare file lists 差異對話框、Sync symlink。
 - Compare by content 現況：原版四條選取規則均已支援（`pick_compare_pair`）；一次只顯示一組配對；同名比對沿用 `eq_ignore_ascii_case`。
 - Shift+F5 限制：單選才可改名（多選沿用目標資料夾模式）；不支援封存內使用。
 - 設定畫面限制：已完整提供七大分頁（含斜體、工具列自訂、自訂欄位與各面板檢視／分割比例）；只影響比例字型（等寬字型維持內建）；粗體／斜體依賴同家族有安裝對應字型檔，找不到時優雅退回並提示。

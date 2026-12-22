@@ -40,7 +40,7 @@ A **Rust** re-creation of a Total Commander-style dual-pane file manager (clean-
 ### Multi-format archives (ZIP / 7z / tar.zst / zst / RAR)
 - **Open formats built in with pure Rust**:
   - **ZIP (`.zip`)**: `zip` crate (Stored / Deflate). Cross-platform file name encoding detection (UTF-8 / `chardetng` Big5 / GBK / Shift-JIS / CP437), Unicode NFC normalization and `__MACOSX` filtering. Encrypted ZIP files (AES / ZipCrypto) can be browsed, viewed and extracted; passwords are kept in memory only.
-  - **7z (`.7z`)**: pure-Rust `sevenz-rust2` for browsing, single-file reading, extraction and packing (LZMA2 / COPY, with optional AES-256 password encryption).
+  - **7z (`.7z`)**: pure-Rust `sevenz-rust2` for browsing, single-file reading, extraction and packing (LZMA2 / COPY, with optional AES-256 password encryption). Encrypted 7z files, including those with an encrypted file list, can be opened and extracted (the password is kept in memory only).
   - **tar.zst / zst (`.tar.zst` / `.tzst` / `.zst`)**: pure-Rust `zstd` + `tar` for browsing, single-file reading, extraction and packing.
 - **RAR (`.rar`) external tool strategy** (following Total Commander convention):
   - **Packing and encryption**: run through the external `rar` program (supports `-hp` header and data encryption; set the path in "Settings > Archives" or let it auto-detect).
@@ -211,7 +211,7 @@ src/
 - The background queue runs jobs one after another; jobs never run in parallel.
 - Remote connections: SFTP does not verify the server host key yet (there is no known_hosts confirmation dialog), so connect only to trusted hosts. Plain FTP is not encrypted.
 - Moving to Recycle Bin / Trash can be cancelled only per top-level item. On macOS, moving to Trash across volumes reports an error, and the file clipboard works through `osascript`.
-- Browsing inside archives is read-only (no direct delete / rename / add; extract first). RAR packing and encryption depend on the external `rar` program. Encrypted ZIP files can be extracted but not created, and encrypted 7z files cannot be opened or extracted in the app yet.
+- Browsing inside archives is read-only (no direct delete / rename / add; extract first). RAR packing and encryption depend on the external `rar` program. Encrypted ZIP files can be extracted but not created.
 - Quick View / Lister image support covers PNG / JPEG / GIF (first frame) / BMP / WebP. Video / audio / PDF are not supported.
 - Find Files does not search inside archives, does not follow symlinks and does not support regular expressions.
 - Compare by content: text line diff is capped at 4 MiB; comparisons involving an archive entry are limited to 64 MiB per file. Compare file lists checks only size and modification time and skips symlinks; with subfolders it marks whole folders, so review the conflict list when copying. Synchronize directories skips symlinks, and deletion is permanent with no undo when the Recycle Bin / Trash option is off.
