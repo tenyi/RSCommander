@@ -348,7 +348,7 @@
 
 1. **外掛與設定匯入**：`wincmd.ini` 其他設定（目錄熱清單已完成）或外掛介面。
 2. **封存與系統整合補強**：原生 Shell icon（加密 ZIP / 7z 的建立、開啟與解壓已完成，見 `check_archive_password`）。
-3. **遠端連線進階補強**：SFTP 互動式 `known_hosts` 主機指紋驗證、書籤拖曳排序與斷點續傳（`REST`）。
+3. **遠端連線進階補強**：（`known_hosts` 主機金鑰驗證已完成，見 `verify_host_key`）書籤拖曳排序與斷點續傳（`REST`）。
 4. **選單 / 系統匣驗證與補強**：在 macOS 編譯並實測 `menu_macos.rs` / `tray.rs`（並重跑完整測試確認大小寫修改）；在 GNOME（AppMenu 擴充套件）與 KDE（X11）實測全域選單註冊；KDE Wayland 的 `org_kde_kwin_appmenu` 協定尚未支援。
 
 ## 5. 重要程式位置 / 架構速查

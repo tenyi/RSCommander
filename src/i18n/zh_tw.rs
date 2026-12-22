@@ -1813,6 +1813,30 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ),
     ("SFTP authentication failed.", "SFTP 驗證失敗。"),
     (
+        "The host key of {} is not trusted yet: {}",
+        "尚未信任 {} 的主機金鑰：{}",
+    ),
+    ("Home folder not found.", "找不到使用者資料夾。"),
+    (
+        "WARNING: the host key of {} has changed. Someone may be intercepting the connection. New key: {}. If the change is expected, remove the old entry from {} and connect again.",
+        "警告：{} 的主機金鑰已變更，連線可能遭人攔截。新金鑰：{}。若確定是正常變更，請先從 {} 移除舊紀錄再重新連線。",
+    ),
+    ("Cannot read known_hosts: {}", "無法讀取 known_hosts：{}"),
+    (
+        "Confirm the server host key to continue.",
+        "請確認伺服器主機金鑰以繼續。",
+    ),
+    (
+        "First connection to {}. Check that this fingerprint matches the server:",
+        "首次連線至 {}。請核對此指紋與伺服器相符：",
+    ),
+    (
+        "WARNING: a different type of key is recorded for this host. Continue only if you know the server changed.",
+        "警告：此主機已有其他類型的金鑰紀錄。確定伺服器有更換金鑰時才繼續。",
+    ),
+    ("Trust and Connect", "信任並連線"),
+    ("Cannot save the host key: {}", "無法儲存主機金鑰：{}"),
+    (
         "Remote item\n{}\nPress F3 to view.",
         "遠端項目\n{}\n請按 F3 檢視內容。",
     ),
