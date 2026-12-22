@@ -227,8 +227,8 @@ src/
 - 封存內瀏覽為唯讀（不支援直接刪除／改名／新增，須先解壓）；RAR 壓縮與加密依賴外部 `rar` 程式。
 - Quick View / Lister 圖片支援 PNG / JPEG / GIF（首幀）/ BMP / WebP，不支援影片／音訊／PDF。
 - Find Files 不搜尋封存內部、不跟隨 symlink、不支援正則表達式。
-- Compare by content 文字逐行 diff 上限 4 MiB，與封存檔內項目比對時單檔上限 64 MiB；Compare file lists 只看檔案大小與修改時間並略過 symlink，含子資料夾時標記整個資料夾，複製時請留意衝突清單；Synchronize directories 略過 symlink，取消「移至資源回收筒／垃圾桶」選項時為永久刪除無 undo。
-- 尚未實作：WLX / WCX / WFX / WDX 外掛介面、`wincmd.ini` 其他設定匯入（目前只支援目錄熱清單）、原生 Shell 圖示。
+- Compare by content 文字逐行 diff 上限 4 MiB，與封存檔內項目比對時單檔上限 64 MiB；Compare file lists 只看檔案大小與修改時間並略過 symlink，含子資料夾時標記整個資料夾，複製時請留意衝突清單；Synchronize directories 略過 symlink 並顯示略過數量，取消「移至資源回收筒／垃圾桶」選項時為永久刪除無 undo。
+- 尚未實作：`wincmd.ini` 其他設定匯入（目前只支援目錄熱清單）。不支援 WLX / WCX / WFX / WDX 外掛與原生 Shell 圖示。
 
 ## 授權與貢獻
 

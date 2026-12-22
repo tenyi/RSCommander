@@ -346,8 +346,8 @@
 
 ## 4. 後續待辦（建議順序）
 
-1. **外掛與設定匯入**：`wincmd.ini` 其他設定（目錄熱清單已完成）或外掛介面。
-2. **封存與系統整合補強**：原生 Shell icon（加密 ZIP / 7z 的建立、開啟與解壓已完成，見 `check_archive_password`）。
+1. **外掛與設定匯入**：`wincmd.ini` 其他設定（目錄熱清單已完成）。不做原版外掛 ABI（只適用 Windows，且會在程式內執行第三方程式碼）。
+2. **封存與系統整合補強**：加密 ZIP / 7z 的建立、開啟與解壓已完成（見 `check_archive_password`）。維持擬物化圖示，不做原生 Shell icon。
 3. **遠端連線進階補強**：（`known_hosts` 主機金鑰驗證與下載續傳已完成，見 `verify_host_key`、`PartialDownload`）上傳續傳。
 4. **選單 / 系統匣驗證與補強**：在 macOS 編譯並實測 `menu_macos.rs` / `tray.rs`（並重跑完整測試確認大小寫修改）；在 GNOME（AppMenu 擴充套件）與 KDE（X11）實測全域選單註冊；KDE Wayland 的 `org_kde_kwin_appmenu` 協定尚未支援。
 
@@ -474,7 +474,8 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 
 ## 9. 其他已知限制 / 下一階段可選
 
-- 尚未做：原生 Shell icon、WLX/WCX/WFX/WDX 外掛 ABI、`wincmd.ini` 熱清單以外的設定匯入、Compare file lists 差異對話框、Sync symlink。
+- 尚未做：`wincmd.ini` 熱清單以外的設定匯入、Compare file lists 差異對話框。
+- 決定不做：原生 Shell icon、WLX/WCX/WFX/WDX 外掛 ABI；Synchronize directories 維持略過 symlink，只顯示略過數量。
 - Compare by content 現況：原版四條選取規則均已支援（`pick_compare_pair`）；一次只顯示一組配對；同名比對沿用 `eq_ignore_ascii_case`。
 - Shift+F5 限制：單選才可改名（多選沿用目標資料夾模式）；不支援封存內使用。
 - 設定畫面限制：已完整提供七大分頁（含斜體、工具列自訂、自訂欄位與各面板檢視／分割比例）；只影響比例字型（等寬字型維持內建）；粗體／斜體依賴同家族有安裝對應字型檔，找不到時優雅退回並提示。

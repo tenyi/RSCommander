@@ -215,7 +215,7 @@ src/
 - Quick View / Lister image support covers PNG / JPEG / GIF (first frame) / BMP / WebP. Video / audio / PDF are not supported.
 - Find Files does not search inside archives, does not follow symlinks and does not support regular expressions.
 - Compare by content: text line diff is capped at 4 MiB; comparisons involving an archive entry are limited to 64 MiB per file. Compare file lists checks only size and modification time and skips symlinks; with subfolders it marks whole folders, so review the conflict list when copying. Synchronize directories skips symlinks, and deletion is permanent with no undo when the Recycle Bin / Trash option is off.
-- Not yet implemented: WLX / WCX / WFX / WDX plugin interfaces, importing other `wincmd.ini` settings (only the directory hotlist is supported, via Directory Hotlist > Manage), native shell icons.
+- Not yet implemented: importing other `wincmd.ini` settings (only the directory hotlist is supported, via Directory Hotlist > Manage). WLX / WCX / WFX / WDX plugins and native shell icons are not supported.
 
 ## License and contributing
 

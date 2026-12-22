@@ -158,6 +158,10 @@ pub struct SyncProgress {
     pub dirs_scanned: u64,
     pub files_scanned: u64,
     pub differences: u64,
+    /// 略過的符號連結數量。
+    pub skipped_links: u64,
+    /// 無法讀取而略過的資料夾數量；其內容可能被誤認為只存在於另一側。
+    pub unreadable_dirs: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -166,6 +170,10 @@ pub struct SyncPlan {
     pub same_files: u64,
     pub scanned_files: u64,
     pub scanned_dirs: u64,
+    /// 略過的符號連結數量。
+    pub skipped_links: u64,
+    /// 無法讀取而略過的資料夾數量；其內容可能被誤認為只存在於另一側。
+    pub unreadable_dirs: u64,
     pub cancelled: bool,
 }
 
@@ -273,7 +281,10 @@ fn collect_files(
     progress(stats);
     let reader = match fs::read_dir(dir) {
         Ok(reader) => reader,
-        Err(_) => return Ok(true), // unreadable subfolder: skip
+        Err(_) => {
+            stats.unreadable_dirs += 1;
+            return Ok(true);
+        }
     };
     let entries: Vec<io::Result<fs::DirEntry>> = reader.collect();
     // 讀取失敗的項目也算「有內容」，避免把不完整的清單誤判為空資料夾。
@@ -288,6 +299,7 @@ fn collect_files(
             continue;
         };
         if file_type.is_symlink() {
+            stats.skipped_links += 1;
             continue;
         }
         let path = entry.path();
@@ -534,6 +546,8 @@ pub fn scan_sync(
     stats.differences = plan.items.len() as u64;
     plan.scanned_dirs = stats.dirs_scanned;
     plan.scanned_files = stats.files_scanned;
+    plan.skipped_links = stats.skipped_links;
+    plan.unreadable_dirs = stats.unreadable_dirs;
     stats.phase = tr!("Done").to_string();
     stats.current.clear();
     progress(&stats);
@@ -1243,6 +1257,28 @@ mod tests {
         let mut sink = |_p: &SyncProgress| {};
         let plan = scan_sync(&a, &b, SyncOptions::default(), &cancel, &mut sink).unwrap();
         assert!(plan.cancelled);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_counts_skipped_links_and_unreadable_folders() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = temp_dir("skipped");
+        let (left, right) = (root.join("left"), root.join("right"));
+        fs::create_dir_all(left.join("sub")).unwrap();
+        fs::create_dir_all(right.join("locked")).unwrap();
+        symlink("missing", left.join("link")).unwrap();
+        symlink("missing", left.join("sub/link")).unwrap();
+        let locked = right.join("locked");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        // root 不受權限限制，仍讀得到資料夾。
+        let unreadable = u64::from(fs::read_dir(&locked).is_err());
+        let cancel = AtomicBool::new(false);
+        let plan = scan_sync(&left, &right, SyncOptions::default(), &cancel, &mut |_| {}).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(plan.skipped_links, 2);
+        assert_eq!(plan.unreadable_dirs, unreadable);
         let _ = fs::remove_dir_all(&root);
     }
 }
