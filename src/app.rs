@@ -1938,6 +1938,7 @@ impl App {
                         name: e.name,
                         is_dir,
                         size: e.size,
+                        modified: e.modified,
                     }
                 })
                 .collect();
@@ -1984,7 +1985,10 @@ impl App {
                     endpoint: rem.endpoint.clone(),
                 },
                 target_input: rem.remote_dir.clone(),
-                overwrite_existing: true,
+                overwrite_existing: !matches!(
+                    self.prefs.default_conflict_policy,
+                    DefaultConflictPolicy::Skip
+                ),
                 error: None,
             }));
             return;
@@ -2597,6 +2601,7 @@ impl App {
                         name: e.name,
                         is_dir,
                         size: e.size,
+                        modified: e.modified,
                     }
                 })
                 .collect();
@@ -10607,14 +10612,16 @@ fn render_remote_transfer_dialog(
                     .desired_width(460.0)
                     .font(TextStyle::Monospace),
             );
-            if is_download {
-                ui.add_space(4.0);
-                skin::checkbox(
-                    ui,
-                    &mut dialog.overwrite_existing,
-                    tr!("Overwrite existing local files"),
-                );
-            }
+            ui.add_space(4.0);
+            skin::checkbox(
+                ui,
+                &mut dialog.overwrite_existing,
+                if is_download {
+                    tr!("Overwrite existing local files")
+                } else {
+                    tr!("Overwrite existing remote files")
+                },
+            );
             if let Some(err) = &dialog.error {
                 ui.add_space(4.0);
                 ui.colored_label(error_red(), err);
@@ -10669,6 +10676,7 @@ fn render_remote_transfer_dialog(
                                     spec: spec.clone(),
                                     sources: sources.clone(),
                                     remote_dir,
+                                    overwrite: dialog.overwrite_existing,
                                 },
                                 enqueue,
                             };
