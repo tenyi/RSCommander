@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::SystemTime;
 
 use super::archive::read_archive_entry;
@@ -532,6 +533,12 @@ pub struct FileListComparison {
     pub same_files: u64,
     /// 相同檔案的檔名（以左側檔名儲存）；Mark newer, hide same 用來隱藏。
     pub same_names: Vec<String>,
+    /// 左面板應選取的資料夾：只在左邊，或子樹內有左邊獨有／較新的檔案（僅遞迴比較）。
+    pub left_dirs: Vec<String>,
+    /// 右面板應選取的資料夾（僅遞迴比較）。
+    pub right_dirs: Vec<String>,
+    /// 因無法讀取而保守視為兩邊不同的子資料夾數（僅遞迴比較）。
+    pub unreadable_dirs: u64,
 }
 
 impl FileListComparison {
@@ -555,6 +562,16 @@ impl FileListComparison {
             .collect()
     }
 
+    /// 左側是否有任何應選取的檔案或資料夾。
+    fn marks_left(&self) -> bool {
+        !self.left_dirs.is_empty() || !self.left_selection_names().is_empty()
+    }
+
+    /// 右側是否有任何應選取的檔案或資料夾。
+    fn marks_right(&self) -> bool {
+        !self.right_dirs.is_empty() || !self.right_selection_names().is_empty()
+    }
+
     /// 差異項目數（同時間但大小不同只算 1 項）。
     pub fn difference_count(&self) -> usize {
         self.left_only.len()
@@ -565,11 +582,18 @@ impl FileListComparison {
     }
 }
 
-/// 掃描單一目錄「目前層級」的一般檔案，回傳以小寫檔名為 key 的映射。
-/// 資料夾與 symlink 略過；非 UTF-8 檔名略過；`show_hidden == false` 時
-/// 略過隱藏檔（Windows 隱藏屬性、Unix 以 `.` 開頭；與 `list_directory` 的顯示規則一致）。
-fn scan_listed_files(dir: &Path, show_hidden: bool) -> io::Result<BTreeMap<String, ListedFile>> {
-    let mut files = BTreeMap::new();
+/// 單一目錄目前層級的一般檔案與資料夾名稱，皆以比對用檔名為 key。
+#[derive(Default)]
+struct ListedDir {
+    files: BTreeMap<String, ListedFile>,
+    dirs: BTreeMap<String, String>,
+}
+
+/// 掃描單一目錄「目前層級」的一般檔案與資料夾。
+/// symlink 與非 UTF-8 檔名略過；`show_hidden == false` 時略過隱藏項目
+/// （Windows 隱藏屬性、Unix 以 `.` 開頭；與 `list_directory` 的顯示規則一致）。
+fn scan_listed(dir: &Path, show_hidden: bool) -> io::Result<ListedDir> {
+    let mut listed = ListedDir::default();
     for item in std::fs::read_dir(dir)? {
         let Ok(item) = item else {
             continue;
@@ -577,8 +601,8 @@ fn scan_listed_files(dir: &Path, show_hidden: bool) -> io::Result<BTreeMap<Strin
         let Ok(file_type) = item.file_type() else {
             continue;
         };
-        // 只比較一般檔案：資料夾不參與，symlink 也不跟隨（避免循環 / 目標差異）。
-        if !file_type.is_file() {
+        // symlink 不跟隨（避免循環 / 目標差異）。
+        if !file_type.is_file() && !file_type.is_dir() {
             continue;
         }
         let Some(name) = item.file_name().to_str().map(|s| s.to_string()) else {
@@ -604,7 +628,11 @@ fn scan_listed_files(dir: &Path, show_hidden: bool) -> io::Result<BTreeMap<Strin
         } else {
             name.clone()
         };
-        files.insert(
+        if file_type.is_dir() {
+            listed.dirs.insert(key, name);
+            continue;
+        }
+        listed.files.insert(
             key,
             ListedFile {
                 name,
@@ -613,7 +641,7 @@ fn scan_listed_files(dir: &Path, show_hidden: bool) -> io::Result<BTreeMap<Strin
             },
         );
     }
-    Ok(files)
+    Ok(listed)
 }
 
 /// 比較兩檔案修改時間：差距在 `MTIME_TOLERANCE` 內視為相同。
@@ -656,8 +684,72 @@ pub fn compare_file_lists(
     right_dir: &Path,
     show_hidden: bool,
 ) -> io::Result<FileListComparison> {
-    let left_files = scan_listed_files(left_dir, show_hidden)?;
-    let right_files = scan_listed_files(right_dir, show_hidden)?;
+    let left = scan_listed(left_dir, show_hidden)?;
+    let right = scan_listed(right_dir, show_hidden)?;
+    Ok(compare_listed_files(&left.files, &right.files))
+}
+
+/// 遞迴版 Compare file lists：除目前層級的檔案外，也標記資料夾。
+///
+/// - 只在單邊存在的資料夾：在該側選取。
+/// - 兩邊都有：子樹內有該側獨有或較新的檔案時選取該側；兩側都有差異則兩邊都選取。
+/// - 無法讀取的子資料夾視為兩邊不同，並計入 `unreadable_dirs`。
+///
+/// `on_dir` 於進入每個資料夾時呼叫；取消時回傳 `Ok(None)`。
+pub fn compare_file_lists_recursive(
+    left_dir: &Path,
+    right_dir: &Path,
+    show_hidden: bool,
+    cancel: &AtomicBool,
+    on_dir: &mut dyn FnMut(&Path),
+) -> io::Result<Option<FileListComparison>> {
+    if cancel.load(AtomicOrdering::Relaxed) {
+        return Ok(None);
+    }
+    on_dir(left_dir);
+    let left = scan_listed(left_dir, show_hidden)?;
+    let right = scan_listed(right_dir, show_hidden)?;
+    let mut result = compare_listed_files(&left.files, &right.files);
+    let keys: BTreeSet<&String> = left.dirs.keys().chain(right.dirs.keys()).collect();
+    for key in keys {
+        match (left.dirs.get(key), right.dirs.get(key)) {
+            (Some(name), None) => result.left_dirs.push(name.clone()),
+            (None, Some(name)) => result.right_dirs.push(name.clone()),
+            (Some(left_name), Some(right_name)) => {
+                let (in_left, in_right) = match compare_file_lists_recursive(
+                    &left_dir.join(left_name),
+                    &right_dir.join(right_name),
+                    show_hidden,
+                    cancel,
+                    on_dir,
+                ) {
+                    Ok(None) => return Ok(None),
+                    Ok(Some(sub)) => {
+                        result.unreadable_dirs += sub.unreadable_dirs;
+                        (sub.marks_left(), sub.marks_right())
+                    }
+                    Err(_) => {
+                        result.unreadable_dirs += 1;
+                        (true, true)
+                    }
+                };
+                if in_left {
+                    result.left_dirs.push(left_name.clone());
+                }
+                if in_right {
+                    result.right_dirs.push(right_name.clone());
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    Ok(Some(result))
+}
+
+fn compare_listed_files(
+    left_files: &BTreeMap<String, ListedFile>,
+    right_files: &BTreeMap<String, ListedFile>,
+) -> FileListComparison {
     // 以兩邊 key（小寫檔名）的聯集排序後逐一比較，確保輸出名單順序穩定。
     let mut names: BTreeSet<&str> = BTreeSet::new();
     names.extend(left_files.keys().map(String::as_str));
@@ -682,7 +774,7 @@ pub fn compare_file_lists(
             (None, None) => {}
         }
     }
-    Ok(result)
+    result
 }
 
 /// Compare by content 選取配對用的一個候選檔案（只保留檔名與路徑）。
@@ -1043,6 +1135,57 @@ mod tests {
         assert_eq!(cmp.right_only, vec!["readme.txt"]);
         assert!(cmp.same_names.is_empty());
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn recursive_lists_mark_folders_by_side_and_honor_cancel() {
+        let root = temp_dir("lists_recursive");
+        let left = root.join("left");
+        let right = root.join("right");
+        let base = 1_700_000_000u64;
+        let write = |dir: &Path, name: &str, secs: u64| {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"data").unwrap();
+            set_modified(&path, secs);
+        };
+        for side in [&left, &right] {
+            write(side, "same/deep/a.txt", base);
+            write(side, "both/shared.txt", base);
+        }
+        write(&left, "newer/deep/a.txt", base + 10);
+        write(&right, "newer/deep/a.txt", base);
+        write(&left, "both/l.txt", base);
+        write(&right, "both/r.txt", base);
+        write(&right, "hidden/.secret", base);
+        std::fs::create_dir_all(left.join("hidden")).unwrap();
+        std::fs::create_dir_all(left.join("only_left")).unwrap();
+        std::fs::create_dir_all(right.join("only_right")).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let compare = |show_hidden| {
+            compare_file_lists_recursive(&left, &right, show_hidden, &cancel, &mut |_| {})
+                .unwrap()
+                .unwrap()
+        };
+        let result = compare(true);
+        assert_eq!(result.left_dirs, ["both", "newer", "only_left"]);
+        assert_eq!(result.right_dirs, ["both", "hidden", "only_right"]);
+        assert_eq!(result.unreadable_dirs, 0);
+        // 以 `.` 開頭在 Windows 不代表隱藏。
+        #[cfg(not(windows))]
+        assert_eq!(compare(false).right_dirs, ["both", "only_right"]);
+
+        // 掃描途中取消。
+        let mut visited = 0;
+        let cancelled = compare_file_lists_recursive(&left, &right, true, &cancel, &mut |_| {
+            visited += 1;
+            cancel.store(true, AtomicOrdering::Relaxed);
+        })
+        .unwrap();
+        assert!(cancelled.is_none());
+        assert_eq!(visited, 1);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

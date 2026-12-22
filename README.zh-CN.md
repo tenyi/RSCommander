@@ -55,13 +55,13 @@
 - **Find Files（`Alt+F7`）**：名称掩码、内容搜索、高级条件（日期区间 / 不早于 / 文件大小上下限 / 属性筛选）、后台取消、**Feed to listbox** 送至面板列表，并支持在搜索结果中直接用独立 Lister 窗口查看。
 - **Compare by content（`Alt+C`）**：完整支持 Total Commander 四条选择配对规则、并排逐行文本 diff 与差异跳转、换行／编码差异提示与二进制首个差异 offset；可忽略空白，也可比较压缩包内的文件。
 - **Synchronize directories（`Alt+S`）**：后台扫描与执行（支持子文件夹与内容比较），动作循环切换并保留 mtime；可创建／删除单侧空文件夹，删除默认移至回收站／废纸篓。
-- **Compare file lists（`Shift+F2`）** 与 **Mark newer, hide same（`Ctrl+Shift+F2`）**。
+- **Compare file lists（`Shift+F2`）**、**含子文件夹（`Alt+Shift+F2`，后台扫描并标记有差异的文件夹）** 与 **Mark newer, hide same（`Ctrl+Shift+F2`）**。
 - **SHA-256 / MD5 校验文件（`Ctrl+Shift+H` / `Alt+Shift+H`）**：单个或每个文件独立创建（递归文件夹）、兼容 GNU / BSD 校验文件验证与错误筛选报告。
 - **文件分割与合并（`Ctrl+Shift+S` / `Alt+Shift+S`）**：Total Commander `.001` / `.002`… + `.crc` 格式，复用 `flate2::Crc` 计算 CRC-32，支持常用预设／自定义大小／按份数平均分割。
 
 ### 菜单栏与系统托盘（跨平台原生菜单）
 
-- **统一菜单树（`src/menu.rs`）**：文件 / 编辑 / 查看 / 选择 / 工具 / 选项 六个顶层菜单，涵盖全部 66 个命令，与工具栏、快捷键共用同一套 `Command` 与 i18n 文案。
+- **统一菜单树（`src/menu.rs`）**：文件 / 编辑 / 查看 / 选择 / 工具 / 选项 六个顶层菜单，涵盖全部 67 个命令，与工具栏、快捷键共用同一套 `Command` 与 i18n 文案。
 - **窗口内菜单栏（Linux / Windows）**：以 egui `MenuBar` 绘制，显示快捷键提示，按面板状态自动停用需要选择的命令，并为当前查看模式打勾。
 - **macOS 原生菜单栏**：`muda` 创建 `NSMenu` 挂到 `NSApp`，屏幕最上方即出现系统菜单栏（含 Apple 应用程序菜单、⌘, 设置、⌘Q 退出）；其余快捷键仍由 egui 处理，避免 AppKit 吃掉按键后文本框无法复制粘贴。
 - **Linux 全局菜单（D-Bus，实验性）**：在 session bus 上以 `org.rscommander.RSCommander` 导出 `com.canonical.dbusmenu`（`/MenuBar`）、`org.gtk.Menus`（`/org/rscommander/MenuBar`）与 `org.gtk.Actions`（`/org/rscommander`）；菜单点击会回到主循环执行已有命令。
@@ -145,6 +145,7 @@ cargo build --release --offline
 | `Alt+F7` | Find Files 高级搜索（含 Feed to listbox） |
 | `Alt+C` / `Alt+S` | Compare by content / Synchronize directories |
 | `Shift+F2` / `Ctrl+Shift+F2` | Compare file lists / Mark newer, hide same |
+| `Alt+Shift+F2` | Compare file lists（含子文件夹） |
 | `Ctrl+Shift+H` / `Alt+Shift+H` | 创建 / 验证 SHA-256 或 MD5 校验文件 |
 | `Ctrl+Shift+S` / `Alt+Shift+S` | 分割文件 / 合并分片（`.001` / `.crc`） |
 | `Alt+O`（macOS：`Cmd+,`） | 打开设置界面 |
@@ -175,7 +176,7 @@ src/
   settings_ui.rs    macOS 风格七大标签页设置界面与 AppPrefs
   context_menu.rs   文件行、路径栏、标签栏与空白区域右键菜单
   keymap.rs         Command 枚举、Total Commander / macOS 快捷键配置方案与覆盖
-  menu.rs           统一菜单树（六个顶层菜单、涵盖全部 66 个命令）与系统托盘精简菜单
+  menu.rs           统一菜单树（六个顶层菜单、涵盖全部 67 个命令）与系统托盘精简菜单
   menubar.rs        窗口内菜单栏（egui MenuBar；Linux / Windows）
   menu_macos.rs     macOS 原生菜单栏（muda NSMenu，含 ⌘Q 退出与 ⌘, 设置）
   menu_dbus.rs      Linux 全局菜单导出（dbusmenu + org.gtk.Menus / org.gtk.Actions）与 AppMenu 注册
@@ -212,7 +213,7 @@ src/
 - 压缩包内浏览为只读（不支持直接删除／重命名／添加，须先解压）；RAR 压缩与加密依赖外部 `rar` 程序；暂不支持加密 ZIP 解压。
 - Quick View / Lister 图片支持 PNG / JPEG / GIF（首帧）/ BMP / WebP，不支持视频／音频／PDF。
 - Find Files 不搜索压缩包内部、不跟随 symlink、不支持正则表达式。
-- Compare by content 文本逐行 diff 上限 4 MiB，与压缩包内项目比较时单文件上限 64 MiB；Compare file lists 仅比较当前层级普通文件；Synchronize directories 跳过 symlink，取消「移至回收站／废纸篓」选项时为永久删除且无 undo。
+- Compare by content 文本逐行 diff 上限 4 MiB，与压缩包内项目比较时单文件上限 64 MiB；Compare file lists 只看文件大小与修改时间并跳过 symlink，含子文件夹时标记整个文件夹，复制时请留意冲突列表；Synchronize directories 跳过 symlink，取消「移至回收站／废纸篓」选项时为永久删除且无 undo。
 - 尚未实现：WLX / WCX / WFX / WDX 插件接口、`wincmd.ini` 兼容导入、原生 Shell 图标。
 
 ## 许可与贡献

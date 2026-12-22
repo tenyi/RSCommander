@@ -55,13 +55,13 @@ A **Rust** re-creation of a Total Commander-style dual-pane file manager (clean-
 - **Find Files (`Alt+F7`)**: name masks, content search, advanced conditions (date range / not older than / file size limits / attribute filters), background cancel, **Feed to listbox** to send results to a panel list, and viewing results directly in a standalone Lister window.
 - **Compare by content (`Alt+C`)**: full support for Total Commander's four selection pairing rules, side-by-side line diff with difference navigation, line-ending / encoding difference notices, and the offset of the first binary difference. Whitespace can be ignored, and files inside archives can be compared.
 - **Synchronize directories (`Alt+S`)**: background scan and execution (subfolders and content comparison supported), action cycling and mtime preservation. One-sided empty folders can be created or deleted, and deletions go to the Recycle Bin / Trash by default.
-- **Compare file lists (`Shift+F2`)** and **Mark newer, hide same (`Ctrl+Shift+F2`)**.
+- **Compare file lists (`Shift+F2`)**, **with subfolders (`Alt+Shift+F2`, scans in the background and marks folders that differ)** and **Mark newer, hide same (`Ctrl+Shift+F2`)**.
 - **SHA-256 / MD5 checksum files (`Ctrl+Shift+H` / `Alt+Shift+H`)**: create a single file or one per file (recursive folders); verify GNU / BSD checksum files with an error-filtered report.
 - **Split and merge files (`Ctrl+Shift+S` / `Alt+Shift+S`)**: Total Commander `.001` / `.002`… + `.crc` format, CRC-32 computed with `flate2::Crc`; common presets, custom size, or equal split by part count.
 
 ### Menu bar and system tray (cross-platform native menus)
 
-- **Unified menu tree (`src/menu.rs`)**: six top-level menus (File / Edit / View / Select / Tools / Options) covering all 66 commands, sharing the same `Command` set and i18n strings with the toolbar and shortcuts.
+- **Unified menu tree (`src/menu.rs`)**: six top-level menus (File / Edit / View / Select / Tools / Options) covering all 67 commands, sharing the same `Command` set and i18n strings with the toolbar and shortcuts.
 - **In-window menu bar (Linux / Windows)**: drawn with the egui `MenuBar`, shows shortcut hints, automatically disables commands that need a selection depending on pane state, and checks the current view mode.
 - **macOS native menu bar**: `muda` builds an `NSMenu` attached to `NSApp`, so the system menu bar appears at the top of the screen (with the Apple application menu, ⌘, for Settings and ⌘Q to quit). All other shortcuts are still handled by egui, which prevents AppKit from swallowing keys and breaking copy / paste in text fields.
 - **Linux global menu (D-Bus, experimental)**: exports `com.canonical.dbusmenu` (`/MenuBar`), `org.gtk.Menus` (`/org/rscommander/MenuBar`) and `org.gtk.Actions` (`/org/rscommander`) on the session bus as `org.rscommander.RSCommander`; menu clicks return to the main loop to run the existing commands.
@@ -145,6 +145,7 @@ cargo build --release --offline
 | `Alt+F7` | Find Files advanced search (with Feed to listbox) |
 | `Alt+C` / `Alt+S` | Compare by content / Synchronize directories |
 | `Shift+F2` / `Ctrl+Shift+F2` | Compare file lists / Mark newer, hide same |
+| `Alt+Shift+F2` | Compare file lists with subfolders |
 | `Ctrl+Shift+H` / `Alt+Shift+H` | Create / verify SHA-256 or MD5 checksum files |
 | `Ctrl+Shift+S` / `Alt+Shift+S` | Split file / merge parts (`.001` / `.crc`) |
 | `Alt+O` (macOS: `Cmd+,`) | Open Settings |
@@ -175,7 +176,7 @@ src/
   settings_ui.rs    macOS-style seven-tab settings UI and AppPrefs
   context_menu.rs   context menus for file rows, path bar, tab bar and empty areas
   keymap.rs         Command enum, Total Commander / macOS shortcut schemes and overrides
-  menu.rs           unified menu tree (six top-level menus covering all 66 commands) and compact tray menu
+  menu.rs           unified menu tree (six top-level menus covering all 67 commands) and compact tray menu
   menubar.rs        in-window menu bar (egui MenuBar; Linux / Windows)
   menu_macos.rs     macOS native menu bar (muda NSMenu, with ⌘Q quit and ⌘, Settings)
   menu_dbus.rs      Linux global menu export (dbusmenu + org.gtk.Menus / org.gtk.Actions) and AppMenu registration
@@ -212,7 +213,7 @@ src/
 - Browsing inside archives is read-only (no direct delete / rename / add; extract first). RAR packing and encryption depend on the external `rar` program. Extracting encrypted ZIP files is not supported yet.
 - Quick View / Lister image support covers PNG / JPEG / GIF (first frame) / BMP / WebP. Video / audio / PDF are not supported.
 - Find Files does not search inside archives, does not follow symlinks and does not support regular expressions.
-- Compare by content: text line diff is capped at 4 MiB; comparisons involving an archive entry are limited to 64 MiB per file. Compare file lists compares only regular files at the current level. Synchronize directories skips symlinks, and deletion is permanent with no undo when the Recycle Bin / Trash option is off.
+- Compare by content: text line diff is capped at 4 MiB; comparisons involving an archive entry are limited to 64 MiB per file. Compare file lists checks only size and modification time and skips symlinks; with subfolders it marks whole folders, so review the conflict list when copying. Synchronize directories skips symlinks, and deletion is permanent with no undo when the Recycle Bin / Trash option is off.
 - Not yet implemented: WLX / WCX / WFX / WDX plugin interfaces, `wincmd.ini` compatible import, native shell icons.
 
 ## License and contributing
