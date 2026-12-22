@@ -6492,10 +6492,12 @@ impl App {
                             &close_tab_hint,
                         );
                         let tab_resp = tab_resp.interact(egui::Sense::drag());
-                        tab_resp.dnd_set_drag_payload(TabDragPayload {
-                            panel: panel_idx,
-                            idx,
-                        });
+                        if tab_resp.drag_started_by(egui::PointerButton::Primary) {
+                            tab_resp.dnd_set_drag_payload(TabDragPayload {
+                                panel: panel_idx,
+                                idx,
+                            });
+                        }
                         if tab_resp.dnd_hover_payload::<TabDragPayload>().is_some() {
                             // 游標在分頁右半邊時插入到右側，並畫出插入線。
                             let rect = tab_resp.rect;
@@ -6561,8 +6563,13 @@ impl App {
                         });
                     }
                 });
-                // 放在分頁列空白處：移到最後。
-                if let Some(from) = bar.response.dnd_release_payload::<TabDragPayload>() {
+                // 放在分頁列空白處：移到最後。response 的範圍只包到內容，需延伸到面板右緣。
+                let mut bar_rect = bar.response.rect;
+                bar_rect.set_right(ui.max_rect().right());
+                if ui.rect_contains_pointer(bar_rect)
+                    && ui.input(|i| i.pointer.any_released())
+                    && let Some(from) = egui::DragAndDrop::take_payload::<TabDragPayload>(ui.ctx())
+                {
                     actions.push(Action::MoveTab {
                         from: *from,
                         to_panel: panel_idx,
@@ -18898,8 +18905,8 @@ mod tests {
 
         let drag = |harness: &mut egui_kittest::Harness<'static, App>,
                     from: egui::Pos2,
-                    to: egui::Pos2| {
-            let button = egui::PointerButton::Primary;
+                    to: egui::Pos2,
+                    button: egui::PointerButton| {
             let modifiers = egui::Modifiers::NONE;
             harness
                 .input_mut()
@@ -18947,16 +18954,31 @@ mod tests {
         // 左面板：把 lefttab 拖到 extratab 右半邊，順序變成 extratab、lefttab。
         let from = tab_rect(&harness, "lefttab").left_center() + egui::vec2(12.0, 0.0);
         let to = tab_rect(&harness, "extratab").right_center() - egui::vec2(20.0, 0.0);
-        drag(&mut harness, from, to);
+        drag(&mut harness, from, to, egui::PointerButton::Primary);
         assert_eq!(paths(&harness, LEFT).len(), 2);
         assert!(paths(&harness, LEFT)[0].ends_with("extratab"));
         assert!(paths(&harness, LEFT)[1].ends_with("lefttab"));
         assert_eq!(harness.state().panels[LEFT].active, 1);
 
+        // 右鍵與中鍵拖曳不移動分頁。
+        let before = paths(&harness, LEFT);
+        for button in [egui::PointerButton::Secondary, egui::PointerButton::Middle] {
+            let from = tab_rect(&harness, "extratab").left_center() + egui::vec2(12.0, 0.0);
+            let to = tab_rect(&harness, "lefttab").right_center() - egui::vec2(20.0, 0.0);
+            drag(&mut harness, from, to, button);
+            assert_eq!(paths(&harness, LEFT), before, "{button:?}");
+        }
+
+        // 放在分頁列右側空白處：移到最後。
+        let from = tab_rect(&harness, "extratab").left_center() + egui::vec2(12.0, 0.0);
+        let to = tab_rect(&harness, "lefttab").right_center() + egui::vec2(120.0, 0.0);
+        drag(&mut harness, from, to, egui::PointerButton::Primary);
+        assert!(paths(&harness, LEFT)[1].ends_with("extratab"));
+
         // 把 extratab 拖到右面板 righttab 左半邊：從左面板移出，插到右面板最前面。
         let from = tab_rect(&harness, "extratab").left_center() + egui::vec2(12.0, 0.0);
         let to = tab_rect(&harness, "righttab").left_center() + egui::vec2(12.0, 0.0);
-        drag(&mut harness, from, to);
+        drag(&mut harness, from, to, egui::PointerButton::Primary);
         assert_eq!(paths(&harness, LEFT).len(), 1);
         let right_paths = paths(&harness, RIGHT);
         assert_eq!(right_paths.len(), 2);
