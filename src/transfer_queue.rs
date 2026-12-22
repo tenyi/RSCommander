@@ -154,6 +154,8 @@ pub enum TransferSpec {
         spec: RemoteConnectionSpec,
         sources: Vec<PathBuf>,
         remote_dir: String,
+        /// `false` 時略過遠端已存在的檔案。
+        overwrite: bool,
     },
 }
 
@@ -260,6 +262,7 @@ impl TransferSpec {
                 spec,
                 sources,
                 remote_dir,
+                ..
             } => format!(
                 "{} -> {}",
                 summarize_paths(sources),
@@ -817,7 +820,8 @@ fn run_transfer_spec(
             spec,
             sources,
             remote_dir,
-        } => remote::upload_controlled(spec, sources, remote_dir, cancel, callback)
+            overwrite,
+        } => remote::upload_controlled(spec, sources, remote_dir, *overwrite, cancel, callback)
             .map_err(TransferFailure::from_op_error),
     }
 }
@@ -1185,6 +1189,7 @@ mod tests {
                 name: "from_srv.txt".to_string(),
                 is_dir: false,
                 size: 14,
+                modified: None,
             }],
             dest_dir: local_root.clone(),
             policy: ConflictPolicy::Overwrite,
@@ -1193,6 +1198,7 @@ mod tests {
             spec,
             sources: vec![up_src],
             remote_dir: "/".to_string(),
+            overwrite: true,
         });
 
         let deadline = Instant::now() + Duration::from_secs(10);

@@ -1777,6 +1777,20 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ),
     ("Upload {} item(s) to {}:", "將 {} 個項目上傳至 {}："),
     ("Overwrite existing local files", "覆寫既有的本機檔案"),
+    ("Overwrite existing remote files", "覆寫既有的遠端檔案"),
+    (
+        "A folder with the same name exists: {}",
+        "已有同名的資料夾：{}",
+    ),
+    (
+        "This file is already being downloaded: {}",
+        "此檔案正在下載中：{}",
+    ),
+    (
+        "The remote file changed. Download it again: {}",
+        "遠端檔案已變更，請重新下載：{}",
+    ),
+    ("{} (Download again to resume.)", "{}（再次下載即可續傳。）"),
     ("Destination folder does not exist.", "目標資料夾不存在。"),
     ("Rename on remote", "遠端重新命名"),
     ("Rename '{}' to:", "將「{}」重新命名為："),

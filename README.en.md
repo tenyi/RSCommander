@@ -32,7 +32,7 @@ A **Rust** re-creation of a Total Commander-style dual-pane file manager (clean-
 
 ### Remote connections (FTP / FTPS / SFTP, `Ctrl+F` / macOS `Cmd+K`)
 - **Connection manager**: stores multiple connection profiles (host, port, user, protocol); open it from the toolbar `Remote` button or the menu. `Ctrl+Shift+F` (macOS `Cmd+Shift+K`) disconnects.
-- **Protocols**: FTP and Explicit FTPS (`suppaftp` + `rustls`); SFTP (`russh` + `russh-sftp`, with password and private-key authentication). For FTPS you can explicitly opt in to accepting self-signed certificates in the connection settings.
+- **Protocols**: FTP and Explicit FTPS (`suppaftp` + `rustls`); SFTP (`russh` + `russh-sftp`, with password and private-key authentication). For FTPS you can explicitly opt in to accepting self-signed certificates in the connection settings. An interrupted download resumes when you download the same file again, and an existing local file is untouched until the download completes.
 - **Remote tabs**: browse remote directories in a virtual tab, with create folder, rename and in-place rename, recursive delete, and `F3` preview of the start of a remote file.
 - **Upload and download**: integrated with the background queue, streamed, and can be paused or cancelled.
 - **Security**: passwords and private-key passphrases are kept in memory only, are never written to `rscommander.ini`, and never appear in `Debug` logs. Every remote file name is checked before building a path: it must not contain `/`, `\`, `\0`, `..` or line-break characters, which prevents path traversal and FTP command injection.

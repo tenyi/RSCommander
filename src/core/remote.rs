@@ -13,9 +13,10 @@
 //! - 所有遠端檔名區段在組裝本機或遠端路徑前均驗證不含 `/`、`\`、`\0`、
 //!   `..` 與 CR/LF，防止路徑穿越與 FTP 指令注入。
 
+use std::collections::HashSet;
 use std::fmt;
-use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::fs::{self, File, TryLockError};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +29,7 @@ use russh::keys::{
 };
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::FileType as SftpFileType;
+use sha2::{Digest, Sha256};
 use suppaftp::list::File as FtpListFile;
 use suppaftp::rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
@@ -36,7 +38,7 @@ use suppaftp::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use suppaftp::rustls::{self, ClientConfig, DigitallySignedStruct, SignatureScheme};
 use suppaftp::types::FileType as FtpTransferType;
 use suppaftp::{FtpError, RustlsConnector, RustlsFtpStream};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use super::entry::{
     EntryKind, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY,
@@ -257,6 +259,8 @@ pub struct RemoteItem {
     pub is_dir: bool,
     /// 已知檔案大小（位元組；資料夾為 0）。
     pub size: u64,
+    /// 遠端修改時間；與大小一起判斷未完成的下載能否接續。
+    pub modified: Option<SystemTime>,
 }
 
 /// 正規化遠端 POSIX 路徑：反斜線轉 `/`、收斂 `.` 與 `..`，保證以 `/` 開頭。
@@ -641,48 +645,52 @@ impl FtpBackend {
     fn download_file(
         &mut self,
         remote_path: &str,
-        local_dest: &Path,
+        out: &mut File,
+        offset: u64,
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(u64),
-    ) -> Result<u64, OpError> {
+    ) -> Result<(), OpError> {
         let path = normalize_remote_path(remote_path);
         let _ = self.stream.transfer_type(FtpTransferType::Binary);
-        let mut reader = self
-            .stream
-            .retr_as_stream(&path)
-            .map_err(|e| OpError::Io(map_ftp_err(e)))?;
-        let mut out = File::create(local_dest).map_err(OpError::Io)?;
+        let mut resumed = None;
+        if offset > 0 {
+            let _ = self.stream.resume_transfer(offset as usize);
+            match self.stream.retr_as_stream(&path) {
+                Ok(reader) => {
+                    progress(offset);
+                    resumed = Some(reader);
+                }
+                Err(_) => {
+                    // 伺服器不支援 REST：從頭下載。
+                    out.set_len(0).map_err(OpError::Io)?;
+                    out.rewind().map_err(OpError::Io)?;
+                }
+            }
+        }
+        let mut reader = match resumed {
+            Some(reader) => reader,
+            None => self
+                .stream
+                .retr_as_stream(&path)
+                .map_err(|e| OpError::Io(map_ftp_err(e)))?,
+        };
         let mut buf = vec![0u8; STREAM_BUF_SIZE];
-        let mut copied = 0u64;
-        loop {
+        let failure = loop {
             if cancel.load(Ordering::Relaxed) {
-                drop(out);
-                let _ = fs::remove_file(local_dest);
-                let _ = self.stream.abort(reader);
-                return Err(OpError::Cancelled(OpReport::default()));
+                break OpError::Cancelled(OpReport::default());
             }
             let n = match reader.read(&mut buf) {
-                Ok(0) => break,
+                Ok(0) => return reader.finish().map_err(|e| OpError::Io(map_ftp_err(e))),
                 Ok(n) => n,
-                Err(err) => {
-                    drop(out);
-                    let _ = fs::remove_file(local_dest);
-                    let _ = self.stream.abort(reader);
-                    return Err(OpError::Io(err));
-                }
+                Err(err) => break OpError::Io(err),
             };
             if let Err(err) = out.write_all(&buf[..n]) {
-                drop(out);
-                let _ = fs::remove_file(local_dest);
-                let _ = self.stream.abort(reader);
-                return Err(OpError::Io(err));
+                break OpError::Io(err);
             }
-            copied += n as u64;
             progress(n as u64);
-        }
-        out.flush().map_err(OpError::Io)?;
-        reader.finish().map_err(|e| OpError::Io(map_ftp_err(e)))?;
-        Ok(copied)
+        };
+        let _ = self.stream.abort(reader);
+        Err(failure)
     }
 
     fn upload_file(
@@ -1115,10 +1123,11 @@ impl SftpBackend {
     fn download_file(
         &mut self,
         remote_path: &str,
-        local_dest: &Path,
+        out: &mut File,
+        offset: u64,
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(u64),
-    ) -> Result<u64, OpError> {
+    ) -> Result<(), OpError> {
         let path = normalize_remote_path(remote_path);
         self.runtime.block_on(async {
             let mut remote = self
@@ -1126,38 +1135,30 @@ impl SftpBackend {
                 .open(path.as_str())
                 .await
                 .map_err(|e| OpError::Io(io::Error::other(e.to_string())))?;
-            let mut out = File::create(local_dest).map_err(OpError::Io)?;
+            if offset > 0 {
+                remote
+                    .seek(SeekFrom::Start(offset))
+                    .await
+                    .map_err(OpError::Io)?;
+                progress(offset);
+            }
             let mut buf = vec![0u8; STREAM_BUF_SIZE];
-            let mut copied = 0u64;
-            loop {
+            let result = loop {
                 if cancel.load(Ordering::Relaxed) {
-                    drop(out);
-                    let _ = fs::remove_file(local_dest);
-                    let _ = remote.shutdown().await;
-                    return Err(OpError::Cancelled(OpReport::default()));
+                    break Err(OpError::Cancelled(OpReport::default()));
                 }
                 let n = match remote.read(&mut buf).await {
-                    Ok(0) => break,
+                    Ok(0) => break Ok(()),
                     Ok(n) => n,
-                    Err(err) => {
-                        drop(out);
-                        let _ = fs::remove_file(local_dest);
-                        let _ = remote.shutdown().await;
-                        return Err(OpError::Io(err));
-                    }
+                    Err(err) => break Err(OpError::Io(err)),
                 };
                 if let Err(err) = out.write_all(&buf[..n]) {
-                    drop(out);
-                    let _ = fs::remove_file(local_dest);
-                    let _ = remote.shutdown().await;
-                    return Err(OpError::Io(err));
+                    break Err(OpError::Io(err));
                 }
-                copied += n as u64;
                 progress(n as u64);
-            }
-            out.flush().map_err(OpError::Io)?;
+            };
             let _ = remote.shutdown().await;
-            Ok(copied)
+            result
         })
     }
 
@@ -1277,16 +1278,18 @@ impl RemoteBackend {
         }
     }
 
+    /// 從 `offset` 起將遠端檔案寫入 `out`（游標須已在該位置）。
     fn download_file(
         &mut self,
         remote_path: &str,
-        local_dest: &Path,
+        out: &mut File,
+        offset: u64,
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(u64),
-    ) -> Result<u64, OpError> {
+    ) -> Result<(), OpError> {
         match self {
-            RemoteBackend::Ftp(b) => b.download_file(remote_path, local_dest, cancel, progress),
-            RemoteBackend::Sftp(b) => b.download_file(remote_path, local_dest, cancel, progress),
+            RemoteBackend::Ftp(b) => b.download_file(remote_path, out, offset, cancel, progress),
+            RemoteBackend::Sftp(b) => b.download_file(remote_path, out, offset, cancel, progress),
         }
     }
 
@@ -1444,6 +1447,7 @@ pub fn download_controlled(
     };
     progress(&state);
 
+    let endpoint = spec.profile.endpoint_label();
     let mut report = OpReport::default();
     for item in items {
         if cancel.load(Ordering::Relaxed) {
@@ -1455,6 +1459,7 @@ pub fn download_controlled(
         let res = if item.is_dir {
             download_dir_recursive(
                 &mut backend,
+                &endpoint,
                 &item.remote_path,
                 &local_target,
                 policy,
@@ -1469,6 +1474,7 @@ pub fn download_controlled(
                 &mut backend,
                 &item.remote_path,
                 &local_target,
+                &PartialDownload::new(&endpoint, &item.remote_path, item.size, item.modified),
                 policy,
                 cancel,
                 &mut state,
@@ -1489,11 +1495,102 @@ pub fn download_controlled(
     Ok(report)
 }
 
+/// 未完成下載的暫存檔。檔名由遠端位置、大小與修改時間決定，
+/// 遠端檔案有變動時就不會接續到舊的內容。
+struct PartialDownload {
+    file_name: String,
+    size: u64,
+}
+
+impl PartialDownload {
+    fn new(endpoint: &str, remote_path: &str, size: u64, modified: Option<SystemTime>) -> Self {
+        let digest = Sha256::digest(format!("{endpoint}\n{remote_path}\n{size}\n{modified:?}"));
+        let tag: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+        Self {
+            file_name: format!(".rscmd-part-{tag}"),
+            size,
+        }
+    }
+
+    /// 下載到暫存檔，完成後才取代 `local_target`；回傳檔案大小。
+    ///
+    /// 傳輸中斷時保留暫存檔供下次接續；使用者取消或磁碟空間不足時刪除。
+    fn download(
+        &self,
+        backend: &mut RemoteBackend,
+        remote_path: &str,
+        local_target: &Path,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<u64, OpError> {
+        if local_target.is_dir() {
+            return Err(OpError::Io(io::Error::new(
+                io::ErrorKind::IsADirectory,
+                tr!(
+                    "A folder with the same name exists: {}",
+                    local_target.display()
+                ),
+            )));
+        }
+        let partial = local_target.with_file_name(&self.file_name);
+        let mut out = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&partial)
+            .map_err(OpError::Io)?;
+        // 前景與佇列可能同時下載同一個檔案；檔案系統不支援鎖定時略過此檢查。
+        if let Err(TryLockError::WouldBlock) = out.try_lock() {
+            return Err(OpError::Io(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                tr!("This file is already being downloaded: {}", remote_path),
+            )));
+        }
+        let mut offset = out.metadata().map_err(OpError::Io)?.len();
+        if offset >= self.size {
+            offset = 0;
+            out.set_len(0).map_err(OpError::Io)?;
+        }
+        out.seek(SeekFrom::Start(offset)).map_err(OpError::Io)?;
+
+        let result = backend
+            .download_file(remote_path, &mut out, offset, cancel, progress)
+            .and_then(|()| out.metadata().map_err(OpError::Io));
+        let kept = out.metadata().map_or(0, |meta| meta.len());
+        drop(out);
+        let err = match result {
+            Ok(meta) if offset > 0 && meta.len() != self.size => OpError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                tr!(
+                    "The remote file changed. Download it again: {}",
+                    remote_path
+                ),
+            )),
+            Ok(meta) => match fs::rename(&partial, local_target) {
+                Ok(()) => return Ok(meta.len()),
+                Err(err) => OpError::Io(err),
+            },
+            Err(OpError::Io(err))
+                if kept > 0 && kept < self.size && err.kind() != io::ErrorKind::StorageFull =>
+            {
+                return Err(OpError::Io(io::Error::new(
+                    err.kind(),
+                    tr!("{} (Download again to resume.)", err),
+                )));
+            }
+            Err(err) => err,
+        };
+        let _ = fs::remove_file(&partial);
+        Err(err)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn download_single_file(
     backend: &mut RemoteBackend,
     remote_path: &str,
     local_target: &Path,
+    partial: &PartialDownload,
     policy: &ConflictPolicy,
     cancel: &AtomicBool,
     state: &mut JobProgress,
@@ -1517,7 +1614,7 @@ fn download_single_file(
         state.bytes_done += delta;
         progress(state);
     };
-    let copied = backend.download_file(remote_path, local_target, cancel, &mut chunk_cb)?;
+    let copied = partial.download(backend, remote_path, local_target, cancel, &mut chunk_cb)?;
     report.copied_files += 1;
     report.copied_bytes += copied;
     state.items_done += 1;
@@ -1528,6 +1625,7 @@ fn download_single_file(
 #[allow(clippy::too_many_arguments)]
 fn download_dir_recursive(
     backend: &mut RemoteBackend,
+    endpoint: &str,
     remote_dir: &str,
     local_dir: &Path,
     policy: &ConflictPolicy,
@@ -1567,6 +1665,7 @@ fn download_dir_recursive(
         if child.is_dir() {
             download_dir_recursive(
                 backend,
+                endpoint,
                 &child_remote,
                 &child_local,
                 policy,
@@ -1583,6 +1682,7 @@ fn download_dir_recursive(
                 backend,
                 &child_remote,
                 &child_local,
+                &PartialDownload::new(endpoint, &child_remote, child.size, child.modified),
                 policy,
                 cancel,
                 state,
@@ -1628,11 +1728,19 @@ fn scan_local_upload_totals(sources: &[PathBuf]) -> (usize, u64) {
     (items, bytes)
 }
 
+/// 遠端資料夾內的名稱，用來略過已存在的檔案。
+fn remote_names(backend: &mut RemoteBackend, dir: &str) -> Result<HashSet<String>, OpError> {
+    let entries = backend.list_dir(dir).map_err(OpError::Io)?;
+    Ok(entries.into_iter().map(|entry| entry.name).collect())
+}
+
 /// 開啟獨立遠端連線並執行上傳（支援單／多檔與資料夾遞迴、暫停與取消）。
+/// `overwrite` 為 `false` 時略過遠端已存在的檔案。
 pub fn upload_controlled(
     spec: &RemoteConnectionSpec,
     local_sources: &[PathBuf],
     remote_dest_dir: &str,
+    overwrite: bool,
     cancel: &AtomicBool,
     mut progress: impl FnMut(&JobProgress),
 ) -> Result<OpReport, OpError> {
@@ -1649,6 +1757,11 @@ pub fn upload_controlled(
 
     let (mut backend, _) = RemoteBackend::connect(spec).map_err(OpError::Io)?;
     let dest_root = normalize_remote_path(remote_dest_dir);
+    let existing = if overwrite {
+        None
+    } else {
+        Some(remote_names(&mut backend, &dest_root)?)
+    };
     let mut report = OpReport::default();
 
     for src in local_sources {
@@ -1672,6 +1785,7 @@ pub fn upload_controlled(
             &mut backend,
             src,
             &remote_target,
+            existing.as_ref(),
             cancel,
             &mut state,
             &mut report,
@@ -1696,6 +1810,8 @@ fn upload_path_recursive(
     backend: &mut RemoteBackend,
     local_path: &Path,
     remote_target: &str,
+    // 遠端同一層已存在的名稱；`None` 表示一律覆寫。
+    existing: Option<&HashSet<String>>,
     cancel: &AtomicBool,
     state: &mut JobProgress,
     report: &mut OpReport,
@@ -1724,6 +1840,11 @@ fn upload_path_recursive(
         state.items_done += 1;
         progress(state);
 
+        let child_existing = match existing {
+            Some(_) => Some(remote_names(backend, remote_target)?),
+            None => None,
+        };
+
         let mut children: Vec<PathBuf> = fs::read_dir(local_path)
             .map_err(OpError::Io)?
             .filter_map(|e| e.ok().map(|de| de.path()))
@@ -1740,6 +1861,7 @@ fn upload_path_recursive(
                 backend,
                 &child,
                 &child_remote,
+                child_existing.as_ref(),
                 cancel,
                 state,
                 report,
@@ -1748,6 +1870,14 @@ fn upload_path_recursive(
             )?;
         }
     } else if meta.is_file() {
+        let name = remote_target.rsplit('/').next().unwrap_or_default();
+        if existing.is_some_and(|names| names.contains(name)) {
+            report.skipped += 1;
+            state.items_done += 1;
+            state.bytes_done += meta.len();
+            progress(state);
+            return Ok(());
+        }
         let mut chunk_cb = |delta: u64| {
             state.bytes_done += delta;
             progress(state);
@@ -1946,7 +2076,7 @@ pub(crate) mod mock_ssh {
 #[cfg(test)]
 pub(crate) mod mock_ftp {
     use std::fs::{self, File};
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
     use std::net::{TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -2046,6 +2176,7 @@ pub(crate) mod mock_ftp {
         let mut user = String::new();
         let mut pasv_listener: Option<TcpListener> = None;
         let mut rename_from: Option<PathBuf> = None;
+        let mut restart = 0u64;
 
         let mut line = String::new();
         loop {
@@ -2148,7 +2279,17 @@ pub(crate) mod mock_ftp {
                     drop(data);
                     control.write_all(b"226 Transfer complete\r\n")?;
                 }
+                "REST" => {
+                    restart = arg.parse().unwrap_or(0);
+                    control.write_all(b"350 Restarting\r\n")?;
+                }
+                // 檔名含 `flaky`：從頭下載時只送一半就斷線；含 `norest`：拒絕續傳。
                 "RETR" => {
+                    let offset = std::mem::take(&mut restart);
+                    if offset > 0 && arg.contains("norest") {
+                        control.write_all(b"554 Restart not supported\r\n")?;
+                        continue;
+                    }
                     let Some(dl) = pasv_listener.take() else {
                         control.write_all(b"425 Use PASV first\r\n")?;
                         continue;
@@ -2156,6 +2297,14 @@ pub(crate) mod mock_ftp {
                     let target = resolve_under_root(root, &cwd, arg);
                     match File::open(&target) {
                         Ok(mut f) => {
+                            f.seek(SeekFrom::Start(offset))?;
+                            let flaky = offset == 0 && arg.contains("flaky");
+                            let limit = if flaky {
+                                f.metadata()?.len() / 2
+                            } else {
+                                u64::MAX
+                            };
+                            let mut f = f.take(limit);
                             control.write_all(b"150 Opening BINARY data connection\r\n")?;
                             let (mut data, _) = dl.accept()?;
                             let mut buf = [0u8; 8192];
@@ -2169,7 +2318,11 @@ pub(crate) mod mock_ftp {
                                 }
                             }
                             drop(data);
-                            control.write_all(b"226 Transfer complete\r\n")?;
+                            control.write_all(if flaky {
+                                b"426 Connection closed\r\n"
+                            } else {
+                                b"226 Transfer complete\r\n"
+                            })?;
                         }
                         Err(_) => control.write_all(b"550 File not found\r\n")?,
                     }
@@ -2357,6 +2510,118 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_download_resumes_and_keeps_existing_file() {
+        let remote_root = temp_dir("ftp_resume_srv");
+        let local_root = temp_dir("ftp_resume_local");
+        let body: Vec<u8> = (0..300_000u32).map(|n| (n % 251) as u8).collect();
+        for name in ["flaky.bin", "norest.bin"] {
+            fs::write(remote_root.join(name), &body).unwrap();
+            fs::write(local_root.join(name), b"keep me").unwrap();
+        }
+        let server = mock_ftp::MockFtpServer::start(remote_root.clone());
+        let spec = server.spec();
+        let item = |name: &str, size: usize| RemoteItem {
+            remote_path: format!("/{name}"),
+            name: name.to_string(),
+            is_dir: false,
+            size: size as u64,
+            modified: None,
+        };
+        let cancel = AtomicBool::new(false);
+        let download = |item: &RemoteItem, cancel: &AtomicBool| {
+            let mut last = 0;
+            let result = download_controlled(
+                &spec,
+                std::slice::from_ref(item),
+                &local_root,
+                &ConflictPolicy::Overwrite,
+                cancel,
+                |p| last = p.bytes_done,
+            );
+            (result, last)
+        };
+        let partial = |item: &RemoteItem| {
+            let endpoint = spec.profile.endpoint_label();
+            let part = PartialDownload::new(&endpoint, &item.remote_path, item.size, None);
+            local_root.join(part.file_name)
+        };
+
+        // 中斷：原檔不變，留下前半段。
+        let flaky = item("flaky.bin", body.len());
+        assert!(download(&flaky, &cancel).0.is_err());
+        assert_eq!(fs::read(local_root.join("flaky.bin")).unwrap(), b"keep me");
+        assert_eq!(fs::read(partial(&flaky)).unwrap(), &body[..150_000]);
+
+        // 遠端檔案大小不同時不會接續舊的暫存檔。
+        assert_ne!(partial(&flaky), partial(&item("flaky.bin", 5)));
+
+        // 接續：伺服器只有在 REST 後才會送完整個檔案。
+        let (result, bytes_done) = download(&flaky, &cancel);
+        assert_eq!(result.unwrap().copied_files, 1);
+        assert_eq!(bytes_done, body.len() as u64);
+        assert_eq!(fs::read(local_root.join("flaky.bin")).unwrap(), body);
+        assert!(!partial(&flaky).exists());
+
+        // 伺服器拒絕 REST：從頭下載，不混入舊內容。
+        let norest = item("norest.bin", body.len());
+        fs::write(partial(&norest), b"stale").unwrap();
+        let (result, bytes_done) = download(&norest, &cancel);
+        assert_eq!(result.unwrap().copied_files, 1);
+        assert_eq!(bytes_done, body.len() as u64);
+        assert_eq!(fs::read(local_root.join("norest.bin")).unwrap(), body);
+
+        // 同一個檔案正在下載時拒絕第二個下載，也不動到暫存檔。
+        let lock = File::create(partial(&norest)).unwrap();
+        lock.lock().unwrap();
+        assert!(download(&norest, &cancel).0.is_err());
+        assert!(partial(&norest).exists());
+        drop(lock);
+        fs::remove_file(partial(&norest)).unwrap();
+
+        // 下載途中取消：刪除暫存檔並保留原檔。
+        fs::write(local_root.join("norest.bin"), b"keep me").unwrap();
+        let stop = AtomicBool::new(false);
+        let result = download_controlled(
+            &spec,
+            std::slice::from_ref(&norest),
+            &local_root,
+            &ConflictPolicy::Overwrite,
+            &stop,
+            |p| stop.store(p.bytes_done > 0, Ordering::Relaxed),
+        );
+        assert!(matches!(result, Err(OpError::Cancelled(_))));
+        assert_eq!(fs::read(local_root.join("norest.bin")).unwrap(), b"keep me");
+        assert_eq!(fs::read_dir(&local_root).unwrap().count(), 2);
+        let _ = fs::remove_dir_all(&remote_root);
+        let _ = fs::remove_dir_all(&local_root);
+    }
+
+    #[test]
+    fn upload_without_overwrite_skips_existing_remote_files() {
+        let remote_root = temp_dir("ftp_skip_srv");
+        let local_root = temp_dir("ftp_skip_local");
+        for root in [&remote_root, &local_root] {
+            fs::create_dir_all(root.join("dir")).unwrap();
+        }
+        fs::write(remote_root.join("a.txt"), b"remote").unwrap();
+        fs::write(remote_root.join("dir/b.txt"), b"remote").unwrap();
+        for name in ["a.txt", "dir/b.txt", "dir/new.txt"] {
+            fs::write(local_root.join(name), b"local").unwrap();
+        }
+        let server = mock_ftp::MockFtpServer::start(remote_root.clone());
+        let sources = [local_root.join("a.txt"), local_root.join("dir")];
+        let cancel = AtomicBool::new(false);
+        let report =
+            upload_controlled(&server.spec(), &sources, "/", false, &cancel, |_| {}).unwrap();
+        assert_eq!((report.copied_files, report.skipped), (1, 2));
+        assert_eq!(fs::read(remote_root.join("a.txt")).unwrap(), b"remote");
+        assert_eq!(fs::read(remote_root.join("dir/b.txt")).unwrap(), b"remote");
+        assert_eq!(fs::read(remote_root.join("dir/new.txt")).unwrap(), b"local");
+        let _ = fs::remove_dir_all(&remote_root);
+        let _ = fs::remove_dir_all(&local_root);
+    }
+
+    #[test]
     fn ftp_session_lists_transfers_mutates_and_deletes_end_to_end() {
         let remote_root = temp_dir("ftp_srv");
         let local_root = temp_dir("ftp_local");
@@ -2392,12 +2657,14 @@ mod tests {
                 name: "hello.txt".to_string(),
                 is_dir: false,
                 size: 18,
+                modified: None,
             },
             RemoteItem {
                 remote_path: "/sub".to_string(),
                 name: "sub".to_string(),
                 is_dir: true,
                 size: 0,
+                modified: None,
             },
         ];
         let dl_report = download_controlled(
@@ -2423,7 +2690,8 @@ mod tests {
         let up_dir = local_root.join("upload_dir");
         fs::create_dir_all(&up_dir).unwrap();
         fs::write(up_dir.join("up.txt"), b"uploaded content").unwrap();
-        let up_report = upload_controlled(&spec, &[up_dir], "/renamed", &cancel, |_| {}).unwrap();
+        let up_report =
+            upload_controlled(&spec, &[up_dir], "/renamed", true, &cancel, |_| {}).unwrap();
         assert_eq!(up_report.copied_files, 1);
         assert_eq!(
             fs::read(remote_root.join("renamed/upload_dir/up.txt")).unwrap(),
@@ -2438,6 +2706,7 @@ mod tests {
                 name: "renamed".to_string(),
                 is_dir: true,
                 size: 0,
+                modified: None,
             }],
             &cancel,
             |_| {},
