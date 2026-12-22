@@ -1487,6 +1487,10 @@ pub const ENTRIES: &[(&str, &str)] = &[
         "壓縮內容（未勾選＝純儲存／最快）",
     ),
     ("Password (optional):", "密碼（選填）："),
+    (
+        "ZIP encrypts contents only; file names stay visible. Use 7z to hide them.",
+        "ZIP 只加密內容，檔名仍然可見。若要隱藏檔名請改用 7z。",
+    ),
     ("Leave empty for no encryption", "留空則不加密"),
     ("Enter an archive file path.", "請輸入封存檔路徑。"),
     (

@@ -11879,6 +11879,15 @@ fn render_pack_dialog(ctx: &egui::Context, dialog: &mut PackDialog) -> Outcome {
                             .hint_text(tr!("Leave empty for no encryption")),
                     );
                 });
+                if dialog.format == PackFormat::Zip && !dialog.password.is_empty() {
+                    ui.label(
+                        RichText::new(tr!(
+                            "ZIP encrypts contents only; file names stay visible. Use 7z to hide them."
+                        ))
+                        .small()
+                        .color(text_gray()),
+                    );
+                }
             }
             let target_preview = resolve_typed_path(&dialog.base_dir, &dialog.zip_path);
             if target_preview.exists() {
@@ -15185,6 +15194,44 @@ mod tests {
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn pack_dialog_creates_encrypted_zip() {
+        let root = temp_root("pack_encrypted_zip");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("a.txt"), b"top secret").unwrap();
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        let zip_path = right.join("enc.zip");
+        harness.state_mut().modal = Some(Modal::Pack(PackDialog {
+            panel: LEFT,
+            sources: vec![left.join("a.txt")],
+            base_dir: right.clone(),
+            zip_path: display_path(&zip_path),
+            format: PackFormat::Zip,
+            compress: true,
+            password: "secret".to_string(),
+            error: None,
+        }));
+        for _ in 0..4 {
+            harness.step();
+        }
+        harness.get_by_label_contains("file names stay visible");
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Pack")
+            .click();
+        harness.step();
+        harness.step();
+        wait_for_job(&mut harness);
+        let all = ["a.txt".to_string()];
+        assert!(needs_archive_password(&zip_path, &all));
+        assert!(accept_archive_password(&zip_path, &all, "secret").is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn quick_view_previews_text_and_image_and_toggles() {
         let root = temp_root("quickview");

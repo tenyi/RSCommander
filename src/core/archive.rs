@@ -108,7 +108,7 @@ impl PackFormat {
 
     /// 是否支援密碼加密。
     pub fn supports_password(self) -> bool {
-        matches!(self, Self::SevenZ | Self::Rar)
+        matches!(self, Self::Zip | Self::SevenZ | Self::Rar)
     }
 }
 
@@ -119,7 +119,7 @@ pub struct PackOptions {
     pub format: PackFormat,
     /// 是否壓縮（false 則採純儲存或最低壓縮等級）。
     pub compress: bool,
-    /// 可選加密密碼（用於 RAR 與 7z；空白代表不加密）。
+    /// 可選加密密碼（用於 ZIP、7z 與 RAR；空白代表不加密）。
     pub password: String,
     /// 可選覆寫外部 `rar` 路徑（留空沿用全域設定與自動偵測）。
     pub rar_path: String,
@@ -1256,6 +1256,7 @@ pub fn create_archive_controlled(
             &temp_path,
             &items,
             options.compress,
+            &options.password,
             cancel,
             progress,
             &mut state,
@@ -1342,10 +1343,16 @@ pub fn create_zip_controlled(
     create_archive_controlled(zip_path, sources, &options, cancel, progress)
 }
 
+/// 超過此大小即使用 ZIP64；比 4 GiB 略小，預留加密與不可壓縮資料增加的長度。
+const ZIP64_THRESHOLD: u64 = 0xFF00_0000;
+
+/// 將 `items` 打包成 ZIP；`password` 非空時以 AES-256 加密檔案內容（ZIP 無法加密檔名）。
+#[allow(clippy::too_many_arguments)]
 fn write_zip_items(
     zip_path: &Path,
     items: &[PackItem],
     compress: bool,
+    password: &str,
     cancel: &AtomicBool,
     progress: ProgressFn,
     state: &mut JobProgress,
@@ -1360,9 +1367,14 @@ fn write_zip_items(
         } else {
             CompressionMethod::Deflated
         };
-        SimpleFileOptions::default()
+        let options = SimpleFileOptions::default()
             .compression_method(method)
-            .unix_permissions(if is_dir { 0o755 } else { 0o644 })
+            .unix_permissions(if is_dir { 0o755 } else { 0o644 });
+        if is_dir || password.is_empty() {
+            options
+        } else {
+            options.with_aes_encryption(zip::AesMode::Aes256, password)
+        }
     };
 
     for item in items {
@@ -1394,7 +1406,7 @@ fn write_zip_items(
             emit(progress, state, &display);
             continue;
         }
-        let options = make_options(false).large_file(item.size >= 0xFFFF_FFFF);
+        let options = make_options(false).large_file(item.size >= ZIP64_THRESHOLD);
         writer
             .start_file(item.zip_name.as_str(), options)
             .map_err(|e| OpError::Io(zip_err(e)))?;
@@ -1642,6 +1654,72 @@ pub(crate) mod tests {
         let data = read_archive_entry(&path, "a.txt", None).unwrap();
         assert_eq!(data.bytes, b"secret content");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn packed_7z_uses_different_iv_per_file() {
+        let dir = temp_dir("packed_7z_iv");
+        let sources = ["a.txt", "b.txt"].map(|name| dir.join(name));
+        for src in &sources {
+            fs::write(src, [b'x'; 64]).unwrap();
+        }
+        let path = dir.join("same.7z");
+        let opts = PackOptions {
+            format: PackFormat::SevenZ,
+            compress: false,
+            password: "secret".to_string(),
+            ..Default::default()
+        };
+        create_archive(&path, &sources, &opts).unwrap();
+        // 內容相同且不壓縮的兩個檔案，密文從 32 bytes 的簽章之後依序存放。
+        let bytes = fs::read(&path).unwrap();
+        assert_ne!(bytes[32..48], bytes[96..112]);
+
+        let all = ["a.txt", "b.txt"].map(String::from);
+        let status = check_archive_password(&path, &all, Some("secret")).unwrap();
+        assert_eq!(status, PasswordStatus::Ready);
+        for name in &all {
+            let data = read_archive_entry(&path, name, None).unwrap();
+            assert_eq!(data.bytes, [b'x'; 64]);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn packed_encrypted_zip_roundtrip() {
+        for compress in [true, false] {
+            let dir = temp_dir("packed_enc_zip");
+            let src = dir.join("docs");
+            fs::create_dir_all(src.join("sub")).unwrap();
+            fs::write(src.join("a.txt"), b"UNIQUE-SECRET-PAYLOAD").unwrap();
+            fs::write(src.join("sub/empty"), b"").unwrap();
+            let path = dir.join("enc.zip");
+            let opts = PackOptions {
+                compress,
+                password: "密碼secret".to_string(),
+                ..Default::default()
+            };
+            create_archive(&path, &[src], &opts).unwrap();
+            let bytes = fs::read(&path).unwrap();
+            assert!(!bytes.windows(13).any(|w| w == b"UNIQUE-SECRET"));
+
+            let all = ["docs/".to_string()];
+            let check = |pw| check_archive_password(&path, &all, pw).unwrap();
+            assert_eq!(check(None), PasswordStatus::Required);
+            assert_eq!(check(Some("nope")), PasswordStatus::Wrong);
+            assert_eq!(check(Some("密碼secret")), PasswordStatus::Ready);
+            let out = dir.join("out");
+            fs::create_dir_all(&out).unwrap();
+            let report =
+                extract_archive_selection(&path, &all, &out, ConflictPolicy::Overwrite).unwrap();
+            assert_eq!(report.copied_files, 2);
+            assert_eq!(
+                fs::read(out.join("docs/a.txt")).unwrap(),
+                b"UNIQUE-SECRET-PAYLOAD"
+            );
+            assert_eq!(fs::read(out.join("docs/sub/empty")).unwrap(), b"");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
