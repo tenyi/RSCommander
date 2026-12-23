@@ -1164,3 +1164,377 @@ pub fn render_path_menu(
 
     picked
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    type Picked = Rc<RefCell<Option<ContextMenuAction>>>;
+
+    const PANEL: usize = 1;
+
+    /// 直接在一個 Ui 中畫出選單，並記錄最後點選的動作。
+    fn harness(
+        render: impl Fn(&mut egui::Ui, &IconSet, &Keymap) -> Option<ContextMenuAction> + 'static,
+    ) -> (Harness<'static>, Picked) {
+        let picked: Picked = Rc::new(RefCell::new(None));
+        let sink = picked.clone();
+        let mut icons: Option<IconSet> = None;
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(800.0, 1400.0))
+            .build_ui(move |ui| {
+                let icons = icons.get_or_insert_with(|| IconSet::new(ui.ctx()));
+                if let Some(action) = render(ui, icons, &Keymap::default()) {
+                    *sink.borrow_mut() = Some(action);
+                }
+            });
+        harness.run();
+        (harness, picked)
+    }
+
+    fn entry_harness(ctx: EntryMenuContext) -> (Harness<'static>, Picked) {
+        harness(move |ui, icons, keymap| render_entry_menu(ui, icons, keymap, ctx))
+    }
+
+    fn background_harness(ctx: BackgroundMenuContext) -> (Harness<'static>, Picked) {
+        harness(move |ui, icons, keymap| render_background_menu(ui, icons, keymap, ctx))
+    }
+
+    fn tab_harness(idx: usize, tab_count: usize) -> (Harness<'static>, Picked) {
+        let ctx = TabMenuContext {
+            panel: PANEL,
+            idx,
+            tab_count,
+        };
+        harness(move |ui, icons, keymap| render_tab_menu(ui, icons, keymap, ctx))
+    }
+
+    fn path_harness(in_archive: bool) -> (Harness<'static>, Picked) {
+        let ctx = PathMenuContext {
+            panel: PANEL,
+            in_archive,
+        };
+        harness(move |ui, icons, _| render_path_menu(ui, icons, ctx))
+    }
+
+    /// 一般資料夾中的單一文字檔。
+    fn file_ctx() -> EntryMenuContext {
+        EntryMenuContext {
+            panel: PANEL,
+            is_dir: false,
+            is_zip: false,
+            is_checksum: false,
+            is_combinable: false,
+            in_archive: false,
+            in_search_feed: false,
+            target_count: 1,
+            has_extension: true,
+        }
+    }
+
+    fn background_ctx() -> BackgroundMenuContext {
+        BackgroundMenuContext {
+            panel: PANEL,
+            in_archive: false,
+            in_search_feed: false,
+            sort_column: SortColumn::Date,
+            sort_order: SortOrder::Descending,
+            view_mode: ViewMode::Brief,
+            dirs_first: true,
+            show_hidden: false,
+        }
+    }
+
+    /// 有快捷鍵的項目，其無障礙標籤為「名稱 快捷鍵」。
+    fn with_key(name: &str, command: Command) -> String {
+        format!("{name} {}", Keymap::default().label(command))
+    }
+
+    /// 項目是否啟用；不在選單中時回傳 None。
+    fn enabled(harness: &Harness<'static>, label: &str) -> Option<bool> {
+        harness
+            .query_by_role_and_label(egui::Role::Button, label)
+            .map(|node| !node.accesskit_node().is_disabled())
+    }
+
+    fn click(harness: &mut Harness<'static>, label: &str) {
+        harness
+            .get_by_role_and_label(egui::Role::Button, label)
+            .click();
+        harness.run();
+    }
+
+    /// 會修改檔案的項目。
+    fn modifying_items() -> Vec<String> {
+        vec![
+            with_key("Cut", Command::CutFiles),
+            with_key("Paste", Command::PasteFiles),
+            with_key("Rename", Command::RenameInPlace),
+            with_key("Multi-rename tool...", Command::MultiRename),
+            with_key("Copy with a new name...", Command::CopyInPlace),
+            with_key("Move / Rename...", Command::Move),
+            with_key("Delete (Trash)", Command::Delete),
+            with_key("Delete permanently", Command::DeletePermanently),
+            with_key("Pack ZIP...", Command::Pack),
+        ]
+    }
+
+    #[test]
+    fn entry_menu_reports_modifying_actions_for_its_panel() {
+        let panel = PANEL;
+        for (label, expected) in modifying_items().into_iter().zip([
+            ContextMenuAction::Cut { panel },
+            ContextMenuAction::Paste { panel },
+            ContextMenuAction::RenameInPlace { panel },
+            ContextMenuAction::MultiRename { panel },
+            ContextMenuAction::CopyInPlace { panel },
+            ContextMenuAction::Move { panel },
+            ContextMenuAction::Delete { panel },
+            ContextMenuAction::DeletePermanently { panel },
+            ContextMenuAction::PackZip { panel },
+        ]) {
+            let (mut harness, picked) = entry_harness(file_ctx());
+            assert_eq!(enabled(&harness, &label), Some(true), "{label}");
+            click(&mut harness, &label);
+            assert_eq!(*picked.borrow(), Some(expected), "{label}");
+        }
+    }
+
+    #[test]
+    fn entry_menu_in_archive_disables_modifying_items() {
+        let (mut harness, picked) = entry_harness(EntryMenuContext {
+            in_archive: true,
+            ..file_ctx()
+        });
+        for label in modifying_items() {
+            assert_eq!(enabled(&harness, &label), Some(false), "{label}");
+            click(&mut harness, &label);
+            assert_eq!(*picked.borrow(), None, "停用的項目不應送出動作：{label}");
+        }
+        // 複製在封存中改為解壓到另一面板。
+        click(
+            &mut harness,
+            &with_key("Extract to other panel...", Command::Copy),
+        );
+        assert_eq!(
+            *picked.borrow(),
+            Some(ContextMenuAction::CopyToOtherPanel { panel: PANEL })
+        );
+    }
+
+    #[test]
+    fn entry_menu_with_multiple_targets_disables_single_item_actions() {
+        let (harness, _) = entry_harness(EntryMenuContext {
+            target_count: 3,
+            ..file_ctx()
+        });
+        harness.get_by_label("3 item(s) selected");
+        for (label, expected) in [
+            (with_key("Rename", Command::RenameInPlace), Some(false)),
+            (
+                with_key("Copy with a new name...", Command::CopyInPlace),
+                Some(false),
+            ),
+            (with_key("Edit", Command::Edit), Some(false)),
+            (with_key("Split file...", Command::SplitFile), None),
+            (with_key("Move / Rename...", Command::Move), Some(true)),
+            (with_key("Delete (Trash)", Command::Delete), Some(true)),
+        ] {
+            assert_eq!(enabled(&harness, &label), expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn entry_menu_shows_items_by_entry_kind() {
+        let open_tab = with_key("Open in new tab", Command::OpenInNewTab);
+        let view = with_key("View", Command::View);
+        let split = with_key("Split file...", Command::SplitFile);
+        let combine = with_key("Combine files...", Command::CombineFiles);
+        let verify = with_key("Verify checksums", Command::VerifyChecksum);
+        let extract = "Extract here (folder)".to_string();
+        let labels = [open_tab, view, split, combine, verify, extract];
+        let (yes, no) = (Some(true), Some(false));
+        for (name, ctx, expected) in [
+            ("file", file_ctx(), [None, yes, yes, None, None, None]),
+            (
+                "dir",
+                EntryMenuContext {
+                    is_dir: true,
+                    has_extension: false,
+                    ..file_ctx()
+                },
+                [yes, no, None, None, None, None],
+            ),
+            (
+                "zip",
+                EntryMenuContext {
+                    is_zip: true,
+                    ..file_ctx()
+                },
+                [yes, yes, yes, None, None, yes],
+            ),
+            (
+                "checksum",
+                EntryMenuContext {
+                    is_checksum: true,
+                    ..file_ctx()
+                },
+                [None, yes, yes, None, yes, None],
+            ),
+            (
+                "split part",
+                EntryMenuContext {
+                    is_combinable: true,
+                    ..file_ctx()
+                },
+                [None, yes, yes, yes, None, None],
+            ),
+        ] {
+            let (harness, _) = entry_harness(ctx);
+            for (label, expected) in labels.iter().zip(expected) {
+                assert_eq!(enabled(&harness, label), expected, "{name}: {label}");
+            }
+        }
+    }
+
+    #[test]
+    fn background_menu_new_submenu_follows_writable_state() {
+        let panel = PANEL;
+        for (label, expected) in [
+            (
+                with_key("New Folder", Command::NewFolder),
+                ContextMenuAction::NewFolder { panel },
+            ),
+            (
+                with_key("New folder in other panel", Command::NewFolderInOtherPanel),
+                ContextMenuAction::NewFolderInOtherPanel { panel },
+            ),
+            (
+                with_key("New text file", Command::NewFile),
+                ContextMenuAction::NewFile { panel },
+            ),
+        ] {
+            let (mut harness, picked) = background_harness(background_ctx());
+            click(&mut harness, "New");
+            click(&mut harness, &label);
+            assert_eq!(*picked.borrow(), Some(expected), "{label}");
+
+            // 封存與搜尋結果清單都不是真正的資料夾，不能新增或貼上。
+            for (in_archive, in_search_feed) in [(true, false), (false, true)] {
+                let (mut harness, _) = background_harness(BackgroundMenuContext {
+                    in_archive,
+                    in_search_feed,
+                    ..background_ctx()
+                });
+                assert_eq!(
+                    enabled(&harness, &with_key("Paste", Command::PasteFiles)),
+                    Some(false)
+                );
+                click(&mut harness, "New");
+                assert_eq!(enabled(&harness, &label), Some(false), "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn background_menu_marks_current_view_and_sort() {
+        let (mut harness, picked) = background_harness(background_ctx());
+        click(&mut harness, "View mode");
+        let full = with_key("[ ] Full (Details)", Command::ViewModeFull);
+        let brief = with_key("[x] Brief (Names only)", Command::ViewModeBrief);
+        assert_eq!(enabled(&harness, &brief), Some(true));
+        click(&mut harness, &full);
+        assert_eq!(
+            *picked.borrow(),
+            Some(ContextMenuAction::SetViewMode {
+                panel: PANEL,
+                mode: ViewMode::Full
+            })
+        );
+
+        let (mut harness, picked) = background_harness(background_ctx());
+        click(&mut harness, "Sort by");
+        let date = with_key("[*] Date (Desc)", Command::SortDate);
+        assert_eq!(enabled(&harness, &date), Some(true));
+        assert_eq!(enabled(&harness, "[x] Folders first"), Some(true));
+        assert_eq!(enabled(&harness, "[ ] Show hidden files"), Some(true));
+        click(&mut harness, &with_key("Size", Command::SortSize));
+        assert_eq!(
+            *picked.borrow(),
+            Some(ContextMenuAction::Sort {
+                panel: PANEL,
+                column: SortColumn::Size
+            })
+        );
+    }
+
+    #[test]
+    fn tab_menu_close_items_depend_on_tab_position() {
+        let close = with_key("Close tab", Command::CloseTab);
+        for (idx, tab_count, expected) in [
+            (0, 1, [false, false, false]),
+            (0, 3, [true, true, true]),
+            (2, 3, [true, true, false]),
+        ] {
+            let (harness, _) = tab_harness(idx, tab_count);
+            for (label, expected) in [&close, "Close other tabs", "Close tabs to the right"]
+                .into_iter()
+                .zip(expected)
+            {
+                assert_eq!(
+                    enabled(&harness, label),
+                    Some(expected),
+                    "{label} ({idx}/{tab_count})"
+                );
+            }
+        }
+
+        let (mut harness, picked) = tab_harness(1, 3);
+        click(&mut harness, "Close tabs to the right");
+        assert_eq!(
+            *picked.borrow(),
+            Some(ContextMenuAction::CloseTabsToRight {
+                panel: PANEL,
+                idx: 1
+            })
+        );
+    }
+
+    #[test]
+    fn path_menu_reports_actions_and_limits_archive_paths() {
+        let panel = PANEL;
+        for (label, in_archive_enabled, expected) in [
+            (
+                "Copy current folder path",
+                true,
+                ContextMenuAction::CopyCurrentDirPath { panel },
+            ),
+            (
+                reveal_label(),
+                false,
+                ContextMenuAction::RevealCurrentDir { panel },
+            ),
+            (
+                "Open terminal here",
+                false,
+                ContextMenuAction::OpenTerminalCurrentDir { panel },
+            ),
+            ("Edit path", true, ContextMenuAction::EditPath { panel }),
+        ] {
+            let (mut harness, picked) = path_harness(false);
+            click(&mut harness, label);
+            assert_eq!(*picked.borrow(), Some(expected), "{label}");
+
+            let (harness, _) = path_harness(true);
+            assert_eq!(
+                enabled(&harness, label),
+                Some(in_archive_enabled),
+                "{label}"
+            );
+        }
+    }
+}

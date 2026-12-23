@@ -17114,6 +17114,205 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// 右鍵點「未選取」的檔案時，刪除與移動只能作用在該檔案，不可波及先前的選取。
+    #[test]
+    fn context_menu_delete_and_move_use_clicked_item_or_selection() {
+        let root = temp_root("ctx_menu_targets");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let [a, b, c] = ["a.txt", "b.txt", "c.txt"].map(|name| left.join(name));
+        for path in [&a, &b, &c] {
+            std::fs::write(path, b"x").unwrap();
+        }
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        let select = |harness: &mut egui_kittest::Harness<'static, App>, paths: &[&PathBuf]| {
+            harness.state_mut().panels[LEFT].active_tab_mut().selected =
+                paths.iter().map(|p| p.to_path_buf()).collect();
+            harness.step();
+        };
+        let pick = |harness: &mut egui_kittest::Harness<'static, App>, file: &str, item: String| {
+            harness.get_by_label(file).click_secondary();
+            harness.step();
+            harness.step();
+            harness
+                .get_by_role_and_label(egui::Role::Button, &item)
+                .click();
+            for _ in 0..3 {
+                harness.step();
+            }
+        };
+        let press = |harness: &mut egui_kittest::Harness<'static, App>, button: &str| {
+            harness
+                .get_by_role_and_label(egui::Role::Button, button)
+                .click();
+            harness.step();
+            harness.step();
+        };
+        let keymap = Keymap::default();
+        let trash = format!("Delete (Trash) {}", keymap.label(Command::Delete));
+        let permanent = format!(
+            "Delete permanently {}",
+            keymap.label(Command::DeletePermanently)
+        );
+        let mv = format!("Move / Rename... {}", keymap.label(Command::Move));
+
+        // 已選取 b、c，在未選取的 a 上按右鍵：只刪除 a；取消後檔案都還在。
+        select(&mut harness, &[&b, &c]);
+        pick(&mut harness, "a.txt", trash);
+        match &harness.state().modal {
+            Some(Modal::Delete(dialog)) => {
+                assert!(!dialog.permanent);
+                assert_eq!(dialog.targets, vec![a.clone()]);
+            }
+            _ => panic!("expected delete modal"),
+        }
+        press(&mut harness, "Cancel");
+        assert!(harness.state().modal.is_none());
+        assert!(a.exists() && b.exists() && c.exists());
+
+        // 在已選取的 b 上按右鍵：移動整組選取到另一面板；確認前不動檔案。
+        select(&mut harness, &[&b, &c]);
+        pick(&mut harness, "b.txt", mv);
+        match &harness.state().modal {
+            Some(Modal::Transfer(dialog)) => {
+                assert!(matches!(dialog.kind, TransferKind::Move));
+                assert_eq!(dialog.sources, vec![b.clone(), c.clone()]);
+                assert_eq!(dialog.dest_dir, display_path(&right));
+            }
+            _ => panic!("expected move modal"),
+        }
+        press(&mut harness, "Cancel");
+        assert!(harness.state().modal.is_none());
+        assert!(b.exists() && c.exists());
+
+        // 永久刪除：確認前檔案還在，確認後只刪除 a。
+        select(&mut harness, &[&b, &c]);
+        pick(&mut harness, "a.txt", permanent);
+        match &harness.state().modal {
+            Some(Modal::Delete(dialog)) => {
+                assert!(dialog.permanent);
+                assert_eq!(dialog.targets, vec![a.clone()]);
+            }
+            _ => panic!("expected permanent delete modal"),
+        }
+        assert!(a.exists());
+        press(&mut harness, "Delete permanently");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && (a.exists() || harness.state().job.is_some()) {
+            harness.step();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!a.exists());
+        assert!(b.exists() && c.exists());
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn context_menu_on_background_and_path_bar_targets_clicked_panel() {
+        use egui_kittest::kittest::NodeT;
+
+        let root = temp_root("ctx_menu_background");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(right.join("only.txt"), b"x").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        assert_eq!(harness.state().active, LEFT);
+        let right_click = |harness: &mut egui_kittest::Harness<'static, App>, pos: egui::Pos2| {
+            harness.event(egui::Event::PointerMoved(pos));
+            for pressed in [true, false] {
+                harness.event(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            harness.step();
+            harness.step();
+        };
+
+        // 右面板檔案列下方的空白處 → New → New Folder：對話框要建在右面板。
+        let row = harness.get_by_label("only.txt").rect();
+        right_click(&mut harness, row.center() + egui::vec2(0.0, 120.0));
+        assert_eq!(harness.state().active, RIGHT);
+        harness
+            .get_all_by_role(egui::Role::Button)
+            .find(|n| {
+                n.accesskit_node()
+                    .label()
+                    .is_some_and(|l| l == "New" || l.starts_with("New \u{23f5}"))
+            })
+            .expect("New submenu")
+            .click();
+        harness.step();
+        harness.step();
+        let new_folder = format!("New Folder {}", Keymap::default().label(Command::NewFolder));
+        harness
+            .get_by_role_and_label(egui::Role::Button, &new_folder)
+            .click();
+        for _ in 0..3 {
+            harness.step();
+        }
+        match &harness.state().modal {
+            Some(Modal::Mkdir(dialog)) => {
+                assert_eq!(dialog.panel, RIGHT);
+                assert_eq!(dialog.parent, right);
+            }
+            _ => panic!("expected mkdir modal"),
+        }
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Cancel")
+            .click();
+        harness.step();
+        harness.step();
+        assert!(harness.state().modal.is_none());
+
+        // 左面板路徑列 → Copy current folder path：複製左面板的路徑。
+        let left_text = display_path(&left);
+        let find_path_bar = |harness: &egui_kittest::Harness<'static, App>| {
+            let node = harness
+                .get_all_by_role(egui::Role::TextInput)
+                .find(|n| n.value().as_deref() == Some(left_text.as_str()))
+                .expect("left path bar");
+            (node.rect().center(), node.is_focused())
+        };
+        let (path_bar, _) = find_path_bar(&harness);
+        right_click(&mut harness, path_bar);
+        assert_eq!(harness.state().active, LEFT);
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Copy current folder path")
+            .click();
+        harness.step();
+        let copied = harness.output().platform_output.commands.iter().any(
+            |cmd| matches!(cmd, egui::OutputCommand::CopyText(text) if *text == display_path(&left)),
+        );
+        assert!(copied, "應複製左面板的路徑");
+        harness.step();
+
+        // Edit path：焦點移到左面板的路徑列。
+        right_click(&mut harness, path_bar);
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Edit path")
+            .click();
+        for _ in 0..3 {
+            harness.step();
+        }
+        assert!(find_path_bar(&harness).1, "路徑列應取得焦點");
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn context_menu_on_tab_duplicates_and_closes_other_tabs() {
         let root = temp_root("ctx_menu_tab");
