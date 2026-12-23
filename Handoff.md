@@ -18,7 +18,7 @@
 ## 2. 目前狀態
 
 - 版本：`Cargo.toml` = **0.13.0**（edition 2024）；UI 狀態列顯示 `RSCommander 0.13`。
-- 測試：`f318227` 在 Linux **307**、Windows **276** passed；macOS 由使用者在本機跑過，未記錄通過數（前一次為 275，之後新增 10 個不分平台的測試）。`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告。
+- 測試：目前版本在 Windows **277** passed；Linux 最後一次是 `f318227` 的 **307**；macOS 由使用者在本機跑過，未記錄通過數（前一次為 275，之後新增 10 個不分平台的測試）。`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告。
 - 沒有 CI：GitHub Actions 常分配不到 macOS 執行機，已移除 `.github/workflows/ci.yml`（可從 git 歷史取回）。改動平台相關程式碼後，要自行在三個平台各跑一次第 6 節的檢查。
 - 打包：`./scripts/package_macos.sh` 與 `./scripts/install_macos.sh` 可建置並安裝 `RSCommander.app`。
 - Git：工作都在 `main` 上，且已全部 push 到 `origin/main`（程式碼最新 `f318227`）。先前已合併 `feat/remote-ftp-sftp`、`feat/background-transfer-manager`、0.13.0 四大主題分支與 `chore/release-0.13.0`。
@@ -357,7 +357,7 @@
 
 ## 4. 後續待辦（建議順序）
 
-0. **拆分 `app.rs`（進行中）**：把對話框搬到 `src/dialogs/`，每次一組、只搬不改邏輯。已搬：Finder、Compare、Sync、封存（解壓／壓縮／密碼）、校驗、分割合併、遠端連線、目錄熱清單、多重改名（`app.rs` 19,259 → 約 15,360 行）；未搬：Transfer、Move、Mkdir、NewFile、Delete、SelectMask、QuickFilter、Drives、CommandHistory、Message；搬移後只在 Windows 驗證過，macOS / Linux 尚待編譯與測試。`panel_ui`（約 1,080 行）借用關係較複雜，放最後。搬移期間避免在其他機器同時改 `app.rs`。
+0. **拆分 `app.rs`（進行中）**：把對話框搬到 `src/dialogs/`，每次一組、只搬不改邏輯。對話框已全部搬完（`app.rs` 19,259 → 約 14,630 行）；搬移後只在 Windows 驗證過，macOS / Linux 尚待編譯與測試。下一步是拆 `panel_ui`（約 1,080 行，借用關係較複雜）。搬移期間避免在其他機器同時改 `app.rs`。
 1. **外掛與設定匯入**：`wincmd.ini` 目錄熱清單匯入已完成；其他設定（含 FTP 連線）暫不做，目前沒有使用需求。不做原版外掛 ABI（只適用 Windows，且會在程式內執行第三方程式碼）。
 2. **封存與系統整合補強**：加密 ZIP / 7z 的建立、開啟與解壓已完成（見 `check_archive_password`）。維持擬物化圖示，不做原生 Shell icon。
 3. **遠端連線進階補強**：`known_hosts` 主機金鑰驗證、下載續傳與上傳續傳皆已完成（見 `verify_host_key`、`PartialDownload`、`UploadMode`）。上傳的已知限制：唯讀檔、符號連結，以及不允許建立暫存檔或改名的伺服器仍為直接覆寫，中斷會損壞遠端檔案；取代後擁有者可能改為登入帳號，FTP 權限靠 `SITE CHMOD` 盡力還原；中斷後未再上傳的 `rscmd-part-*` 會留在伺服器上。
@@ -367,8 +367,8 @@
 
 ```
 src/
-  app.rs            egui UI、快捷鍵、其餘基本對話框、背景工作、Quick View、Compare file lists、Shift+F5、慢點兩下就地編輯檔名
-  dialogs/          從 app.rs 拆出的對話框狀態與繪製：archive、checksum、compare、finder、hotlist、multi_rename、remote、split、sync
+  app.rs            egui UI、快捷鍵、`Modal` / `Outcome` 分派、背景工作、Quick View、Compare file lists、Shift+F5、慢點兩下就地編輯檔名
+  dialogs/          從 app.rs 拆出的對話框狀態與繪製：archive、checksum、compare、file_ops（建資料夾／建檔／刪除）、finder、hotlist、multi_rename、remote、simple（遮罩／篩選／磁碟機／歷史／訊息）、split、sync、transfer（複製／移動）
   settings_ui.rs    macOS 風格設定畫面（General / Display / Appearance / Operation / Tools & Viewer / Archives / Shortcuts 分頁與 AppPrefs）
   context_menu.rs   檔案列、路徑列、分頁列與空白區域右鍵選單
   panel.rs          Tab / Panel 狀態、ZIP 封存瀏覽、歷史、每目錄游標 / 選取記憶（含 select_files_by_names、compare_side）
