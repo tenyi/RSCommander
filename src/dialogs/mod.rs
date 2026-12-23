@@ -4,5 +4,8 @@ pub(crate) mod archive;
 pub(crate) mod checksum;
 pub(crate) mod compare;
 pub(crate) mod finder;
+pub(crate) mod hotlist;
+pub(crate) mod multi_rename;
+pub(crate) mod remote;
 pub(crate) mod split;
 pub(crate) mod sync;
