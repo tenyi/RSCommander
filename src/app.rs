@@ -48,6 +48,8 @@ use crate::core::format::{
 use crate::core::listing::{SortColumn, SortOrder};
 use crate::core::ops::{self, ConflictPolicy, JobProgress, OpError, OpReport};
 use crate::core::platform::{self, DriveInfo, path_key, same_path};
+#[cfg(not(test))]
+use crate::core::platform::{clipboard_clear, clipboard_read_paths, clipboard_write_paths};
 use crate::core::remote::{
     self, RemoteConnectionSpec, RemoteItem, RemoteProfile, RemoteSession, format_remote_url,
     join_remote_path, normalize_remote_path, parent_remote_path, validate_remote_segment,
@@ -105,6 +107,9 @@ use crate::transfer_queue::{
     TransferQueue, TransferSpec, TransferWorkerEvent, spawn_transfer_worker,
 };
 use crate::viewer::{ViewerContent, content_from_bytes, load_viewer_with_limit};
+
+#[cfg(test)]
+use fake_clipboard::{clipboard_clear, clipboard_read_paths, clipboard_write_paths};
 
 const LEFT: usize = 0;
 const RIGHT: usize = 1;
@@ -2853,7 +2858,7 @@ impl App {
             self.set_error(tr!("No file or folder selected."));
             return;
         }
-        let write_result = platform::clipboard_write_paths(&paths, cut);
+        let write_result = clipboard_write_paths(&paths, cut);
         let system = write_result.is_ok();
         self.clipboard = Some(FileClipboard {
             paths: paths.clone(),
@@ -2887,7 +2892,7 @@ impl App {
         }
         // 系統剪貼簿內容與內部紀錄不同時，代表之後在 Finder／Explorer 又複製了別的檔案，
         // 以系統剪貼簿為準；相同（或系統剪貼簿無檔案）時沿用內部紀錄以保留「剪下」語意。
-        let system = platform::clipboard_read_paths();
+        let system = clipboard_read_paths();
         let (paths, cut) = match (&self.clipboard, system) {
             (Some(clip), Ok((sys_paths, _))) if sys_paths.is_empty() || sys_paths == clip.paths => {
                 (clip.paths.clone(), clip.cut)
@@ -4251,7 +4256,7 @@ impl App {
                     .unwrap_or(false);
                 self.clipboard = None;
                 if had_system {
-                    let _ = platform::clipboard_clear();
+                    let _ = clipboard_clear();
                 }
             }
             match ev.status {
@@ -4388,7 +4393,7 @@ impl App {
                         .unwrap_or(false);
                     self.clipboard = None;
                     if had_system {
-                        let _ = platform::clipboard_clear();
+                        let _ = clipboard_clear();
                     }
                 }
                 self.set_status(format_job_success(kind, &report));
@@ -10283,6 +10288,34 @@ fn restore_original_settings(
     dialog.notice = None;
 }
 
+/// 測試用的假系統剪貼簿：避免測試讀寫使用者真正的剪貼簿，各執行緒內容互不影響。
+#[cfg(test)]
+mod fake_clipboard {
+    use std::cell::RefCell;
+    use std::io;
+    use std::path::PathBuf;
+
+    type Content = (Vec<PathBuf>, Option<bool>);
+
+    thread_local! {
+        static CONTENT: RefCell<Content> = const { RefCell::new((Vec::new(), None)) };
+    }
+
+    pub(super) fn clipboard_clear() -> io::Result<()> {
+        CONTENT.take();
+        Ok(())
+    }
+
+    pub(super) fn clipboard_write_paths(paths: &[PathBuf], cut: bool) -> io::Result<()> {
+        CONTENT.replace((paths.to_vec(), Some(cut)));
+        Ok(())
+    }
+
+    pub(super) fn clipboard_read_paths() -> io::Result<Content> {
+        Ok(CONTENT.with_borrow(Clone::clone))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -11113,6 +11146,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// 在左面板選取檔案並執行「剪下」。
+    fn cut_left_file(harness: &mut egui_kittest::Harness<'static, App>, name: &str) {
+        let app = harness.state_mut();
+        app.active = LEFT;
+        app.panels[LEFT]
+            .active_tab_mut()
+            .select_files_by_names(&[name.to_string()]);
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::X);
+        harness.step();
+        harness.step();
+    }
+
     #[test]
     fn cut_and_paste_moves_files_and_clears_clipboard() {
         let root = temp_root("paste");
@@ -11123,13 +11168,14 @@ mod tests {
         let src = left.join("move_me.txt");
         std::fs::write(&src, b"payload").unwrap();
 
+        clipboard_clear().unwrap();
         let mut harness = build_harness(&root, &left, &right);
         harness.step();
-        harness.state_mut().clipboard = Some(FileClipboard {
-            paths: vec![src.clone()],
-            cut: true,
-            system: false,
-        });
+        cut_left_file(&mut harness, "move_me.txt");
+        assert_eq!(
+            clipboard_read_paths().unwrap(),
+            (vec![src.clone()], Some(true))
+        );
         harness.state_mut().active = RIGHT;
         harness.key_press_modifiers(egui::Modifiers::CTRL, Key::V);
         harness.step();
@@ -11154,9 +11200,44 @@ mod tests {
         );
         assert!(!src.exists());
         assert!(harness.state().clipboard.is_none());
+        assert!(clipboard_read_paths().unwrap().0.is_empty());
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn paste_prefers_newer_system_clipboard_over_earlier_cut() {
+        let root = temp_root("paste_newer");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("cut_me.txt"), b"cut").unwrap();
+        let other = root.join("other.txt");
+        std::fs::write(&other, b"other").unwrap();
+
+        clipboard_clear().unwrap();
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        cut_left_file(&mut harness, "cut_me.txt");
+        // 剪下之後，使用者又在別的程式複製了另一個檔案。
+        clipboard_write_paths(std::slice::from_ref(&other), false).unwrap();
+        harness.state_mut().active = RIGHT;
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::V);
+        harness.step();
+        harness.step();
+        match &harness.state().modal {
+            Some(Modal::Transfer(dialog)) => {
+                assert_eq!(dialog.kind, TransferKind::Copy);
+                assert_eq!(dialog.sources, vec![other]);
+                assert!(!dialog.cut_after_success);
+            }
+            _ => panic!("expected copy transfer dialog"),
+        }
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn copy_conflict_dialog_skips_unchecked_items() {
         let root = temp_root("conflict");
