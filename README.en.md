@@ -4,7 +4,7 @@
 
 A **Rust** re-creation of a Total Commander-style dual-pane file manager (clean-room implementation; supports Windows, macOS and Linux). This repository contains only original source code and documentation. It does **not** contain any Total Commander binaries, icons, language files or help content.
 
-## Status: 0.13.0 (builds and runs on Windows / macOS / Linux; all tests pass on the three platforms in CI)
+## Status: 0.13.0 (builds and runs on Windows / macOS / Linux; all tests pass on the three platforms)
 
 ### Core browsing and view modes
 - **Dual panes**: left / right panes, draggable divider, adjustable split ratio in Settings (20%–80%), highlighted active pane, `Tab` to switch.
@@ -159,7 +159,7 @@ cargo test --offline
 cargo clippy --all-targets --offline -- -D warnings
 ```
 
-**All tests pass** on Linux, Windows and macOS in CI. They cover the core algorithms (listing, sorting, file operations, background queue, remote connections, multi-rename, ZIP / 7z / tar.zst / zst / RAR archives, checksums, split / merge, search, compare, sync, font parsing, config round-trip, Traditional Chinese i18n completeness, shortcut schemes, icons and skeuomorphic widgets) and headless `egui_kittest` end-to-end UI flows.
+**All tests pass** on Linux, Windows and macOS. They cover the core algorithms (listing, sorting, file operations, background queue, remote connections, multi-rename, ZIP / 7z / tar.zst / zst / RAR archives, checksums, split / merge, search, compare, sync, font parsing, config round-trip, Traditional Chinese i18n completeness, shortcut schemes, icons and skeuomorphic widgets) and headless `egui_kittest` end-to-end UI flows.
 
 ## Project structure
 
