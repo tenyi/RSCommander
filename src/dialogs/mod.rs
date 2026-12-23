@@ -1,3 +1,5 @@
 //! 從 `app` 拆出的對話框：每個子模組包含一組對話框的狀態、繪製與背景工作。
 
+pub(crate) mod compare;
 pub(crate) mod finder;
+pub(crate) mod sync;
