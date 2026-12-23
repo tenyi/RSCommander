@@ -11,6 +11,7 @@ pub mod i18n;
 pub mod app;
 pub mod context_menu;
 pub mod core;
+pub(crate) mod dialogs;
 pub mod icons;
 pub mod keymap;
 pub(crate) mod lister;
