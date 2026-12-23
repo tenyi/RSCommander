@@ -4,7 +4,7 @@
 
 以 **Rust** 重製 Total Commander 風格的雙面板檔案管理器（clean-room 實作，支援 Windows、macOS 與 Linux）。本儲存庫只包含自行編寫的原始碼與文件，**不包含** Total Commander 的二進位、圖示、語言檔或說明檔內容。
 
-## 目前狀態：0.13.0（Windows / macOS / Linux 可編譯、可啟動，測試於 CI 三平台全數通過）
+## 目前狀態：0.13.0（Windows / macOS / Linux 可編譯、可啟動，測試於三平台全數通過）
 
 ### 核心瀏覽與檢視模式
 - **雙面板**：左 / 右面板、可拖曳分隔線、可於設定調整分割比例（20%–80%）、作用中面板高亮、`Tab` 切換。
@@ -172,7 +172,7 @@ cargo test --offline
 cargo clippy --all-targets --offline -- -D warnings
 ```
 
-測試在 CI 的 Linux、Windows 與 macOS 上**全數通過**，涵蓋核心演算法（列舉、排序、檔案操作、背景作業佇列、遠端連線、多重改名、ZIP/7z/tar.zst/zst/RAR 封存、雜湊校驗、分割合併、搜尋、比較、同步、字型解析、設定檔 round-trip、繁中 i18n 完整度、快速鍵方案、圖示與擬物化元件）與無頭 `egui_kittest` UI 端對端流程測試。
+測試在 Linux、Windows 與 macOS 上**全數通過**，涵蓋核心演算法（列舉、排序、檔案操作、背景作業佇列、遠端連線、多重改名、ZIP/7z/tar.zst/zst/RAR 封存、雜湊校驗、分割合併、搜尋、比較、同步、字型解析、設定檔 round-trip、繁中 i18n 完整度、快速鍵方案、圖示與擬物化元件）與無頭 `egui_kittest` UI 端對端流程測試。
 
 ## 專案結構
 
