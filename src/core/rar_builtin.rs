@@ -14,6 +14,7 @@ use super::archive::{
     forget_archive_password, is_macos_metadata_entry, normalize_nfc, normalized_archive_name,
     remember_archive_password, safe_relative_path, selection_matches, wrong_password_error,
 };
+use super::archive_ext::nothing_selected_error;
 use super::ops::{ConflictPolicy, JobProgress, OpError, OpReport, ProgressFn};
 
 /// 分割檔中第 `index` 卷的路徑：`x.part1.rar` 或舊式的 `x.rar`、`x.r00`、`x.r01`…。
@@ -350,6 +351,9 @@ pub(super) fn extract(
         .into_iter()
         .filter(|m| selection_matches(selections, &m.entry.inner, m.entry.is_dir))
         .collect();
+    if wanted.is_empty() && !selections.is_empty() {
+        return Err(nothing_selected_error());
+    }
     // RAR 的資料夾排在檔案之後且子資料夾在前，改為先由外而內建立資料夾；
     // 參照會讓固實檔重頭解碼，放到最後。
     wanted.sort_by_key(|m| {
@@ -676,6 +680,17 @@ mod tests {
         run(&path, &names, &out, ConflictPolicy::Overwrite).unwrap();
         assert_eq!(names_in(&dir.0), ["out"]);
         assert_eq!(names_in(&out), ["ok.txt"]);
+    }
+
+    #[test]
+    fn extraction_reports_when_nothing_was_selected() {
+        let out = TempDir::new("none");
+        let path = fixture("plain.rar");
+        match run(&path, &["missing.txt"], &out.0, ConflictPolicy::Skip) {
+            Err(OpError::Io(err)) => assert_eq!(err.kind(), io::ErrorKind::NotFound),
+            _ => panic!("一個項目都沒解出時應回報錯誤"),
+        }
+        assert!(names_in(&out.0).is_empty());
     }
 
     /// 封存檔的資料夾與磁碟上的同名檔案衝突：Skip 保留檔案，Overwrite 換成資料夾。

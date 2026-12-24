@@ -1550,6 +1550,10 @@ pub const ENTRIES: &[(&str, &str)] = &[
         "Failed to list RAR archive via {}: {}",
         "透過 {} 列出 RAR 內容失敗：{}",
     ),
+    (
+        "Nothing was extracted: the selected items were not found in the archive.",
+        "沒有解出任何項目：封存檔內找不到選取的項目。",
+    ),
     ("Missing RAR volume {}.", "缺少 RAR 第 {} 個分割檔。"),
     ("Invalid archive entry path: {}", "無效的封存項目路徑：{}"),
     (

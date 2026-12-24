@@ -8,7 +8,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sevenz_rust2::encoder_options::AesEncoderOptions;
@@ -1336,12 +1336,31 @@ pub(super) fn list_rar_entries(path: &Path) -> io::Result<Vec<RawArchiveEntry>> 
     list_rar_entries_with(&external_rar_extractor(&tools)?, path)
 }
 
+/// 準備執行外部 `unrar`/`rar`。
+fn rar_command(bin: &Path) -> Command {
+    let mut cmd = Command::new(bin);
+    // 從 Finder 開啟的 App 沒有 UTF-8 語系，unrar 印檔名時會從第一個非 ASCII 字元截斷。
+    // LC_ALL 會蓋過 LC_CTYPE，需一併移除。
+    if cfg!(target_os = "macos") {
+        cmd.env_remove("LC_ALL").env("LC_CTYPE", "en_US.UTF-8");
+    }
+    cmd.stdin(Stdio::null());
+    cmd
+}
+
+/// 選取的項目在封存檔內一個都找不到。
+pub(super) fn nothing_selected_error() -> OpError {
+    OpError::Io(io::Error::new(
+        io::ErrorKind::NotFound,
+        tr!("Nothing was extracted: the selected items were not found in the archive."),
+    ))
+}
+
 /// 以指定的 `unrar`/`rar` 列出 RAR 項目。
 fn list_rar_entries_with(bin: &Path, path: &Path) -> io::Result<Vec<RawArchiveEntry>> {
     // -v 列出所有分割檔的內容；跨卷的項目會重複出現。
-    let output = Command::new(bin)
+    let output = rar_command(bin)
         .args(["l", "-v", "-p-", "--", &safe_cli_arg(path)])
-        .stdin(Stdio::null())
         .output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -1424,9 +1443,8 @@ fn read_rar_entry_with(
     }
     // Windows 版只認得 `\` 分隔的項目路徑。
     let target = target.replace('/', std::path::MAIN_SEPARATOR_STR);
-    let child = Command::new(bin)
+    let child = rar_command(bin)
         .args(["p", "-inul", "-p-", "--", &safe_cli_arg(path), &target])
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
@@ -1435,18 +1453,26 @@ fn read_rar_entry_with(
 
 /// 建立獨立的暫存目錄（用於外部 RAR 工具安全隔離解壓）。
 fn make_staging_dir(tag: &str) -> io::Result<PathBuf> {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!(
-        "rscommander_{}_{}_{}",
-        tag,
-        std::process::id(),
-        nanos
-    ));
-    fs::create_dir_all(&dir)?;
-    Ok(dir)
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        // 時間解析度不足以區分同時進行的解壓，另加流水號；已存在的目錄絕不共用。
+        let dir = std::env::temp_dir().join(format!(
+            "rscommander_{}_{}_{}_{}",
+            tag,
+            std::process::id(),
+            nanos,
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 /// 在背景執行緒讀完子行程的一條輸出管線。
@@ -1582,9 +1608,8 @@ fn extract_rar_with(
         stage_arg.push(std::path::MAIN_SEPARATOR);
     }
 
-    let mut cmd = Command::new(bin);
-    cmd.args(["x", "-y", "-p-", "--", &archive_arg, &stage_arg]);
-    cmd.stdin(Stdio::null())
+    let mut cmd = rar_command(bin);
+    cmd.args(["x", "-y", "-p-", "--", &archive_arg, &stage_arg])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -1635,6 +1660,11 @@ fn extract_rar_with(
         };
         total_bytes = total_bytes.saturating_add(sz);
         filtered.push((src, inner, is_dir, sz));
+    }
+
+    if filtered.is_empty() && !selections.is_empty() {
+        let _ = fs::remove_dir_all(&stage);
+        return Err(nothing_selected_error());
     }
 
     state.items_total = filtered.len() as u64;
@@ -2852,5 +2882,55 @@ Details: RAR 5
         let tool = printing_tool(&root, "sub");
         read_rar_entry_with(&tool, Path::new("demo.rar"), "dir/sub.txt", None).unwrap();
         assert_eq!(logged_args(&root).last().unwrap(), r"dir\sub.txt");
+    }
+
+    /// 從 Finder 開啟的 App 沒有 UTF-8 語系，unrar 會截斷清單中的中文檔名。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn external_rar_runs_with_utf8_locale() {
+        let root = TempRoot::new("rar_locale");
+        let tool = fake_tool(&root, "tool", "", "printf '%s' \"$LC_CTYPE|$LC_ALL\"");
+        let data = read_rar_entry_with(&tool, Path::new("demo.rar"), "a.txt", None).unwrap();
+        assert_eq!(String::from_utf8_lossy(&data.bytes), "en_US.UTF-8|");
+    }
+
+    #[test]
+    fn staging_dirs_are_never_shared() {
+        let dirs: Vec<PathBuf> = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        (0..50)
+                            .map(|_| make_staging_dir("unique").unwrap())
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|w| w.join().unwrap())
+                .collect()
+        });
+        let unique: HashSet<&PathBuf> = dirs.iter().collect();
+        let count = unique.len();
+        for dir in &unique {
+            let _ = fs::remove_dir(dir);
+        }
+        assert_eq!(count, dirs.len());
+    }
+
+    #[test]
+    fn rar_extraction_reports_when_nothing_was_selected() {
+        let root = TempRoot::new("rar_none");
+        fs::write(root.dir("payload").join("a.txt"), "a").unwrap();
+        let out = root.dir("out");
+        let tool = extracting_tool(&root);
+        let never = AtomicBool::new(false);
+        match extract_rar(&tool, &["116"], &out, ConflictPolicy::Skip, &never) {
+            Err(OpError::Io(err)) => assert_eq!(err.kind(), io::ErrorKind::NotFound),
+            _ => panic!("一個項目都沒解出時應回報錯誤"),
+        }
+        assert!(names_in(&out).is_empty());
+        assert!(!logged_stage(&root).exists());
     }
 }
