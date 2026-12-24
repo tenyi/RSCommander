@@ -432,8 +432,10 @@ fn render_thumbnail_grid(
     } else if need_scroll && !entries.is_empty() {
         let cursor_row = cursor / cols;
         let pitch = THUMB_CELL_H + ui.spacing().item_spacing.y;
-        let target_y = (cursor_row as f32 * pitch - table_height * 0.35).max(0.0);
-        scroll = scroll.vertical_scroll_offset(target_y);
+        let row_top = cursor_row as f32 * pitch;
+        // 游標列已可見時不捲動，超出範圍才捲到剛好可見。
+        let lowest = (row_top + THUMB_CELL_H - table_height).clamp(0.0, row_top);
+        scroll = scroll.vertical_scroll_offset(tab.scroll_offset_y.clamp(lowest, row_top));
     }
     let scroll_out = scroll.show_rows(ui, THUMB_CELL_H, num_rows, |ui, row_range| {
         for grid_row in row_range {
@@ -714,7 +716,8 @@ fn render_file_table(
     if let Some(offset_y) = pending_scroll {
         builder = builder.vertical_scroll_offset(offset_y);
     } else if need_scroll {
-        builder = builder.scroll_to_row(cursor, Some(Align::Center));
+        // 不指定對齊：游標列已可見時不捲動，超出範圍才捲到剛好可見。
+        builder = builder.scroll_to_row(cursor, None);
     }
     let scroll_out = builder
         .header(20.0, |mut header| {
