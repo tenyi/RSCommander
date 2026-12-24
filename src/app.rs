@@ -5757,7 +5757,7 @@ impl App {
             Action::RowToggled { panel, idx } => {
                 self.active = panel;
                 let tab = self.panels[panel].active_tab_mut();
-                tab.set_cursor(idx);
+                tab.set_cursor_from_click(idx);
                 tab.toggle_select(idx);
             }
             Action::RowClicked {
@@ -5768,7 +5768,9 @@ impl App {
                 let was_active_cursor =
                     self.active == panel && self.panels[panel].active_tab().cursor == idx;
                 self.active = panel;
-                self.panels[panel].active_tab_mut().set_cursor(idx);
+                self.panels[panel]
+                    .active_tab_mut()
+                    .set_cursor_from_click(idx);
                 if self.prefs.single_click_open {
                     self.pending_inline_rename = None;
                     self.activate_row(panel, idx);
@@ -5805,7 +5807,7 @@ impl App {
                 self.active = panel;
                 let tab = self.panels[panel].active_tab_mut();
                 if self.prefs.right_click_select {
-                    tab.set_cursor(idx);
+                    tab.set_cursor_from_click(idx);
                     let _ = tab.toggle_select(idx);
                 } else if let Some(entry) = tab.entries.get(idx) {
                     let keep_selection =
@@ -5813,7 +5815,7 @@ impl App {
                     if !keep_selection {
                         tab.selected.clear();
                     }
-                    tab.set_cursor(idx);
+                    tab.set_cursor_from_click(idx);
                 }
             }
             Action::RowActivated { panel, idx } => {
@@ -9052,6 +9054,118 @@ mod tests {
         harness.step();
         let tab = harness.state().panels[LEFT].active_tab();
         assert_eq!(tab.entries[tab.cursor].name, "b.txt");
+    }
+
+    #[test]
+    fn clicking_visible_row_does_not_scroll_list() {
+        let root = temp_root("click_no_scroll");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        for i in 0..200 {
+            std::fs::write(left.join(format!("f{i:03}.txt")), b"x").unwrap();
+        }
+        let mut harness = build_harness(&root, &left, &right);
+        harness.run();
+        let tab = harness.state_mut().panels[LEFT].active_tab_mut();
+        tab.scroll_offset_y = 1000.0;
+        tab.restore_scroll_offset();
+        harness.run();
+        let offset = |h: &egui_kittest::Harness<'static, App>| {
+            h.state().panels[LEFT].active_tab().scroll_offset_y
+        };
+        let before = offset(&harness);
+        assert!(before > 0.0);
+
+        // 取可視範圍上、下緣附近的列，置中捲動時一定會位移。
+        let visible: Vec<String> = (0..200)
+            .map(|i| format!("f{i:03}.txt"))
+            .filter(|name| harness.query_by_label(name).is_some())
+            .collect();
+        let top = visible[3].clone();
+        let bottom = visible[visible.len() - 4].clone();
+        let check = |h: &egui_kittest::Harness<'static, App>, name: &str| {
+            let tab = h.state().panels[LEFT].active_tab();
+            assert_eq!(tab.entries[tab.cursor].name, name);
+            assert_eq!(offset(h), before, "點擊 {name} 不應捲動清單");
+        };
+
+        harness.get_by_label(&top).click();
+        harness.run();
+        check(&harness, &top);
+        harness
+            .get_by_label(&bottom)
+            .click_modifiers(egui::Modifiers::COMMAND);
+        harness.run();
+        check(&harness, &bottom);
+        harness.get_by_label(&top).click_secondary();
+        harness.run();
+        check(&harness, &top);
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn arrow_keys_scroll_only_when_cursor_leaves_view() {
+        let root = temp_root("arrow_min_scroll");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        for i in 0..200 {
+            std::fs::write(left.join(format!("f{i:03}.txt")), b"x").unwrap();
+        }
+        let offset = |h: &egui_kittest::Harness<'static, App>| {
+            h.state().panels[LEFT].active_tab().scroll_offset_y
+        };
+        for (mode, start) in [(ViewMode::Full, 1000.0), (ViewMode::Thumbnails, 1050.0)] {
+            let mut harness = build_harness(&root, &left, &right);
+            harness.state_mut().set_panel_view_mode(LEFT, mode);
+            harness.run();
+            let tab = harness.state_mut().panels[LEFT].active_tab_mut();
+            tab.scroll_offset_y = start;
+            tab.restore_scroll_offset();
+            harness.run();
+            let before = offset(&harness);
+            assert!(before > 0.0);
+
+            // 點可視範圍上緣附近的列，再按向下鍵：下一個項目仍可見，不應捲動。
+            let visible: Vec<String> = (0..200)
+                .map(|i| format!("f{i:03}.txt"))
+                .filter(|name| harness.query_by_label(name).is_some())
+                .collect();
+            harness.get_by_label(&visible[visible.len() / 3]).click();
+            harness.run();
+            harness.key_press(Key::ArrowDown);
+            harness.run();
+            let tab = harness.state().panels[LEFT].active_tab();
+            let name = tab.entries[tab.cursor].name.clone();
+            assert_eq!(name, visible[visible.len() / 3 + 1], "{mode:?}");
+            assert_eq!(offset(&harness), before, "{mode:?}");
+
+            // 持續往下超出可視範圍才捲動，且每次只捲到游標剛好可見。
+            let mut last = before;
+            let mut max_step = 0.0_f32;
+            for _ in 0..visible.len() {
+                harness.key_press(Key::ArrowDown);
+                harness.run();
+                max_step = max_step.max(offset(&harness) - last);
+                last = offset(&harness);
+                let tab = harness.state().panels[LEFT].active_tab();
+                let name = tab.entries[tab.cursor].name.clone();
+                assert!(harness.query_by_label(&name).is_some(), "{mode:?} {name}");
+            }
+            assert!(last > before, "{mode:?}");
+            assert!(max_step < 220.0, "{mode:?} 一次捲動 {max_step}");
+
+            // Home 往回跳到開頭，清單必須跟著回到頂端。
+            harness.key_press(Key::Home);
+            harness.run();
+            assert_eq!(offset(&harness), 0.0, "{mode:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

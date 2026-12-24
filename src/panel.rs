@@ -985,6 +985,11 @@ impl Tab {
         }
     }
 
+    /// 滑鼠點擊列時移動游標：被點的列必定可見，不捲動清單，以免列從滑鼠下方移開。
+    pub fn set_cursor_from_click(&mut self, index: usize) {
+        self.cursor = index.min(self.entries.len().saturating_sub(1));
+    }
+
     pub fn move_cursor(&mut self, delta: isize) {
         let len = self.entries.len();
         if len == 0 {
