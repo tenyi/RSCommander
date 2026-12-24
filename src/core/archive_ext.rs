@@ -1339,13 +1339,38 @@ pub(super) fn list_rar_entries(path: &Path) -> io::Result<Vec<RawArchiveEntry>> 
 /// 準備執行外部 `unrar`/`rar`。
 fn rar_command(bin: &Path) -> Command {
     let mut cmd = Command::new(bin);
-    // 從 Finder 開啟的 App 沒有 UTF-8 語系，unrar 印檔名時會從第一個非 ASCII 字元截斷。
+    // 沒有 UTF-8 語系時（例如從 Finder 開啟的 App），unrar 會截斷檔名或把中文換成 `?`、`_`。
     // LC_ALL 會蓋過 LC_CTYPE，需一併移除。
     if cfg!(target_os = "macos") {
         cmd.env_remove("LC_ALL").env("LC_CTYPE", "en_US.UTF-8");
+    } else if cfg!(unix) && !is_utf8_locale(|name| std::env::var(name).ok()) {
+        // 已是 UTF-8 時不更動：較舊的系統可能沒有 C.UTF-8。
+        cmd.env_remove("LC_ALL").env("LC_CTYPE", "C.UTF-8");
     }
     cmd.stdin(Stdio::null());
     cmd
+}
+
+/// 環境變數指定的字元編碼是否為 UTF-8；依 POSIX 順序取第一個非空的值。
+fn is_utf8_locale(var: impl Fn(&str) -> Option<String>) -> bool {
+    ["LC_ALL", "LC_CTYPE", "LANG"]
+        .into_iter()
+        .filter_map(var)
+        .find(|value| !value.is_empty())
+        .is_some_and(|value| {
+            let value = value.to_ascii_lowercase();
+            value.contains("utf-8") || value.contains("utf8")
+        })
+}
+
+/// 外部模式不支援密碼。不用 `PermissionDenied`，否則介面會詢問密碼。
+fn external_encrypted_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        tr!(
+            "This RAR archive is encrypted. External unrar/rar mode does not support passwords; switch to the built-in RAR support in Settings > Archives."
+        ),
+    )
 }
 
 /// 選取的項目在封存檔內一個都找不到。
@@ -1363,6 +1388,9 @@ fn list_rar_entries_with(bin: &Path, path: &Path) -> io::Result<Vec<RawArchiveEn
         .args(["l", "-v", "-p-", "--", &safe_cli_arg(path)])
         .output()?;
     if !output.status.success() {
+        if rar_builtin::is_encrypted(path, None) {
+            return Err(external_encrypted_error());
+        }
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let detail = if stderr.is_empty() {
             String::from_utf8_lossy(&output.stdout).trim().to_string()
@@ -1442,13 +1470,20 @@ fn read_rar_entry_with(
         ));
     }
     // Windows 版只認得 `\` 分隔的項目路徑。
-    let target = target.replace('/', std::path::MAIN_SEPARATOR_STR);
+    let native = target.replace('/', std::path::MAIN_SEPARATOR_STR);
     let child = rar_command(bin)
-        .args(["p", "-inul", "-p-", "--", &safe_cli_arg(path), &target])
+        // -idq 只留下錯誤訊息（stderr）；-inul 連錯誤原因都不印。
+        .args(["p", "-idq", "-p-", "--", &safe_cli_arg(path), &native])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    read_child_stdout_limited(child, &tool_label(bin), max_bytes)
+    let result = read_child_stdout_limited(child, &tool_label(bin), max_bytes);
+    // RAR4 沒有密碼時 unrar 仍會輸出亂碼，只讀開頭就停止時看不到最後的錯誤。
+    let suspicious = result.as_ref().map_or(true, |data| data.truncated);
+    if suspicious && rar_builtin::is_encrypted(path, Some(&target)) {
+        return Err(external_encrypted_error());
+    }
+    result
 }
 
 /// 建立獨立的暫存目錄（用於外部 RAR 工具安全隔離解壓）。
@@ -1629,6 +1664,9 @@ fn extract_rar_with(
     };
     if !output.status.success() {
         let _ = fs::remove_dir_all(&stage);
+        if rar_builtin::is_encrypted(archive_path, None) {
+            return Err(OpError::Io(external_encrypted_error()));
+        }
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(OpError::Io(io::Error::other(tr!(
             "Failed to extract RAR via {}: {}",
@@ -2709,7 +2747,7 @@ Details: RAR 5
         );
         assert_eq!(
             logged_args(&root),
-            ["p", "-inul", "-p-", "--", "demo.rar", "a.txt"]
+            ["p", "-idq", "-p-", "--", "demo.rar", "a.txt"]
         );
         let data = read(Some(5)).unwrap();
         assert_eq!(
@@ -2892,6 +2930,76 @@ Details: RAR 5
         let tool = fake_tool(&root, "tool", "", "printf '%s' \"$LC_CTYPE|$LC_ALL\"");
         let data = read_rar_entry_with(&tool, Path::new("demo.rar"), "a.txt", None).unwrap();
         assert_eq!(String::from_utf8_lossy(&data.bytes), "en_US.UTF-8|");
+    }
+
+    #[test]
+    fn utf8_locale_is_detected_in_posix_order() {
+        let check = |vars: &[(&str, &str)]| {
+            is_utf8_locale(|name| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.to_string())
+            })
+        };
+        assert!(check(&[("LANG", "zh_TW.UTF-8")]));
+        assert!(check(&[("LC_ALL", ""), ("LC_CTYPE", "C.utf8")]));
+        assert!(check(&[("LC_ALL", "en_US.UTF-8"), ("LANG", "C")]));
+        assert!(!check(&[("LC_ALL", "C"), ("LANG", "zh_TW.UTF-8")]));
+        assert!(!check(&[("LANG", "zh_TW.Big5")]));
+        assert!(!check(&[]));
+    }
+
+    /// 外部模式遇到加密的 RAR 時，提示改用內建模式。
+    #[test]
+    fn external_rar_explains_encrypted_archives() {
+        let root = TempRoot::new("rar_enc_hint");
+        let fixture = |name: &str| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/rar")
+                .join(name)
+        };
+        let failing = failing_tool(&root);
+        for name in ["enc_names.rar", "rar4_enc_names.rar"] {
+            let err = list_rar_entries_with(&failing, &fixture(name))
+                .err()
+                .unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{name}: {err}");
+        }
+        let out = root.dir("out");
+        for name in ["enc.rar", "rar4_enc.rar"] {
+            let path = fixture(name);
+            let err = read_rar_entry_with(&failing, &path, "top.txt", None)
+                .err()
+                .unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{name}: {err}");
+            let result = extract_rar_with(
+                &failing,
+                &path,
+                &sels(&["top.txt"]),
+                &out,
+                ConflictPolicy::Skip,
+                &AtomicBool::new(false),
+                &mut |_| {},
+            );
+            match result {
+                Err(OpError::Io(err)) => assert_eq!(err.kind(), io::ErrorKind::Unsupported),
+                _ => panic!("{name}: 加密檔解壓應回報錯誤"),
+            }
+        }
+        // 沒有加密的封存檔保留工具的訊息。
+        let err = read_rar_entry_with(&failing, &fixture("plain.rar"), "top.txt", None)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("broken"), "{err}");
+
+        // 工具輸出亂碼且只讀開頭時，不可當成正常內容。
+        let garbage = printing_tool(&root, "garbage garbage");
+        let read = |name| read_rar_entry_with(&garbage, &fixture(name), "top.txt", Some(4));
+        assert_eq!(
+            read("rar4_enc.rar").err().unwrap().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(read("plain.rar").unwrap().bytes, b"garb");
     }
 
     #[test]

@@ -1547,6 +1547,10 @@ pub const ENTRIES: &[(&str, &str)] = &[
         "找不到外部 unrar／rar。請安裝或指定路徑，或在「設定 > 壓縮與封存」改用內建的 RAR 功能。",
     ),
     (
+        "This RAR archive is encrypted. External unrar/rar mode does not support passwords; switch to the built-in RAR support in Settings > Archives.",
+        "此 RAR 壓縮檔已加密。外部 unrar／rar 模式不支援密碼，請在「設定 > 壓縮與封存」改用內建的 RAR 功能。",
+    ),
+    (
         "Failed to list RAR archive via {}: {}",
         "透過 {} 列出 RAR 內容失敗：{}",
     ),
