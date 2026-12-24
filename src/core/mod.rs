@@ -1,6 +1,8 @@
 pub mod archive;
 mod archive_ext;
 pub mod checksum;
+#[cfg(target_os = "linux")]
+mod clipboard_linux;
 pub mod compare;
 pub mod config;
 pub mod entry;

@@ -157,6 +157,12 @@ pub const ENTRIES: &[(&str, &str)] = &[
         "Cannot paste into an archive. Open a filesystem folder first.",
         "無法貼上到壓縮檔內，請先開啟一般資料夾。",
     ),
+    (
+        "the clipboard owner did not respond",
+        "提供剪貼簿內容的程式沒有回應",
+    ),
+    ("no display available", "沒有可用的顯示環境"),
+    ("cannot take over the clipboard", "無法取得剪貼簿"),
     ("Cannot read clipboard: {}", "無法讀取剪貼簿：{}"),
     (
         "Clipboard contains no existing files or folders.",

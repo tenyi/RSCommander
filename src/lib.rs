@@ -9,6 +9,7 @@
 pub mod i18n;
 
 pub mod app;
+mod clipboard_keys;
 pub mod context_menu;
 pub mod core;
 pub(crate) mod dialogs;
