@@ -304,11 +304,8 @@ pub(super) fn commit_extract_temp(temp: &Path, dest: &Path) -> io::Result<()> {
     fs::rename(temp, dest)
 }
 
-/// 依副檔名與檔頭魔術位元組偵測檔案的封存格式（僅限一般檔案）。
-pub fn detect_archive_format(path: &Path) -> Option<ArchiveFormat> {
-    if !path.is_file() {
-        return None;
-    }
+/// 只依副檔名判斷封存格式，不讀取磁碟。
+fn archive_format_from_name(path: &Path) -> Option<ArchiveFormat> {
     let name_lower = path
         .file_name()
         .map(|s| s.to_string_lossy().to_ascii_lowercase())
@@ -327,6 +324,33 @@ pub fn detect_archive_format(path: &Path) -> Option<ArchiveFormat> {
     }
     if name_lower.ends_with(".rar") {
         return Some(ArchiveFormat::Rar);
+    }
+    None
+}
+
+/// 標題用的封存格式標記，例如 `zip`、`rar`；不讀取磁碟，可在每幀呼叫。
+/// 靠檔頭才認得出的檔案（例如 `.jar`）顯示自己的副檔名。
+pub fn archive_tag(path: &Path) -> String {
+    match archive_format_from_name(path) {
+        Some(ArchiveFormat::Zip) => "zip".to_string(),
+        Some(ArchiveFormat::SevenZ) => "7z".to_string(),
+        Some(ArchiveFormat::TarZst) => "tar.zst".to_string(),
+        Some(ArchiveFormat::Zst) => "zst".to_string(),
+        Some(ArchiveFormat::Rar) => "rar".to_string(),
+        None => path
+            .extension()
+            .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_else(|| "archive".to_string()),
+    }
+}
+
+/// 依副檔名與檔頭魔術位元組偵測檔案的封存格式（僅限一般檔案）。
+pub fn detect_archive_format(path: &Path) -> Option<ArchiveFormat> {
+    if !path.is_file() {
+        return None;
+    }
+    if let Some(format) = archive_format_from_name(path) {
+        return Some(format);
     }
     let mut magic = [0u8; 8];
     let n = File::open(path)
@@ -2557,5 +2581,21 @@ pub(crate) mod tests {
         let recorded = fs::read_to_string(&args_log).unwrap();
         assert!(recorded.lines().any(|l| l == "-hpmy-secret-pw"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn archive_tag_names_the_real_format() {
+        for (name, tag) in [
+            ("a.zip", "zip"),
+            ("A.RAR", "rar"),
+            ("a.7z", "7z"),
+            ("a.tar.zst", "tar.zst"),
+            ("a.tzst", "tar.zst"),
+            ("a.txt.zst", "zst"),
+            ("a.jar", "jar"),
+            ("noext", "archive"),
+        ] {
+            assert_eq!(archive_tag(Path::new(name)), tag, "{name}");
+        }
     }
 }

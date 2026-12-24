@@ -153,7 +153,7 @@ fn validate_extract_target(dialog: &ExtractDialog) -> Result<PathBuf, String> {
 
 pub(crate) fn render_extract_dialog(ctx: &egui::Context, dialog: &mut ExtractDialog) -> Outcome {
     let mut outcome = Outcome::Keep;
-    egui::Window::new(tr!("Extract from ZIP"))
+    egui::Window::new(tr!("Extract from archive"))
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])

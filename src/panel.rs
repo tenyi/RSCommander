@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::core::archive::{
-    list_archive_directory, normalize_inner_dir, post_process_archive_entries,
+    archive_tag, list_archive_directory, normalize_inner_dir, post_process_archive_entries,
 };
 use crate::core::compare::{CompareFile, CompareSide, CursorTarget};
 use crate::core::config::TabConfig;
@@ -277,7 +277,7 @@ impl Tab {
             }
             let trimmed = arch.inner_dir.trim_end_matches('/');
             let name = trimmed.rsplit('/').next().unwrap_or(trimmed);
-            return format!("{} [zip]", name);
+            return format!("{} [{}]", name, archive_tag(&arch.zip_path));
         }
         let text = self.display_path();
         let trimmed = text.trim_end_matches(['\\', '/']);

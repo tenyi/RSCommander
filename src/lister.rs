@@ -19,8 +19,8 @@ use eframe::egui::{
 };
 
 use crate::core::archive::{
-    ArchiveFormat, detect_archive_format, inner_path_from_entry, list_archive_directory,
-    read_archive_entry,
+    ArchiveFormat, archive_tag, detect_archive_format, inner_path_from_entry,
+    list_archive_directory, read_archive_entry,
 };
 use crate::core::entry::FileEntry;
 use crate::core::format::{display_path, format_size};
@@ -328,8 +328,12 @@ impl ListerSource {
         }
     }
 
-    fn is_archive(&self) -> bool {
-        matches!(self, ListerSource::ArchiveEntry { .. })
+    /// 來源在封存檔內時，回傳標題用的格式標記。
+    fn archive_tag(&self) -> Option<String> {
+        match self {
+            ListerSource::ArchiveEntry { zip_path, .. } => Some(archive_tag(zip_path)),
+            _ => None,
+        }
     }
 }
 
@@ -1245,13 +1249,13 @@ fn format_lister_title(source: &ListerSource, follow_cursor: bool) -> String {
     if follow_cursor {
         if name.is_empty() {
             tr!("Quick View").to_string()
-        } else if source.is_archive() {
-            tr!("Quick View - {} [zip]", name)
+        } else if let Some(tag) = source.archive_tag() {
+            tr!("Quick View - {} [{}]", name, tag)
         } else {
             tr!("Quick View - {}", name)
         }
-    } else if source.is_archive() {
-        tr!("Lister - {} [zip]", name)
+    } else if let Some(tag) = source.archive_tag() {
+        tr!("Lister - {} [{}]", name, tag)
     } else {
         tr!("Lister - {}", name)
     }
@@ -2032,5 +2036,16 @@ mod tests {
         assert!(handle.lock().is_closed());
         assert!(open[0], "closed too early");
         assert!(!open[2], "the window is still open");
+    }
+
+    #[test]
+    fn title_shows_the_real_archive_format() {
+        let source = ListerSource::ArchiveEntry {
+            zip_path: PathBuf::from("/tmp/bundle.rar"),
+            inner_path: "a.txt".to_string(),
+            display_name: "a.txt".to_string(),
+        };
+        assert!(format_lister_title(&source, false).ends_with("a.txt [rar]"));
+        assert!(format_lister_title(&source, true).ends_with("a.txt [rar]"));
     }
 }
