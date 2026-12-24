@@ -6,15 +6,17 @@
 
 ## 0. 目前待辦：在 macOS 驗證 RAR（內建與外部兩種模式）
 
-RAR 的瀏覽與解壓可在 `Settings > Archives` 選「Built-in」（`unrar-rs`，預設）或「External unrar/rar」。Windows 已通過（通過數見第 2 節）；macOS 已測過外部 `unrar`，還有「待修 1」與「待修 3」未修；內建模式在 macOS 尚未執行過。做完後把結果填回第 2 節，並刪除本節。
+RAR 的瀏覽與解壓可在 `Settings > Archives` 選「Built-in」（`unrar-rs`，預設）或「External unrar/rar」。Windows 已通過（通過數見第 2 節）；macOS 已測過外部 `unrar`，發現的問題都已修正，但修正後與內建模式在 macOS 都尚未執行過。做完後把結果填回第 2 節，並刪除本節。
 
 ### macOS 測試結果（2026-12-24，測的是 `1d8a4fa`，尚無內建模式；只測試、未改程式）
 
 環境：Homebrew `unrar` 6.00 beta 2（arm64）、`7zz` 26.06、系統內建 `bsdtar` 3.5.3；沒有 `rar`、`unar`。
 
-**結論：`unrar` 的參數與輸出格式和程式現用的相同，解壓正常；但中文檔名在清單裡會被截斷，必須修正。**
+**結論：`unrar` 的參數與輸出格式和程式現用的相同，解壓正常；但中文檔名在清單裡會被截斷（已修正，待複測）。**
 
-#### 待修 1（必修）：RAR 中文檔名被截斷
+#### 已修正，待複測（原待修 1）：RAR 中文檔名被截斷
+
+執行 `unrar`／`rar` 讀取時，在 macOS 設定 `LC_CTYPE=en_US.UTF-8` 並移除 `LC_ALL`（`rar_command`）。複測時請從 Finder 開啟打包後的 App、選外部模式，用含中文檔名的 RAR 檢查清單、F3 與解壓。Linux 沿用桌面環境的語系，未另外設定。
 
 只影響外部模式；預設的內建模式不執行 `unrar`。
 
@@ -29,13 +31,15 @@ env -i /opt/homebrew/bin/unrar l -p- -- demo.rar                        # 檔名
 env -i LC_CTYPE=en_US.UTF-8 /opt/homebrew/bin/unrar l -p- -- demo.rar   # 正常
 ```
 
-- 另外建議：選取的項目一個都沒解出時應回報錯誤，不要顯示成功。
+- 選取的項目一個都沒解出時，內建與外部模式現在都會回報錯誤。
 
 #### 已解決（原待修 2）：Homebrew 的 `7zz` 無法解壓 RAR
 
 程式不再使用 `7zz` 與 `bsdtar`；沒有 `unrar`／`rar` 時用內建模式即可。
 
-#### 待修 3：測試偶爾失敗
+#### 已修正（原待修 3）：測試偶爾失敗
+
+`make_staging_dir` 改為加流水號並用 `create_dir`，不再共用既有目錄；同時解壓兩個 RAR 也不會混檔。以下為原紀錄：
 
 `rar_extraction_moves_only_selected_items_from_stage` 第一次執行時失敗（得到 `(2, 10)`，預期 `(2, 8)`），之後單獨跑 3 次、`archive_ext` 整組跑 30 次都通過。很可能是 `make_staging_dir` 只用行程 ID 加時間命名，又用 `create_dir_all`，平行測試因此共用同一個暫存目錄：多出的位元組數正好符合另一個測試的內容。
 
@@ -116,7 +120,7 @@ cargo run --release -- "$T"
 ## 2. 目前狀態
 
 - 版本：`Cargo.toml` = **0.13.0**（edition 2024）；UI 狀態列顯示 `RSCommander 0.13`。
-- 測試：目前版本在 Windows **314** passed；Linux 最後一次是 `f318227` 的 **307**；macOS 由使用者在 `41293bf`（`archive_ext` 修正後）跑過並通過，未記錄通過數。`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告。
+- 測試：目前版本在 Windows **317** passed；Linux 最後一次是 `f318227` 的 **307**；macOS 由使用者在 `41293bf`（`archive_ext` 修正後）跑過並通過，未記錄通過數。`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告。
 - 沒有 CI：GitHub Actions 常分配不到 macOS 執行機，已移除 `.github/workflows/ci.yml`（可從 git 歷史取回）。改動平台相關程式碼後，要自行在三個平台各跑一次第 6 節的檢查。
 - 打包：`./scripts/package_macos.sh` 與 `./scripts/install_macos.sh` 可建置並安裝 `RSCommander.app`。
 - Git：工作都在 `main` 上，且已全部 push 到 `origin/main`（程式碼最新 `1d8a4fa`）。先前已合併 `feat/remote-ftp-sftp`、`feat/background-transfer-manager`、0.13.0 四大主題分支與 `chore/release-0.13.0`。
@@ -578,7 +582,7 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 - （Windows）桌面自動化（Computer Use）注意：`computer_app_state` 的視窗截圖與實際畫面有約 17–20 px 的垂直偏移（視窗含標題列），用視窗截圖座標點擊會偏高而點不到按鈕；改用 `computer_desktop_state` 的整個桌面截圖（1920x1080，與實際螢幕 1:1）以 `scope: "desktop"` 點擊才準確。
 - （Windows）同一點：`SendInput` 送出的按鍵會遺失 Alt/Ctrl 修飾鍵（Alt+O 變成純字元 o，觸發 quick search）；要驗證快捷鍵得改用程式內狀態或改由按鈕點擊驗證。
 
-## 8. 目前測試分佈（Linux 307 / Windows 314；macOS 見第 2 節）
+## 8. 目前測試分佈（Linux 307 / Windows 317；macOS 見第 2 節）
 
 - 右鍵選單新增 10 個：檔案、空白區、分頁與路徑列選單的啟用狀態與動作（`context_menu` 8 個），以及實際右鍵刪除／移動的對象與目標面板（`app` 2 個）。「貼上」「開啟終端機」「在檔案管理員中顯示」只測到送出動作，未實際執行。
 - `archive_ext` 新增 20 個：失敗／取消時保留既有檔案、不安全項目與連結、衝突規則、RAR 清單解析、外部工具輸出與取消；並修正 tar.zst 打包中取消卡住、檔案變動造成封存檔損壞、外部工具大量輸出時互等。
@@ -606,6 +610,6 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 ## 10. 建議給下一個 session 的開場
 
 > 請接手 `/Users/tenyi/Projects/RSCommander`（Rust 乾淨室重製 Total Commander 風格檔案管理器，git repo，macOS；回覆、思考與文件一律用繁體中文，UI 字串只用 ASCII）。
-> 目前版本 0.13.0（edition 2024）、`cargo test --lib` 通過數 Linux 307 / Windows 314；新工作請先開分支。先讀 `Handoff.md`（第 4 節待辦、第 7 節 egui_kittest 注意事項）與 `src/icons.rs`。
+> 目前版本 0.13.0（edition 2024）、`cargo test --lib` 通過數 Linux 307 / Windows 317；新工作請先開分支。先讀 `Handoff.md`（第 4 節待辦、第 7 節 egui_kittest 注意事項）與 `src/icons.rs`。
 > 使用者偏好 3D 寫實 / iOS 5 擬物化風格；背景作業佇列（Background Transfer Manager）、多格式封存（ZIP/7z/tar.zst/zst/RAR）、目錄熱清單、自訂欄位與檢視模式、獨立 Lister 視窗與七大分頁設定均已完成。
 > 完成後更新 README、`Handoff.md` 與版本號；驗證 `cargo fmt --check`、`cargo test --offline`、`cargo clippy --all-targets --offline -- -D warnings`、`cargo build --release --offline`。
