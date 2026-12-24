@@ -4,6 +4,65 @@
 > 專案根目錄：macOS `/Users/tenyi/Projects/RSCommander`；最近一個 session 在 Windows `D:\Git\RSCommander`（git repo，main 分支）；Linux（Omarchy / Hyprland）為 `/home/tenyi/Projects/RSCommander`。
 > 使用者語言：繁體中文；文件與回覆用繁中，UI 原始字串用英文（同時是翻譯 key）且避免非 ASCII 裝飾字元；繁中譯文在 `src/i18n/zh_tw.rs`。
 
+## 0. 目前待辦：在 macOS 驗證 RAR 修正（`1d8a4fa`）
+
+Windows 已通過（309 passed、clippy 零警告）；以下在 macOS 尚未執行過。做完後把結果填回第 2 節，並刪除本節。
+
+### 步驟 1：取得程式並跑檢查
+
+```bash
+cd /Users/tenyi/Projects/RSCommander
+git switch main
+git pull --ff-only
+git log --oneline -3   # 要看得到 1d8a4fa
+cargo fmt --check
+cargo clippy --all-targets
+cargo test
+```
+
+通過標準：三項檢查都成功、clippy 零警告、測試 0 failed、0 ignored。記下通過數（不必等於 309，各平台專屬測試不同）。
+
+RAR 測試用假工具腳本，不需要安裝 RAR。這些測試在 Unix 上改用 `sh` 腳本，是第一次執行；要單獨重跑時：
+
+```bash
+cargo test --lib archive_ext
+cargo test --lib rar_listing_with_unar_uses_sibling_lsar   # 只在 Unix 執行，要顯示 1 passed
+```
+
+### 步驟 2：確認有哪些 RAR 工具
+
+```bash
+for t in unrar rar unar lsar 7zz 7z bsdtar; do printf '%s: ' "$t"; command -v "$t" || echo 無; done
+```
+
+程式依序使用設定中指定的 unrar、rar，再自動找 `unrar`、`rar`、`unar`、`7zz`／`7z`、`bsdtar`。實際選到哪個，可在 App 的 `Settings > Archives` 看到。這次主要修的是 `unrar`／`rar`；兩者都沒有時，步驟 3 測到的是其他工具，請註明。
+
+### 步驟 3：用 App 實際操作
+
+有 `rar` 時建立測試檔（沒有就從別處拿一個含子資料夾的 `.rar`）；兩段指令要在同一個終端機執行：
+
+```bash
+T=$(mktemp -d)
+mkdir -p "$T/src/dir/深 層"
+echo hi > "$T/src/dir/深 層/a b.txt"
+echo one > "$T/src/top.txt"
+(cd "$T/src" && rar a -r ../demo.rar .)
+echo "$T/demo.rar"
+```
+
+```bash
+cargo run --release -- "$T"
+```
+
+- [ ] 進入 `demo.rar`：看得到 `dir` 和 `top.txt`，`dir` 顯示為資料夾，中文與空格檔名正常。
+- [ ] 檔案大小與修改時間有顯示（unrar／rar 的時間只到分鐘，屬正常；用 `bsdtar` 或 `unar` 時沒有大小與時間，也屬正常）。
+- [ ] 對子資料夾裡的 `a b.txt` 按 F3，看得到內容 `hi`。
+- [ ] 把 `dir` 解壓（F5）到另一個面板，檔案內容正確。
+
+### 失敗時
+
+記下步驟、測試名稱、完整錯誤訊息與步驟 2 的結果；清單有問題時，再附上 `unrar l -p- -- demo.rar` 的輸出（macOS 上真實 unrar 的輸出還沒有比對過）。相關程式在 `src/core/archive_ext.rs` 的 `list_rar_entries_with`、`parse_rar_list_line`、`read_rar_entry_with`、`extract_rar_with`。
+
 ## 1. 專案目標與限制
 
 - 以 **Rust** 乾淨室重製 Total Commander 風格的雙面板檔案管理器；現在同時支援 Windows 與 macOS。
@@ -21,7 +80,7 @@
 - 測試：目前版本在 Windows **309** passed；Linux 最後一次是 `f318227` 的 **307**；macOS 由使用者在 `41293bf`（`archive_ext` 修正後）跑過並通過，未記錄通過數。`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告。
 - 沒有 CI：GitHub Actions 常分配不到 macOS 執行機，已移除 `.github/workflows/ci.yml`（可從 git 歷史取回）。改動平台相關程式碼後，要自行在三個平台各跑一次第 6 節的檢查。
 - 打包：`./scripts/package_macos.sh` 與 `./scripts/install_macos.sh` 可建置並安裝 `RSCommander.app`。
-- Git：工作都在 `main` 上，且已全部 push 到 `origin/main`（程式碼最新 `f318227`）。先前已合併 `feat/remote-ftp-sftp`、`feat/background-transfer-manager`、0.13.0 四大主題分支與 `chore/release-0.13.0`。
+- Git：工作都在 `main` 上，且已全部 push 到 `origin/main`（程式碼最新 `1d8a4fa`）。先前已合併 `feat/remote-ftp-sftp`、`feat/background-transfer-manager`、0.13.0 四大主題分支與 `chore/release-0.13.0`。
 - 未 commit（刻意）：`.gitignore` 排除的 `.projectmem/` 與 `.codegraph/` 資料夾。新工作請先開分支再改。
 
 ## 3. 近期已完成
