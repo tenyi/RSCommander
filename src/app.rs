@@ -97,9 +97,9 @@ use crate::i18n::{self, Language};
 use crate::icons::{self, Icon, IconSet};
 use crate::keymap::{Command, Keymap, Shortcut};
 use crate::lister::{
-    ListerRenderConfig, ListerSource, ListerWindow, MAX_IMAGE_BYTES, MAX_LISTER_WINDOWS,
-    ViewerRenderOpts, is_image_extension, load_image_texture, quick_view_identity,
-    read_image_file_bytes,
+    ListerHandle, ListerRenderConfig, ListerSource, ListerWindow, MAX_IMAGE_BYTES,
+    MAX_LISTER_WINDOWS, ViewerRenderOpts, is_image_extension, load_image_texture,
+    quick_view_identity, read_image_file_bytes,
 };
 use crate::menu::{AppAction, MenuEntry};
 use crate::menubar;
@@ -682,7 +682,7 @@ pub struct App {
     clipboard: Option<FileClipboard>,
     quick_view: Option<QuickViewState>,
     /// 獨立 Lister／Quick View 視窗清單（原生環境為獨立作業系統視窗）。
-    lister_windows: Vec<ListerWindow>,
+    lister_windows: Vec<ListerHandle>,
     /// 獨立 Lister 視窗遞增 ID，確保每個 ViewportId 唯一。
     next_lister_id: u64,
     /// 使用者選擇的字型家族名稱；空字串代表使用內建字型。
@@ -1513,10 +1513,10 @@ impl App {
         let display = display_path(&path);
         if let Some(existing) = self
             .lister_windows
-            .iter_mut()
-            .find(|w| w.matches_file(&path))
+            .iter()
+            .find(|w| w.lock().matches_file(&path))
         {
-            existing.request_reload_and_focus();
+            existing.lock().request_reload_and_focus();
         } else if !self.push_lister_window(ListerSource::File(path), false) {
             return;
         }
@@ -1533,10 +1533,10 @@ impl App {
         let status = tr!("Viewing: {}", display_name);
         if let Some(existing) = self
             .lister_windows
-            .iter_mut()
-            .find(|w| w.matches_archive_entry(&zip_path, &inner_path))
+            .iter()
+            .find(|w| w.lock().matches_archive_entry(&zip_path, &inner_path))
         {
-            existing.request_reload_and_focus();
+            existing.lock().request_reload_and_focus();
         } else if !self.push_lister_window(
             ListerSource::ArchiveEntry {
                 zip_path,
@@ -1552,8 +1552,8 @@ impl App {
 
     /// 將內嵌 Quick View 彈出為跟隨游標的獨立視窗（若已存在則直接聚焦）。
     fn pop_out_quick_view(&mut self) {
-        if let Some(existing) = self.lister_windows.iter_mut().find(|w| w.follow_cursor) {
-            existing.request_focus();
+        if let Some(existing) = self.lister_windows.iter().find(|w| w.lock().follow_cursor) {
+            existing.lock().request_focus();
         } else {
             let source = ListerSource::Snapshot {
                 title_name: String::new(),
@@ -1581,7 +1581,12 @@ impl App {
         self.next_lister_id = self.next_lister_id.saturating_add(1);
         let word_wrap = self.effective_prefs().viewer_word_wrap;
         self.lister_windows
-            .push(ListerWindow::new(id, source, follow_cursor, word_wrap));
+            .push(ListerHandle::new(ListerWindow::new(
+                id,
+                source,
+                follow_cursor,
+                word_wrap,
+            )));
         true
     }
 
@@ -1593,7 +1598,7 @@ impl App {
         let cfg = ListerRenderConfig::from_prefs(self.effective_prefs());
         let active_tab = self.panels[self.active].active_tab();
         self.lister_windows
-            .retain_mut(|window| window.show(ctx, active_tab, cfg));
+            .retain(|window| window.show(ctx, active_tab, cfg));
     }
 
     fn close_tab_panel(&mut self, panel: usize, index: usize) {
@@ -2951,8 +2956,8 @@ impl App {
         if self.quick_view.is_some() {
             self.quick_view = None;
             self.set_status(tr!("Quick View closed"));
-        } else if self.lister_windows.iter().any(|w| w.follow_cursor) {
-            self.lister_windows.retain(|w| !w.follow_cursor);
+        } else if self.lister_windows.iter().any(|w| w.lock().follow_cursor) {
+            self.lister_windows.retain(|w| !w.lock().follow_cursor);
             self.set_status(tr!("Quick View closed"));
         } else {
             let source = self.active;
@@ -6859,8 +6864,11 @@ impl App {
                 if let Some(qv) = &mut self.quick_view {
                     qv.identity.clear();
                 }
-                for window in self.lister_windows.iter_mut().filter(|w| w.follow_cursor) {
-                    window.request_reload();
+                for window in &self.lister_windows {
+                    let mut window = window.lock();
+                    if window.follow_cursor {
+                        window.request_reload();
+                    }
                 }
                 match next {
                     AfterPassword::View {
@@ -7156,6 +7164,8 @@ impl eframe::App for App {
         self.repaint_ctx = Some(ui.ctx().clone());
         self.last_window_size = ui.max_rect().size();
         self.follow_system_theme(ui.ctx());
+        // 主視窗隱藏期間關閉的 Lister 先移除，避免接下來的按鍵又找到它。
+        self.lister_windows.retain(|w| !w.lock().is_closed());
         self.poll_job();
         self.poll_transfer_queue(ui.ctx());
         self.poll_remote_task(ui.ctx());
@@ -9791,7 +9801,10 @@ mod tests {
         harness.step();
         assert!(harness.state().modal.is_none());
         assert_eq!(harness.state().lister_windows.len(), 1);
-        assert_eq!(harness.state().lister_windows[0].mode, ListerMode::Text);
+        assert_eq!(
+            harness.state().lister_windows[0].lock().mode,
+            ListerMode::Text
+        );
 
         // 重複對同一檔案按 F3 應聚焦現有視窗而非重複開新視窗。
         harness.key_press(Key::F3);
@@ -9804,8 +9817,11 @@ mod tests {
             .click();
         harness.step();
         harness.step();
-        assert_eq!(harness.state().lister_windows[0].mode, ListerMode::Hex);
-        match &harness.state().lister_windows[0].doc {
+        assert_eq!(
+            harness.state().lister_windows[0].lock().mode,
+            ListerMode::Hex
+        );
+        match &harness.state().lister_windows[0].lock().doc {
             ListerDoc::Loaded(loaded) => assert!(loaded.hex.is_some()),
             _ => panic!("expected loaded doc"),
         }
@@ -9815,7 +9831,10 @@ mod tests {
             .click();
         harness.step();
         harness.step();
-        assert_eq!(harness.state().lister_windows[0].mode, ListerMode::Text);
+        assert_eq!(
+            harness.state().lister_windows[0].lock().mode,
+            ListerMode::Text
+        );
 
         // 展開搜尋列並測試大小寫不敏感與區分大小寫搜尋＋循環跳轉。
         harness
@@ -9823,32 +9842,53 @@ mod tests {
             .click();
         harness.step();
         {
-            let win = &mut harness.state_mut().lister_windows[0];
+            let mut win = harness.state().lister_windows[0].lock();
             win.find_query = "hello".to_string();
             win.step_search(true);
         }
         harness.step();
-        assert_eq!(harness.state().lister_windows[0].find_matches, vec![1, 2]);
-        assert_eq!(harness.state().lister_windows[0].find_current, Some(1));
+        assert_eq!(
+            harness.state().lister_windows[0].lock().find_matches,
+            vec![1, 2]
+        );
+        assert_eq!(
+            harness.state().lister_windows[0].lock().find_current,
+            Some(1)
+        );
 
         // 搜尋欄按 Enter 往前跳、Shift+Enter 往回跳，且皆保留焦點可連續操作。
         harness.key_press(Key::Enter);
         harness.step();
-        assert_eq!(harness.state().lister_windows[0].find_current, Some(0));
+        assert_eq!(
+            harness.state().lister_windows[0].lock().find_current,
+            Some(0)
+        );
         harness.key_press(Key::Enter);
         harness.step();
-        assert_eq!(harness.state().lister_windows[0].find_current, Some(1));
+        assert_eq!(
+            harness.state().lister_windows[0].lock().find_current,
+            Some(1)
+        );
         harness.key_press_modifiers(egui::Modifiers::SHIFT, Key::Enter);
         harness.step();
-        assert_eq!(harness.state().lister_windows[0].find_current, Some(0));
+        assert_eq!(
+            harness.state().lister_windows[0].lock().find_current,
+            Some(0)
+        );
 
         // 點擊 Aa 切換為區分大小寫，只剩第 2 行（"third hello"）符合。
         harness
             .get_by_role_and_label(egui::Role::Button, "Aa")
             .click();
         harness.step();
-        assert_eq!(harness.state().lister_windows[0].find_matches, vec![2]);
-        assert_eq!(harness.state().lister_windows[0].find_current, Some(0));
+        assert_eq!(
+            harness.state().lister_windows[0].lock().find_matches,
+            vec![2]
+        );
+        assert_eq!(
+            harness.state().lister_windows[0].lock().find_current,
+            Some(0)
+        );
 
         // 檔案被外部修改後點 Reload，應讀到新內容並同步更新搜尋結果。
         std::fs::write(&alpha_path, "updated hello\nsecond hello\n").unwrap();
@@ -9857,14 +9897,17 @@ mod tests {
             .click();
         harness.step();
         harness.step();
-        assert_eq!(harness.state().lister_windows[0].find_matches, vec![0, 1]);
+        assert_eq!(
+            harness.state().lister_windows[0].lock().find_matches,
+            vec![0, 1]
+        );
 
         // 關閉搜尋列後重新載入檔案，再點 Find 按鈕開啟時必須立即同步搜尋結果。
         harness
             .get_by_role_and_label(egui::Role::Button, "Find")
             .click();
         harness.step();
-        assert!(!harness.state().lister_windows[0].find_open);
+        assert!(!harness.state().lister_windows[0].lock().find_open);
         std::fs::write(&alpha_path, "one\nhello again\nhello last\n").unwrap();
         harness
             .get_by_role_and_label(egui::Role::Button, "Reload")
@@ -9875,8 +9918,11 @@ mod tests {
             .get_by_role_and_label(egui::Role::Button, "Find")
             .click();
         harness.step();
-        assert!(harness.state().lister_windows[0].find_open);
-        assert_eq!(harness.state().lister_windows[0].find_matches, vec![1, 2]);
+        assert!(harness.state().lister_windows[0].lock().find_open);
+        assert_eq!(
+            harness.state().lister_windows[0].lock().find_matches,
+            vec![1, 2]
+        );
 
         // 主視窗未被阻斷，可繼續開第二個二進位檔案的獨立 Lister 視窗（自動選 Hex）。
         {
@@ -9893,7 +9939,10 @@ mod tests {
         harness.step();
         harness.step();
         assert_eq!(harness.state().lister_windows.len(), 2);
-        assert_eq!(harness.state().lister_windows[1].mode, ListerMode::Hex);
+        assert_eq!(
+            harness.state().lister_windows[1].lock().mode,
+            ListerMode::Hex
+        );
 
         // 關閉第一個視窗只剩第二個，再點 Close 全部關閉。
         harness.state_mut().lister_windows.remove(0);
@@ -9952,8 +10001,11 @@ mod tests {
         harness.step();
         assert!(harness.state().quick_view.is_none());
         assert_eq!(harness.state().lister_windows.len(), 1);
-        assert!(harness.state().lister_windows[0].follow_cursor);
-        assert_eq!(harness.state().lister_windows[0].mode, ListerMode::Text);
+        assert!(harness.state().lister_windows[0].lock().follow_cursor);
+        assert_eq!(
+            harness.state().lister_windows[0].lock().mode,
+            ListerMode::Text
+        );
 
         // 主視窗游標移到圖片，獨立視窗應自動切換為圖片預覽。
         {
@@ -9967,8 +10019,11 @@ mod tests {
         }
         harness.step();
         harness.step();
-        assert_eq!(harness.state().lister_windows[0].mode, ListerMode::Preview);
-        match &harness.state().lister_windows[0].doc {
+        assert_eq!(
+            harness.state().lister_windows[0].lock().mode,
+            ListerMode::Preview
+        );
+        match &harness.state().lister_windows[0].lock().doc {
             ListerDoc::Loaded(loaded) => {
                 let img = loaded.image.as_ref().expect("image cache");
                 assert_eq!((img.width, img.height), (3, 4));
@@ -9988,8 +10043,11 @@ mod tests {
         }
         harness.step();
         harness.step();
-        assert_eq!(harness.state().lister_windows[0].mode, ListerMode::Preview);
-        match &harness.state().lister_windows[0].doc {
+        assert_eq!(
+            harness.state().lister_windows[0].lock().mode,
+            ListerMode::Preview
+        );
+        match &harness.state().lister_windows[0].lock().doc {
             ListerDoc::Loaded(loaded) => assert!(loaded.markdown.is_some()),
             _ => panic!("expected markdown doc"),
         }
@@ -9999,7 +10057,7 @@ mod tests {
             .get_by_role_and_label(egui::Role::Button, "Follow cursor")
             .click();
         harness.step();
-        assert!(!harness.state().lister_windows[0].follow_cursor);
+        assert!(!harness.state().lister_windows[0].lock().follow_cursor);
         {
             let tab = harness.state_mut().panels[LEFT].active_tab_mut();
             let idx = tab
@@ -10013,6 +10071,7 @@ mod tests {
         harness.step();
         assert!(
             harness.state().lister_windows[0]
+                .lock()
                 .title
                 .contains("readme.md")
         );
@@ -10047,7 +10106,7 @@ mod tests {
             harness.step();
             assert!(harness.state().quick_view.is_none());
             assert_eq!(harness.state().lister_windows.len(), 1);
-            assert!(harness.state().lister_windows[0].follow_cursor);
+            assert!(harness.state().lister_windows[0].lock().follow_cursor);
         }
 
         // 鎖定檔案的 F3 視窗不受 Ctrl+Q 影響。
@@ -10056,7 +10115,7 @@ mod tests {
         harness.step();
         assert!(harness.state().quick_view.is_none());
         assert_eq!(harness.state().lister_windows.len(), 1);
-        assert!(!harness.state().lister_windows[0].follow_cursor);
+        assert!(!harness.state().lister_windows[0].lock().follow_cursor);
 
         // 獨立視窗關閉後，Ctrl+Q 恢復為開啟內嵌 Quick View。
         harness.key_press_modifiers(egui::Modifiers::CTRL, Key::Q);
@@ -10117,8 +10176,13 @@ mod tests {
         harness.step();
         harness.step();
         assert_eq!(harness.state().lister_windows.len(), 1);
-        assert!(harness.state().lister_windows[0].title.contains("[zip]"));
-        match &harness.state().lister_windows[0].doc {
+        assert!(
+            harness.state().lister_windows[0]
+                .lock()
+                .title
+                .contains("[zip]")
+        );
+        match &harness.state().lister_windows[0].lock().doc {
             ListerDoc::Loaded(loaded) => {
                 let text = loaded.text.as_ref().expect("zip text cache");
                 assert!(text.text.contains("inside zip hello"));
@@ -10140,8 +10204,11 @@ mod tests {
         harness.step();
         harness.step();
         assert_eq!(harness.state().lister_windows.len(), 2);
-        assert_eq!(harness.state().lister_windows[1].mode, ListerMode::Preview);
-        match &harness.state().lister_windows[1].doc {
+        assert_eq!(
+            harness.state().lister_windows[1].lock().mode,
+            ListerMode::Preview
+        );
+        match &harness.state().lister_windows[1].lock().doc {
             ListerDoc::Loaded(loaded) => {
                 let img = loaded.image.as_ref().expect("zip image cache");
                 assert_eq!((img.width, img.height), (4, 5));

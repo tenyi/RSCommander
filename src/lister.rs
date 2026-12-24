@@ -1,6 +1,7 @@
 //! 獨立 Lister 視窗與 Quick View 獨立預覽視窗。
 //!
-//! 透過 `egui::Context::show_viewport_immediate` 在原生環境開啟獨立作業系統視窗，
+//! 透過 `egui::Context::show_viewport_deferred` 在原生環境開啟獨立作業系統視窗，
+//! 不依賴主視窗重繪：Wayland 不會要求完全看不到的主視窗重繪，立即型子視窗會跟著凍結。
 //! 在無多視窗後端的測試環境（`egui_kittest`）自動退回內嵌視窗；
 //! 支援文字（含行索引、自動換行與即時搜尋）、十六進位（前 64 KiB）、
 //! 圖片（含 GPU 貼圖上限安全縮圖）與 Markdown／Mermaid 預覽，以及「跟隨游標」模式。
@@ -8,8 +9,10 @@
 use std::io::{ErrorKind, Read};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use eframe::egui::mutex::{Mutex, MutexGuard};
 use eframe::egui::{
     self, Align, Color32, Key, Layout, RichText, Stroke, Vec2, ViewportBuilder, ViewportClass,
     ViewportCommand, ViewportId,
@@ -389,6 +392,105 @@ pub(crate) enum ListerDoc {
     Loaded(Box<LoadedDoc>),
 }
 
+/// 主視窗與 Lister 視窗共用的狀態；兩邊各自重繪，存取時才鎖定。
+#[derive(Clone)]
+pub(crate) struct ListerHandle(Arc<Mutex<ListerWindow>>);
+
+impl ListerHandle {
+    pub(crate) fn new(window: ListerWindow) -> Self {
+        Self(Arc::new(Mutex::new(window)))
+    }
+
+    /// 鎖定視窗狀態；持有期間不可再呼叫 [`Self::show`]。
+    pub(crate) fn lock(&self) -> MutexGuard<'_, ListerWindow> {
+        self.0.lock()
+    }
+
+    /// 由主視窗每幀呼叫：同步內容並維持視窗開啟；回傳 `false` 表示使用者已關閉。
+    pub(crate) fn show(
+        &self,
+        ctx: &egui::Context,
+        active_tab: &Tab,
+        cfg: ListerRenderConfig,
+    ) -> bool {
+        let (id, builder) = {
+            let mut window = self.lock();
+            if window.closed {
+                return false;
+            }
+            window.sync_content(ctx, active_tab, cfg);
+            let id = window.viewport_id();
+            if std::mem::take(&mut window.pending_focus) {
+                ctx.send_viewport_cmd_to(id, ViewportCommand::Focus);
+            }
+            (id, window.viewport_builder())
+        };
+        self.register(ctx, id, builder, cfg);
+        // 設定、主題或跟隨的檔案可能已改變；獨立重繪的視窗不會自己知道。
+        if !ctx.embed_viewports() {
+            ctx.request_repaint_of(id);
+        }
+        !self.lock().closed
+    }
+
+    fn register(
+        &self,
+        ctx: &egui::Context,
+        id: ViewportId,
+        builder: ViewportBuilder,
+        cfg: ListerRenderConfig,
+    ) {
+        let handle = self.clone();
+        ctx.show_viewport_deferred(id, builder, move |ui, class| handle.draw(ui, class, cfg));
+    }
+
+    /// 繪製視窗內容；由 egui 在此視窗需要重繪時呼叫，主視窗可能正被隱藏。
+    fn draw(&self, ui: &mut egui::Ui, class: ViewportClass, cfg: ListerRenderConfig) {
+        let mut window = self.lock();
+        let native = class != ViewportClass::EmbeddedWindow;
+        if native && ui.ctx().input(|i| i.viewport().close_requested()) {
+            window.closed = true;
+        }
+        if !window.closed {
+            if native {
+                if !window.follow_cursor {
+                    window.sync_locked_content(ui.ctx(), cfg);
+                }
+            } else {
+                // 內嵌視窗（如測試環境）設定明確最小尺寸，避免首幀高度未定導致版面塌縮。
+                ui.set_min_size(Vec2::new(660.0, 440.0));
+            }
+            if !window.render_inner(ui, class, cfg) {
+                window.closed = true;
+            }
+        }
+        if window.closed {
+            ui.ctx().request_repaint_of(ViewportId::ROOT);
+            if native && !std::mem::replace(&mut window.detached, true) {
+                let (id, builder) = (window.viewport_id(), window.viewport_builder());
+                drop(window);
+                self.detach(ui.ctx(), id, builder, cfg);
+            }
+        }
+    }
+
+    /// 讓視窗不必等主視窗重繪就能關閉。
+    ///
+    /// egui 只在「父視窗」跑完一輪而沒有再次登記子視窗時，才移除子視窗；主視窗隱藏時
+    /// 不會跑。這裡從視窗自己的繪製中重新登記，父視窗因此變成它自己；下一輪繪製不再
+    /// 登記，視窗隨即移除。
+    fn detach(
+        &self,
+        ctx: &egui::Context,
+        id: ViewportId,
+        builder: ViewportBuilder,
+        cfg: ListerRenderConfig,
+    ) {
+        self.register(ctx, id, builder, cfg);
+        ctx.request_repaint_of(id);
+    }
+}
+
 /// 單一獨立 Lister／Quick View 視窗的完整狀態。
 pub(crate) struct ListerWindow {
     pub(crate) id: u64,
@@ -404,6 +506,10 @@ pub(crate) struct ListerWindow {
     identity: String,
     /// 是否需要在下一幀載入內容（支援無 `egui::Context` 時建立視窗）。
     needs_load: bool,
+    /// 使用者已關閉此視窗，等主視窗下次繪製時移除。
+    closed: bool,
+    /// 是否已脫離主視窗（見 [`ListerHandle::detach`]）。
+    detached: bool,
     /// 是否需要在下一幀送出 Focus 指令把既有視窗帶到前景。
     pending_focus: bool,
     /// 搜尋列展開狀態與查詢字串。
@@ -432,6 +538,8 @@ impl ListerWindow {
             doc: ListerDoc::Empty(tr!("Loading preview...").to_string()),
             identity: String::new(),
             needs_load: true,
+            closed: false,
+            detached: false,
             pending_focus: false,
             find_open: false,
             find_query: String::new(),
@@ -476,6 +584,10 @@ impl ListerWindow {
     pub(crate) fn request_reload_and_focus(&mut self) {
         self.needs_load = true;
         self.pending_focus = true;
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed
     }
 
     /// 標記於下一幀將視窗帶至前景。
@@ -564,6 +676,11 @@ impl ListerWindow {
             return;
         }
 
+        self.sync_locked_content(ctx, cfg);
+    }
+
+    /// 載入鎖定檔案的內容並備妥目前模式的快取；不需要主視窗的面板狀態。
+    fn sync_locked_content(&mut self, ctx: &egui::Context, cfg: ListerRenderConfig) {
         if self.needs_load {
             self.needs_load = false;
             let (doc, default_mode) = load_from_source(ctx, &self.source, cfg);
@@ -636,50 +753,11 @@ impl ListerWindow {
         self.scroll_to_line = Some(self.find_matches[next]);
     }
 
-    /// 渲染此獨立 Lister 視窗；回傳 `true` 表示保持開啟，`false` 表示使用者已關閉。
-    pub(crate) fn show(
-        &mut self,
-        ctx: &egui::Context,
-        active_tab: &Tab,
-        cfg: ListerRenderConfig,
-    ) -> bool {
-        self.sync_content(ctx, active_tab, cfg);
-        let vp_id = self.viewport_id();
-        if self.pending_focus {
-            self.pending_focus = false;
-            ctx.send_viewport_cmd_to(vp_id, ViewportCommand::Focus);
-        }
-
-        let builder = ViewportBuilder::default()
+    fn viewport_builder(&self) -> ViewportBuilder {
+        ViewportBuilder::default()
             .with_title(self.title.clone())
             .with_inner_size([860.0, 620.0])
-            .with_min_inner_size([440.0, 320.0]);
-
-        let mut keep_open = true;
-        ctx.show_viewport_immediate(vp_id, builder, |ui, viewport_class| {
-            // 原生獨立視窗：回應作業系統標題列的關閉按鈕。
-            if viewport_class == ViewportClass::Immediate
-                && ui.ctx().input(|i| i.viewport().close_requested())
-            {
-                keep_open = false;
-                return;
-            }
-            if viewport_class == ViewportClass::EmbeddedWindow {
-                // 內嵌視窗（如測試環境）設定明確最小尺寸，避免首幀高度未定導致版面塌縮。
-                ui.set_min_size(Vec2::new(660.0, 440.0));
-            }
-            if !self.render_inner(ui, viewport_class, cfg) {
-                keep_open = false;
-                if viewport_class == ViewportClass::Immediate {
-                    ui.ctx().send_viewport_cmd(ViewportCommand::Close);
-                }
-                ui.ctx().request_repaint_of(ViewportId::ROOT);
-            }
-        });
-        if !keep_open {
-            ctx.request_repaint_of(ViewportId::ROOT);
-        }
-        keep_open
+            .with_min_inner_size([440.0, 320.0])
     }
 
     /// 渲染視窗內部（頂部工具列、可選搜尋列、底部狀態列與主內容區）。
@@ -697,7 +775,7 @@ impl ListerWindow {
         );
 
         // 原生獨立視窗直接處理視窗專屬快捷鍵（EmbeddedWindow 避免與主視窗快捷鍵衝突）。
-        if viewport_class == ViewportClass::Immediate {
+        if viewport_class == ViewportClass::Deferred {
             let wants_kb = ui.ctx().egui_wants_keyboard_input();
             let (
                 pressed_esc,
@@ -1904,5 +1982,55 @@ mod tests {
         let (doc, mode) = load_disk_file(&ctx, &missing, "missing.png", cfg);
         assert_eq!(mode, ListerMode::Text);
         assert!(matches!(doc, ListerDoc::Message(_)));
+    }
+
+    /// 主視窗隱藏時不會再跑 UI：Lister 要能自己處理按鍵並關閉。
+    /// 關閉的做法依賴 egui 移除子視窗的規則（見 `ListerHandle::detach`），升級 egui 時靠此測試把關。
+    #[test]
+    fn hidden_main_window_does_not_block_closing() {
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        let source = ListerSource::Snapshot {
+            title_name: "x".to_string(),
+            subtitle: String::new(),
+        };
+        let handle = ListerHandle::new(ListerWindow::new(1, source, false, false));
+        let id = handle.lock().viewport_id();
+        let cfg = ListerRenderConfig::from_prefs(&AppPrefs::default());
+        let input = |viewport_id, events| egui::RawInput {
+            viewport_id,
+            viewports: [ViewportId::ROOT, id]
+                .into_iter()
+                .map(|id| (id, egui::ViewportInfo::default()))
+                .collect(),
+            events,
+            ..Default::default()
+        };
+        // 主視窗只在一開始登記 Lister，之後都沒有再跑。
+        let output = ctx.run_ui(input(ViewportId::ROOT, Vec::new()), |ui| {
+            let builder = handle.lock().viewport_builder();
+            handle.register(ui.ctx(), id, builder, cfg);
+        });
+        assert!(output.viewport_output.contains_key(&id));
+        output.drop_without_applying_deltas();
+
+        let escape = egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut open = Vec::new();
+        for events in [Vec::new(), vec![escape], Vec::new()] {
+            let output = ctx.run_ui(input(id, events), |ui| {
+                handle.draw(ui, ViewportClass::Deferred, cfg);
+            });
+            open.push(output.viewport_output.contains_key(&id));
+            output.drop_without_applying_deltas();
+        }
+        assert!(handle.lock().is_closed());
+        assert!(open[0], "closed too early");
+        assert!(!open[2], "the window is still open");
     }
 }
