@@ -120,13 +120,21 @@ cargo run --release -- "$T"
 ## 2. 目前狀態
 
 - 版本：`Cargo.toml` = **0.13.0**（edition 2024）；UI 狀態列顯示 `RSCommander 0.13`。
-- 測試：目前版本在 Windows **335** passed；Linux 為 **370**；macOS 由使用者在 `8df4594`（RAR 三項修正後）回報通過，未記錄通過數與細項。`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告。
+- 測試：目前版本在 Windows **335** passed；Linux 為 **377**；macOS 由使用者在 `8df4594`（RAR 三項修正後）回報通過，未記錄通過數與細項。`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告。
 - 沒有 CI：GitHub Actions 常分配不到 macOS 執行機，已移除 `.github/workflows/ci.yml`（可從 git 歷史取回）。改動平台相關程式碼後，要自行在三個平台各跑一次第 6 節的檢查。
 - 打包：`./scripts/package_macos.sh` 與 `./scripts/install_macos.sh` 可建置並安裝 `RSCommander.app`。
 - Git：工作都在 `main` 上，且已全部 push 到 `origin/main`（已含 `fix/remote-session-prune` 的遠端連線清理修正）。先前已合併 `feat/remote-ftp-sftp`、`feat/background-transfer-manager`、0.13.0 四大主題分支與 `chore/release-0.13.0`。
 - 未 commit（刻意）：`.gitignore` 排除的 `.projectmem/` 與 `.codegraph/` 資料夾。新工作請先開分支再改。
 
 ## 3. 近期已完成
+
+### Linux 檔案剪貼簿（2026-12-24，`feat/linux-file-clipboard`）
+
+- **與其他檔案管理員互通**（`src/core/clipboard_linux.rs`）：同時提供 `x-special/gnome-copied-files`、`text/uri-list` + `application/x-kde-cutselection` 與純文字路徑，可分辨複製與剪下。
+- Wayland 用 data-control 協定（`wl-clipboard-rs`）；compositor 不支援（例如 GNOME）或 X11 時改用 X11 `CLIPBOARD`。讀取最多等 2 秒；清空時只清自己提供的內容。
+- **修正 Ctrl+C／X／V 在檔案面板無效（所有平台）**：eframe 預設把這些按鍵轉成 `Cut`／`Copy`／`Paste` 事件，快速鍵處理收不到；`egui_kittest` 直接送按鍵，所以測試沒發現。現在 `main.rs` 設 `clipboard_shortcuts: false`，由 `src/clipboard_keys.rs` 依焦點分配。**macOS 與 Windows 尚未實機驗證**（檔案面板、文字框與 Lister 搜尋框的剪貼）。
+- 驗證：隔離的 headless sway 中，Wayland 與 X11 的實際讀寫（含 5 萬個檔案、非 UTF-8 檔名）通過；Wayland 另以實際 App 按鍵確認複製、剪下、貼上外部檔案，以及文字框的剪貼。未驗證：Lister 搜尋框、X11 視窗的實際按鍵、GNOME／KDE 桌面、與 Nautilus／Dolphin 實際互貼。
+- 限制：結束本程式後剪貼簿內容消失（除非有剪貼簿管理員）。
 
 ### Linux 平台層與外部 RAR 修正（2026-12-24，`fix/linux-platform`）
 
@@ -487,6 +495,7 @@ cargo run --release -- "$T"
 src/
   app.rs            egui UI、快捷鍵、`Modal` / `Outcome` 分派、背景工作、Quick View、Compare file lists、Shift+F5、慢點兩下就地編輯檔名
   app/panel_ui.rs   單一面板的繪製：分頁列、路徑列、檔案表格、縮圖、狀態列（只收集互動結果，最後由 `App::panel_ui` 套用）
+  clipboard_keys.rs 依焦點把 Ctrl+X／C／V 分給檔案面板或文字框（egui Plugin）
   dialogs/          從 app.rs 拆出的對話框狀態與繪製：archive、checksum、compare、file_ops（建資料夾／建檔／刪除）、finder、hotlist、multi_rename、remote、simple（遮罩／篩選／磁碟機／歷史／訊息）、split、sync、transfer（複製／移動）
   settings_ui.rs    macOS 風格設定畫面（General / Display / Appearance / Operation / Tools & Viewer / Archives / Shortcuts 分頁與 AppPrefs）
   context_menu.rs   檔案列、路徑列、分頁列與空白區域右鍵選單
@@ -515,6 +524,7 @@ src/
     checksum.rs     SHA-256 / MD5 雜湊計算、校驗檔建立（單一／每檔獨立）與驗證（相容 GNU / BSD 格式）
     split.rs        檔案分割與合併（Total Commander `.001`/`.002`... + `.crc` 格式，支援依大小／預設／份數與 CRC-32 校驗）
     search.rs       遞迴檔名 / 內容搜尋
+    clipboard_linux.rs Linux 檔案剪貼簿（Wayland data-control / X11 CLIPBOARD、格式編解碼）
     compare.rs      Compare by content（compare_files、pick_compare_pair 選取配對）+ Compare file lists（compare_file_lists）
     sync.rs         Synchronize directories（MTIME_TOLERANCE 2 秒容忍已 pub 供 compare 共用）
     platform.rs     Win32 FFI 與 unix_impl（磁碟 / 磁碟區、開啟 / 編輯、回收筒 / ~/.Trash、剪貼簿 / JXA、時間、path_key）
@@ -582,6 +592,9 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 
 ## 7. 已知測試注意事項（egui_kittest）
 
+- 真實剪貼簿測試預設略過：`cargo test --lib real_clipboard_round_trip -- --ignored`。會覆寫目前的剪貼簿，請在隔離的工作階段執行（例如 `WLR_BACKENDS=headless sway`）；取消 `WAYLAND_DISPLAY` 可改測 X11。
+- 不要對 `target/debug/deps/rscommander-*` 逐一執行 `--list`：其中也有正式的 App，會直接開出視窗。
+
 - 選單列測試：`Button::shortcut_text` 會讓無障礙 label 變成 `名稱 快捷鍵`；選取狀態用 `accesskit_node().toggled()` 讀取（需 `use egui_kittest::kittest::NodeT`）；停用狀態用 `accesskit_node().is_disabled()`。
 - 測試要避免依賴檔名大小寫行為，改用 `CASE_INSENSITIVE_FS` 分平台。
 - 測試版面位置時不要依賴本機磁碟機數量（`App::drives` 讀的是真實磁碟機，數量會影響路徑列換行），先固定 `harness.state_mut().drives`。
@@ -598,7 +611,7 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 - （Windows）桌面自動化（Computer Use）注意：`computer_app_state` 的視窗截圖與實際畫面有約 17–20 px 的垂直偏移（視窗含標題列），用視窗截圖座標點擊會偏高而點不到按鈕；改用 `computer_desktop_state` 的整個桌面截圖（1920x1080，與實際螢幕 1:1）以 `scope: "desktop"` 點擊才準確。
 - （Windows）同一點：`SendInput` 送出的按鍵會遺失 Alt/Ctrl 修飾鍵（Alt+O 變成純字元 o，觸發 quick search）；要驗證快捷鍵得改用程式內狀態或改由按鈕點擊驗證。
 
-## 8. 目前測試分佈（Linux 370 / Windows 335；macOS 見第 2 節）
+## 8. 目前測試分佈（Linux 377 / Windows 335；macOS 見第 2 節）
 
 - 右鍵選單新增 10 個：檔案、空白區、分頁與路徑列選單的啟用狀態與動作（`context_menu` 8 個），以及實際右鍵刪除／移動的對象與目標面板（`app` 2 個）。「貼上」「開啟終端機」「在檔案管理員中顯示」只測到送出動作，未實際執行。
 - `archive_ext` 新增 20 個：失敗／取消時保留既有檔案、不安全項目與連結、衝突規則、RAR 清單解析、外部工具輸出與取消；並修正 tar.zst 打包中取消卡住、檔案變動造成封存檔損壞、外部工具大量輸出時互等。
@@ -622,12 +635,12 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 - Compare by content 現況：原版四條選取規則均已支援（`pick_compare_pair`）；一次只顯示一組配對；同名比對沿用 `eq_ignore_ascii_case`。
 - Shift+F5 限制：單選才可改名（多選沿用目標資料夾模式）；不支援封存內使用。
 - 設定畫面限制：已完整提供七大分頁（含斜體、工具列自訂、自訂欄位與各面板檢視／分割比例）；只影響比例字型（等寬字型維持內建）；粗體／斜體依賴同家族有安裝對應字型檔，找不到時優雅退回並提示。
-- Linux 尚未做：與其他檔案管理員互通的檔案剪貼簿、跨磁碟區丟垃圾桶（`.Trash-<uid>`）、在檔案管理員中選取指定檔案（`FileManager1.ShowItems`）。
+- Linux 尚未做：跨磁碟區丟垃圾桶（`.Trash-<uid>`）、在檔案管理員中選取指定檔案（`FileManager1.ShowItems`）。
 - 回收筒：取消只在頂層項目之間生效；macOS 跨磁碟區移至垃圾桶（EXDEV）會回報錯誤而非複製；檔案剪貼簿依賴 `osascript`。
 
 ## 10. 建議給下一個 session 的開場
 
 > 請接手 `/Users/tenyi/Projects/RSCommander`（Rust 乾淨室重製 Total Commander 風格檔案管理器，git repo，macOS；回覆、思考與文件一律用繁體中文，UI 字串只用 ASCII）。
-> 目前版本 0.13.0（edition 2024）、`cargo test --lib` 通過數 Linux 370 / Windows 335；新工作請先開分支。先讀 `Handoff.md`（第 4 節待辦、第 7 節 egui_kittest 注意事項）與 `src/icons.rs`。
+> 目前版本 0.13.0（edition 2024）、`cargo test --lib` 通過數 Linux 377 / Windows 335；新工作請先開分支。先讀 `Handoff.md`（第 4 節待辦、第 7 節 egui_kittest 注意事項）與 `src/icons.rs`。
 > 使用者偏好 3D 寫實 / iOS 5 擬物化風格；背景作業佇列（Background Transfer Manager）、多格式封存（ZIP/7z/tar.zst/zst/RAR）、目錄熱清單、自訂欄位與檢視模式、獨立 Lister 視窗與七大分頁設定均已完成。
 > 完成後更新 README、`Handoff.md` 與版本號；驗證 `cargo fmt --check`、`cargo test --offline`、`cargo clippy --all-targets --offline -- -D warnings`、`cargo build --release --offline`。

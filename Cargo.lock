@@ -4208,6 +4208,7 @@ dependencies = [
 name = "rscommander"
 version = "0.13.0"
 dependencies = [
+ "arboard",
  "chardetng",
  "eframe",
  "egui_commonmark",
@@ -4236,6 +4237,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols-plasma",
  "webpki-roots",
+ "wl-clipboard-rs",
  "x11rb",
  "zbus",
  "zip",

@@ -15,6 +15,8 @@ fn main() -> eframe::Result {
                 initial_app_icon,
                 256,
             ))),
+        // 由 `clipboard_keys` 依焦點轉換，檔案面板才收得到 Ctrl+X／C／V。
+        clipboard_shortcuts: false,
         ..Default::default()
     };
     eframe::run_native(

@@ -836,12 +836,37 @@ function run(argv) {
         Ok((paths, None))
     }
 
-    #[cfg(not(target_os = "macos"))]
+    // 單元測試不動使用者真實的系統剪貼簿。
+    #[cfg(target_os = "linux")]
+    pub fn clipboard_clear() -> io::Result<()> {
+        if cfg!(test) {
+            return Ok(());
+        }
+        crate::core::clipboard_linux::clear()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn clipboard_write_paths(paths: &[PathBuf], cut: bool) -> io::Result<()> {
+        if cfg!(test) {
+            return Ok(());
+        }
+        crate::core::clipboard_linux::write_paths(paths, cut)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn clipboard_read_paths() -> io::Result<(Vec<PathBuf>, Option<bool>)> {
+        if cfg!(test) {
+            return Ok((Vec::new(), None));
+        }
+        crate::core::clipboard_linux::read_paths()
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     pub fn clipboard_clear() -> io::Result<()> {
         Ok(())
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     pub fn clipboard_write_paths(_paths: &[PathBuf], _cut: bool) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -849,7 +874,7 @@ function run(argv) {
         ))
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     pub fn clipboard_read_paths() -> io::Result<(Vec<PathBuf>, Option<bool>)> {
         Ok((Vec::new(), None))
     }
@@ -1120,7 +1145,7 @@ function run(argv) {
     }
 
     /// XDG Trash 規格要求 `Path=` 以 RFC 2396 percent-encoding 編碼原始位元組。
-    pub(super) fn percent_encode_path(path: &Path) -> String {
+    pub(in crate::core) fn percent_encode_path(path: &Path) -> String {
         let mut out = String::new();
         for &b in path.as_os_str().as_bytes() {
             if b.is_ascii_alphanumeric() || b"/-_.!~*'()".contains(&b) {
@@ -1234,6 +1259,8 @@ function run(argv) {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(super) use unix_impl::percent_encode_path;
 #[cfg(not(windows))]
 pub use unix_impl::{
     TrashBin, clipboard_clear, clipboard_read_paths, clipboard_write_paths, drives,
