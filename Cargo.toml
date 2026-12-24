@@ -43,6 +43,8 @@ suppaftp = { version = "13.1.0", features = ["rustls-aws-lc-rs"] }
 webpki-roots = "1"
 russh = "0.66.2"
 russh-sftp = "4.0.0"
+# 獨立視窗的文字貼上；版本與功能沿用 egui-winit 已引入的。
+arboard = { version = "3.6", default-features = false }
 tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "time", "sync"] }
 unrar-rs = "=0.16.14"
 
@@ -54,7 +56,9 @@ libc = "0.2"
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 muda = { version = "0.20", default-features = false, features = ["snapshot"] }
 tray-icon = { version = "0.25", default-features = false, features = ["ksni"] }
-# X11 全域選單註冊：取視窗 ID 並寫入視窗屬性（兩者皆已由 winit 間接引入）。
+# Wayland 檔案剪貼簿（data-control；已由 arboard 間接引入）。
+wl-clipboard-rs = "0.9"
+# X11 檔案剪貼簿與全域選單註冊：取視窗 ID 並寫入視窗屬性（兩者皆已由 winit 間接引入）。
 raw-window-handle = "0.6"
 x11rb = "0.13"
 # KDE Wayland 全域選單（org_kde_kwin_appmenu）；三者皆已由 winit 間接引入。
