@@ -120,10 +120,10 @@ cargo run --release -- "$T"
 ## 2. 目前狀態
 
 - 版本：`Cargo.toml` = **0.13.0**（edition 2024）；UI 狀態列顯示 `RSCommander 0.13`。
-- 測試：目前版本在 Windows **335** passed；Linux 最後一次是 `f318227` 的 **307**；macOS 由使用者在 `8df4594`（RAR 三項修正後）回報通過，未記錄通過數與細項。`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告。
+- 測試：目前版本在 Windows **335** passed；Linux 為 **366**（`05f3fba` 為 365，加上關閉多個分頁的遠端連線清理測試 1 個）；macOS 由使用者在 `8df4594`（RAR 三項修正後）回報通過，未記錄通過數與細項。`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告。
 - 沒有 CI：GitHub Actions 常分配不到 macOS 執行機，已移除 `.github/workflows/ci.yml`（可從 git 歷史取回）。改動平台相關程式碼後，要自行在三個平台各跑一次第 6 節的檢查。
 - 打包：`./scripts/package_macos.sh` 與 `./scripts/install_macos.sh` 可建置並安裝 `RSCommander.app`。
-- Git：工作都在 `main` 上，且已全部 push 到 `origin/main`（程式碼最新 `1d8a4fa`）。先前已合併 `feat/remote-ftp-sftp`、`feat/background-transfer-manager`、0.13.0 四大主題分支與 `chore/release-0.13.0`。
+- Git：工作都在 `main` 上，且已全部 push 到 `origin/main`（已含 `fix/remote-session-prune` 的遠端連線清理修正）。先前已合併 `feat/remote-ftp-sftp`、`feat/background-transfer-manager`、0.13.0 四大主題分支與 `chore/release-0.13.0`。
 - 未 commit（刻意）：`.gitignore` 排除的 `.projectmem/` 與 `.codegraph/` 資料夾。新工作請先開分支再改。
 
 ## 3. 近期已完成
@@ -459,7 +459,7 @@ cargo run --release -- "$T"
 
 ## 4. 後續待辦（建議順序）
 
-0. **拆分 `app.rs`（進行中）**：把對話框搬到 `src/dialogs/`，每次一組、只搬不改邏輯。對話框已全部搬完，macOS 測試通過，Linux 尚待編譯與測試。面板繪製 `panel_ui`（原約 1,080 行）已拆成 8 個區塊函式並搬到 `src/app/panel_ui.rs`，macOS 測試通過。`app.rs` 19,259 → 約 13,630 行。表格與縮圖的檔案右鍵選單、點擊處理仍有重複，刻意未合併。搬移期間避免在其他機器同時改 `app.rs`。
+0. **拆分 `app.rs`（進行中）**：把對話框搬到 `src/dialogs/`，每次一組、只搬不改邏輯。對話框已全部搬完，macOS 與 Linux 測試通過。面板繪製 `panel_ui`（原約 1,080 行）已拆成 8 個區塊函式並搬到 `src/app/panel_ui.rs`，macOS 與 Linux 測試通過。`app.rs` 19,259 → 約 13,630 行。表格與縮圖的檔案右鍵選單、點擊處理仍有重複，刻意未合併。搬移期間避免在其他機器同時改 `app.rs`。
 1. **外掛與設定匯入**：`wincmd.ini` 目錄熱清單匯入已完成；其他設定（含 FTP 連線）暫不做，目前沒有使用需求。不做原版外掛 ABI（只適用 Windows，且會在程式內執行第三方程式碼）。
 2. **封存與系統整合補強**：加密 ZIP / 7z 的建立、開啟與解壓已完成（見 `check_archive_password`）。維持擬物化圖示，不做原生 Shell icon。
 3. **遠端連線進階補強**：`known_hosts` 主機金鑰驗證、下載續傳與上傳續傳皆已完成（見 `verify_host_key`、`PartialDownload`、`UploadMode`）。上傳的已知限制：唯讀檔、符號連結，以及不允許建立暫存檔或改名的伺服器仍為直接覆寫，中斷會損壞遠端檔案；取代後擁有者可能改為登入帳號，FTP 權限靠 `SITE CHMOD` 盡力還原；中斷後未再上傳的 `rscmd-part-*` 會留在伺服器上。
@@ -582,7 +582,7 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 - （Windows）桌面自動化（Computer Use）注意：`computer_app_state` 的視窗截圖與實際畫面有約 17–20 px 的垂直偏移（視窗含標題列），用視窗截圖座標點擊會偏高而點不到按鈕；改用 `computer_desktop_state` 的整個桌面截圖（1920x1080，與實際螢幕 1:1）以 `scope: "desktop"` 點擊才準確。
 - （Windows）同一點：`SendInput` 送出的按鍵會遺失 Alt/Ctrl 修飾鍵（Alt+O 變成純字元 o，觸發 quick search）；要驗證快捷鍵得改用程式內狀態或改由按鈕點擊驗證。
 
-## 8. 目前測試分佈（Linux 307 / Windows 335；macOS 見第 2 節）
+## 8. 目前測試分佈（Linux 366 / Windows 335；macOS 見第 2 節）
 
 - 右鍵選單新增 10 個：檔案、空白區、分頁與路徑列選單的啟用狀態與動作（`context_menu` 8 個），以及實際右鍵刪除／移動的對象與目標面板（`app` 2 個）。「貼上」「開啟終端機」「在檔案管理員中顯示」只測到送出動作，未實際執行。
 - `archive_ext` 新增 20 個：失敗／取消時保留既有檔案、不安全項目與連結、衝突規則、RAR 清單解析、外部工具輸出與取消；並修正 tar.zst 打包中取消卡住、檔案變動造成封存檔損壞、外部工具大量輸出時互等。
@@ -590,6 +590,7 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 - 外部 RAR 流程：`list_rar_entries_with`、`read_rar_entry_with`、`extract_rar_with` 可直接指定工具，測試用假工具腳本，不碰全域設定與系統程式。清單用 `unrar l -v` 並依行格式判讀，不受 unrar 語言影響；時間只到分鐘。太舊的 unrar（實測 3.00 beta）表格格式不同，不支援；不支援加密的 RAR。
 - 內建 RAR（`rar_builtin`）9 個：RAR4／RAR5、固實、重複檔參照、兩種分割檔命名、加密內容與檔名、不安全路徑、衝突規則、取消與損毀。樣本在 `tests/fixtures/rar/`（用官方 `Rar.exe` 製作，`unsafe.rar` 為手工產生）。另以 9 個封存檔與 UnRAR 7.30 比對清單、時間與解壓內容，結果一致（臨時測試，未納入）。
 - 內建 RAR 限制：字典大於 256 MB 的封存檔會回報錯誤，需改用外部模式；符號連結會略過。
+- 關閉多個分頁新增 1 個：右鍵「關閉其他分頁」「關閉右側分頁」後，沒有分頁使用的遠端連線會斷開，仍在使用的保留（`app`）。
 - 縮圖檢視新增 1 個：卡片點擊、Ctrl 點選、檔案／空白處右鍵選單與雙擊開啟（`app`）。
 - 分頁拖放新增 2 個：分頁移動／移出／插入（`panel`）與滑鼠拖放（`app`）。
 - 選單功能新增約 43 個：選單樹結構（`menu`，含分隔線與系統匣）、視窗內選單列（`menubar`，kittest 實際開選單）、D-Bus 選單（`menu_dbus`：dbusmenu / GMenuModel / Actions 簽章與內容、事件與喚醒）、X11 註冊（`menu_x11`：視窗 ID 與屬性）、半寬視窗工具列回歸測試與大小寫平台測試。
@@ -600,7 +601,6 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 
 ## 9. 其他已知限制 / 下一階段可選
 
-- 待確認：右鍵「關閉其他分頁」「關閉右側分頁」沒有呼叫 `prune_unused_remote_sessions`，關掉遠端分頁後連線可能多留一陣子（讀程式碼發現，未重現）。
 - 尚未做：`wincmd.ini` 熱清單以外的設定匯入、Compare file lists 差異對話框。
 - 決定不做：原生 Shell icon、WLX/WCX/WFX/WDX 外掛 ABI；Synchronize directories 維持略過 symlink，只顯示略過數量。
 - Compare by content 現況：原版四條選取規則均已支援（`pick_compare_pair`）；一次只顯示一組配對；同名比對沿用 `eq_ignore_ascii_case`。
@@ -611,6 +611,6 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 ## 10. 建議給下一個 session 的開場
 
 > 請接手 `/Users/tenyi/Projects/RSCommander`（Rust 乾淨室重製 Total Commander 風格檔案管理器，git repo，macOS；回覆、思考與文件一律用繁體中文，UI 字串只用 ASCII）。
-> 目前版本 0.13.0（edition 2024）、`cargo test --lib` 通過數 Linux 307 / Windows 335；新工作請先開分支。先讀 `Handoff.md`（第 4 節待辦、第 7 節 egui_kittest 注意事項）與 `src/icons.rs`。
+> 目前版本 0.13.0（edition 2024）、`cargo test --lib` 通過數 Linux 366 / Windows 335；新工作請先開分支。先讀 `Handoff.md`（第 4 節待辦、第 7 節 egui_kittest 注意事項）與 `src/icons.rs`。
 > 使用者偏好 3D 寫實 / iOS 5 擬物化風格；背景作業佇列（Background Transfer Manager）、多格式封存（ZIP/7z/tar.zst/zst/RAR）、目錄熱清單、自訂欄位與檢視模式、獨立 Lister 視窗與七大分頁設定均已完成。
 > 完成後更新 README、`Handoff.md` 與版本號；驗證 `cargo fmt --check`、`cargo test --offline`、`cargo clippy --all-targets --offline -- -D warnings`、`cargo build --release --offline`。
