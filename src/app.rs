@@ -7186,7 +7186,10 @@ impl eframe::App for App {
             egui::Panel::top("rscommander_menubar")
                 .resizable(false)
                 .frame(egui::Frame::new().inner_margin(egui::Margin::same(2)))
-                .show(ui, |ui| self.menubar_ui(ui));
+                .show(ui, |ui| {
+                    // 不畫底色會露出接近黑色的視窗清除色，淺色主題的文字就看不見。
+                    skin::with_toolbar_background(ui, 2.0, false, |ui| self.menubar_ui(ui));
+                });
         }
 
         if self.effective_prefs().show_toolbar {
@@ -13437,6 +13440,41 @@ mod tests {
         drop(server);
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// 回歸測試：選單列曾沒有底色，露出接近黑色的視窗清除色。
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn menubar_paints_its_own_background() {
+        fn mesh_covers(shape: &egui::Shape, rect: egui::Rect) -> bool {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().any(|s| mesh_covers(s, rect)),
+                egui::Shape::Mesh(mesh) => mesh.calc_bounds().contains_rect(rect),
+                _ => false,
+            }
+        }
+        let root = temp_root("menubar_bg");
+        let mut harness = build_harness(&root, &root, &root);
+        harness.step();
+        harness.step();
+        // 選單列在最上方，整個視窗寬度都要有底色。
+        let label = harness
+            .get_all_by_label("Files")
+            .map(|n| n.rect())
+            .min_by(|a, b| a.top().total_cmp(&b.top()))
+            .unwrap();
+        let bar = egui::Rect::from_x_y_ranges(0.0..=1200.0, label.y_range());
+        assert!(
+            harness
+                .output()
+                .shapes
+                .iter()
+                .any(|clipped| mesh_covers(&clipped.shape, bar)),
+            "menu bar has no background"
+        );
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// 回歸測試：視窗只有半寬時，工具列換行後不可把檔案面板擠出畫面。
     /// （曾因換行 layout 的交叉軸置中與巢狀 right_to_left，讓工具列撐滿整個視窗高度。）
     #[test]
