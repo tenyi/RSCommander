@@ -55,14 +55,14 @@
 - **Find Files（Alt+F7）**：名稱遮罩、內容搜尋、進階條件（日期區間 / 不早於 / 檔案大小上下限 / 屬性篩選）、背景取消、**Feed to listbox** 送至面板清單，並支援在搜尋結果直接以獨立 Lister 視窗檢視。
 - **Compare by content（Alt+C）**：完整支援 Total Commander 四條選取配對規則、並排逐行文字 diff 與差異跳轉、換行／編碼差異提示與二進位首個差異 offset；可忽略空白，也可比對封存檔內的檔案。
 - **Synchronize directories（Alt+S）**：背景掃描與執行（支援子資料夾與內容比對），動作循環切換與保留 mtime；可建立／刪除單側空資料夾，刪除預設移至資源回收筒／垃圾桶。
-- **Compare file lists（Shift+F2）**、**含子資料夾（Alt+Shift+F2，背景掃描並標記有差異的資料夾）** 與 **Mark newer, hide same（Ctrl+Shift+F2）**。
+- **Compare file lists（Shift+F2）**、**含子資料夾（Alt+Shift+F2，背景掃描並標記有差異的資料夾）** 與 **Mark newer, hide same（Ctrl+Shift+F2）**；**列出差異（Alt+Shift+C）** 另開清單顯示每項差異的原因，可篩選並讓兩側游標跳到該項目。
 - **SHA-256 / MD5 校驗檔（Ctrl+Shift+H / Alt+Shift+H）**：單一或每檔獨立建立（遞迴資料夾）、相容 GNU / BSD 校驗檔驗證與錯誤篩選報告。
 - **檔案分割與合併（Ctrl+Shift+S / Alt+Shift+S）**：Total Commander `.001`/`.002`… + `.crc` 格式，複用 `flate2::Crc` 計算 CRC-32，支援常用預設／自訂大小／依份數平均分割。
 
 ### 選單列與系統匣（跨平台原生選單）
 
 - **統一選單樹（`src/menu.rs`）**：檔案 / 編輯 / 檢視 / 選取 / 工具 / 選項 六個頂層選單，
-  涵蓋全部 67 個指令，與工具列、快速鍵共用同一套 `Command` 與 i18n 文案。
+  涵蓋全部 68 個指令，與工具列、快速鍵共用同一套 `Command` 與 i18n 文案。
 - **視窗內選單列（Linux / Windows）**：以 egui `MenuBar` 繪製，顯示快捷鍵提示、
   依面板狀態自動停用需要選取的指令，並為目前的檢視模式打勾。
 - **macOS 原生選單列**：`muda` 建立 `NSMenu` 掛到 `NSApp`，螢幕最上方即出現系統選單列
@@ -159,6 +159,7 @@ cargo build --release --offline
 | `Alt+C` / `Alt+S` | Compare by content / Synchronize directories |
 | `Shift+F2` / `Ctrl+Shift+F2` | Compare file lists / Mark newer, hide same |
 | `Alt+Shift+F2` | Compare file lists（含子資料夾） |
+| `Alt+Shift+C` | 列出差異（差異清單） |
 | `Ctrl+Shift+H` / `Alt+Shift+H` | 建立 / 驗證 SHA-256 或 MD5 校驗檔 |
 | `Ctrl+Shift+S` / `Alt+Shift+S` | 分割檔案 / 合併分片（`.001`/`.crc`） |
 | `Alt+O`（macOS：`Cmd+,`） | 開啟設定畫面 |
@@ -189,7 +190,7 @@ src/
   settings_ui.rs    macOS 風格七大分頁設定介面與 AppPrefs
   context_menu.rs   檔案列、路徑列、分頁列與空白區域右鍵選單
   keymap.rs         Command 列舉、Total Commander / macOS 快速鍵配置方案與覆寫
-  menu.rs           統一選單樹（六個頂層選單、涵蓋全部 67 個指令）與系統匣精簡選單
+  menu.rs           統一選單樹（六個頂層選單、涵蓋全部 68 個指令）與系統匣精簡選單
   menubar.rs        視窗內選單列（egui MenuBar；Linux / Windows）
   menu_macos.rs     macOS 原生選單列（muda NSMenu，含 ⌘Q 結束與 ⌘, 設定）
   menu_dbus.rs      Linux 全域選單匯出（dbusmenu + org.gtk.Menus / org.gtk.Actions）與 AppMenu 註冊

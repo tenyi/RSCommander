@@ -154,6 +154,7 @@ pub const TOP_MENUS: &[TopMenu] = &[
             MenuEntry::Command(Command::Compare),
             MenuEntry::Command(Command::CompareLists),
             MenuEntry::Command(Command::CompareListsRecursive),
+            MenuEntry::Command(Command::ListDifferences),
             MenuEntry::Command(Command::HideSame),
             MenuEntry::Command(Command::SyncDirs),
             MenuEntry::Separator,

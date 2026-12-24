@@ -120,7 +120,7 @@ cargo run --release -- "$T"
 ## 2. 目前狀態
 
 - 版本：`Cargo.toml` = **0.13.0**（edition 2024）；UI 狀態列顯示 `RSCommander 0.13`。
-- 測試：目前版本在 Windows **335** passed；Linux 為 **384**；macOS 由使用者在 `8df4594`（RAR 三項修正後）回報通過，未記錄通過數與細項。`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告。
+- 測試：目前版本在 Windows **335** passed；Linux 為 **385**；macOS 由使用者在 `8df4594`（RAR 三項修正後）回報通過，未記錄通過數與細項。`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告。
 - 沒有 CI：GitHub Actions 常分配不到 macOS 執行機，已移除 `.github/workflows/ci.yml`（可從 git 歷史取回）。改動平台相關程式碼後，要自行在三個平台各跑一次第 6 節的檢查。
 - 打包：`./scripts/package_macos.sh` 與 `./scripts/install_macos.sh` 可建置並安裝 `RSCommander.app`。
 - Git：工作都在 `main` 上，且已全部 push 到 `origin/main`（已含 `fix/remote-session-prune` 的遠端連線清理修正）。先前已合併 `feat/remote-ftp-sftp`、`feat/background-transfer-manager`、0.13.0 四大主題分支與 `chore/release-0.13.0`。
@@ -161,7 +161,8 @@ cargo run --release -- "$T"
 - **Quick View**：新增 `Command::QuickViewWindow`（`Ctrl+Shift+Q`，macOS 另有 `Cmd+Shift+Y`）直接開啟獨立視窗；獨立視窗開啟時 `Ctrl+Q` 改為關閉它。
 - **Compare by content**：對話框新增 `Ignore whitespace`；以 `CompareSource`（磁碟檔案／封存項目）支援封存檔內比對，封存項目整個載入記憶體，單檔上限 64 MiB。
 - **Synchronize directories**：列出單側空資料夾（`SyncItem::is_dir`），掃描後若又有內容則拒絕刪除；新增 `Delete to Recycle Bin / Trash`，預設沿用 `delete_to_trash`，移動失敗不會退回永久刪除。
-- **Compare file lists 含子資料夾**：`Command::CompareListsRecursive`（`Alt+Shift+F2`）在背景遞迴掃描（可暫停／取消），標記有差異的整個資料夾；無法讀取的子資料夾視為不同並在狀態列提示。指令總數 67。
+- **Compare file lists 含子資料夾**：`Command::CompareListsRecursive`（`Alt+Shift+F2`）在背景遞迴掃描（可暫停／取消），標記有差異的整個資料夾；無法讀取的子資料夾視為不同並在狀態列提示。指令總數 68。
+- **差異清單**：`Command::ListDifferences`（`Alt+Shift+C`）做與 `Shift+F2` 相同的比較與標記，另開 `dialogs/differences.rs` 列出差異與原因；可依原因篩選、含子資料夾（背景掃描），選取一列時兩側面板游標跟著移動。不執行檔案操作。
 - **`wincmd.ini` 目錄熱清單匯入（`src/core/wincmd.rs`）**：熱清單「管理」中輸入路徑匯入；支援子選單（以 `群組 / 名稱` 攤平）、對面路徑、環境變數、`RedirectSection` 與 ANSI／UTF-8 混用，略過非 `cd` 指令與虛擬資料夾，重複項目不重複加入。
 - 測試以 `execute_sync_with` 注入假回收動作；UI 測試需關閉 `use_trash`，避免動到使用者真正的垃圾桶。
 
@@ -611,7 +612,7 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 - （Windows）桌面自動化（Computer Use）注意：`computer_app_state` 的視窗截圖與實際畫面有約 17–20 px 的垂直偏移（視窗含標題列），用視窗截圖座標點擊會偏高而點不到按鈕；改用 `computer_desktop_state` 的整個桌面截圖（1920x1080，與實際螢幕 1:1）以 `scope: "desktop"` 點擊才準確。
 - （Windows）同一點：`SendInput` 送出的按鍵會遺失 Alt/Ctrl 修飾鍵（Alt+O 變成純字元 o，觸發 quick search）；要驗證快捷鍵得改用程式內狀態或改由按鈕點擊驗證。
 
-## 8. 目前測試分佈（Linux 384 / Windows 335；macOS 見第 2 節）
+## 8. 目前測試分佈（Linux 385 / Windows 335；macOS 見第 2 節）
 
 - 右鍵選單新增 10 個：檔案、空白區、分頁與路徑列選單的啟用狀態與動作（`context_menu` 8 個），以及實際右鍵刪除／移動的對象與目標面板（`app` 2 個）。「貼上」「開啟終端機」「在檔案管理員中顯示」只測到送出動作，未實際執行。
 - `archive_ext` 新增 20 個：失敗／取消時保留既有檔案、不安全項目與連結、衝突規則、RAR 清單解析、外部工具輸出與取消；並修正 tar.zst 打包中取消卡住、檔案變動造成封存檔損壞、外部工具大量輸出時互等。
@@ -630,7 +631,7 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 
 ## 9. 其他已知限制 / 下一階段可選
 
-- 尚未做：`wincmd.ini` 熱清單以外的設定匯入、Compare file lists 差異對話框。
+- 尚未做：`wincmd.ini` 熱清單以外的設定匯入。
 - 決定不做：原生 Shell icon、WLX/WCX/WFX/WDX 外掛 ABI；Synchronize directories 維持略過 symlink，只顯示略過數量。
 - Compare by content 現況：原版四條選取規則均已支援（`pick_compare_pair`）；一次只顯示一組配對；同名比對沿用 `eq_ignore_ascii_case`。
 - Shift+F5 限制：單選才可改名（多選沿用目標資料夾模式）；不支援封存內使用。
@@ -642,6 +643,6 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 ## 10. 建議給下一個 session 的開場
 
 > 請接手 `/Users/tenyi/Projects/RSCommander`（Rust 乾淨室重製 Total Commander 風格檔案管理器，git repo，macOS；回覆、思考與文件一律用繁體中文，UI 字串只用 ASCII）。
-> 目前版本 0.13.0（edition 2024）、`cargo test --lib` 通過數 Linux 384 / Windows 335；新工作請先開分支。先讀 `Handoff.md`（第 4 節待辦、第 7 節 egui_kittest 注意事項）與 `src/icons.rs`。
+> 目前版本 0.13.0（edition 2024）、`cargo test --lib` 通過數 Linux 385 / Windows 335；新工作請先開分支。先讀 `Handoff.md`（第 4 節待辦、第 7 節 egui_kittest 注意事項）與 `src/icons.rs`。
 > 使用者偏好 3D 寫實 / iOS 5 擬物化風格；背景作業佇列（Background Transfer Manager）、多格式封存（ZIP/7z/tar.zst/zst/RAR）、目錄熱清單、自訂欄位與檢視模式、獨立 Lister 視窗與七大分頁設定均已完成。
 > 完成後更新 README、`Handoff.md` 與版本號；驗證 `cargo fmt --check`、`cargo test --offline`、`cargo clippy --all-targets --offline -- -D warnings`、`cargo build --release --offline`。
