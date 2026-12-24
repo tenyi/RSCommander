@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, OnceLock};
 
 use zbus::zvariant::{OwnedValue, Value};
 
@@ -43,6 +44,10 @@ impl EventSink {
 
     fn send(&self, entry: MenuEntry) {
         let _ = self.tx.send(entry);
+        self.wake();
+    }
+
+    fn wake(&self) {
         if let Some(wake) = &self.wake {
             wake();
         }
@@ -493,6 +498,8 @@ impl GtkActions {
 /// 已啟動的 D-Bus 選單服務。
 pub struct DbusMenuHandle {
     register_tx: Option<Sender<u32>>,
+    /// 選單服務連線的唯一名稱；連上 session bus 後由服務執行緒填入。
+    bus_name: Arc<OnceLock<String>>,
     _thread: std::thread::JoinHandle<Result<(), String>>,
 }
 
@@ -509,7 +516,12 @@ impl DbusMenuHandle {
         }
     }
 
-    /// 放棄註冊（例如 Wayland 沒有 X11 視窗 ID）。
+    /// 服務連線的唯一名稱；尚未連上 session bus 時回傳 `None`。
+    pub fn bus_name(&self) -> Option<&str> {
+        self.bus_name.get().map(String::as_str)
+    }
+
+    /// 放棄註冊，或註冊已由呼叫端自行完成（Wayland）。
     pub fn give_up(&mut self) {
         self.register_tx = None;
     }
@@ -539,6 +551,8 @@ async fn register_window(connection: &zbus::Connection, window: u32) -> zbus::Re
 /// 服務執行緒結束時代表服務已停止，錯誤以 `Result` 回報。
 pub fn start(sink: EventSink) -> DbusMenuHandle {
     let (register_tx, register_rx) = std::sync::mpsc::channel::<u32>();
+    let bus_name = Arc::new(OnceLock::new());
+    let thread_bus_name = bus_name.clone();
     let thread = std::thread::Builder::new()
         .name("rscommander-dbus-menu".to_string())
         .spawn(move || {
@@ -566,14 +580,17 @@ pub fn start(sink: EventSink) -> DbusMenuHandle {
                     .build()
                     .await
                     .map_err(|err| err.to_string())?;
+                let unique = connection
+                    .unique_name()
+                    .map(|name| name.to_string())
+                    .unwrap_or_default();
+                // Wayland 的註冊在 UI 執行緒進行，要把服務名稱交回去並喚醒畫面。
+                let _ = thread_bus_name.set(unique.clone());
+                sink.wake();
                 // 等待主視窗回報 X11 視窗 ID，然後註冊；之後保持連線直到程序結束。
                 loop {
                     match register_rx.try_recv() {
                         Ok(window) => {
-                            let unique = connection
-                                .unique_name()
-                                .map(|name| name.to_string())
-                                .unwrap_or_default();
                             let _ = crate::menu_x11::set_properties(
                                 window,
                                 &crate::menu_x11::window_properties(&unique),
@@ -593,6 +610,7 @@ pub fn start(sink: EventSink) -> DbusMenuHandle {
         .expect("failed to spawn D-Bus menu thread");
     DbusMenuHandle {
         register_tx: Some(register_tx),
+        bus_name,
         _thread: thread,
     }
 }
@@ -846,6 +864,7 @@ mod tests {
         (
             DbusMenuHandle {
                 register_tx: Some(tx),
+                bus_name: Arc::default(),
                 _thread: thread,
             },
             rx,
@@ -861,6 +880,14 @@ mod tests {
         assert!(!handle.pending());
         assert_eq!(rx.try_recv(), Ok(10));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn bus_name_is_available_only_after_the_service_connects() {
+        let (handle, _rx) = handle();
+        assert_eq!(handle.bus_name(), None);
+        handle.bus_name.set(":1.7".to_string()).unwrap();
+        assert_eq!(handle.bus_name(), Some(":1.7"));
     }
 
     #[test]

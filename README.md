@@ -75,8 +75,8 @@
     （KDE 的 `_KDE_NET_WM_APPMENU_*`、GNOME 全域選單擴充套件讀取的 `_GTK_*`），
     並呼叫 `com.canonical.AppMenu.Registrar.RegisterWindow`。桌面端需有支援全域選單的元件
     （如 KDE 的「全域選單」小工具，或 GNOME 的 AppMenu 擴充套件）。
-  - **純 Wayland**：沒有通用的註冊方式，桌面環境不會自動顯示全域選單
-    （KDE 的 Wayland 使用自有協定，尚未支援）；此時請使用視窗內選單列。
+  - **純 Wayland**：僅支援 KDE Plasma（透過其 `org_kde_kwin_appmenu` 協定，需在面板加入「Global Menu」小工具）。
+    其他 compositor 沒有註冊方式，請使用視窗內選單列。
   - 尚未在 GNOME / KDE 實機驗證；沒有全域選單的桌面（如 Hyprland）不受影響，
     仍使用視窗內選單列與系統匣圖示。
 - **系統匣圖示**：macOS 為選單列圖示（`NSStatusItem`），Linux 為 StatusNotifierItem

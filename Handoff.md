@@ -187,8 +187,11 @@ cargo run --release -- "$T"
 - **全域選單註冊（`src/menu_x11.rs`）**：X11 視窗（含 XWayland）從 eframe 視窗控制代碼取得視窗 ID 後，
   寫入 `_KDE_NET_WM_APPMENU_*` 與 `_GTK_*` 視窗屬性，並在選單所在的**同一條** D-Bus 連線上呼叫
   `com.canonical.AppMenu.Registrar.RegisterWindow`（registrar 以訊息發送者認 bus 名稱，不能換連線，
-  所以經 channel 交給 D-Bus 執行緒送出）。純 Wayland 沒有通用註冊方式，直接略過；
+  所以經 channel 交給 D-Bus 執行緒送出）。Wayland 視窗改走 `src/menu_wayland.rs`（見下一項）；
   沒有 registrar 的桌面呼叫失敗屬正常。新增直接依賴 `raw-window-handle`、`x11rb`（原本由 winit 間接引入）。
+- **KDE Wayland 註冊（`src/menu_wayland.rs`）**：沿用 winit 的 `wl_display` / `wl_surface`，另開事件佇列，
+  以 `org_kde_kwin_appmenu` 的 `set_address` 把「D-Bus 唯一名稱 + `/MenuBar`」掛到主視窗。
+  唯一名稱由 D-Bus 執行緒寫入 `DbusMenuHandle::bus_name` 後喚醒 UI。沒有此協定的 compositor 直接略過。
 - **設定項**：`Config::show_menubar`（視窗內選單列）與 `Config::show_tray_icon`（系統匣圖示），
   兩者預設開啟，可在「設定 → 一般 → 介面配置」切換；macOS 不顯示選單列開關。
 - **驗證狀況（誠實版）**：
@@ -198,7 +201,9 @@ cargo run --release -- "$T"
     真正的桌面環境讀不了；已修正並以簽章單元測試保護。
   - **只有單元測試、沒有實機驗證**：`EventSink` 喚醒重繪、X11 視窗屬性與 Registrar 註冊。
   - **完全沒驗證**：GNOME / KDE 上全域選單實際出現（Omarchy 沒有全域選單列）、macOS 的 NSMenu / NSStatusItem。
-- **已知限制**：純 Wayland 不會有全域選單（KDE 的 Wayland 走自有的 `org_kde_kwin_appmenu` 協定，尚未支援）。
+  - KDE Wayland：在虛擬 KWin 6.6.7（`kwin_wayland --virtual`）以 `WAYLAND_DEBUG=1` 確認送出
+    `create` / `set_address` 且無協定錯誤；**面板的 Global Menu 實際顯示與點擊尚未驗證**。
+- **已知限制**：Wayland 上只有 KDE 有全域選單。
 
 ### 半寬視窗工具列版面修正（`6057beb`）
 
@@ -474,7 +479,7 @@ cargo run --release -- "$T"
 1. **外掛與設定匯入**：`wincmd.ini` 目錄熱清單匯入已完成；其他設定（含 FTP 連線）暫不做，目前沒有使用需求。不做原版外掛 ABI（只適用 Windows，且會在程式內執行第三方程式碼）。
 2. **封存與系統整合補強**：加密 ZIP / 7z 的建立、開啟與解壓已完成（見 `check_archive_password`）。維持擬物化圖示，不做原生 Shell icon。
 3. **遠端連線進階補強**：`known_hosts` 主機金鑰驗證、下載續傳與上傳續傳皆已完成（見 `verify_host_key`、`PartialDownload`、`UploadMode`）。上傳的已知限制：唯讀檔、符號連結，以及不允許建立暫存檔或改名的伺服器仍為直接覆寫，中斷會損壞遠端檔案；取代後擁有者可能改為登入帳號，FTP 權限靠 `SITE CHMOD` 盡力還原；中斷後未再上傳的 `rscmd-part-*` 會留在伺服器上。
-4. **選單 / 系統匣驗證與補強**：在 macOS 編譯並實測 `menu_macos.rs` / `tray.rs`（並重跑完整測試確認大小寫修改）；在 GNOME（AppMenu 擴充套件）與 KDE（X11）實測全域選單註冊；KDE Wayland 的 `org_kde_kwin_appmenu` 協定尚未支援。
+4. **選單 / 系統匣驗證與補強**：在 macOS 編譯並實測 `menu_macos.rs` / `tray.rs`（並重跑完整測試確認大小寫修改）；在 GNOME（AppMenu 擴充套件）、KDE（X11）與 KDE（Wayland，看面板是否顯示、點擊是否執行）實測全域選單。
 
 ## 5. 重要程式位置 / 架構速查
 
