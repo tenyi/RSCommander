@@ -668,6 +668,17 @@ pub(crate) fn split_command_tokens(cmd: &str) -> Vec<String> {
     tokens
 }
 
+/// 啟動程式後不等它結束。Unix 上由背景執行緒回收，否則子行程結束後會變成殭屍行程。
+fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result<()> {
+    #[cfg_attr(windows, allow(unused_mut, unused_variables))]
+    let mut child = cmd.spawn()?;
+    #[cfg(not(windows))]
+    let _ = std::thread::Builder::new()
+        .name("reap-child".to_string())
+        .spawn(move || child.wait());
+    Ok(())
+}
+
 /// 用文字編輯器開啟檔案（F4）：Windows 為 Notepad，macOS 為預設文字編輯器
 /// （`open -t`），其他 Unix 依 `xdg-open`。
 pub fn edit_file(path: &Path) -> std::io::Result<()> {
@@ -680,7 +691,7 @@ pub fn edit_file(path: &Path) -> std::io::Result<()> {
     } else {
         std::process::Command::new("xdg-open")
     };
-    cmd.arg(path).spawn().map(|_| ())
+    spawn_detached(cmd.arg(path))
 }
 
 /// 以自訂命令列或系統預設編輯器開啟檔案；`custom_cmd` 支援 `%1` 代表目標檔案路徑。
@@ -707,10 +718,7 @@ pub fn edit_file_with(path: &Path, custom_cmd: &str) -> std::io::Result<()> {
     if !replaced {
         args.push(path_str.into_owned());
     }
-    std::process::Command::new(prog)
-        .args(&args)
-        .spawn()
-        .map(|_| ())
+    spawn_detached(std::process::Command::new(prog).args(&args))
 }
 
 /// 以自訂命令列或系統預設終端機在指定目錄開啟；`custom_cmd` 支援 `%d` 代表目標目錄路徑。
@@ -730,16 +738,16 @@ pub fn open_terminal_with(dir: &Path, custom_cmd: &str) -> std::io::Result<()> {
     };
     let dir_str = target.to_string_lossy();
     let args: Vec<String> = rest.iter().map(|a| a.replace("%d", &dir_str)).collect();
-    std::process::Command::new(prog)
-        .current_dir(target)
-        .args(&args)
-        .spawn()
-        .map(|_| ())
+    spawn_detached(
+        std::process::Command::new(prog)
+            .current_dir(target)
+            .args(&args),
+    )
 }
 
 #[cfg(not(windows))]
 mod unix_impl {
-    use super::DriveInfo;
+    use super::{DriveInfo, spawn_detached};
     use std::ffi::CString;
     use std::io;
     use std::os::unix::ffi::OsStrExt;
@@ -941,38 +949,46 @@ function run(argv) {
     }
 
     /// 掛載點：根目錄 + macOS `/Volumes/*`（略過指回 `/` 的開機磁碟連結）、
-    /// Linux `/media/<user>/*` 與 `/mnt/*`。
+    /// Linux `/run/media/<user>/*`（Arch、Fedora）、`/media/<user>/*`（Debian、Ubuntu）與 `/mnt/*`。
     pub fn drives() -> Vec<DriveInfo> {
         let mut out = vec![drive("/".to_string(), tr!("Fixed"))];
-        let mut bases = vec![PathBuf::from("/Volumes"), PathBuf::from("/mnt")];
-        if let Some(user) = std::env::var_os("USER") {
-            bases.push(PathBuf::from("/media").join(user));
+        let root_dev = device_of(Path::new("/"));
+        for base in ["/Volumes", "/mnt"] {
+            push_mounts(&mut out, Path::new(base), &[root_dev]);
         }
-        let root_dev = std::fs::metadata("/").ok().map(|m| {
-            use std::os::unix::fs::MetadataExt;
-            m.dev()
-        });
-        for base in bases {
-            let Ok(entries) = std::fs::read_dir(&base) else {
-                continue;
-            };
-            let mut mounts: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    use std::os::unix::fs::MetadataExt;
-                    match std::fs::metadata(p) {
-                        Ok(m) => m.is_dir() && Some(m.dev()) != root_dev,
-                        Err(_) => false,
-                    }
-                })
-                .collect();
-            mounts.sort();
-            for mount in mounts {
-                out.push(drive(format!("{}/", mount.display()), tr!("Volume")));
+        if let Some(user) = std::env::var_os("USER") {
+            for base in ["/media", "/run/media"] {
+                let base = Path::new(base).join(&user);
+                // `/run` 是 tmpfs：卸載後殘留的空目錄與上層同裝置，不是掛載點。
+                push_mounts(&mut out, &base, &[root_dev, device_of(&base)]);
             }
         }
         out
+    }
+
+    fn device_of(path: &Path) -> Option<u64> {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).ok().map(|m| m.dev())
+    }
+
+    fn push_mounts(out: &mut Vec<DriveInfo>, base: &Path, exclude: &[Option<u64>]) {
+        for mount in mounted_dirs(base, exclude) {
+            out.push(drive(format!("{}/", mount.display()), tr!("Volume")));
+        }
+    }
+
+    /// `base` 底下裝置不在 `exclude` 內的資料夾，依名稱排序。
+    pub(super) fn mounted_dirs(base: &Path, exclude: &[Option<u64>]) -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(base) else {
+            return Vec::new();
+        };
+        let mut mounts: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir() && !exclude.contains(&device_of(p)))
+            .collect();
+        mounts.sort();
+        mounts
     }
 
     pub fn open_file(path: &Path) -> io::Result<()> {
@@ -981,7 +997,7 @@ function run(argv) {
         } else {
             "xdg-open"
         };
-        Command::new(opener).arg(path).spawn().map(|_| ())
+        spawn_detached(Command::new(opener).arg(path))
     }
 
     fn trash_dir() -> io::Result<(PathBuf, Option<PathBuf>)> {
@@ -1159,25 +1175,21 @@ function run(argv) {
     }
 
     pub fn spawn_shell_command(command: &str, cwd: &Path) -> io::Result<()> {
-        Command::new("sh")
-            .current_dir(cwd)
-            // spawn 本身不會等待；不再附加 `&`（會被 `#` 註解吃掉或與指令尾端的 `&` 衝突）。
-            .args(["-c", command])
-            .spawn()
-            .map(|_| ())
+        // spawn 本身不會等待；不再附加 `&`（會被 `#` 註解吃掉或與指令尾端的 `&` 衝突）。
+        spawn_detached(Command::new("sh").current_dir(cwd).args(["-c", command]))
     }
 
     /// 在系統檔案管理員中顯示指定項目（macOS 使用 `open -R` 定位項目；Linux 以 `xdg-open` 開啟目錄）。
     pub fn reveal_in_file_manager(path: &Path) -> io::Result<()> {
         if cfg!(target_os = "macos") {
-            Command::new("open").arg("-R").arg(path).spawn().map(|_| ())
+            spawn_detached(Command::new("open").arg("-R").arg(path))
         } else {
             let dir = if path.is_dir() {
                 path
             } else {
                 path.parent().unwrap_or(path)
             };
-            Command::new("xdg-open").arg(dir).spawn().map(|_| ())
+            spawn_detached(Command::new("xdg-open").arg(dir))
         }
     }
 
@@ -1189,25 +1201,30 @@ function run(argv) {
             dir.parent().unwrap_or(dir)
         };
         if cfg!(target_os = "macos") {
-            return Command::new("open")
-                .args(["-a", "Terminal"])
-                .arg(target)
-                .spawn()
-                .map(|_| ());
+            return spawn_detached(Command::new("open").args(["-a", "Terminal"]).arg(target));
         }
         let candidates = [
+            // 桌面設定的預設終端機優先。
+            "xdg-terminal-exec",
             "x-terminal-emulator",
             "gnome-terminal",
             "konsole",
             "xfce4-terminal",
             "alacritty",
             "kitty",
+            "foot",
+            "ghostty",
             "xterm",
         ];
+        spawn_first_available(&candidates, target)
+    }
+
+    /// 在 `dir` 啟動第一個能執行的程式。
+    pub(super) fn spawn_first_available(programs: &[&str], dir: &Path) -> io::Result<()> {
         let mut last_err = None;
-        for term in candidates {
-            match Command::new(term).current_dir(target).spawn() {
-                Ok(_) => return Ok(()),
+        for program in programs {
+            match spawn_detached(Command::new(program).current_dir(dir)) {
+                Ok(()) => return Ok(()),
                 Err(err) => last_err = Some(err),
             }
         }
@@ -1262,6 +1279,66 @@ mod tests {
         let (free, total) = free_space(&std::env::temp_dir()).expect("free space");
         assert!(total > 0 && free <= total);
         assert!(!drives().is_empty());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn mounted_dirs_skip_files_and_excluded_devices() {
+        use std::os::unix::fs::MetadataExt;
+        let root = std::env::temp_dir().join(format!("rscommander_mounts_{}", std::process::id()));
+        for name in ["b", "a"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+        }
+        std::fs::write(root.join("file"), "x").unwrap();
+        let device = std::fs::metadata(&root).unwrap().dev();
+        assert_eq!(
+            unix_impl::mounted_dirs(&root, &[None]),
+            [root.join("a"), root.join("b")]
+        );
+        assert!(unix_impl::mounted_dirs(&root, &[Some(device)]).is_empty());
+        assert!(unix_impl::mounted_dirs(&root.join("missing"), &[]).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 找不到的程式要跳過；啟動的程式在指定目錄執行，結束後不留下殭屍行程。
+    #[cfg(not(windows))]
+    #[test]
+    fn first_available_program_runs_in_dir_and_is_reaped() {
+        use std::time::{Duration, Instant};
+        let root = std::env::temp_dir().join(format!("rscommander_spawn_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let script = root.join("tool");
+        // 由子行程寫出執行檔，避免其他測試同時 fork 時造成 ETXTBSY。
+        let made = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("printf '#!/bin/sh\\necho $$ > pid.tmp\\nmv pid.tmp pid\\n' > \"$1\"; chmod 755 \"$1\"")
+            .arg("sh")
+            .arg(&script)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let program = script.to_str().unwrap();
+        unix_impl::spawn_first_available(&["rscommander-no-such-program", program], &root).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let wait_for = |done: &dyn Fn() -> bool, what: &str| {
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait_for(&|| root.join("pid").exists(), "程式沒有在指定目錄執行");
+        let pid: libc::pid_t = std::fs::read_to_string(root.join("pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // 殭屍行程仍可收到訊號 0；回收後才會回報不存在。
+        wait_for(&|| unsafe { libc::kill(pid, 0) } != 0, "子行程沒有被回收");
+
+        assert!(unix_impl::spawn_first_available(&["rscommander-no-such-program"], &root).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(not(windows))]

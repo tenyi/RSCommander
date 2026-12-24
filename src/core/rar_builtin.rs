@@ -287,6 +287,17 @@ pub(super) fn check_password(
     Ok(PasswordStatus::Ready)
 }
 
+/// 不帶密碼時是否有內容無法解開：檔名清單已加密，或 `name`（省略則任一項目）已加密。
+/// 無法解析的檔案視為沒有加密。
+pub(super) fn is_encrypted(path: &Path, name: Option<&str>) -> bool {
+    match open_rar(path, None) {
+        Ok(archive) => members(&archive)
+            .iter()
+            .any(|m| m.is_encrypted && name.is_none_or(|name| m.entry.inner == name)),
+        Err(err) => matches!(err, RarError::EncryptedArchive),
+    }
+}
+
 /// 列出 RAR 內的所有有效項目。
 pub(super) fn list_entries(path: &Path) -> io::Result<Vec<RawArchiveEntry>> {
     let password = archive_password(path);
