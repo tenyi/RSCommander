@@ -457,6 +457,10 @@ pub(crate) fn render_settings_dialog(
                                 .clicked()
                                 {
                                     dialog.tab = tab;
+                                    // 其他分頁不處理等待中的按鍵，離開時一併取消。
+                                    if dialog.capturing.take().is_some() {
+                                        dialog.notice = None;
+                                    }
                                 }
                             }
                         })
@@ -1943,6 +1947,8 @@ fn render_settings_shortcuts_tab(
             skin::field(
                 ui,
                 egui::TextEdit::singleline(&mut dialog.shortcut_filter)
+                    // 固定 ID：清除鈕出現時才不會失去焦點。
+                    .id_salt("settings_shortcut_filter")
                     .desired_width(280.0)
                     .hint_text(tr!("Search command or shortcut...")),
             );
@@ -2149,4 +2155,611 @@ fn theme_mode_tile(
         },
     );
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::Role;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use std::collections::BTreeMap;
+
+    const ALL_TABS: [SettingsTab; 7] = [
+        SettingsTab::General,
+        SettingsTab::Display,
+        SettingsTab::Appearance,
+        SettingsTab::Operation,
+        SettingsTab::Tools,
+        SettingsTab::Archives,
+        SettingsTab::Shortcuts,
+    ];
+
+    fn default_settings() -> DisplaySettings {
+        let cfg = Config::default();
+        DisplaySettings {
+            family: cfg.font_family.clone(),
+            size: cfg.font_size,
+            bold: cfg.font_bold,
+            italic: cfg.font_italic,
+            theme: ThemeSettings::default(),
+            dark_theme: ThemeSettings::dark_default(),
+            theme_mode: cfg.theme,
+            icon_theme: cfg.icon_theme,
+            app_icon: cfg.app_icon,
+            language: cfg.language,
+            show_hidden: cfg.show_hidden,
+            dirs_first: cfg.dirs_first,
+            prefs: AppPrefs::from_config(&cfg),
+        }
+    }
+
+    /// 每個欄位都不是預設值；刻意不用 `..`，新增欄位時會編譯失敗提醒補上。
+    fn changed_settings() -> DisplaySettings {
+        let odd = ThemeSettings {
+            panel_bg: Color32::from_rgb(1, 2, 3),
+            text: Color32::from_rgb(4, 5, 6),
+            selection: Color32::from_rgb(7, 8, 9),
+            marked: Color32::from_rgb(10, 11, 12),
+        };
+        DisplaySettings {
+            family: "Some Font".to_string(),
+            size: 20.0,
+            bold: true,
+            italic: true,
+            theme: odd,
+            dark_theme: odd,
+            theme_mode: ThemeMode::Dark,
+            icon_theme: IconTheme::MacOs3D,
+            app_icon: AppIconStyle::LiquidGlass,
+            language: Language::TraditionalChinese,
+            show_hidden: false,
+            dirs_first: false,
+            prefs: AppPrefs {
+                restore_tabs_on_startup: false,
+                default_left_path: "left".to_string(),
+                default_right_path: "right".to_string(),
+                save_on_exit: false,
+                command_history_limit: 99,
+                show_toolbar: false,
+                show_menubar: false,
+                show_tray_icon: false,
+                show_drive_bar: false,
+                show_command_line: false,
+                show_function_bar: false,
+                hide_single_tab: true,
+                hidden_toolbar_buttons: vec![ToolbarButton::Help],
+                dirs_sort_by_name: !AppPrefs::default().dirs_sort_by_name,
+                natural_sort: !AppPrefs::default().natural_sort,
+                size_format: SizeFormat::Auto,
+                date_format: DateFormat::DateOnly,
+                show_col_ext: false,
+                show_col_size: false,
+                show_col_date: false,
+                show_col_attr: false,
+                column_order: vec![
+                    ColumnKind::Attr,
+                    ColumnKind::Date,
+                    ColumnKind::Size,
+                    ColumnKind::Ext,
+                ],
+                col_width_ext: 101.0,
+                col_width_size: 102.0,
+                col_width_date: 103.0,
+                col_width_attr: 104.0,
+                left_view_mode: ViewMode::Brief,
+                right_view_mode: ViewMode::Thumbnails,
+                panel_split_ratio: 0.7,
+                row_density: RowDensity::Compact,
+                striped_rows: false,
+                show_file_icons: false,
+                delete_to_trash: false,
+                confirm_delete: false,
+                default_conflict_policy: DefaultConflictPolicy::Skip,
+                confirm_transfer: false,
+                single_click_open: true,
+                slow_click_rename: false,
+                right_click_select: true,
+                external_editor: "editor".to_string(),
+                external_terminal: "terminal".to_string(),
+                viewer_word_wrap: true,
+                viewer_font_size: 17.0,
+                viewer_tab_width: 8,
+                quick_view_markdown: false,
+                viewer_max_mb: 9,
+                default_pack_format: PackFormat::SevenZ,
+                zip_compress_default: false,
+                archive_open_action: ArchiveOpenAction::Extract,
+                extract_to_subfolder: true,
+                rar_path: "rar".to_string(),
+                unrar_path: "unrar".to_string(),
+                external_rar: true,
+            },
+        }
+    }
+
+    fn dialog(tab: SettingsTab, settings: DisplaySettings) -> SettingsDialog {
+        SettingsDialog {
+            tab,
+            settings: settings.clone(),
+            fonts: Vec::new(),
+            applied: Some(settings.clone()),
+            original: settings,
+            error: None,
+            notice: None,
+            keymap: Keymap::default(),
+            capturing: None,
+            shortcut_filter: String::new(),
+            clear_history: false,
+            history_count: 0,
+        }
+    }
+
+    /// 把 `{:#?}` 輸出拆成「欄位名稱 -> 值」，用來逐欄比較。
+    fn fields(value: &impl std::fmt::Debug) -> BTreeMap<String, String> {
+        let text = format!("{value:#?}");
+        let mut out: BTreeMap<String, String> = BTreeMap::new();
+        let mut current = String::new();
+        for line in text.lines() {
+            let top_level = line.starts_with("    ") && !line.starts_with("     ");
+            if let Some((name, rest)) = line.trim().split_once(": ").filter(|_| top_level) {
+                current = name.to_string();
+                out.insert(current.clone(), rest.to_string());
+            } else if let Some(value) = out.get_mut(&current) {
+                value.push_str(line);
+            }
+        }
+        out
+    }
+
+    fn all_fields(settings: &DisplaySettings) -> BTreeMap<String, String> {
+        let mut all = fields(settings);
+        all.remove("prefs");
+        all.extend(fields(&settings.prefs));
+        all
+    }
+
+    struct State {
+        dialog: SettingsDialog,
+        icons: Option<IconSet>,
+        applied: usize,
+        restored: usize,
+        cancelled: bool,
+        saved: Option<Box<SettingsSave>>,
+    }
+
+    /// 只畫設定視窗；套用與還原只計數，不碰全域的外觀與語言。
+    fn harness(dialog: SettingsDialog) -> Harness<'static, State> {
+        let mut harness = Harness::builder()
+            // 夠高，讓每個分頁不必捲動就能點到所有列。
+            .with_size(Vec2::new(1000.0, 3600.0))
+            // 下拉選單與數字欄目前沒有無障礙名稱，這裡只測行為。
+            .with_accessibility_check(false)
+            .build_ui_state(
+                |ui, state: &mut State| {
+                    let ctx = ui.ctx().clone();
+                    let icons = state.icons.get_or_insert_with(|| IconSet::new(&ctx));
+                    match render_settings_dialog(
+                        &ctx,
+                        &mut state.dialog,
+                        icons,
+                        |_, _, _| state.applied += 1,
+                        |_, _, _| state.restored += 1,
+                    ) {
+                        SettingsOutcome::Keep => {}
+                        SettingsOutcome::Cancel => state.cancelled = true,
+                        SettingsOutcome::Save(save) => state.saved = Some(save),
+                    }
+                },
+                State {
+                    dialog,
+                    icons: None,
+                    applied: 0,
+                    restored: 0,
+                    cancelled: false,
+                    saved: None,
+                },
+            );
+        settle(&mut harness);
+        harness
+    }
+
+    fn open(tab: SettingsTab) -> Harness<'static, State> {
+        harness(dialog(tab, default_settings()))
+    }
+
+    /// 視窗尺寸要幾幀才穩定，之後點擊位置才準。
+    fn settle(harness: &mut Harness<'static, State>) {
+        for _ in 0..4 {
+            harness.step();
+        }
+    }
+
+    fn click(harness: &mut Harness<'static, State>, role: Role, label: &str) {
+        harness.get_by_role_and_label(role, label).click();
+        settle(harness);
+    }
+
+    fn count(harness: &Harness<'static, State>, role: Role, label: &str) -> usize {
+        harness.query_all_by_role_and_label(role, label).count()
+    }
+
+    fn prefs<'a>(harness: &'a Harness<'static, State>) -> &'a AppPrefs {
+        &harness.state().dialog.settings.prefs
+    }
+
+    #[test]
+    fn hex_colors_round_trip_and_fall_back() {
+        let color = Color32::from_rgb(0x0a, 0xb0, 0xff);
+        assert_eq!(color_to_hex(color), "0ab0ff");
+        assert_eq!(hex_to_color("0ab0ff", Color32::RED), color);
+        assert_eq!(hex_to_color("  0AB0FF ", Color32::RED), color);
+        for bad in ["", "fff", "0ab0ff00", "gggggg", "#0ab0f", "#0ab0ff"] {
+            assert_eq!(hex_to_color(bad, Color32::RED), Color32::RED, "{bad}");
+        }
+
+        let theme = ThemeSettings::from_hex("010203", "", "bad", "0a0b0c", Default::default());
+        assert_eq!(
+            theme,
+            ThemeSettings {
+                panel_bg: Color32::from_rgb(1, 2, 3),
+                marked: Color32::from_rgb(10, 11, 12),
+                ..ThemeSettings::default()
+            }
+        );
+    }
+
+    #[test]
+    fn prefs_clamp_out_of_range_values() {
+        let build = |history, width, split| {
+            AppPrefs::from_config(&Config {
+                command_history_limit: history,
+                col_width_ext: width,
+                col_width_size: width,
+                col_width_date: width,
+                col_width_attr: width,
+                panel_split_ratio: split,
+                ..Config::default()
+            })
+        };
+        let columns = ColumnKind::DEFAULT_ORDER;
+        let low = build(0, 0.0, 0.0);
+        assert_eq!(low.command_history_limit, MIN_HISTORY_LIMIT);
+        assert!(columns.iter().all(|&c| low.col_width(c) == MIN_COL_WIDTH));
+        assert_eq!(low.panel_split_ratio, MIN_PANEL_SPLIT_RATIO);
+        let high = build(usize::MAX, 9999.0, 1.0);
+        assert_eq!(high.command_history_limit, MAX_HISTORY_LIMIT);
+        assert!(columns.iter().all(|&c| high.col_width(c) == MAX_COL_WIDTH));
+        assert_eq!(high.panel_split_ratio, MAX_PANEL_SPLIT_RATIO);
+    }
+
+    #[test]
+    fn visible_columns_follow_custom_order() {
+        let prefs = AppPrefs {
+            column_order: vec![
+                ColumnKind::Attr,
+                ColumnKind::Date,
+                ColumnKind::Size,
+                ColumnKind::Ext,
+            ],
+            show_col_date: false,
+            ..AppPrefs::default()
+        };
+        assert_eq!(
+            prefs.visible_columns(),
+            [ColumnKind::Attr, ColumnKind::Size, ColumnKind::Ext]
+        );
+    }
+
+    #[test]
+    fn settings_label_drops_trailing_colon() {
+        assert_eq!(settings_label("Size:"), "Size");
+        assert_eq!(settings_label("大小："), "大小");
+        assert_eq!(settings_label("a:b"), "a:b");
+    }
+
+    /// 「Restore defaults」只管目前分頁：每個欄位都恰好由一個分頁還原。
+    #[test]
+    fn every_setting_is_restored_by_exactly_one_tab() {
+        let default = all_fields(&default_settings());
+        let changed = all_fields(&changed_settings());
+        for (name, value) in &changed {
+            assert_ne!(value, &default[name], "{name} 需設成非預設值");
+        }
+
+        let mut owners: BTreeMap<&String, Vec<SettingsTab>> = BTreeMap::new();
+        for tab in ALL_TABS {
+            let mut dialog = dialog(tab, changed_settings());
+            restore_tab_defaults(&mut dialog);
+            let after = all_fields(&dialog.settings);
+            for (name, value) in &changed {
+                if &after[name] == value {
+                    continue;
+                }
+                assert_eq!(after[name], default[name], "{name} 沒有還原成預設值");
+                owners.entry(name).or_default().push(tab);
+            }
+        }
+        // 介面語言不隨「Restore defaults」改變。
+        for name in changed.keys().filter(|name| *name != "language") {
+            let tabs = owners.get(name).map_or(0, Vec::len);
+            assert_eq!(tabs, 1, "{name} 由 {:?} 還原", owners.get(name));
+        }
+        assert_eq!(owners[&"show_toolbar".to_string()], [SettingsTab::General]);
+        assert_eq!(owners[&"size".to_string()], [SettingsTab::Display]);
+        assert_eq!(owners[&"theme".to_string()], [SettingsTab::Appearance]);
+        assert_eq!(
+            owners[&"confirm_delete".to_string()],
+            [SettingsTab::Operation]
+        );
+        assert_eq!(owners[&"viewer_max_mb".to_string()], [SettingsTab::Tools]);
+        assert_eq!(owners[&"rar_path".to_string()], [SettingsTab::Archives]);
+    }
+
+    #[test]
+    fn restoring_shortcuts_resets_keymap_only_on_that_tab() {
+        let mut dialog = dialog(SettingsTab::General, changed_settings());
+        let key = Shortcut::key(Key::F2);
+        dialog.keymap.add(Command::RenameInPlace, key);
+        dialog.capturing = Some(Command::Refresh);
+        dialog.clear_history = true;
+
+        restore_tab_defaults(&mut dialog);
+        assert!(!dialog.clear_history);
+        assert_eq!(dialog.keymap.lookup(key), Some(Command::RenameInPlace));
+
+        dialog.tab = SettingsTab::Shortcuts;
+        restore_tab_defaults(&mut dialog);
+        assert_eq!(dialog.keymap.lookup(key), Some(Command::Refresh));
+        assert!(dialog.capturing.is_none());
+    }
+
+    #[test]
+    fn sidebar_switches_between_all_tabs() {
+        let mut harness = open(SettingsTab::Shortcuts);
+        for (tab, label) in ALL_TABS.into_iter().zip([
+            "General",
+            "Display",
+            "Appearance",
+            "Operation",
+            "Tools & Viewer",
+            "Archives",
+            "Shortcuts",
+        ]) {
+            click(&mut harness, Role::Tab, label);
+            assert_eq!(harness.state().dialog.tab, tab);
+        }
+    }
+
+    #[test]
+    fn ok_returns_edited_settings_keymap_and_clear_history() {
+        let mut dialog = dialog(SettingsTab::General, default_settings());
+        let key = Shortcut::key(Key::F2);
+        dialog.settings.prefs.viewer_max_mb = 9;
+        dialog.keymap.add(Command::RenameInPlace, key);
+        dialog.clear_history = true;
+        let mut harness = harness(dialog);
+        assert!(harness.state().applied > 0, "編輯期間應即時套用");
+
+        click(&mut harness, Role::Button, "OK");
+        let state = harness.state();
+        let saved = state.saved.as_ref().expect("OK 應回傳設定");
+        assert_eq!(saved.settings.prefs.viewer_max_mb, 9);
+        assert_eq!(saved.keymap.lookup(key), Some(Command::RenameInPlace));
+        assert!(saved.clear_history);
+        assert_eq!(state.restored, 0);
+    }
+
+    #[test]
+    fn ok_with_unknown_font_shows_error_and_stays_open() {
+        let mut dialog = dialog(SettingsTab::General, default_settings());
+        dialog.settings.family = " NoSuchFontXYZ ".to_string();
+        let mut harness = harness(dialog);
+        click(&mut harness, Role::Button, "OK");
+        assert!(harness.state().saved.is_none());
+        harness.get_by_label("Font not found: NoSuchFontXYZ");
+    }
+
+    #[test]
+    fn cancel_restores_original_without_saving() {
+        let mut harness = open(SettingsTab::General);
+        click(&mut harness, Role::Button, "Cancel");
+        let state = harness.state();
+        assert!(state.cancelled);
+        assert_eq!(state.restored, 1);
+        assert!(state.saved.is_none());
+    }
+
+    #[test]
+    fn general_tab_shows_dependent_rows() {
+        let mut harness = open(SettingsTab::General);
+        assert!(harness.query_by_label("Default left folder").is_none());
+        click(
+            &mut harness,
+            Role::CheckBox,
+            "Restore tabs and folders on startup",
+        );
+        assert!(!prefs(&harness).restore_tabs_on_startup);
+        harness.get_by_label("Default left folder");
+        harness.get_by_label("Default right folder");
+
+        click(&mut harness, Role::CheckBox, "Hotlist");
+        assert_eq!(
+            prefs(&harness).hidden_toolbar_buttons,
+            [ToolbarButton::Hotlist]
+        );
+        click(&mut harness, Role::CheckBox, "Hotlist");
+        assert!(prefs(&harness).hidden_toolbar_buttons.is_empty());
+
+        click(&mut harness, Role::CheckBox, "Show top toolbar");
+        assert!(!prefs(&harness).show_toolbar);
+        assert_eq!(count(&harness, Role::CheckBox, "Hotlist"), 0);
+
+        // 選單列與系統匣只在有支援的平台提供開關。
+        assert_eq!(
+            count(&harness, Role::CheckBox, "Show menu bar"),
+            usize::from(!cfg!(target_os = "macos"))
+        );
+        assert_eq!(
+            count(&harness, Role::CheckBox, "Show tray icon"),
+            usize::from(cfg!(any(target_os = "macos", target_os = "linux")))
+        );
+    }
+
+    #[test]
+    fn clear_history_needs_history_and_waits_for_ok() {
+        let mut harness = open(SettingsTab::General);
+        click(&mut harness, Role::Button, "Clear history");
+        assert!(!harness.state().dialog.clear_history, "沒有歷史時應停用");
+
+        harness.state_mut().dialog.history_count = 3;
+        settle(&mut harness);
+        click(&mut harness, Role::Button, "Clear history");
+        assert!(harness.state().dialog.clear_history);
+        assert_eq!(count(&harness, Role::Button, "Will clear on OK"), 1);
+    }
+
+    #[test]
+    fn display_tab_buttons_change_size_order_and_split() {
+        let mut settings = default_settings();
+        settings.prefs.panel_split_ratio = 0.7;
+        let mut harness = harness(dialog(SettingsTab::Display, settings));
+
+        click(&mut harness, Role::Button, "18");
+        assert_eq!(harness.state().dialog.settings.size, 18.0);
+        click(&mut harness, Role::Button, "50%");
+        assert_eq!(prefs(&harness).panel_split_ratio, DEFAULT_PANEL_SPLIT_RATIO);
+
+        harness.get_by_value("Exact bytes (1,234,567)").click();
+        settle(&mut harness);
+        click(&mut harness, Role::Button, "Auto units (1.2 MB)");
+        assert_eq!(prefs(&harness).size_format, SizeFormat::Auto);
+
+        let original = prefs(&harness).column_order.clone();
+        let last = original.len() - 1;
+        let press = |harness: &mut Harness<'static, State>, label: &str, row: usize| {
+            harness
+                .get_all_by_role_and_label(Role::Button, label)
+                .nth(row)
+                .unwrap()
+                .click();
+            settle(harness);
+        };
+        // 第一列不能再往前、最後一列不能再往後。
+        press(&mut harness, "^", 0);
+        press(&mut harness, "v", last);
+        assert_eq!(prefs(&harness).column_order, original);
+
+        press(&mut harness, "v", 0);
+        let mut swapped = original.clone();
+        swapped.swap(0, 1);
+        assert_eq!(prefs(&harness).column_order, swapped);
+        press(&mut harness, "^", 1);
+        assert_eq!(prefs(&harness).column_order, original);
+    }
+
+    #[test]
+    fn appearance_tab_selects_mode_and_app_icon() {
+        let mut harness = open(SettingsTab::Appearance);
+        click(&mut harness, Role::RadioButton, "Light");
+        assert_eq!(harness.state().dialog.settings.theme_mode, ThemeMode::Light);
+        click(&mut harness, Role::RadioButton, "Liquid Glass");
+        assert_eq!(
+            harness.state().dialog.settings.app_icon,
+            AppIconStyle::LiquidGlass
+        );
+    }
+
+    #[test]
+    fn operation_tab_disables_slow_rename_with_single_click_open() {
+        const SLOW: &str = "Slow double-click on filename to rename inline";
+        let mut harness = open(SettingsTab::Operation);
+        click(&mut harness, Role::CheckBox, SLOW);
+        assert!(!prefs(&harness).slow_click_rename);
+        click(&mut harness, Role::CheckBox, SLOW);
+        assert!(prefs(&harness).slow_click_rename);
+
+        click(
+            &mut harness,
+            Role::CheckBox,
+            "Single-click to open folders and files",
+        );
+        assert!(prefs(&harness).single_click_open);
+        assert!(
+            harness
+                .get_by_role_and_label(Role::CheckBox, SLOW)
+                .accesskit_node()
+                .is_disabled()
+        );
+        click(&mut harness, Role::CheckBox, SLOW);
+        assert!(prefs(&harness).slow_click_rename, "停用時點擊無效");
+
+        harness.get_by_value("Ask every time").click();
+        settle(&mut harness);
+        click(&mut harness, Role::Button, "Skip existing files");
+        assert_eq!(
+            prefs(&harness).default_conflict_policy,
+            DefaultConflictPolicy::Skip
+        );
+    }
+
+    #[test]
+    fn shortcuts_can_be_filtered_added_and_removed() {
+        let mut harness = open(SettingsTab::Shortcuts);
+        assert_eq!(count(&harness, Role::Button, "+"), Command::ALL.len());
+        harness.state_mut().dialog.shortcut_filter = "no such command".to_string();
+        settle(&mut harness);
+        assert_eq!(count(&harness, Role::Button, "+"), 0);
+        // 也能用按鍵名稱搜尋。
+        harness.state_mut().dialog.shortcut_filter = "CTRL+R".to_string();
+        settle(&mut harness);
+        harness.get_by_label("Refresh");
+        click(&mut harness, Role::Button, "x");
+        assert_eq!(count(&harness, Role::Button, "+"), Command::ALL.len());
+
+        harness.state_mut().dialog.shortcut_filter = " refresh ".to_string();
+        settle(&mut harness);
+        click(&mut harness, Role::Button, "+");
+        assert_eq!(harness.state().dialog.capturing, Some(Command::Refresh));
+        harness.get_by_label("Press key...");
+        // 列上的 Cancel 只取消等待按鍵，不關閉視窗。
+        harness
+            .get_all_by_role_and_label(Role::Button, "Cancel")
+            .next()
+            .unwrap()
+            .click();
+        settle(&mut harness);
+        assert!(harness.state().dialog.capturing.is_none());
+        assert!(!harness.state().cancelled);
+
+        let key = Shortcut::key(Key::F2);
+        assert_eq!(
+            harness.state().dialog.keymap.lookup(key),
+            Some(Command::Refresh)
+        );
+        click(&mut harness, Role::Button, &key.display_label());
+        assert_eq!(harness.state().dialog.keymap.lookup(key), None);
+    }
+
+    #[test]
+    fn shortcut_filter_keeps_focus_while_typing() {
+        let mut harness = open(SettingsTab::Shortcuts);
+        harness.get_by_role(Role::TextInput).click();
+        settle(&mut harness);
+        for ch in ["r", "e", "f"] {
+            harness.event(egui::Event::Text(ch.to_string()));
+            settle(&mut harness);
+        }
+        assert_eq!(harness.state().dialog.shortcut_filter, "ref");
+    }
+
+    #[test]
+    fn switching_tab_cancels_shortcut_capture() {
+        let mut dialog = dialog(SettingsTab::Shortcuts, default_settings());
+        dialog.capturing = Some(Command::Refresh);
+        let mut harness = harness(dialog);
+        click(&mut harness, Role::Tab, "General");
+        assert_eq!(harness.state().dialog.tab, SettingsTab::General);
+        assert!(harness.state().dialog.capturing.is_none());
+    }
 }
