@@ -6,7 +6,42 @@
 
 ## 0. 目前待辦：在 macOS 驗證 RAR 修正（`1d8a4fa`）
 
-Windows 已通過（309 passed、clippy 零警告）；以下在 macOS 尚未執行過。做完後把結果填回第 2 節，並刪除本節。
+Windows 已通過（309 passed、clippy 零警告）；macOS 已完成部分測試，發現三個問題待修（見下）。全部修正並做完以下步驟後把結果填回第 2 節，並刪除本節。
+
+### macOS 測試結果（2026-12-24，只測試、未改程式）
+
+環境：Homebrew `unrar` 6.00 beta 2（arm64）、`7zz` 26.06、系統內建 `bsdtar` 3.5.3；沒有 `rar`、`unar`。
+
+**結論：`unrar` 的參數與輸出格式和程式現用的相同，解壓正常；但中文檔名在清單裡會被截斷，必須修正。**
+
+#### 待修 1（必修）：RAR 中文檔名被截斷
+
+- **症狀**：macOS 上行程沒有 UTF-8 語系時（從 Finder 開啟的 App 通常如此），`unrar l` 的檔名從第一個中文字起全部消失。例如 `116年度名單.xlsx` 只列出 `116`，`dir/深 層/a b.txt` 只列出 `dir/`。
+- **影響**（以專案的公開函式實測）：F3 讀取失敗，錯誤訊息的原因是空的；選取該檔解壓會**回報成功，實際解出 0 個檔案**；子資料夾還可能多出一個同名的假檔案。
+- **範圍**：只有列表受影響。`unrar x` 解出的中文檔名完整，`unrar p` 給完整檔名也能讀取。
+- **已驗證的解法**：執行 `unrar` 時替子行程設定 `LC_CTYPE=en_US.UTF-8`，列表、F3、解壓就全部正常。`-scu`、`-scuc`、`-scfc`、`-scur` 參數都無效。修改位置是 `src/core/archive_ext.rs` 的 `list_rar_entries_with`；`rar` 未安裝，未測。
+- 重現（在 macOS 終端機，換成含中文檔名的 `.rar`）：
+
+```bash
+env -i /opt/homebrew/bin/unrar l -p- -- demo.rar                        # 檔名被截斷
+env -i LC_CTYPE=en_US.UTF-8 /opt/homebrew/bin/unrar l -p- -- demo.rar   # 正常
+```
+
+- `bsdtar tf` 在沒有 UTF-8 語系時也會把中文檔名印成 `\350\241\214` 這類八進位跳脫字元，建議一併處理。
+- 另外建議：選取的項目一個都沒解出時應回報錯誤，不要顯示成功。
+
+#### 待修 2：Homebrew 的 `7zz` 無法解壓 RAR
+
+`7zz` 能列出 RAR，但解壓出現 `Unsupported Method`（結束碼 2），只留下 0 位元組的檔案。`detect_rar_extractor` 先選 `7zz` 才輪到可用的 `bsdtar`，所以沒有 `unrar`／`rar`／`unar` 的 Mac 會解壓失敗。
+
+#### 待修 3：測試偶爾失敗
+
+`rar_extraction_moves_only_selected_items_from_stage` 第一次執行時失敗（得到 `(2, 10)`，預期 `(2, 8)`），之後單獨跑 3 次、`archive_ext` 整組跑 30 次都通過。很可能是 `make_staging_dir` 只用行程 ID 加時間命名，又用 `create_dir_all`，平行測試因此共用同一個暫存目錄：多出的位元組數正好符合另一個測試的內容。
+
+#### 已測與未測
+
+- 已測：真實的 RAR5 檔（Windows 建立）CRC 全過，解壓結果與 `bsdtar` 雜湊一致；自製的 RAR5 檔（未壓縮）含子資料夾、中文、空格、`[1]` 檔名，解壓正確；損壞檔回傳結束碼 3。
+- 未測：步驟 1 的 `cargo fmt --check`、`cargo clippy` 與完整 `cargo test`；步驟 3 的 App 畫面操作；加密檔、分割檔、RAR4。
 
 ### 步驟 1：取得程式並跑檢查
 
@@ -61,7 +96,7 @@ cargo run --release -- "$T"
 
 ### 失敗時
 
-記下步驟、測試名稱、完整錯誤訊息與步驟 2 的結果；清單有問題時，再附上 `unrar l -p- -- demo.rar` 的輸出（macOS 上真實 unrar 的輸出還沒有比對過）。相關程式在 `src/core/archive_ext.rs` 的 `list_rar_entries_with`、`parse_rar_list_line`、`read_rar_entry_with`、`extract_rar_with`。
+記下步驟、測試名稱、完整錯誤訊息與步驟 2 的結果；清單有問題時，再附上 `unrar l -p- -- demo.rar` 的輸出。相關程式在 `src/core/archive_ext.rs` 的 `list_rar_entries_with`、`parse_rar_list_line`、`read_rar_entry_with`、`extract_rar_with`。
 
 ## 1. 專案目標與限制
 
