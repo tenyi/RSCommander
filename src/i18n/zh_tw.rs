@@ -824,6 +824,14 @@ pub const ENTRIES: &[(&str, &str)] = &[
         "{} is on another volume; the Trash only accepts items from the home volume",
         "{} 位於其他磁碟區；垃圾桶只接受家目錄所在磁碟區的項目",
     ),
+    (
+        "Cannot use the Trash on the volume of {}: {}",
+        "無法使用 {} 所在磁碟區的垃圾桶：{}",
+    ),
+    (
+        "{} is not a Trash folder you own",
+        "{} 不是屬於您的垃圾桶資料夾",
+    ),
     ("{}: item has no parent folder", "{}：項目沒有上層資料夾"),
     (
         "{}: new name '{}' collides with '{}'",

@@ -1019,6 +1019,9 @@ function run(argv) {
     pub struct TrashBin {
         files_dir: PathBuf,
         info_dir: Option<PathBuf>,
+        /// 其他磁碟區的垃圾桶所屬的磁碟區根目錄；家目錄垃圾桶為 `None`。
+        /// XDG 規格要求前者的 `Path=` 寫成相對於此目錄的路徑，隨身碟換掛載點後仍可還原。
+        volume_root: Option<PathBuf>,
     }
 
     impl TrashBin {
@@ -1031,6 +1034,52 @@ function run(argv) {
             Ok(Self {
                 files_dir,
                 info_dir,
+                volume_root: None,
+            })
+        }
+
+        /// 開啟（必要時建立）磁碟區根目錄 `root` 上的 XDG 垃圾桶：
+        /// 優先用管理者建立的 `.Trash/<uid>`，否則用 `.Trash-<uid>`。
+        pub(super) fn open_on_volume(root: &Path) -> io::Result<Self> {
+            use std::os::unix::fs::MetadataExt;
+            const STICKY_BIT: u32 = 0o1000;
+            let uid = unsafe { libc::getuid() };
+            let shared = root.join(".Trash");
+            // 規格要求共用的 `.Trash` 不得是符號連結且須有 sticky bit，否則其他使用者可能動手腳。
+            let shared_ok = shared
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir() && m.mode() & STICKY_BIT != 0);
+            if shared_ok && let Ok(bin) = Self::create_private(root, &shared.join(uid.to_string()))
+            {
+                return Ok(bin);
+            }
+            Self::create_private(root, &root.join(format!(".Trash-{uid}")))
+        }
+
+        /// 建立只有自己能存取的垃圾桶目錄；既有目錄若是符號連結或屬於別人則拒絕使用。
+        fn create_private(root: &Path, base: &Path) -> io::Result<Self> {
+            use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            match builder.create(base) {
+                Err(err) if err.kind() != io::ErrorKind::AlreadyExists => return Err(err),
+                _ => {}
+            }
+            let meta = base.symlink_metadata()?;
+            if !meta.is_dir() || meta.uid() != unsafe { libc::getuid() } {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    tr!("{} is not a Trash folder you own", base.display()),
+                ));
+            }
+            let (files_dir, info_dir) = (base.join("files"), base.join("info"));
+            builder.recursive(true);
+            builder.create(&files_dir)?;
+            builder.create(&info_dir)?;
+            Ok(Self {
+                files_dir,
+                info_dir: Some(info_dir),
+                volume_root: Some(root.to_path_buf()),
             })
         }
 
@@ -1039,84 +1088,131 @@ function run(argv) {
             Self {
                 files_dir,
                 info_dir,
+                volume_root: None,
             }
         }
 
-        /// 把指定路徑移進已開啟的垃圾桶目錄；跨磁碟區時回報錯誤，不會刪除原檔。
+        /// 把指定路徑移進垃圾桶。項目在其他磁碟區時，macOS 回報錯誤，其他 Unix 改用
+        /// 該磁碟區自己的垃圾桶。一律只用 rename 搬移，失敗時原檔不變。
         pub fn recycle(&self, paths: &[PathBuf]) -> io::Result<()> {
             for path in paths {
-                let name = path
-                    .file_name()
-                    .ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidInput, tr!("invalid path"))
-                    })?
-                    .to_string_lossy()
-                    .into_owned();
-                let (stem, ext) = match name.rfind('.') {
-                    Some(i) if i > 0 => (&name[..i], &name[i..]),
-                    _ => (name.as_str(), ""),
-                };
-                let origin_line = match &self.info_dir {
-                    Some(_) => Some(percent_encode_path(&resolve_trash_origin(path)?)),
-                    None => None,
-                };
-                let mut target_name = name.clone();
-                let mut n = 1;
-                // 先以 create_new 建立 XDG `.trashinfo`（僅非 macOS Unix）作為名稱的原子鎖，
-                // 若後續 rename 失敗則清掉避免殘留孤兒檔。
-                let trashinfo_path = loop {
-                    if self
-                        .files_dir
-                        .join(&target_name)
-                        .symlink_metadata()
-                        .is_err()
-                    {
-                        match (&self.info_dir, &origin_line) {
-                            (Some(info), Some(origin)) => {
-                                let info_path = info.join(format!("{}.trashinfo", target_name));
-                                match std::fs::OpenOptions::new()
-                                    .write(true)
-                                    .create_new(true)
-                                    .open(&info_path)
-                                {
-                                    Ok(mut file) => {
-                                        use std::io::Write;
-                                        let content = format!(
-                                            "[Trash Info]\nPath={}\nDeletionDate={}\n",
-                                            origin,
-                                            trash_timestamp()
-                                        );
-                                        if let Err(err) = file.write_all(content.as_bytes()) {
-                                            let _ = std::fs::remove_file(&info_path);
-                                            return Err(err);
-                                        }
-                                        break Some(info_path);
-                                    }
-                                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-                                    Err(err) => return Err(err),
-                                }
-                            }
-                            _ => break None,
+                match self.recycle_one(path) {
+                    Err(err) if err.raw_os_error() == Some(libc::EXDEV) => {
+                        if cfg!(target_os = "macos") {
+                            return Err(io::Error::other(tr!(
+                                "{} is on another volume; the Trash only accepts items from the home volume",
+                                path.display()
+                            )));
                         }
+                        volume_root(path)
+                            .and_then(|root| Self::open_on_volume(&root))
+                            .and_then(|bin| bin.recycle_one(path))
+                            .map_err(|err| {
+                                io::Error::new(
+                                    err.kind(),
+                                    tr!(
+                                        "Cannot use the Trash on the volume of {}: {}",
+                                        path.display(),
+                                        err
+                                    ),
+                                )
+                            })?;
                     }
-                    n += 1;
-                    target_name = format!("{stem} {n}{ext}");
-                };
-                if let Err(err) = std::fs::rename(path, self.files_dir.join(&target_name)) {
-                    if let Some(info_path) = trashinfo_path {
-                        let _ = std::fs::remove_file(info_path);
-                    }
-                    if err.raw_os_error() == Some(libc::EXDEV) {
-                        return Err(io::Error::other(tr!(
-                            "{} is on another volume; the Trash only accepts items from the home volume",
-                            path.display()
-                        )));
-                    }
-                    return Err(err);
+                    result => result?,
                 }
             }
             Ok(())
         }
+
+        /// 把單一項目移進這個垃圾桶；跨磁碟區時傳回 `EXDEV`。
+        pub(super) fn recycle_one(&self, path: &Path) -> io::Result<()> {
+            let name = path
+                .file_name()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, tr!("invalid path")))?
+                .to_string_lossy()
+                .into_owned();
+            let (stem, ext) = match name.rfind('.') {
+                Some(i) if i > 0 => (&name[..i], &name[i..]),
+                _ => (name.as_str(), ""),
+            };
+            let origin_line = match &self.info_dir {
+                Some(_) => {
+                    let origin = resolve_trash_origin(path)?;
+                    let recorded = self
+                        .volume_root
+                        .as_ref()
+                        .and_then(|root| origin.strip_prefix(root).ok())
+                        .unwrap_or(&origin);
+                    Some(percent_encode_path(recorded))
+                }
+                None => None,
+            };
+            let mut target_name = name.clone();
+            let mut n = 1;
+            // 先以 create_new 建立 XDG `.trashinfo`（僅非 macOS Unix）作為名稱的原子鎖，
+            // 若後續 rename 失敗則清掉避免殘留孤兒檔。
+            let trashinfo_path = loop {
+                if self
+                    .files_dir
+                    .join(&target_name)
+                    .symlink_metadata()
+                    .is_err()
+                {
+                    match (&self.info_dir, &origin_line) {
+                        (Some(info), Some(origin)) => {
+                            let info_path = info.join(format!("{}.trashinfo", target_name));
+                            match std::fs::OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .open(&info_path)
+                            {
+                                Ok(mut file) => {
+                                    use std::io::Write;
+                                    let content = format!(
+                                        "[Trash Info]\nPath={}\nDeletionDate={}\n",
+                                        origin,
+                                        trash_timestamp()
+                                    );
+                                    if let Err(err) = file.write_all(content.as_bytes()) {
+                                        let _ = std::fs::remove_file(&info_path);
+                                        return Err(err);
+                                    }
+                                    break Some(info_path);
+                                }
+                                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                                Err(err) => return Err(err),
+                            }
+                        }
+                        _ => break None,
+                    }
+                }
+                n += 1;
+                target_name = format!("{stem} {n}{ext}");
+            };
+            if let Err(err) = std::fs::rename(path, self.files_dir.join(&target_name)) {
+                if let Some(info_path) = trashinfo_path {
+                    let _ = std::fs::remove_file(info_path);
+                }
+                return Err(err);
+            }
+            Ok(())
+        }
+    }
+
+    /// 項目所在磁碟區的根目錄：從上層資料夾往上找，直到裝置改變為止。
+    /// 不看項目本身，因為符號連結要跟著它所在的磁碟區，而不是它指向的位置。
+    pub(super) fn volume_root(path: &Path) -> io::Result<PathBuf> {
+        let origin = resolve_trash_origin(path)?;
+        let mut root = origin
+            .parent()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, tr!("invalid path")))?;
+        let device = device_of(root);
+        while let Some(parent) = root.parent()
+            && device_of(parent) == device
+        {
+            root = parent;
+        }
+        Ok(root.to_path_buf())
     }
 
     /// XDG Trash 規格要求 `Path=` 以 RFC 2396 percent-encoding 編碼原始位元組。
@@ -1148,7 +1244,7 @@ function run(argv) {
     }
 
     /// 把項目移到垃圾桶（macOS `~/.Trash`；其他 Unix 為 XDG Trash）。
-    /// 只在同一個檔案系統內搬移；跨磁碟區的項目回報錯誤，不會刪除。
+    /// 跨磁碟區的處理見 `TrashBin::recycle`。
     pub fn recycle_paths(paths: &[PathBuf]) -> io::Result<()> {
         if paths.is_empty() {
             return Ok(());
@@ -1425,6 +1521,55 @@ mod tests {
         let missing = root.join("missing.txt");
         assert!(bin.recycle(std::slice::from_ref(&missing)).is_err());
         assert!(!info_dir.join("missing.txt.trashinfo").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn volume_trash_follows_xdg_layout_and_rejects_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root =
+            std::env::temp_dir().join(format!("rscommander_voltrash_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sub dir")).unwrap();
+        // macOS 的暫存目錄是符號連結，先取得實際路徑。
+        let root = std::fs::canonicalize(&root).unwrap();
+        let uid = unsafe { libc::getuid() };
+        let private = root.join(format!(".Trash-{uid}"));
+        let shared = root.join(".Trash");
+        let recycle = |name: &str| {
+            let file = root.join("sub dir").join(name);
+            std::fs::write(&file, name).unwrap();
+            unix_impl::TrashBin::open_on_volume(&root)?.recycle_one(&file)?;
+            assert!(!file.exists());
+            Ok::<_, std::io::Error>(())
+        };
+
+        // `.Trash-<uid>` 是符號連結時拒絕使用，原檔保留。
+        symlink(root.join("sub dir"), &private).unwrap();
+        assert!(recycle("a.txt").is_err());
+        assert!(root.join("sub dir/a.txt").exists());
+        std::fs::remove_file(&private).unwrap();
+
+        // 建立僅自己可存取的 `.Trash-<uid>`，還原路徑相對於磁碟區根目錄。
+        recycle("a.txt").unwrap();
+        let mode = std::fs::metadata(&private).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        assert_eq!(
+            std::fs::read_to_string(private.join("files/a.txt")).unwrap(),
+            "a.txt"
+        );
+        let info = std::fs::read_to_string(private.join("info/a.txt.trashinfo")).unwrap();
+        assert!(info.contains("\nPath=sub%20dir/a.txt\n"), "{info}");
+
+        // 共用的 `.Trash` 沒有 sticky bit 時不可使用，有才改用 `.Trash/<uid>`。
+        std::fs::create_dir(&shared).unwrap();
+        recycle("b.txt").unwrap();
+        assert!(private.join("files/b.txt").exists());
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        recycle("c.txt").unwrap();
+        assert!(shared.join(format!("{uid}/files/c.txt")).exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }
