@@ -59,6 +59,7 @@ use crate::core::split::{
 use crate::core::sync::{
     SyncAction, SyncProgress, SyncTask, execute_sync_controlled, validate_sync_roots,
 };
+use crate::core::watch::DirWatcher;
 use crate::core::wincmd;
 use crate::dialogs::archive::{
     ArchivePasswordDialog, ExtractDialog, PackDialog, archive_folder_stem, needs_archive_password,
@@ -727,6 +728,8 @@ pub struct App {
     remote_tasks: Vec<PendingRemoteTask>,
     /// 最近一幀的 egui Context（供背景遠端執行緒完成後主動觸發重繪）。
     repaint_ctx: Option<egui::Context>,
+    /// 監看兩側資料夾，其他程式改動檔案時自動更新面板。
+    dir_watcher: Option<DirWatcher>,
     /// 左／右面板各自的檢視模式（Full / Brief / Thumbnails）。
     panel_view_modes: [ViewMode; 2],
     /// 縮圖檢視模式用的非同步圖片縮圖快取。
@@ -1019,6 +1022,7 @@ impl App {
             next_remote_session_id: 1,
             remote_tasks: Vec::new(),
             repaint_ctx: None,
+            dir_watcher: None,
             panel_view_modes: [cfg.left_view_mode, cfg.right_view_mode],
             thumbnails: ThumbnailCache::new(),
             focus_path_input: None,
@@ -1324,6 +1328,63 @@ impl App {
             }
             if !moved {
                 tab.error = Some(err.to_string());
+            }
+        }
+    }
+
+    fn start_dir_watcher(&mut self, ctx: &egui::Context) {
+        if self.dir_watcher.is_none() {
+            let ctx = ctx.clone();
+            self.dir_watcher = Some(DirWatcher::spawn(move || ctx.request_repaint()));
+        }
+    }
+
+    /// 其他程式改動了面板中的資料夾時重新讀取；不改變狀態列、選取與輸入中的路徑。
+    fn poll_dir_watcher(&mut self, ctx: &egui::Context) {
+        let Some(watcher) = &self.dir_watcher else {
+            return;
+        };
+        let targets = [LEFT, RIGHT].map(|panel| {
+            let tab = self.panels[panel].active_tab();
+            (!tab.is_archive() && !tab.is_remote() && !tab.in_search_feed())
+                .then_some(tab.path.as_path())
+        });
+        watcher.set_targets(targets);
+        let states = [LEFT, RIGHT].map(|panel| {
+            watcher
+                .latest(panel)
+                .filter(|state| targets[panel] == Some(state.path.as_path()))
+        });
+        // 操作途中重新讀取會讓列的位置改變，等結束後再更新。
+        let busy = self.modal.is_some()
+            || self.job.is_some()
+            || self.inline_rename.is_some()
+            || ctx.input(|i| i.pointer.any_down())
+            || egui::Popup::is_any_open(ctx);
+        for (panel, state) in states.into_iter().enumerate() {
+            let Some(state) = state else { continue };
+            let tab = self.panels[panel].active_tab_mut();
+            let known = tab
+                .disk_state
+                .as_ref()
+                .filter(|known| known.path == state.path);
+            match known {
+                Some(known) if *known == state => {}
+                // 剛進入的資料夾：清單才讀過，只記下狀態。
+                None => tab.disk_state = Some(state),
+                Some(_) if busy => ctx.request_repaint_after(Duration::from_millis(300)),
+                Some(_) => {
+                    let typed = (tab.path_input != tab.display_path())
+                        .then(|| (tab.path.clone(), tab.path_input.clone()));
+                    tab.disk_state = Some(state);
+                    self.refresh_panel(panel);
+                    let tab = self.panels[panel].active_tab_mut();
+                    if let Some((path, text)) = typed
+                        && tab.path == path
+                    {
+                        tab.path_input = text;
+                    }
+                }
             }
         }
     }
@@ -7238,6 +7299,10 @@ impl eframe::App for App {
         // 主視窗隱藏期間關閉的 Lister 先移除，避免接下來的按鍵又找到它。
         self.lister_windows.retain(|w| !w.lock().is_closed());
         self.poll_job();
+        // 測試預設不監看，避免背景重新讀取影響其他測試。
+        #[cfg(not(test))]
+        self.start_dir_watcher(ui.ctx());
+        self.poll_dir_watcher(ui.ctx());
         self.poll_transfer_queue(ui.ctx());
         self.poll_remote_task(ui.ctx());
         self.poll_space_calc(ui.ctx());
@@ -10829,6 +10894,91 @@ mod tests {
             app.status
                 .starts_with("Compare lists: marked 1 left, 1 right")
         );
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn external_changes_refresh_panel_and_keep_user_state() {
+        let root = temp_root("autorefresh");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(left.join("gone")).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(left.join(name), b"x").unwrap();
+        }
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        let ctx = harness.ctx.clone();
+        harness.state_mut().start_dir_watcher(&ctx);
+        let wait = |harness: &mut egui_kittest::Harness<'static, App>,
+                    what: &str,
+                    done: &dyn Fn(&App) -> bool| {
+            for _ in 0..500 {
+                harness.step();
+                if done(harness.state()) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            panic!("timed out: {what}");
+        };
+        let has = |app: &App, panel: usize, name: &str| {
+            app.panels[panel]
+                .active_tab()
+                .entries
+                .iter()
+                .any(|e| e.name == name)
+        };
+        wait(&mut harness, "first scan", &|app| {
+            [LEFT, RIGHT]
+                .iter()
+                .all(|&p| app.panels[p].active_tab().disk_state.is_some())
+        });
+        {
+            let app = harness.state_mut();
+            app.set_status("keep me");
+            let tab = app.panels[LEFT].active_tab_mut();
+            let index = tab.entries.iter().position(|e| e.name == "c.txt").unwrap();
+            tab.set_cursor(index);
+            tab.selected.insert(left.join("b.txt"));
+            tab.selected.insert(left.join("c.txt"));
+            tab.path_input = "/half/typed".to_string();
+        }
+        // 對話框開啟時不更新，關閉後補上。
+        harness.state_mut().modal = Some(Modal::Message(MessageDialog {
+            title: "T".to_string(),
+            text: "x".to_string(),
+        }));
+        std::fs::rename(left.join("b.txt"), right.join("b.txt")).unwrap();
+        wait(&mut harness, "change detected", &|app| {
+            app.dir_watcher.as_ref().unwrap().latest(LEFT)
+                != app.panels[LEFT].active_tab().disk_state
+        });
+        harness.step();
+        assert!(has(harness.state(), LEFT, "b.txt"));
+        harness.state_mut().modal = None;
+        wait(&mut harness, "both panels updated", &|app| {
+            !has(app, LEFT, "b.txt") && has(app, RIGHT, "b.txt")
+        });
+        let app = harness.state();
+        let tab = app.panels[LEFT].active_tab();
+        assert_eq!(tab.cursor_entry().unwrap().name, "c.txt");
+        assert_eq!(tab.selected, HashSet::from([left.join("c.txt")]));
+        assert_eq!(tab.path_input, "/half/typed");
+        assert_eq!(app.status, "keep me");
+
+        // 資料夾被刪除時移到仍存在的上層。
+        harness.state_mut().navigate_panel(LEFT, &left.join("gone"));
+        wait(&mut harness, "new folder scanned", &|app| {
+            let tab = app.panels[LEFT].active_tab();
+            tab.disk_state.as_ref().is_some_and(|s| s.path == tab.path)
+        });
+        std::fs::remove_dir(left.join("gone")).unwrap();
+        wait(&mut harness, "moved to parent", &|app| {
+            app.panels[LEFT].active_tab().path == left
+        });
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
     }
