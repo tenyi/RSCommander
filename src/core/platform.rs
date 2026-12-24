@@ -1179,18 +1179,70 @@ function run(argv) {
         spawn_detached(Command::new("sh").current_dir(cwd).args(["-c", command]))
     }
 
-    /// 在系統檔案管理員中顯示指定項目（macOS 使用 `open -R` 定位項目；Linux 以 `xdg-open` 開啟目錄）。
+    /// 在系統檔案管理員中顯示並選取指定項目（macOS 使用 `open -R`；Linux 使用 D-Bus 的
+    /// `FileManager1.ShowItems`，不支援時改以 `xdg-open` 開啟所在資料夾）。
     pub fn reveal_in_file_manager(path: &Path) -> io::Result<()> {
         if cfg!(target_os = "macos") {
-            spawn_detached(Command::new("open").arg("-R").arg(path))
-        } else {
-            let dir = if path.is_dir() {
-                path
-            } else {
-                path.parent().unwrap_or(path)
-            };
-            spawn_detached(Command::new("xdg-open").arg(dir))
+            return spawn_detached(Command::new("open").arg("-R").arg(path));
         }
+        // 根目錄沒有上層資料夾可供選取，直接開啟。
+        #[cfg(target_os = "linux")]
+        if path.parent().is_some() {
+            let path = path.to_path_buf();
+            // 檔案管理員可能要先啟動才會回應，放到背景執行緒等待，避免卡住畫面。
+            // 此時已無法把錯誤回報給 UI，所以只記錄到 stderr。
+            return std::thread::Builder::new()
+                .name("show-items".to_string())
+                .spawn(move || {
+                    if show_items(&path).is_err()
+                        && let Err(err) = open_containing_dir(&path)
+                    {
+                        eprintln!("xdg-open: {err}");
+                    }
+                })
+                .map(|_| ());
+        }
+        open_containing_dir(path)
+    }
+
+    /// 以 `xdg-open` 開啟資料夾；`path` 是檔案時開啟它所在的資料夾。
+    fn open_containing_dir(path: &Path) -> io::Result<()> {
+        let dir = if path.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or(path)
+        };
+        spawn_detached(Command::new("xdg-open").arg(dir))
+    }
+
+    /// 透過 session bus 請檔案管理員開啟上層資料夾並選取 `path`，會等到對方回應才返回。
+    #[cfg(target_os = "linux")]
+    fn show_items(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        let uri = file_uri(path)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let connection = zbus::Connection::session().await?;
+            connection
+                .call_method(
+                    Some("org.freedesktop.FileManager1"),
+                    "/org/freedesktop/FileManager1",
+                    Some("org.freedesktop.FileManager1"),
+                    "ShowItems",
+                    // 參數為 URI 清單與 startup ID（沒有則為空字串）。
+                    &(vec![uri], ""),
+                )
+                .await?;
+            Ok(())
+        })
+    }
+
+    /// 把路徑轉成 `file://` URI；相對路徑先補成絕對路徑，不跟隨符號連結。
+    #[cfg(target_os = "linux")]
+    pub(super) fn file_uri(path: &Path) -> io::Result<String> {
+        let abs = std::path::absolute(path)?;
+        Ok(format!("file://{}", percent_encode_path(&abs)))
     }
 
     /// 在指定目錄開啟系統終端機（macOS 開啟 Terminal.app；Linux 依序嘗試常見終端機）。
@@ -1400,6 +1452,16 @@ mod tests {
     fn trashinfo_paths_are_percent_encoded() {
         let encoded = unix_impl::percent_encode_path(Path::new("/tmp/a b/中\n.txt"));
         assert_eq!(encoded, "/tmp/a%20b/%E4%B8%AD%0A.txt");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn file_uri_is_absolute_and_percent_encoded() {
+        let uri = unix_impl::file_uri(Path::new("/tmp/a b/100%#中.txt")).unwrap();
+        assert_eq!(uri, "file:///tmp/a%20b/100%25%23%E4%B8%AD.txt");
+        // 相對路徑要補成絕對路徑，否則不是合法的 file URI。
+        let relative = unix_impl::file_uri(Path::new("x.txt")).unwrap();
+        assert!(relative.starts_with("file:///") && relative.ends_with("/x.txt"));
     }
 
     #[cfg(unix)]

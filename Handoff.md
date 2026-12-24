@@ -622,7 +622,7 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 - Compare by content 現況：原版四條選取規則均已支援（`pick_compare_pair`）；一次只顯示一組配對；同名比對沿用 `eq_ignore_ascii_case`。
 - Shift+F5 限制：單選才可改名（多選沿用目標資料夾模式）；不支援封存內使用。
 - 設定畫面限制：已完整提供七大分頁（含斜體、工具列自訂、自訂欄位與各面板檢視／分割比例）；只影響比例字型（等寬字型維持內建）；粗體／斜體依賴同家族有安裝對應字型檔，找不到時優雅退回並提示。
-- Linux 尚未做：與其他檔案管理員互通的檔案剪貼簿、跨磁碟區丟垃圾桶（`.Trash-<uid>`）、在檔案管理員中選取指定檔案（`FileManager1.ShowItems`）。
+- Linux 尚未做：與其他檔案管理員互通的檔案剪貼簿、跨磁碟區丟垃圾桶（`.Trash-<uid>`）。
 - 回收筒：取消只在頂層項目之間生效；macOS 跨磁碟區移至垃圾桶（EXDEV）會回報錯誤而非複製；檔案剪貼簿依賴 `osascript`。
 
 ## 10. 建議給下一個 session 的開場
