@@ -163,6 +163,7 @@ pub(crate) struct AppPrefs {
     pub(crate) extract_to_subfolder: bool,
     pub(crate) rar_path: String,
     pub(crate) unrar_path: String,
+    pub(crate) external_rar: bool,
 }
 
 impl Default for AppPrefs {
@@ -233,6 +234,7 @@ impl AppPrefs {
             extract_to_subfolder: cfg.extract_to_subfolder,
             rar_path: cfg.rar_path.clone(),
             unrar_path: cfg.unrar_path.clone(),
+            external_rar: cfg.external_rar,
         }
     }
 
@@ -652,6 +654,7 @@ fn restore_tab_defaults(dialog: &mut SettingsDialog) {
             dialog.settings.prefs.extract_to_subfolder = def.extract_to_subfolder;
             dialog.settings.prefs.rar_path = def.rar_path;
             dialog.settings.prefs.unrar_path = def.unrar_path;
+            dialog.settings.prefs.external_rar = def.external_rar;
         }
         SettingsTab::Shortcuts => {
             dialog.keymap = Keymap::default();
@@ -1809,8 +1812,26 @@ fn render_settings_archives_tab(
         );
     });
 
-    settings_section_title(ui, palette, tr!("External RAR Tools"));
+    settings_section_title(ui, palette, tr!("RAR"));
     settings_card(ui, palette, |ui| {
+        settings_row(ui, tr!("Browse and extract RAR with:"), |ui| {
+            let label = |external| {
+                if external {
+                    tr!("External unrar/rar")
+                } else {
+                    tr!("Built-in")
+                }
+            };
+            egui::ComboBox::from_id_salt("settings_external_rar")
+                .width(220.0)
+                .selected_text(label(prefs.external_rar))
+                .show_ui(ui, |ui| {
+                    for external in [false, true] {
+                        ui.selectable_value(&mut prefs.external_rar, external, label(external));
+                    }
+                });
+        });
+        settings_row_separator(ui, palette);
         settings_row(ui, tr!("RAR executable (pack/encrypt):"), |ui| {
             skin::field(
                 ui,
@@ -1825,18 +1846,19 @@ fn render_settings_archives_tab(
                 ui,
                 egui::TextEdit::singleline(&mut prefs.unrar_path)
                     .desired_width(220.0)
-                    .hint_text(tr!("Auto-detect unrar / open source")),
+                    .hint_text(tr!("Auto-detect unrar")),
             );
         });
         settings_row_separator(ui, palette);
         let status = rar_tool_status_summary(&ExternalArchiveTools {
             rar_path: prefs.rar_path.clone(),
             unrar_path: prefs.unrar_path.clone(),
+            external_rar: prefs.external_rar,
         });
         ui.label(RichText::new(status).small().color(palette.secondary));
         ui.label(
             RichText::new(tr!(
-                "ZIP, 7z, tar.zst, and zst are built-in. RAR packing uses external rar; extraction falls back to unar/7z/bsdtar when unrar/rar is absent."
+                "ZIP, 7z, tar.zst, and zst are built-in. RAR packing always uses external rar; external unrar/rar cannot open encrypted RAR archives here."
             ))
             .small()
             .color(palette.secondary),

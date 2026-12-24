@@ -27,6 +27,8 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$ROOT_DIR/target/release/rscommander" "$APP_DIR/Contents/MacOS/rscommander"
 chmod +x "$APP_DIR/Contents/MacOS/rscommander"
 cp "$ICNS_PATH" "$APP_DIR/Contents/Resources/RSCommander.icns"
+# unrar-rs 的授權要求隨二進位散布此檔。
+cp -R "$ROOT_DIR/licenses" "$APP_DIR/Contents/Resources/licenses"
 
 cat > "$APP_DIR/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

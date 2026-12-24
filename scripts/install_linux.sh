@@ -71,6 +71,8 @@ fi
 
 echo "==> 安裝執行檔至 $BIN_PATH"
 $SUDO install -Dm755 "$ROOT_DIR/target/release/rscommander" "$BIN_PATH"
+# unrar-rs 的授權要求隨二進位散布此檔。
+$SUDO install -Dm644 "$ROOT_DIR/licenses/unrar-rs.txt" "$PREFIX/share/licenses/rscommander/unrar-rs.txt"
 
 echo "==> 安裝圖示至 $ICON_ROOT"
 ICON_MAPPINGS=(

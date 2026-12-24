@@ -42,9 +42,9 @@ A **Rust** re-creation of a Total Commander-style dual-pane file manager (clean-
   - **ZIP (`.zip`)**: `zip` crate (Stored / Deflate). Cross-platform file name encoding detection (UTF-8 / `chardetng` Big5 / GBK / Shift-JIS / CP437), Unicode NFC normalization and `__MACOSX` filtering. Encrypted ZIP files (AES / ZipCrypto) can be browsed, viewed and extracted; passwords are kept in memory only. AES-256 encrypted ZIP files can be created (contents only; file names stay visible).
   - **7z (`.7z`)**: pure-Rust `sevenz-rust2` for browsing, single-file reading, extraction and packing (LZMA2 / COPY, with optional AES-256 password encryption). Encrypted 7z files, including those with an encrypted file list, can be opened and extracted (the password is kept in memory only).
   - **tar.zst / zst (`.tar.zst` / `.tzst` / `.zst`)**: pure-Rust `zstd` + `tar` for browsing, single-file reading, extraction and packing.
-- **RAR (`.rar`) external tool strategy** (following Total Commander convention):
+- **RAR (`.rar`)**:
   - **Packing and encryption**: run through the external `rar` program (supports `-hp` header and data encryption; set the path in "Settings > Archives" or let it auto-detect).
-  - **Browsing and extraction**: prefers the external `unrar` / `rar`; if none is installed, falls back to open-source extraction tools (detected in order: `unar`, `7z` / `7zz`, `bsdtar`).
+  - **Browsing and extraction**: uses the built-in `unrar-rs` by default (RAR4 / RAR5, encrypted, solid and split archives); "Settings > Archives" can switch to the external `unrar` / `rar` instead (which cannot open encrypted RAR archives here).
 - **Safety**: every archive extraction enforces zip-slip path normalization, refuses to traverse existing symlinked parent directories, and checks declared size limits. Archives are written to a temporary file first and then atomically replaced, so cancelling or failing never damages existing files.
 
 ### Standalone Lister window and Quick View (F3 / Ctrl+Q)
@@ -195,6 +195,7 @@ src/
     rename.rs       multi-rename rules and two-phase execution
     archive.rs      unified archive entry point and ZIP implementation (encoding detection, NFC normalization, zip-slip protection)
     archive_ext.rs  7z (sevenz-rust2), tar.zst / zst (zstd + tar) and external RAR backends
+    rar_builtin.rs  built-in RAR reading backend (unrar-rs)
     checksum.rs     SHA-256 / MD5 creation and verification
     split.rs        file split and merge (.001/.crc + CRC-32)
     search.rs       recursive name / content / advanced-condition search
@@ -219,5 +220,5 @@ src/
 
 ## License and contributing
 
-- License: [MIT License](LICENSE).
+- License: [MIT License](LICENSE). The `unrar-rs` library behind the built-in RAR support carries the additional unRAR license restriction, see [licenses/unrar-rs.txt](licenses/unrar-rs.txt).
 - Contributing: the project is at an early stage and does not accept external Pull Requests for now (only collaborators can open them); this will change once the project matures. Reporting problems through Issues is welcome.

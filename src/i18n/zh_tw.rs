@@ -1512,20 +1512,21 @@ pub const ENTRIES: &[(&str, &str)] = &[
         "Enable compression by default when packing",
         "封存時預設啟用壓縮",
     ),
-    ("External RAR Tools", "外部 RAR 工具"),
+    ("Browse and extract RAR with:", "瀏覽與解壓 RAR 使用："),
+    ("External unrar/rar", "外部 unrar／rar"),
+    ("Built-in", "內建"),
+    ("built-in", "內建"),
+    ("RAR", "RAR"),
     (
         "RAR executable (pack/encrypt):",
         "RAR 執行檔（壓縮／加密）：",
     ),
     ("Auto-detect rar", "自動偵測 rar"),
     ("UnRAR executable (optional):", "UnRAR 執行檔（選填）："),
+    ("Auto-detect unrar", "自動偵測 unrar"),
     (
-        "Auto-detect unrar / open source",
-        "自動偵測 unrar／開源工具",
-    ),
-    (
-        "ZIP, 7z, tar.zst, and zst are built-in. RAR packing uses external rar; extraction falls back to unar/7z/bsdtar when unrar/rar is absent.",
-        "ZIP、7z、tar.zst 與 zst 為內建實作。RAR 壓縮透過外部 rar 執行；系統無 unrar／rar 時，解壓自動退回 unar／7z／bsdtar。",
+        "ZIP, 7z, tar.zst, and zst are built-in. RAR packing always uses external rar; external unrar/rar cannot open encrypted RAR archives here.",
+        "ZIP、7z、tar.zst 與 zst 為內建實作。RAR 壓縮一律透過外部 rar 執行；加密的 RAR 只有內建功能可以開啟。",
     ),
     (
         "Invalid entry name in zstd archive.",
@@ -1542,26 +1543,15 @@ pub const ENTRIES: &[(&str, &str)] = &[
         "密碼不可包含換行或 NUL 字元。",
     ),
     (
-        "No RAR extractor found. Install unrar/rar or an open source tool (unar, 7z, bsdtar), or configure its path in Settings > Archives.",
-        "找不到 RAR 解壓工具。請安裝 unrar／rar 或開源工具（unar、7z、bsdtar），或在「設定 > 壓縮與封存」指定路徑。",
-    ),
-    (
-        "Found unar, but lsar is missing to list RAR contents.",
-        "已找到 unar，但缺少 lsar 無法列出 RAR 內容。",
+        "External unrar/rar not found. Install it, set its path, or switch to the built-in RAR support in Settings > Archives.",
+        "找不到外部 unrar／rar。請安裝或指定路徑，或在「設定 > 壓縮與封存」改用內建的 RAR 功能。",
     ),
     (
         "Failed to list RAR archive via {}: {}",
         "透過 {} 列出 RAR 內容失敗：{}",
     ),
+    ("Missing RAR volume {}.", "缺少 RAR 第 {} 個分割檔。"),
     ("Invalid archive entry path: {}", "無效的封存項目路徑：{}"),
-    (
-        "No RAR extractor found. Install unrar/rar or an open source tool (unar, 7z, bsdtar).",
-        "找不到 RAR 解壓工具。請安裝 unrar／rar 或開源工具（unar、7z、bsdtar）。",
-    ),
-    (
-        "Failed to read RAR entry via unar.",
-        "透過 unar 讀取 RAR 項目失敗。",
-    ),
     (
         "Failed to read RAR entry via {}: {}",
         "透過 {} 讀取 RAR 項目失敗：{}",
