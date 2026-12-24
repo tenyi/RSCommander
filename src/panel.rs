@@ -15,6 +15,7 @@ use crate::core::listing::{ListOptions, SortColumn, SortOrder, list_directory, s
 use crate::core::platform::{free_space, path_key, strip_extended_prefix};
 use crate::core::remote::{RemoteProtocol, normalize_remote_path, parent_remote_path};
 use crate::core::search::SearchMatch;
+use crate::core::watch::DirState;
 use crate::core::wildcard::matches_mask;
 
 /// Find Files「Feed to listbox」所產生的虛擬搜尋結果清單。
@@ -91,6 +92,8 @@ pub struct Tab {
     pub error: Option<String>,
     dir_memory: HashMap<String, DirMemory>,
     pub scroll_to_cursor: bool,
+    /// 目前清單對應的磁碟狀態，用來判斷是否需要自動重新讀取。
+    pub disk_state: Option<DirState>,
     /// 目前檔案清單的垂直捲動偏移量（由 UI 每幀回寫，供離開目錄或切換分頁時記憶）。
     pub scroll_offset_y: f32,
     /// 下一幀要套用的精確垂直捲動偏移量（回到曾造訪的目錄或切換分頁時使用）。
@@ -140,6 +143,7 @@ impl Tab {
             error: None,
             dir_memory: HashMap::new(),
             scroll_to_cursor: false,
+            disk_state: None,
             scroll_offset_y: 0.0,
             pending_scroll_offset_y: None,
             path_input: String::new(),

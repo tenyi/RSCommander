@@ -17,6 +17,7 @@ pub mod rename;
 pub mod search;
 pub mod split;
 pub mod sync;
+pub mod watch;
 pub mod wildcard;
 pub mod wincmd;
 
