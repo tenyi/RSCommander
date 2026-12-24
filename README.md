@@ -22,7 +22,7 @@
 - **F5 複製 / 解壓**與 **Shift+F5 同目錄複製改名**：衝突清單支援逐項核取 / Overwrite all / Skip all / Cancel。
 - **F6 移動 / 改名**、**Shift+F6 同目錄改名**、**F7 / Shift+F7 新資料夾**、**Shift+F4 新文字檔**、**F8 / Delete 移至垃圾桶／回收筒**、**Shift+F8 永久刪除**。
 - **多重改名工具（Ctrl+M）**：`[N]` / `[E]` / `[C]` 規則、搜尋取代、前後綴、大小寫轉換、即時預覽與兩階段交換改名。
-- **檔案剪貼簿（Ctrl+C / Ctrl+X / Ctrl+V）**：Windows `CF_HDROP`、macOS JXA / `NSPasteboard` 與系統檔案管理員互通。
+- **檔案剪貼簿（Ctrl+C / Ctrl+X / Ctrl+V）**：Windows `CF_HDROP`、macOS JXA / `NSPasteboard`、Linux Wayland data-control / X11 `CLIPBOARD`（含 GNOME 與 KDE 的複製／剪下標記）與系統檔案管理員互通。
 
 ### 背景作業佇列（Background Transfer Manager，`Ctrl+Shift+B` / macOS `Cmd+Shift+B`）
 - **非阻斷入列**：複製、移動、封存解壓與封存打包對話框可按 `Queue`（`F2`）直接加入 FIFO 背景佇列；執行中的前景作業也可一鍵轉為 `Background`。
@@ -212,6 +212,7 @@ src/
     checksum.rs     SHA-256 / MD5 建立與驗證
     split.rs        檔案分割與合併（.001/.crc + CRC-32）
     search.rs       遞迴檔名／內容／進階條件搜尋
+    clipboard_linux.rs  Linux 檔案剪貼簿（Wayland / X11）
     compare.rs      Compare by content 與 Compare file lists
     sync.rs         目錄同步掃描與執行
     wincmd.rs       匯入 `wincmd.ini` 目錄熱清單
@@ -224,7 +225,7 @@ src/
 
 - 背景作業佇列為循序執行，不會同時並行多個作業。
 - 遠端連線：SFTP 以 `~/.ssh/known_hosts` 核對主機金鑰，首次連線須確認指紋，金鑰變更時拒絕連線（不支援主機憑證與萬用字元項目）；純 FTP 不加密傳輸。
-- 移到回收筒／垃圾桶以頂層項目為單位取消；macOS 跨磁碟區移至垃圾桶會回報錯誤，檔案剪貼簿透過 `osascript` 運作。
+- 移到回收筒／垃圾桶以頂層項目為單位取消；macOS 跨磁碟區移至垃圾桶會回報錯誤，檔案剪貼簿透過 `osascript` 運作。Linux 的剪貼簿內容由本程式即時提供，結束程式後就無法再貼上（除非桌面有剪貼簿管理員）。
 - 封存內瀏覽為唯讀（不支援直接刪除／改名／新增，須先解壓）；RAR 壓縮與加密依賴外部 `rar` 程式。
 - Quick View / Lister 圖片支援 PNG / JPEG / GIF（首幀）/ BMP / WebP，不支援影片／音訊／PDF。
 - Find Files 不搜尋封存內部、不跟隨 symlink、不支援正則表達式。

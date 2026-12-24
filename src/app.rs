@@ -772,6 +772,7 @@ impl App {
         config_path_override: Option<PathBuf>,
     ) -> App {
         configure_style(ctx);
+        ctx.add_plugin(crate::clipboard_keys::ClipboardKeys);
         crate::mdview::warm_up_in_background();
         // 有顯式指定 config_path_override（例如測試隔離設定檔）時，不可 fallback 讀使用者真實的 user_path()。
         let config_fallback = config_path_override.is_none();
