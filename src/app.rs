@@ -29,7 +29,7 @@ use crate::core::checksum::{
 };
 use crate::core::compare::{
     CompareSource, FileListComparison, compare_file_lists, compare_file_lists_recursive,
-    compare_sources, pick_compare_pair,
+    compare_sources, name_key, pick_compare_pair,
 };
 use crate::core::config::{
     AppIconStyle, ArchiveOpenAction, Config, DefaultConflictPolicy, HotlistItem, IconTheme,
@@ -69,6 +69,7 @@ use crate::dialogs::checksum::{
     render_verify_checksum_dialog,
 };
 use crate::dialogs::compare::{CompareDialog, render_compare_dialog};
+use crate::dialogs::differences::{DifferencesDialog, render_differences_dialog};
 use crate::dialogs::file_ops::{
     DeleteDialog, MkdirDialog, NewFileDialog, render_delete_dialog, render_mkdir_dialog,
     render_new_file_dialog,
@@ -385,6 +386,8 @@ struct ListsCompared {
     left_root: PathBuf,
     right_root: PathBuf,
     comparison: FileListComparison,
+    /// 標記後另外開啟差異清單。
+    show_list: bool,
 }
 
 enum JobEvent {
@@ -3276,8 +3279,48 @@ impl App {
         }
     }
 
+    /// 差異清單：與 Shift+F2 相同的比較與標記，另外開啟對話框列出每個差異與原因。
+    fn start_list_differences(&mut self) {
+        let Some((left_root, right_root)) = self.prepare_compare_lists() else {
+            return;
+        };
+        match compare_file_lists(&left_root, &right_root, self.show_hidden) {
+            Ok(comparison) => {
+                self.apply_list_comparison(&comparison, false);
+                self.open_differences(&comparison, left_root, right_root, false);
+            }
+            Err(err) => self.set_error(tr!("Compare file lists failed: {}", err)),
+        }
+    }
+
+    fn open_differences(
+        &mut self,
+        comparison: &FileListComparison,
+        left_root: PathBuf,
+        right_root: PathBuf,
+        recursive: bool,
+    ) {
+        self.modal = Some(Modal::Differences(DifferencesDialog::new(
+            comparison, left_root, right_root, recursive,
+        )));
+    }
+
+    /// 把兩側面板的游標移到指定名稱的項目；沒有該項目的一側維持不動。
+    fn point_panels_at(&mut self, name: &str, is_dir: bool) {
+        let key = name_key(name);
+        for panel in [LEFT, RIGHT] {
+            let tab = self.panels[panel].active_tab_mut();
+            if let Some(index) = tab.entries.iter().position(|entry| {
+                !entry.is_parent() && entry.is_dir_like() == is_dir && name_key(&entry.name) == key
+            }) {
+                tab.set_cursor(index);
+            }
+        }
+    }
+
     /// Compare file lists 含子資料夾：在背景遞迴掃描，完成後標記檔案與有差異的資料夾。
-    fn spawn_compare_lists_job(&mut self, ctx: &egui::Context) {
+    /// `show_list` 時完成後另外開啟差異清單。
+    fn spawn_compare_lists_job(&mut self, ctx: &egui::Context, show_list: bool) {
         let Some((left_root, right_root)) = self.prepare_compare_lists() else {
             return;
         };
@@ -3311,6 +3354,7 @@ impl App {
                     left_root,
                     right_root,
                     comparison,
+                    show_list,
                 })),
                 Ok(None) => JobEvent::Finished(Err(JobFailure::Cancelled(OpReport::default()))),
                 Err(err) => JobEvent::Finished(Err(JobFailure::Message(err.to_string()))),
@@ -4431,6 +4475,14 @@ impl App {
                     && self.panels[RIGHT].active_tab().path == result.right_root
                 {
                     self.apply_list_comparison(&result.comparison, false);
+                    if result.show_list && self.modal.is_none() {
+                        self.open_differences(
+                            &result.comparison,
+                            result.left_root,
+                            result.right_root,
+                            true,
+                        );
+                    }
                 } else {
                     self.set_status(tr!(
                         "Compare lists: panel folders changed, result discarded"
@@ -5150,10 +5202,12 @@ impl App {
         }
         let events = ctx.input(|i| i.events.clone());
         let wants_kb = ctx.egui_wants_keyboard_input();
+        // Alt+字母的快速鍵會另外送出文字事件，不可再當成快速搜尋輸入。
+        let mut shortcut_text = false;
         for event in events {
             match event {
                 egui::Event::Text(text) => {
-                    if wants_kb {
+                    if std::mem::take(&mut shortcut_text) || wants_kb {
                         continue;
                     }
                     if text.trim().is_empty() || text.chars().any(|c| c.is_control()) {
@@ -5169,6 +5223,11 @@ impl App {
                     ..
                 } => {
                     self.pending_inline_rename = None;
+                    shortcut_text = modifiers.alt
+                        && self
+                            .keymap
+                            .lookup(Shortcut::from_event(key, modifiers))
+                            .is_some();
                     self.handle_key(ctx, key, modifiers, wants_kb);
                 }
                 _ => {}
@@ -5332,7 +5391,8 @@ impl App {
             Command::QuickView => self.toggle_quick_view(),
             Command::QuickViewWindow => self.pop_out_quick_view(),
             Command::CompareLists => self.start_compare_lists(false),
-            Command::CompareListsRecursive => self.spawn_compare_lists_job(ctx),
+            Command::CompareListsRecursive => self.spawn_compare_lists_job(ctx, false),
+            Command::ListDifferences => self.start_list_differences(),
             Command::HideSame => self.start_compare_lists(true),
             Command::CopyPathToCommandLine => {
                 self.cmdline = self.active_path().display().to_string();
@@ -6717,7 +6777,10 @@ impl App {
                     dialog.error = None;
                 }
                 self.modal = Some(modal);
-            } else if matches!(outcome, Outcome::SearchView { .. }) {
+            } else if matches!(
+                outcome,
+                Outcome::SearchView { .. } | Outcome::ShowDifference { .. }
+            ) {
                 self.modal = Some(modal);
             }
             outcome
@@ -7062,6 +7125,14 @@ impl App {
                 is_dir,
             } => {
                 self.goto_search_result(panel, &path, is_dir);
+            }
+            Outcome::ShowDifference { name, is_dir } => self.point_panels_at(&name, is_dir),
+            Outcome::ListDifferences { recursive } => {
+                if recursive {
+                    self.spawn_compare_lists_job(ctx, true);
+                } else {
+                    self.start_list_differences();
+                }
             }
             Outcome::SearchView { path } => {
                 self.open_lister_file(path);
@@ -7662,6 +7733,7 @@ enum Modal {
     Combine(CombineDialog),
     Finder(FinderDialog),
     Compare(CompareDialog),
+    Differences(DifferencesDialog),
     Sync(SyncDialog),
     Settings(Box<SettingsDialog>),
     RemoteManager(RemoteManagerDialog),
@@ -7805,6 +7877,15 @@ pub(crate) enum Outcome {
     },
     SearchView {
         path: PathBuf,
+    },
+    /// 差異清單選取了一列：兩側面板的游標移過去，對話框保持開啟。
+    ShowDifference {
+        name: String,
+        is_dir: bool,
+    },
+    /// 重新比較並開啟差異清單。
+    ListDifferences {
+        recursive: bool,
     },
     SearchFeed {
         panel: usize,
@@ -8162,6 +8243,7 @@ fn render_modal(
         Modal::Combine(dialog) => render_combine_dialog(ctx, dialog),
         Modal::Finder(dialog) => render_finder_dialog(ctx, dialog),
         Modal::Compare(dialog) => render_compare_dialog(ctx, dialog),
+        Modal::Differences(dialog) => render_differences_dialog(ctx, dialog),
         Modal::Sync(dialog) => render_sync_dialog(ctx, dialog),
         Modal::Settings(dialog) => render_settings_dialog(ctx, dialog, icons),
         Modal::RemoteManager(dialog) => render_remote_manager_dialog(ctx, dialog),
@@ -8955,6 +9037,10 @@ mod tests {
         harness.get_by_label("a.txt").click();
         harness.step();
         assert!(harness.state().pending_inline_rename.is_some());
+        // 延後到期時間：機器忙碌時，不可在下一次點擊前就真的進入改名。
+        if let Some(pending) = &mut harness.state_mut().pending_inline_rename {
+            pending.trigger_at += std::time::Duration::from_secs(600);
+        }
         harness
             .get_by_label("b.txt")
             .click_modifiers(egui::Modifiers::COMMAND);
@@ -10743,6 +10829,79 @@ mod tests {
             app.status
                 .starts_with("Compare lists: marked 1 left, 1 right")
         );
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn list_differences_filters_points_panels_and_includes_subfolders() {
+        let root = temp_root("listdiff");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(left.join("sub")).unwrap();
+        std::fs::create_dir_all(right.join("sub")).unwrap();
+        std::fs::write(left.join("sub/deep.txt"), b"deep").unwrap();
+        std::fs::write(left.join("size.txt"), b"left").unwrap();
+        std::fs::write(right.join("size.txt"), b"right side").unwrap();
+        std::fs::write(right.join("extra.txt"), b"r").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        harness.key_press_modifiers(egui::Modifiers::ALT | egui::Modifiers::SHIFT, Key::C);
+        // 真實視窗會接著送出文字事件；不可觸發快速搜尋而蓋掉狀態列。
+        harness.event(egui::Event::Text("C".to_string()));
+        for _ in 0..3 {
+            harness.step();
+        }
+        let cursor = |harness: &egui_kittest::Harness<'static, App>, panel: usize| {
+            harness.state().panels[panel]
+                .active_tab()
+                .cursor_entry()
+                .map(|e| e.name.clone())
+                .unwrap()
+        };
+        // 與 Shift+F2 一樣標記項目。
+        assert!(
+            harness
+                .state()
+                .status
+                .starts_with("Compare lists: marked 1 left, 2 right")
+        );
+        // 點一列：兩側游標都移過去，對話框仍開著。
+        harness.get_by_label("size.txt  [Size differs]").click();
+        harness.step();
+        harness.step();
+        assert_eq!(cursor(&harness, LEFT), "size.txt");
+        assert_eq!(cursor(&harness, RIGHT), "size.txt");
+        assert!(matches!(harness.state().modal, Some(Modal::Differences(_))));
+        // 往上鍵選到前一列；只存在右側，所以左側游標不動。
+        harness.key_press(Key::ArrowUp);
+        harness.step();
+        harness.step();
+        assert_eq!(cursor(&harness, LEFT), "size.txt");
+        assert_eq!(cursor(&harness, RIGHT), "extra.txt");
+        // 依原因篩選。
+        harness.get_by_label("Right only (1)").click();
+        harness.step();
+        harness.step();
+        assert!(harness.query_by_label("size.txt  [Size differs]").is_none());
+        assert!(harness.query_by_label("extra.txt  [Right only]").is_some());
+        // 含子資料夾：背景掃描後重新開啟清單。
+        harness.get_by_label("Include subfolders").click();
+        harness.step();
+        harness.step();
+        wait_for_job(&mut harness);
+        for _ in 0..3 {
+            harness.step();
+        }
+        harness.get_by_label("sub/  [Folder differs]").click();
+        harness.step();
+        harness.step();
+        assert_eq!(cursor(&harness, LEFT), "sub");
+        assert_eq!(cursor(&harness, RIGHT), "sub");
+        harness.key_press(Key::Escape);
+        harness.step();
+        assert!(harness.state().modal.is_none());
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
     }

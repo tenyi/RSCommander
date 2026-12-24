@@ -537,11 +537,91 @@ pub struct FileListComparison {
     pub left_dirs: Vec<String>,
     /// 右面板應選取的資料夾（僅遞迴比較）。
     pub right_dirs: Vec<String>,
+    /// 兩邊都有但內容不同的資料夾，以左側名稱儲存（僅遞迴比較）。
+    pub differing_dirs: Vec<String>,
     /// 因無法讀取而保守視為兩邊不同的子資料夾數（僅遞迴比較）。
     pub unreadable_dirs: u64,
 }
 
+/// 差異清單中一個項目的差異原因。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DifferenceKind {
+    LeftOnly,
+    RightOnly,
+    LeftNewer,
+    RightNewer,
+    /// 修改時間相同但大小不同。
+    SizeDiffers,
+    /// 兩邊都有的資料夾，內容不同。
+    FolderDiffers,
+}
+
+impl DifferenceKind {
+    pub const ALL: [DifferenceKind; 6] = [
+        Self::LeftOnly,
+        Self::RightOnly,
+        Self::LeftNewer,
+        Self::RightNewer,
+        Self::SizeDiffers,
+        Self::FolderDiffers,
+    ];
+}
+
+/// 差異清單的一列。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListDifference {
+    pub name: String,
+    pub is_dir: bool,
+    pub kind: DifferenceKind,
+}
+
+/// 兩側比對用的檔名：只有不分大小寫的檔案系統才把大小寫不同視為同名。
+pub fn name_key(name: &str) -> String {
+    if super::platform::CASE_INSENSITIVE_FS {
+        name.to_lowercase()
+    } else {
+        name.to_string()
+    }
+}
+
 impl FileListComparison {
+    /// 所有差異項目：資料夾在前，再依名稱排序。
+    pub fn differences(&self) -> Vec<ListDifference> {
+        let differing: BTreeSet<String> = self.differing_dirs.iter().map(|n| name_key(n)).collect();
+        let one_sided = |dirs: &[String]| -> Vec<String> {
+            dirs.iter()
+                .filter(|name| !differing.contains(&name_key(name)))
+                .cloned()
+                .collect()
+        };
+        let mut rows = Vec::new();
+        let mut add = |names: &[String], is_dir: bool, kind: DifferenceKind| {
+            rows.extend(names.iter().map(|name| ListDifference {
+                name: name.clone(),
+                is_dir,
+                kind,
+            }));
+        };
+        add(&one_sided(&self.left_dirs), true, DifferenceKind::LeftOnly);
+        add(
+            &one_sided(&self.right_dirs),
+            true,
+            DifferenceKind::RightOnly,
+        );
+        add(&self.differing_dirs, true, DifferenceKind::FolderDiffers);
+        add(&self.left_only, false, DifferenceKind::LeftOnly);
+        add(&self.right_only, false, DifferenceKind::RightOnly);
+        add(&self.left_newer, false, DifferenceKind::LeftNewer);
+        add(&self.right_newer, false, DifferenceKind::RightNewer);
+        add(
+            &self.size_diff_same_time,
+            false,
+            DifferenceKind::SizeDiffers,
+        );
+        rows.sort_by_cached_key(|row| (!row.is_dir, row.name.to_lowercase(), row.name.clone()));
+        rows
+    }
+
     /// 左面板應選取的檔名：只在左邊、左邊較新、同時間但大小不同。
     pub fn left_selection_names(&self) -> Vec<String> {
         self.left_only
@@ -622,12 +702,7 @@ fn scan_listed(dir: &Path, show_hidden: bool) -> io::Result<ListedDir> {
         if !show_hidden && name.starts_with('.') {
             continue;
         }
-        // 只有不分大小寫的檔案系統才把大小寫不同的檔名視為同一個。
-        let key = if super::platform::CASE_INSENSITIVE_FS {
-            name.to_lowercase()
-        } else {
-            name.clone()
-        };
+        let key = name_key(&name);
         if file_type.is_dir() {
             listed.dirs.insert(key, name);
             continue;
@@ -733,6 +808,9 @@ pub fn compare_file_lists_recursive(
                         (true, true)
                     }
                 };
+                if in_left || in_right {
+                    result.differing_dirs.push(left_name.clone());
+                }
                 if in_left {
                     result.left_dirs.push(left_name.clone());
                 }
@@ -1172,6 +1250,21 @@ mod tests {
         assert_eq!(result.left_dirs, ["both", "newer", "only_left"]);
         assert_eq!(result.right_dirs, ["both", "hidden", "only_right"]);
         assert_eq!(result.unreadable_dirs, 0);
+        let rows: Vec<_> = result
+            .differences()
+            .into_iter()
+            .map(|row| (row.name, row.is_dir, row.kind))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("both".to_string(), true, DifferenceKind::FolderDiffers),
+                ("hidden".to_string(), true, DifferenceKind::FolderDiffers),
+                ("newer".to_string(), true, DifferenceKind::FolderDiffers),
+                ("only_left".to_string(), true, DifferenceKind::LeftOnly),
+                ("only_right".to_string(), true, DifferenceKind::RightOnly),
+            ]
+        );
         // 以 `.` 開頭在 Windows 不代表隱藏。
         #[cfg(not(windows))]
         assert_eq!(compare(false).right_dirs, ["both", "only_right"]);
