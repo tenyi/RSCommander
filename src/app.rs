@@ -756,6 +756,9 @@ pub struct App {
     /// Linux D-Bus 全域選單服務；取得 X11 視窗 ID 後用它向桌面環境註冊。
     #[cfg(target_os = "linux")]
     dbus_menu: Option<crate::menu_dbus::DbusMenuHandle>,
+    /// KDE Wayland 掛在視窗上的全域選單位址。
+    #[cfg(target_os = "linux")]
+    wayland_menu: Option<crate::menu_wayland::AppMenu>,
 }
 
 impl App {
@@ -1029,6 +1032,8 @@ impl App {
             dbus_menu_rx,
             #[cfg(target_os = "linux")]
             dbus_menu,
+            #[cfg(target_os = "linux")]
+            wayland_menu: None,
         };
         // 字型套用失敗（例如字型已被移除）時在狀態列說明，並沿用內建字型。
         if let Some(err) = font_error {
@@ -6228,10 +6233,12 @@ impl App {
         }
     }
 
-    /// 取得 X11 視窗 ID 後向桌面環境註冊全域選單；Wayland 沒有通用做法，直接放棄。
+    /// 向桌面環境註冊全域選單：X11 用視窗 ID，Wayland 用 KDE 的 appmenu 協定。
     #[cfg(target_os = "linux")]
     fn register_global_menu(&mut self, frame: &eframe::Frame) {
-        use raw_window_handle::HasWindowHandle;
+        use raw_window_handle::{
+            HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
+        };
         let Some(handle) = self.dbus_menu.as_mut() else {
             return;
         };
@@ -6242,10 +6249,36 @@ impl App {
         let Ok(window) = frame.window_handle() else {
             return;
         };
-        match crate::menu_x11::window_id(window.as_raw()) {
-            Some(id) => handle.register_window(id),
-            None => handle.give_up(),
+        if let Some(id) = crate::menu_x11::window_id(window.as_raw()) {
+            handle.register_window(id);
+            return;
         }
+        let (RawWindowHandle::Wayland(window), Ok(display)) =
+            (window.as_raw(), frame.display_handle())
+        else {
+            handle.give_up();
+            return;
+        };
+        let RawDisplayHandle::Wayland(display) = display.as_raw() else {
+            handle.give_up();
+            return;
+        };
+        // D-Bus 還沒連上時下一格再試；服務執行緒連上後會要求重繪。
+        let Some(bus_name) = handle.bus_name() else {
+            return;
+        };
+        // SAFETY: 指標來自 eframe 主視窗，視窗與連線在 App 結束前都有效。
+        let attached = unsafe {
+            crate::menu_wayland::attach(
+                display.display.as_ptr(),
+                window.surface.as_ptr(),
+                bus_name,
+                crate::menu_dbus::MENU_PATH,
+            )
+        };
+        // 非 KDE 的 compositor 沒有這個協定，失敗屬正常，不重試。
+        self.wayland_menu = attached.ok();
+        handle.give_up();
     }
 
     /// 執行選單項目：既有指令走 run_command，應用程式層級動作另外處理。

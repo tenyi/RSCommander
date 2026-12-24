@@ -6,7 +6,7 @@
 //!   值指向 session bus 上的服務名稱與物件路徑（見 `menu_dbus`）。
 //! - `com.canonical.AppMenu.Registrar`：由 `menu_dbus` 在服務選單的同一條連線上呼叫。
 //!
-//! 以上都需要 X11 視窗 ID。Wayland 沒有通用的註冊方式，此時不做任何事。
+//! 以上都需要 X11 視窗 ID。Wayland 視窗改走 `menu_wayland`。
 
 use raw_window_handle::RawWindowHandle;
 

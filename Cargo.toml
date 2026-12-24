@@ -57,6 +57,10 @@ tray-icon = { version = "0.25", default-features = false, features = ["ksni"] }
 # X11 全域選單註冊：取視窗 ID 並寫入視窗屬性（兩者皆已由 winit 間接引入）。
 raw-window-handle = "0.6"
 x11rb = "0.13"
+# KDE Wayland 全域選單（org_kde_kwin_appmenu）；三者皆已由 winit 間接引入。
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 
 # macOS 原生選單列（NSMenu）與系統匣圖示（NSStatusItem）。
 [target.'cfg(target_os = "macos")'.dependencies]

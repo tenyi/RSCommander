@@ -66,7 +66,7 @@
 - **macOS 原生菜单栏**：`muda` 创建 `NSMenu` 挂到 `NSApp`，屏幕最上方即出现系统菜单栏（含 Apple 应用程序菜单、⌘, 设置、⌘Q 退出）；其余快捷键仍由 egui 处理，避免 AppKit 吃掉按键后文本框无法复制粘贴。
 - **Linux 全局菜单（D-Bus，实验性）**：在 session bus 上以 `org.rscommander.RSCommander` 导出 `com.canonical.dbusmenu`（`/MenuBar`）、`org.gtk.Menus`（`/org/rscommander/MenuBar`）与 `org.gtk.Actions`（`/org/rscommander`）；菜单点击会回到主循环执行已有命令。
   - **X11（含 XWayland）**：启动后自动向桌面环境注册——写入窗口属性（KDE 的 `_KDE_NET_WM_APPMENU_*`、GNOME 全局菜单扩展读取的 `_GTK_*`），并调用 `com.canonical.AppMenu.Registrar.RegisterWindow`。桌面端需要有支持全局菜单的组件（如 KDE 的「全局菜单」小部件，或 GNOME 的 AppMenu 扩展）。
-  - **纯 Wayland**：没有通用的注册方式，桌面环境不会自动显示全局菜单（KDE 的 Wayland 使用自有协议，尚未支持）；此时请使用窗口内菜单栏。
+  - **纯 Wayland**：仅支持 KDE Plasma（通过其 `org_kde_kwin_appmenu` 协议，需在面板中添加“全局菜单”小部件）。其他 compositor 没有注册方式，请使用窗口内菜单栏。
   - 尚未在 GNOME / KDE 实机验证；没有全局菜单的桌面（如 Hyprland）不受影响，仍使用窗口内菜单栏与系统托盘图标。
 - **系统托盘图标**：macOS 为菜单栏图标（`NSStatusItem`），Linux 为 StatusNotifierItem（KSNI，不需要 GTK），菜单含显示窗口 / 热列表 / 搜索 / 设置 / 退出。可在「设置 → 常规 → 界面布局」切换「显示菜单栏」与「显示系统托盘图标」。
 
