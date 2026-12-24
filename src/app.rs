@@ -6034,10 +6034,12 @@ impl App {
             ContextMenuAction::CloseOtherTabs { panel, idx } => {
                 self.active = panel;
                 self.panels[panel].close_other_tabs(idx);
+                self.prune_unused_remote_sessions();
             }
             ContextMenuAction::CloseTabsToRight { panel, idx } => {
                 self.active = panel;
                 self.panels[panel].close_tabs_to_right(idx);
+                self.prune_unused_remote_sessions();
             }
             ContextMenuAction::CopyTabPath { panel, idx } => {
                 self.active = panel;
@@ -13132,6 +13134,69 @@ mod tests {
         harness.step();
         assert!(!harness.state().panels[LEFT].active_tab().is_remote());
         assert!(harness.state().remote_sessions.is_empty());
+
+        drop(harness);
+        drop(server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn closing_multiple_tabs_disconnects_unused_remote_sessions() {
+        use crate::core::remote::mock_ftp::MockFtpServer;
+
+        let root = temp_root("remote_close_tabs");
+        let srv_root = root.join("srv");
+        let left = root.join("left");
+        let right = root.join("right");
+        for dir in [&srv_root, &left, &right] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        let server = MockFtpServer::start(srv_root);
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        let ctx = harness.ctx.clone();
+
+        let close_right = ContextMenuAction::CloseTabsToRight {
+            panel: LEFT,
+            idx: 0,
+        };
+        let close_others = ContextMenuAction::CloseOtherTabs {
+            panel: LEFT,
+            idx: 0,
+        };
+        for action in [close_right, close_others] {
+            // 分頁 0 為本機，分頁 1 連到遠端，分頁 2 與分頁 1 共用連線。
+            harness.state_mut().panels[LEFT].duplicate_tab(0);
+            harness
+                .state_mut()
+                .spawn_remote_connect(LEFT, server.spec());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline
+                && !harness.state().panels[LEFT].active_tab().is_remote()
+            {
+                harness.step();
+                thread::sleep(Duration::from_millis(15));
+            }
+            assert!(harness.state().panels[LEFT].tabs[1].is_remote());
+            harness.state_mut().panels[LEFT].duplicate_tab(1);
+
+            // 還有分頁使用同一連線時必須保留。
+            harness.state_mut().apply_context_menu_action(
+                &ctx,
+                ContextMenuAction::CloseTabsToRight {
+                    panel: LEFT,
+                    idx: 1,
+                },
+            );
+            assert_eq!(harness.state().panels[LEFT].tabs.len(), 2);
+            assert_eq!(harness.state().remote_sessions.len(), 1);
+
+            // 最後一個遠端分頁關閉後要清除連線。
+            harness.state_mut().apply_context_menu_action(&ctx, action);
+            assert_eq!(harness.state().panels[LEFT].tabs.len(), 1);
+            assert!(harness.state().remote_sessions.is_empty());
+        }
 
         drop(harness);
         drop(server);
