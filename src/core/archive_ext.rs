@@ -203,7 +203,8 @@ impl Read for ProgressReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.cancel.load(Ordering::Relaxed) {
             *self.cancelled = true;
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            // 不可用 `Interrupted`：`io::copy` 會視為暫時中斷而無限重試。
+            return Err(io::Error::other("cancelled"));
         }
         let n = read_retry(&mut self.inner, buf)?;
         if n > 0 {
@@ -970,6 +971,8 @@ pub(super) fn write_tar_zst_items(
 
         let src = File::open(&item.path).map_err(OpError::Io)?;
         let mut cancelled = false;
+        let bytes_before = state.bytes_done;
+        // 多讀 1 byte 即可得知檔案變大，也避免持續增長的檔案讀不完。
         let reader = ProgressReader {
             inner: src,
             cancel,
@@ -977,12 +980,20 @@ pub(super) fn write_tar_zst_items(
             state,
             display: display.clone(),
             cancelled: &mut cancelled,
-        };
+        }
+        .take(item.size.saturating_add(1));
         let append_res = builder.append_data(&mut header, item.zip_name.as_str(), reader);
         if cancelled {
             return Err(OpError::Cancelled(report.clone()));
         }
         append_res.map_err(OpError::Io)?;
+        // 標頭已寫入掃描時的大小，內容長度不符會讓後面的項目全部錯位。
+        if state.bytes_done - bytes_before != item.size {
+            return Err(OpError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                tr!("File changed while packing: {}", display),
+            )));
+        }
         report.copied_files += 1;
         report.copied_bytes = report.copied_bytes.saturating_add(item.size);
         state.items_done += 1;
@@ -1709,23 +1720,50 @@ fn make_staging_dir(tag: &str) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
+/// 在背景執行緒讀完子行程的一條輸出管線。
+fn drain_pipe(
+    pipe: Option<impl Read + Send + 'static>,
+) -> std::thread::JoinHandle<io::Result<Vec<u8>>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            pipe.read_to_end(&mut bytes)?;
+        }
+        Ok(bytes)
+    })
+}
+
 /// 等待外部子行程結束，期間每 50ms 檢查取消旗標並在取消時終止行程。
+/// 輸出必須邊跑邊讀，否則塞滿管線緩衝區後子行程會停住，雙方互等。
 fn wait_child_cancellable(
     mut child: std::process::Child,
     cancel: &AtomicBool,
     report: &OpReport,
 ) -> Result<std::process::Output, OpError> {
-    loop {
+    let stdout = drain_pipe(child.stdout.take());
+    let stderr = drain_pipe(child.stderr.take());
+    let join = |handle: std::thread::JoinHandle<io::Result<Vec<u8>>>| {
+        handle
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("output reader panicked")))
+            .map_err(OpError::Io)
+    };
+    let status = loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
             let _ = child.wait();
             return Err(OpError::Cancelled(report.clone()));
         }
         match child.try_wait().map_err(OpError::Io)? {
-            Some(_) => return child.wait_with_output().map_err(OpError::Io),
+            Some(status) => break status,
             None => std::thread::sleep(Duration::from_millis(50)),
         }
-    }
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: join(stdout)?,
+        stderr: join(stderr)?,
+    })
 }
 
 /// 遞迴收集暫存解壓目錄中的所有檔案與空資料夾（嚴格略過符號連結）。
@@ -2134,5 +2172,709 @@ Size = 99
         assert_eq!(zst_inner_name(Path::new("/tmp/notes.txt.zst")), "notes.txt");
         assert_eq!(zst_inner_name(Path::new("/tmp/DATA.ZST")), "DATA");
         assert_eq!(zst_inner_name(Path::new("/tmp/.zst")), "content");
+    }
+
+    // ---- 測試輔助 ----
+
+    /// 離開測試（含失敗）時自動刪除的暫存目錄。
+    struct TempRoot(PathBuf);
+
+    impl TempRoot {
+        fn new(tag: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "rscommander_ext_{tag}_{}_{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn join(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+
+        fn dir(&self, name: &str) -> PathBuf {
+            let dir = self.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// 目錄內的檔名（排序後），用來確認沒有殘留暫存檔。
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn sels(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    fn file_item(path: &Path, name: &str) -> PackItem {
+        PackItem {
+            path: path.to_path_buf(),
+            zip_name: name.to_string(),
+            is_dir: false,
+            is_symlink: false,
+            size: fs::metadata(path).unwrap().len(),
+        }
+    }
+
+    fn dir_item(path: &Path, name: &str) -> PackItem {
+        PackItem {
+            path: path.to_path_buf(),
+            zip_name: name.to_string(),
+            is_dir: true,
+            is_symlink: false,
+            size: 0,
+        }
+    }
+
+    /// 直接寫入標頭名稱位元組，繞過 `tar::Builder` 對 `..` 與絕對路徑的檢查。
+    fn write_raw_tar_zst(path: &Path, entries: &[(&str, tar::EntryType, &[u8])]) {
+        let encoder = zstd::stream::write::Encoder::new(File::create(path).unwrap(), 3).unwrap();
+        let mut builder = tar::Builder::new(encoder);
+        for (name, kind, data) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
+            header.set_entry_type(*kind);
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            if matches!(kind, tar::EntryType::Symlink | tar::EntryType::Link) {
+                header.set_link_name("outside.txt").unwrap();
+            }
+            header.set_cksum();
+            builder.append(&header, *data).unwrap();
+        }
+        builder.into_inner().unwrap().finish().unwrap();
+    }
+
+    fn extract_tar(
+        archive: &Path,
+        names: &[&str],
+        dest: &Path,
+        policy: ConflictPolicy,
+    ) -> Result<OpReport, OpError> {
+        extract_tar_zst_controlled(
+            archive,
+            &sels(names),
+            dest,
+            policy,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+    }
+
+    fn pack_7z(archive: &Path, items: &[PackItem]) {
+        write_7z_items(
+            archive,
+            items,
+            true,
+            "",
+            &AtomicBool::new(false),
+            &mut |_| {},
+            &mut JobProgress::default(),
+            &mut OpReport::default(),
+        )
+        .unwrap();
+    }
+
+    fn extract_7z(
+        archive: &Path,
+        names: &[&str],
+        dest: &Path,
+        policy: ConflictPolicy,
+    ) -> Result<OpReport, OpError> {
+        extract_7z_controlled(
+            archive,
+            &sels(names),
+            dest,
+            policy,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+    }
+
+    // ---- 共用串流工具 ----
+
+    #[test]
+    fn read_limited_reports_truncation_only_past_limit() {
+        let data = b"12345";
+        let exact = read_limited(&mut &data[..], 0, Some(5)).unwrap();
+        assert_eq!(exact.bytes, data);
+        assert!(!exact.truncated);
+        assert_eq!(exact.size, 5);
+
+        let over = read_limited(&mut &data[..], 5, Some(4)).unwrap();
+        assert_eq!(over.bytes, b"1234");
+        assert!(over.truncated);
+        assert_eq!(over.size, 5);
+
+        let all = read_limited(&mut &data[..], 0, None).unwrap();
+        assert_eq!(all.bytes, data);
+        assert!(!all.truncated);
+    }
+
+    /// 先給一段資料，下一次讀取改回報錯誤（可選先回報一次 `Interrupted`）。
+    struct FlakyReader {
+        steps: Vec<io::Result<&'static [u8]>>,
+    }
+
+    impl Read for FlakyReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.steps.is_empty() {
+                return Ok(0);
+            }
+            let data = self.steps.remove(0)?;
+            buf[..data.len()].copy_from_slice(data);
+            Ok(data.len())
+        }
+    }
+
+    fn stream_to(
+        reader: &mut dyn Read,
+        dest: &Path,
+        declared: Option<u64>,
+        cancel: bool,
+    ) -> Result<u64, OpError> {
+        stream_extract_file(
+            reader,
+            dest,
+            declared,
+            &AtomicBool::new(cancel),
+            &mut |_| {},
+            &mut JobProgress::default(),
+            &OpReport::default(),
+            "x",
+        )
+    }
+
+    #[test]
+    fn stream_extract_retries_interrupted_reads() {
+        let root = TempRoot::new("interrupted");
+        let dest = root.join("sub/a.txt");
+        let mut reader = FlakyReader {
+            steps: vec![
+                Ok(b"ab"),
+                Err(io::Error::from(io::ErrorKind::Interrupted)),
+                Ok(b"cd"),
+            ],
+        };
+        assert_eq!(stream_to(&mut reader, &dest, Some(4), false).unwrap(), 4);
+        assert_eq!(fs::read(&dest).unwrap(), b"abcd");
+        assert_eq!(names_in(&root.join("sub")), ["a.txt"]);
+    }
+
+    /// 超過宣告大小、讀取失敗與取消都不可破壞既有檔案，也不可留下暫存檔。
+    #[test]
+    fn stream_extract_failure_keeps_existing_file_and_cleans_temp() {
+        let root = TempRoot::new("stream_fail");
+        let dest = root.join("a.txt");
+        fs::write(&dest, "old").unwrap();
+
+        let err = stream_to(&mut &b"too long"[..], &dest, Some(3), false).unwrap_err();
+        assert!(matches!(err, OpError::Io(e) if e.kind() == io::ErrorKind::InvalidData));
+
+        let mut broken = FlakyReader {
+            steps: vec![Ok(b"new"), Err(io::Error::other("disk error"))],
+        };
+        let err = stream_to(&mut broken, &dest, None, false).unwrap_err();
+        assert!(matches!(err, OpError::Io(e) if e.to_string() == "disk error"));
+
+        let err = stream_to(&mut &b"new"[..], &dest, None, true).unwrap_err();
+        assert!(matches!(err, OpError::Cancelled(_)));
+
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "old");
+        assert_eq!(names_in(&root.0), ["a.txt"]);
+    }
+
+    // ---- 7z ----
+
+    #[test]
+    fn sevenz_handles_empty_entries_and_missing_names() {
+        let root = TempRoot::new("7z_empty");
+        let src = root.dir("src");
+        fs::write(src.join("empty.txt"), "").unwrap();
+        fs::write(src.join("a.txt"), "aaa").unwrap();
+        fs::write(src.join("b.txt"), "bbbb").unwrap();
+        let archive = root.join("t.7z");
+        pack_7z(
+            &archive,
+            &[
+                dir_item(&src, "void/"),
+                file_item(&src.join("empty.txt"), "empty.txt"),
+                file_item(&src.join("a.txt"), "a.txt"),
+                file_item(&src.join("b.txt"), "b.txt"),
+            ],
+        );
+
+        assert_eq!(
+            read_7z_entry(&archive, "b.txt", None).unwrap().bytes,
+            b"bbbb"
+        );
+        assert!(
+            read_7z_entry(&archive, "empty.txt", None)
+                .unwrap()
+                .bytes
+                .is_empty()
+        );
+        let missing = read_7z_entry(&archive, "nope.txt", None).err().unwrap();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+
+        // 只選其中幾項：未選的不可寫出，空檔與空資料夾也要建立。
+        let out = root.dir("out");
+        let names = ["void/", "empty.txt", "b.txt"];
+        let report = extract_7z(&archive, &names, &out, ConflictPolicy::Overwrite).unwrap();
+        assert_eq!((report.copied_files, report.copied_bytes), (2, 4));
+        assert_eq!(names_in(&out), ["b.txt", "empty.txt", "void"]);
+        assert!(out.join("void").is_dir());
+        assert_eq!(fs::read(out.join("b.txt")).unwrap(), b"bbbb");
+    }
+
+    #[test]
+    fn sevenz_skip_policy_keeps_existing_and_extracts_the_rest() {
+        let root = TempRoot::new("7z_skip");
+        let src = root.dir("src");
+        fs::write(src.join("a.txt"), "new a").unwrap();
+        fs::write(src.join("b.txt"), "new b").unwrap();
+        let archive = root.join("t.7z");
+        pack_7z(
+            &archive,
+            &[
+                file_item(&src.join("a.txt"), "a.txt"),
+                file_item(&src.join("b.txt"), "b.txt"),
+            ],
+        );
+        let out = root.dir("out");
+        fs::write(out.join("a.txt"), "mine").unwrap();
+        let report = extract_7z(&archive, &["a.txt", "b.txt"], &out, ConflictPolicy::Skip).unwrap();
+        assert_eq!((report.copied_files, report.skipped), (1, 1));
+        assert_eq!(fs::read_to_string(out.join("a.txt")).unwrap(), "mine");
+        assert_eq!(fs::read_to_string(out.join("b.txt")).unwrap(), "new b");
+    }
+
+    /// 檔案寫到一半取消：要立即回報取消，不可當成一般錯誤。
+    #[test]
+    fn sevenz_pack_cancelled_midway_reports_cancelled() {
+        let root = TempRoot::new("7z_cancel");
+        let src = root.join("big.bin");
+        fs::write(&src, vec![7u8; 1024 * 1024]).unwrap();
+        let cancel = AtomicBool::new(false);
+        let result = write_7z_items(
+            &root.join("t.7z"),
+            &[file_item(&src, "big.bin")],
+            false,
+            "",
+            &cancel,
+            &mut |p| {
+                if p.bytes_done > 0 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+            &mut JobProgress::default(),
+            &mut OpReport::default(),
+        );
+        assert!(matches!(result, Err(OpError::Cancelled(_))));
+    }
+
+    // ---- tar.zst ----
+
+    /// 連結、`..` 與絕對路徑項目不可列出、讀取或寫到目標目錄之外。
+    #[test]
+    fn tar_zst_ignores_links_and_unsafe_names() {
+        let root = TempRoot::new("tar_unsafe");
+        let archive = root.join("t.tar.zst");
+        let file = tar::EntryType::Regular;
+        write_raw_tar_zst(
+            &archive,
+            &[
+                ("../escape.txt", file, b"bad"),
+                ("/abs.txt", file, b"bad"),
+                ("sub/../../escape2.txt", file, b"bad"),
+                ("link.txt", tar::EntryType::Symlink, b""),
+                ("hard.txt", tar::EntryType::Link, b""),
+                ("ok.txt", file, b"good"),
+            ],
+        );
+        let names: Vec<String> = list_tar_zst_entries(&archive)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.inner)
+            .collect();
+        assert_eq!(names, ["ok.txt"]);
+        let err = read_tar_zst_entry(&archive, "link.txt", None)
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        let out = root.dir("out");
+        let all = [
+            "../escape.txt",
+            "/abs.txt",
+            "sub/../../escape2.txt",
+            "link.txt",
+            "hard.txt",
+            "ok.txt",
+        ];
+        let report = extract_tar(&archive, &all, &out, ConflictPolicy::Overwrite).unwrap();
+        assert_eq!(report.copied_files, 1);
+        assert_eq!(names_in(&out), ["ok.txt"]);
+        assert_eq!(names_in(&root.0), ["out", "t.tar.zst"]);
+    }
+
+    /// 封存檔的資料夾與磁碟上的同名檔案衝突：Skip 保留檔案，Overwrite 換成資料夾。
+    #[test]
+    fn tar_zst_conflicts_follow_policy() {
+        let root = TempRoot::new("tar_conflict");
+        let archive = root.join("t.tar.zst");
+        write_raw_tar_zst(
+            &archive,
+            &[
+                ("d/", tar::EntryType::Directory, b""),
+                ("a.txt", tar::EntryType::Regular, b"new"),
+            ],
+        );
+        let out = root.dir("out");
+        fs::write(out.join("d"), "a file").unwrap();
+        fs::write(out.join("a.txt"), "old").unwrap();
+
+        let report = extract_tar(&archive, &["d/", "a.txt"], &out, ConflictPolicy::Skip).unwrap();
+        assert_eq!((report.copied_files, report.skipped), (0, 2));
+        assert_eq!(fs::read_to_string(out.join("d")).unwrap(), "a file");
+        assert_eq!(fs::read_to_string(out.join("a.txt")).unwrap(), "old");
+
+        let names = ["d/", "a.txt"];
+        let report = extract_tar(&archive, &names, &out, ConflictPolicy::Overwrite).unwrap();
+        assert_eq!((report.copied_files, report.skipped), (1, 0));
+        assert!(out.join("d").is_dir());
+        assert_eq!(fs::read_to_string(out.join("a.txt")).unwrap(), "new");
+        assert_eq!(names_in(&out), ["a.txt", "d"]);
+    }
+
+    #[test]
+    fn tar_zst_cancel_and_truncated_archive_keep_existing_file() {
+        let root = TempRoot::new("tar_damaged");
+        let archive = root.join("t.tar.zst");
+        // 不易壓縮的內容，截斷才會落在檔案資料中間。
+        let mut seed = 1u32;
+        let data: Vec<u8> = (0..300_000)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        write_raw_tar_zst(&archive, &[("a.bin", tar::EntryType::Regular, &data)]);
+        let out = root.dir("out");
+        fs::write(out.join("a.bin"), "old").unwrap();
+
+        let cancelled = extract_tar_zst_controlled(
+            &archive,
+            &sels(&["a.bin"]),
+            &out,
+            ConflictPolicy::Overwrite,
+            &AtomicBool::new(true),
+            &mut |_| {},
+        );
+        assert!(matches!(cancelled, Err(OpError::Cancelled(_))));
+
+        let bytes = fs::read(&archive).unwrap();
+        fs::write(&archive, &bytes[..bytes.len() / 2]).unwrap();
+        let damaged = extract_tar(&archive, &["a.bin"], &out, ConflictPolicy::Overwrite);
+        assert!(matches!(damaged, Err(OpError::Io(_))));
+
+        assert_eq!(fs::read_to_string(out.join("a.bin")).unwrap(), "old");
+        assert_eq!(names_in(&out), ["a.bin"]);
+    }
+
+    /// 打包途中取消必須很快結束。
+    #[test]
+    fn tar_zst_pack_cancelled_midway_reports_cancelled() {
+        use std::sync::{Arc, mpsc};
+
+        let root = TempRoot::new("tar_cancel");
+        let src = root.join("big.bin");
+        fs::write(&src, vec![7u8; 1024 * 1024]).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let worker = {
+            let cancel = cancel.clone();
+            let (temp, item) = (root.join("t.tmp"), file_item(&src, "big.bin"));
+            std::thread::spawn(move || {
+                let mut fired = false;
+                let result = write_tar_zst_items(
+                    &temp,
+                    &[item],
+                    true,
+                    &cancel,
+                    &mut |p| {
+                        if p.bytes_done > 0 && !fired {
+                            fired = true;
+                            cancel.store(true, Ordering::Relaxed);
+                        }
+                    },
+                    &mut JobProgress::default(),
+                    &mut OpReport::default(),
+                );
+                let _ = tx.send(matches!(result, Err(OpError::Cancelled(_))));
+            })
+        };
+        let outcome = rx.recv_timeout(Duration::from_secs(5));
+        // 逾時的話清掉取消旗標，讓卡住的執行緒能結束。
+        cancel.store(false, Ordering::Relaxed);
+        worker.join().unwrap();
+        assert_eq!(outcome, Ok(true), "取消後 5 秒內沒有回報已取消");
+    }
+
+    /// 掃描後檔案又變大或變小（例如寫入中的記錄檔）：必須回報錯誤，不可留下損壞的封存檔。
+    #[test]
+    fn tar_zst_pack_rejects_file_changed_after_scan() {
+        let root = TempRoot::new("tar_changed");
+        let src = root.join("log.txt");
+        fs::write(&src, vec![b'x'; 2000]).unwrap();
+        for scanned in [0, 1, 1999, 2000, 2001, 5000] {
+            let mut item = file_item(&src, "log.txt");
+            item.size = scanned;
+            let packed = write_tar_zst_items(
+                &root.join("t.tar.zst"),
+                &[item],
+                true,
+                &AtomicBool::new(false),
+                &mut |_| {},
+                &mut JobProgress::default(),
+                &mut OpReport::default(),
+            );
+            if scanned == 2000 {
+                packed.unwrap();
+            } else {
+                assert!(
+                    matches!(&packed, Err(OpError::Io(e)) if e.kind() == io::ErrorKind::InvalidData),
+                    "掃描時 {scanned} bytes：{packed:?}"
+                );
+            }
+        }
+    }
+
+    // ---- 單檔 .zst ----
+
+    #[test]
+    fn zst_selection_name_and_skip_rules() {
+        let root = TempRoot::new("zst_rules");
+        let archive = root.join("notes.txt.zst");
+        fs::write(&archive, zstd::encode_all(&b"new"[..], 3).unwrap()).unwrap();
+        let out = root.dir("out");
+        let extract = |name: &str, policy| {
+            extract_zst_controlled(
+                &archive,
+                &sels(&[name]),
+                &out,
+                policy,
+                &AtomicBool::new(false),
+                &mut |_| {},
+            )
+            .unwrap()
+        };
+
+        assert_eq!(
+            extract("other.txt", ConflictPolicy::Overwrite).copied_files,
+            0
+        );
+        assert!(names_in(&out).is_empty());
+
+        fs::write(out.join("notes.txt"), "old").unwrap();
+        assert_eq!(extract("notes.txt", ConflictPolicy::Skip).skipped, 1);
+        assert_eq!(fs::read_to_string(out.join("notes.txt")).unwrap(), "old");
+        assert_eq!(
+            extract("notes.txt", ConflictPolicy::Overwrite).copied_files,
+            1
+        );
+        assert_eq!(fs::read_to_string(out.join("notes.txt")).unwrap(), "new");
+
+        let err = read_zst_entry(&archive, "other.txt", None).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    // ---- RAR 外部工具 ----
+
+    #[test]
+    fn rar_parsers_tolerate_odd_fields_and_missing_trailing_blank() {
+        let rar = parse_rar_lt_output(
+            "Name: dir\\a: b.txt\nType: File\nSize: ?\nmtime: broken\n\nName: last.txt\nSize: 7",
+        );
+        // 名稱含冒號的項目無法安全寫出，視為無效；最後一筆沒有空行也要收錄。
+        assert_eq!(rar.len(), 1);
+        assert_eq!((rar[0].inner.as_str(), rar[0].size), ("last.txt", 7));
+
+        let seven = parse_7z_slt_output(
+            "Path = ignored.rar\n----------\nPath = dir\nAttributes = D_ drwxr-xr-x\nSize = 9\n\nPath = dir\\k = v.txt\nSize = bad\nModified = 2026",
+        );
+        assert_eq!(seven.len(), 2);
+        assert!(seven[0].is_dir);
+        assert_eq!(seven[0].size, 0);
+        // 只在第一個 `=` 切開，反斜線正規化為 `/`。
+        assert_eq!(seven[1].inner, "dir/k = v.txt");
+        assert!(!seven[1].is_dir);
+        assert_eq!(seven[1].size, 0);
+        assert!(seven[1].modified.is_none());
+    }
+
+    #[test]
+    fn iso_datetime_rejects_malformed_text() {
+        for ok in ["2026-01-15 10:20", " 2026-01-15 10:20:30.1234567 "] {
+            assert!(parse_iso_datetime(ok).is_some(), "{ok}");
+        }
+        for bad in [
+            "",
+            "2026-01-15",
+            "2026-01-15T10:20:30",
+            "2026-xx-15 10:20:30",
+        ] {
+            assert!(parse_iso_datetime(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn cli_arguments_and_passwords_are_sanitized() {
+        assert_eq!(safe_cli_arg(Path::new("-hp.rar")), "./-hp.rar");
+        assert_eq!(safe_cli_arg(Path::new("a-b.rar")), "a-b.rar");
+        assert!(validate_password("p@ss word").is_ok());
+        for bad in ["a\0b", "a\nb", "a\rb"] {
+            assert!(validate_password(bad).is_err());
+        }
+    }
+
+    /// 只檢查明確指定的路徑；自動偵測的結果依機器而異。
+    #[test]
+    fn configured_rar_tools_are_preferred() {
+        let root = TempRoot::new("rar_tools");
+        let (rar, unrar) = (root.join("my-rar"), root.join("my-unrar"));
+        fs::write(&rar, "").unwrap();
+        fs::write(&unrar, "").unwrap();
+        let mut tools = ExternalArchiveTools {
+            rar_path: format!("  {}  ", rar.display()),
+            unrar_path: unrar.display().to_string(),
+        };
+        assert_eq!(detect_rar_packer(&tools), Some(rar.clone()));
+        assert_eq!(
+            detect_rar_extractor(&tools),
+            Some((RarExtractorKind::Unrar, unrar))
+        );
+        tools.unrar_path = root.join("missing").display().to_string();
+        assert_eq!(
+            detect_rar_extractor(&tools),
+            Some((RarExtractorKind::Rar, rar))
+        );
+        // 指定的 rar 不存在時不可默默改用別的程式。
+        tools.rar_path = root.join("missing").display().to_string();
+        assert_eq!(detect_rar_packer(&tools), None);
+    }
+
+    #[test]
+    fn staged_files_are_collected_with_parents_first() {
+        let root = TempRoot::new("staged");
+        let sub = root.dir("Sub");
+        root.dir("empty");
+        fs::write(sub.join("x.txt"), "x").unwrap();
+        fs::write(root.join("a.txt"), "a").unwrap();
+        let mut out = Vec::new();
+        collect_staged_files(&root.0, &root.0, &mut out).unwrap();
+        let got: Vec<(PathBuf, bool)> = out.into_iter().map(|(_, rel, dir)| (rel, dir)).collect();
+        assert_eq!(
+            got,
+            [
+                (PathBuf::from("a.txt"), false),
+                (PathBuf::from("empty"), true),
+                (PathBuf::from("Sub"), true),
+                (Path::new("Sub").join("x.txt"), false),
+            ]
+        );
+    }
+
+    /// 啟動系統殼層執行 `script`，輸出接到管線。
+    fn spawn_shell(windows: &str, unix: &str) -> std::process::Child {
+        let mut cmd = if cfg!(windows) {
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/D", "/C", windows]);
+            cmd
+        } else {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", unix]);
+            cmd
+        };
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn child_output_reports_exit_status_and_truncation() {
+        let ok = spawn_shell("echo hello", "echo hello");
+        let data = read_child_stdout_limited(ok, "tool", None).unwrap();
+        assert_eq!(String::from_utf8_lossy(&data.bytes).trim(), "hello");
+
+        let cut = spawn_shell("echo hello", "echo hello");
+        let data = read_child_stdout_limited(cut, "tool", Some(2)).unwrap();
+        assert_eq!(data.bytes, b"he");
+        assert!(data.truncated);
+
+        // 失敗時不可把空輸出當成空檔，錯誤要帶出 stderr。
+        let failed = spawn_shell("echo broken 1>&2 & exit 3", "echo broken 1>&2; exit 3");
+        let err = read_child_stdout_limited(failed, "tool", None)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("broken"), "{err}");
+    }
+
+    #[test]
+    fn waiting_child_can_be_cancelled() {
+        let child = spawn_shell("ping -n 30 127.0.0.1", "exec sleep 30");
+        let started = std::time::Instant::now();
+        let result = wait_child_cancellable(child, &AtomicBool::new(true), &OpReport::default());
+        assert!(matches!(result, Err(OpError::Cancelled(_))));
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// 外部工具每個檔案印一行；檔案很多時輸出會超過管線緩衝區。
+    #[test]
+    fn waiting_child_drains_large_output() {
+        use std::sync::{Arc, mpsc};
+
+        let line = "Extracting  some/long/path/inside/the/archive/file.txt  OK";
+        let child = spawn_shell(
+            &format!("for /L %i in (1,1,4000) do @echo {line}"),
+            &format!("i=0; while [ $i -lt 4000 ]; do echo '{line}'; i=$((i+1)); done"),
+        );
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let worker = {
+            let cancel = cancel.clone();
+            std::thread::spawn(move || {
+                let result = wait_child_cancellable(child, &cancel, &OpReport::default());
+                let _ = tx.send(result.map(|o| o.stdout.len()).ok());
+            })
+        };
+        let outcome = rx.recv_timeout(Duration::from_secs(10));
+        // 逾時的話用取消旗標終止子行程。
+        cancel.store(true, Ordering::Relaxed);
+        worker.join().unwrap();
+        assert!(
+            matches!(outcome, Ok(Some(len)) if len >= 4000 * line.len()),
+            "10 秒內沒有結束：{outcome:?}"
+        );
     }
 }

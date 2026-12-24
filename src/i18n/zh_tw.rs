@@ -865,6 +865,7 @@ pub const ENTRIES: &[(&str, &str)] = &[
         "Archive entry is larger than declared: {}",
         "壓縮檔項目大於宣告的大小：{}",
     ),
+    ("File changed while packing: {}", "壓縮期間檔案有變動：{}"),
     (
         "Refusing to extract through a link: {}",
         "拒絕透過連結解壓縮：{}",
