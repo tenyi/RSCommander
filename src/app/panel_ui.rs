@@ -2,7 +2,7 @@
 //!
 //! 繪製時只收集互動結果，全部畫完後才由 `App::panel_ui` 依序套用。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, Align, Color32, Key, Layout, RichText, Stroke, TextStyle, Vec2};
 use egui_extras::{Column, TableBuilder, TableRow};
@@ -259,6 +259,7 @@ fn render_path_bar(
             actions.push(Action::Forward { panel: panel_idx });
         }
         if prefs.show_drive_bar {
+            let home = std::env::home_dir();
             for drive in drives {
                 let label = drive.root.trim_end_matches(['\\', '/']);
                 let label = if label.is_empty() { "/" } else { label };
@@ -267,7 +268,12 @@ fn render_path_bar(
                     .rsplit(['/', '\\'])
                     .find(|s| !s.is_empty())
                     .unwrap_or(label);
-                if skin::bar_button(ui, icons, Some(Icon::Drive), label, Tone::Silver, label)
+                let (icon, label) = if home.as_deref() == Some(Path::new(&drive.root)) {
+                    (Icon::Folder, tr!("Home"))
+                } else {
+                    (Icon::Drive, label)
+                };
+                if skin::bar_button(ui, icons, Some(icon), label, Tone::Silver, label)
                     .on_hover_text(format!("{} ({})", drive.root, drive.kind))
                     .clicked()
                 {

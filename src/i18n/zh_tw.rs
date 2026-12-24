@@ -821,6 +821,7 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ),
     ("Removable", "卸除式"),
     ("Fixed", "固定式"),
+    ("Home", "家目錄"),
     ("Network", "網路"),
     ("CD-ROM", "光碟機"),
     ("RAM disk", "RAM 磁碟"),

@@ -973,10 +973,15 @@ function run(argv) {
         }
     }
 
-    /// 掛載點：根目錄 + macOS `/Volumes/*`（略過指回 `/` 的開機磁碟連結）、
+    /// 掛載點：根目錄 + macOS 家目錄與 `/Volumes/*`（略過指回 `/` 的開機磁碟連結與系統隱藏的磁碟區）、
     /// Linux `/run/media/<user>/*`（Arch、Fedora）、`/media/<user>/*`（Debian、Ubuntu）與 `/mnt/*`。
     pub fn drives() -> Vec<DriveInfo> {
         let mut out = vec![drive("/".to_string(), tr!("Fixed"))];
+        if cfg!(target_os = "macos")
+            && let Some(home) = std::env::home_dir()
+        {
+            out.push(drive(home.display().to_string(), tr!("Home")));
+        }
         let root_dev = device_of(Path::new("/"));
         for base in ["/Volumes", "/mnt"] {
             push_mounts(&mut out, Path::new(base), &[root_dev]);
@@ -998,8 +1003,23 @@ function run(argv) {
 
     fn push_mounts(out: &mut Vec<DriveInfo>, base: &Path, exclude: &[Option<u64>]) {
         for mount in mounted_dirs(base, exclude) {
+            #[cfg(target_os = "macos")]
+            if is_nobrowse(&mount) {
+                continue;
+            }
             out.push(drive(format!("{}/", mount.display()), tr!("Volume")));
         }
+    }
+
+    /// 磁碟區是否以 `nobrowse` 掛載（例如 Recovery）；Finder 同樣不顯示這類磁碟區。
+    #[cfg(target_os = "macos")]
+    pub(super) fn is_nobrowse(path: &Path) -> bool {
+        let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        let ok = unsafe { libc::statfs(c_path.as_ptr(), &mut st) } == 0;
+        ok && st.f_flags & libc::MNT_DONTBROWSE as u32 != 0
     }
 
     /// `base` 底下裝置不在 `exclude` 內的資料夾，依名稱排序。
@@ -1454,6 +1474,25 @@ mod tests {
         let (free, total) = free_space(&std::env::temp_dir()).expect("free space");
         assert!(total > 0 && free <= total);
         assert!(!drives().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn drives_offer_home_and_hide_nobrowse_volumes() {
+        use std::path::Path;
+        // `/dev` 一律以 nobrowse 掛載，`/` 則否。
+        assert!(unix_impl::is_nobrowse(Path::new("/dev")));
+        assert!(!unix_impl::is_nobrowse(Path::new("/")));
+
+        let drives = drives();
+        let home = std::env::home_dir().unwrap();
+        assert!(drives.iter().any(|d| Path::new(&d.root) == home));
+        assert!(
+            drives
+                .iter()
+                .filter(|d| d.root.starts_with("/Volumes/"))
+                .all(|d| !unix_impl::is_nobrowse(Path::new(&d.root)))
+        );
     }
 
     #[cfg(not(windows))]
