@@ -42,9 +42,9 @@
   - **ZIP（`.zip`）**：`zip` crate（Stored / Deflate），支持跨平台文件名编码检测（UTF-8 / `chardetng` Big5 / GBK / Shift-JIS / CP437）、Unicode NFC 规范化与 `__MACOSX` 过滤；可浏览、查看与解压加密 ZIP（AES / ZipCrypto，密码只存于内存），也可创建 AES-256 加密 ZIP（只加密内容，文件名仍可见）。
   - **7z（`.7z`）**：`sevenz-rust2` 纯 Rust 支持浏览、单文件读取、解压与压缩（LZMA2 / COPY，支持可选 AES-256 密码加密）；可打开与解压加密 7z，包括文件名列表也加密的文件（密码只存于内存）。
   - **tar.zst / zst（`.tar.zst` / `.tzst` / `.zst`）**：`zstd` + `tar` 纯 Rust 支持压缩包浏览、单文件读取、解压与压缩。
-- **RAR（`.rar`）外部工具策略**（遵循 Total Commander 惯例）：
+- **RAR（`.rar`）**：
   - **压缩与加密**：通过外部 `rar` 程序执行（支持 `-hp` 文件头与数据加密，可在「设置 > 压缩与归档」指定路径或自动检测）。
-  - **浏览与解压**：优先使用外部 `unrar` / `rar`，系统没有外部程序时自动回退到开源解压工具（依次检测 `unar`、`7z` / `7zz`、`bsdtar`）。
+  - **浏览与解压**：默认使用内置的 `unrar-rs`（支持 RAR4 / RAR5、加密、固实与分卷），也可在「设置 > 压缩与归档」改用外部 `unrar` / `rar`（不支持加密的 RAR）。
 - **安全防护**：所有压缩包解压均强制执行 zip-slip 路径规范化检查、禁止穿越已有 symlink 父目录并检查声明大小上限；写入压缩包时先写临时文件再原子替换，取消或失败不会破坏已有文件。
 
 ### 独立 Lister 窗口与 Quick View（F3 / Ctrl+Q）
@@ -195,6 +195,7 @@ src/
     rename.rs       批量重命名规则与两阶段执行
     archive.rs      统一压缩包入口与 ZIP 实现（编码检测、NFC 规范化、zip-slip 防护）
     archive_ext.rs  7z（sevenz-rust2）、tar.zst / zst（zstd + tar）与外部 RAR 后端
+    rar_builtin.rs  内置 RAR 读取后端（unrar-rs）
     checksum.rs     SHA-256 / MD5 创建与验证
     split.rs        文件分割与合并（.001/.crc + CRC-32）
     search.rs       递归文件名／内容／高级条件搜索
@@ -219,5 +220,5 @@ src/
 
 ## 许可与贡献
 
-- 许可：[MIT License](LICENSE)。
+- 许可：[MIT License](LICENSE)。内置 RAR 功能使用的 `unrar-rs` 另附 unRAR 许可限制，见 [licenses/unrar-rs.txt](licenses/unrar-rs.txt)。
 - 贡献：项目尚在早期阶段，暂不接受外部 Pull Request（仅协作者可创建）；待项目成熟后再开放。欢迎通过 Issues 反馈问题。

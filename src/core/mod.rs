@@ -9,6 +9,7 @@ pub mod format;
 pub mod listing;
 pub mod ops;
 pub mod platform;
+mod rar_builtin;
 pub mod remote;
 pub mod rename;
 pub mod search;

@@ -754,8 +754,10 @@ pub struct Config {
     pub extract_to_subfolder: bool,
     /// 外部 `rar` 執行檔路徑（壓縮／加密用，留空則自動偵測）。
     pub rar_path: String,
-    /// 外部 `unrar` 執行檔路徑（瀏覽／解壓用，留空則自動偵測，無外部程式時退回開源工具）。
+    /// 外部 `unrar` 執行檔路徑（瀏覽／解壓用，留空則自動偵測）。
     pub unrar_path: String,
+    /// 瀏覽與解壓 RAR 改用外部 `unrar`/`rar`；false 為內建。
+    pub external_rar: bool,
     /// 快速鍵預設配置方案（Total Commander 或 macOS）。
     pub keymap_preset: KeymapPreset,
     /// 自訂快速鍵：(指令識別字, 以空白分隔的按鍵)，只含與目前方案預設不同的指令。
@@ -861,6 +863,7 @@ impl Default for Config {
             extract_to_subfolder: false,
             rar_path: String::new(),
             unrar_path: String::new(),
+            external_rar: false,
             keymap_preset: KeymapPreset::default(),
             shortcuts: Vec::new(),
             hotlist: Vec::new(),
@@ -1169,6 +1172,7 @@ impl Config {
                 "extract_to_subfolder" => cfg.extract_to_subfolder = flag,
                 "rar_path" => cfg.rar_path = value,
                 "unrar_path" => cfg.unrar_path = value,
+                "external_rar" => cfg.external_rar = flag,
                 "keymap_preset" => cfg.keymap_preset = KeymapPreset::from_code(&value),
                 "right_active" => {
                     if let Some(v) = index {
@@ -1456,6 +1460,7 @@ impl Config {
         bool_line(&mut out, "extract_to_subfolder", self.extract_to_subfolder);
         out.push_str(&format!("rar_path={}\n", encode_value(&self.rar_path)));
         out.push_str(&format!("unrar_path={}\n", encode_value(&self.unrar_path)));
+        bool_line(&mut out, "external_rar", self.external_rar);
         out.push_str(&format!("keymap_preset={}\n", self.keymap_preset.code()));
         for (id, keys) in &self.shortcuts {
             out.push_str(&format!("shortcut.{id}={}\n", encode_value(keys)));
@@ -1699,6 +1704,7 @@ mod tests {
             extract_to_subfolder: true,
             rar_path: "/opt/homebrew/bin/rar".to_string(),
             unrar_path: "/opt/homebrew/bin/unrar".to_string(),
+            external_rar: true,
             hotlist: vec![
                 HotlistItem {
                     title: "Projects".to_string(),
@@ -1783,6 +1789,7 @@ mod tests {
         assert!(parsed.extract_to_subfolder);
         assert_eq!(parsed.rar_path, "/opt/homebrew/bin/rar");
         assert_eq!(parsed.unrar_path, "/opt/homebrew/bin/unrar");
+        assert!(parsed.external_rar);
         assert_eq!(parsed.hotlist.len(), 2);
         assert_eq!(parsed.hotlist[0].title, "Projects");
         assert_eq!(parsed.hotlist[0].path, "/tmp/projects");

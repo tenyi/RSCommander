@@ -886,6 +886,7 @@ impl App {
         set_external_archive_tools(ExternalArchiveTools {
             rar_path: prefs.rar_path.clone(),
             unrar_path: prefs.unrar_path.clone(),
+            external_rar: prefs.external_rar,
         });
 
         let left_tabs = make_tabs(&cfg.left_tabs, &startup.left, &prefs.default_left_path);
@@ -1117,6 +1118,7 @@ impl App {
             extract_to_subfolder: self.prefs.extract_to_subfolder,
             rar_path: self.prefs.rar_path.clone(),
             unrar_path: self.prefs.unrar_path.clone(),
+            external_rar: self.prefs.external_rar,
             keymap_preset: self.keymap.preset(),
             shortcuts: self.keymap.overrides(),
             hotlist: self.hotlist.clone(),
@@ -7071,6 +7073,7 @@ impl App {
                 set_external_archive_tools(ExternalArchiveTools {
                     rar_path: self.prefs.rar_path.clone(),
                     unrar_path: self.prefs.unrar_path.clone(),
+                    external_rar: self.prefs.external_rar,
                 });
                 if clear_history {
                     self.cmd_history.clear();
@@ -11643,6 +11646,26 @@ mod tests {
             harness.step();
         }
 
+        // Archives 分頁可切換成外部 unrar/rar。
+        if let Some(Modal::Settings(dialog)) = harness.state_mut().modal.as_mut() {
+            assert!(!dialog.settings.prefs.external_rar);
+            dialog.tab = SettingsTab::Archives;
+        }
+        for _ in 0..3 {
+            harness.step();
+        }
+        harness.get_by_value("Built-in").click();
+        for _ in 0..3 {
+            harness.step();
+        }
+        harness.get_by_label("External unrar/rar").click();
+        for _ in 0..3 {
+            harness.step();
+        }
+        if let Some(Modal::Settings(dialog)) = &harness.state().modal {
+            assert!(dialog.settings.prefs.external_rar);
+        }
+
         // 修改跨分頁設定，再切到 Archives 按「Restore defaults」，驗證只還原 Archives 分頁。
         if let Some(Modal::Settings(dialog)) = harness.state_mut().modal.as_mut() {
             dialog.settings.prefs.natural_sort = true;
@@ -11665,6 +11688,7 @@ mod tests {
         if let Some(Modal::Settings(dialog)) = &harness.state().modal {
             // Archives 分頁應已還原，其他分頁保持原修改值。
             assert!(!dialog.settings.prefs.extract_to_subfolder);
+            assert!(!dialog.settings.prefs.external_rar);
             assert_eq!(
                 dialog.settings.prefs.archive_open_action,
                 ArchiveOpenAction::Browse

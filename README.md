@@ -42,9 +42,9 @@
   - **ZIP（`.zip`）**：`zip` crate（Stored / Deflate），支援跨平台檔名編碼偵測（UTF-8 / `chardetng` Big5/GBK/Shift-JIS / CP437）、Unicode NFC 正規化與 `__MACOSX` 過濾；可瀏覽、檢視與解壓加密 ZIP（AES / ZipCrypto，密碼只存於記憶體），也可建立 AES-256 加密 ZIP（只加密內容，檔名仍可見）。
   - **7z（`.7z`）**：`sevenz-rust2` 純 Rust 支援瀏覽、單檔讀取、解壓與壓縮（LZMA2 / COPY，支援選填 AES-256 密碼加密）；可開啟與解壓加密 7z，包含檔名清單也加密的檔案（密碼只存於記憶體）。
   - **tar.zst / zst（`.tar.zst` / `.tzst` / `.zst`）**：`zstd` + `tar` 純 Rust 支援封存瀏覽、單檔讀取、解壓與壓縮。
-- **RAR（`.rar`）外部工具策略**（遵循 Total Commander 慣例）：
+- **RAR（`.rar`）**：
   - **壓縮與加密**：透過外部 `rar` 程式執行（支援 `-hp` 檔頭與資料加密，可於「設定 > 壓縮與封存」指定路徑或自動偵測）。
-  - **瀏覽與解壓**：優先使用外部 `unrar` / `rar`，系統無外部程式時自動退回開源解壓工具（依序偵測 `unar`、`7z`/`7zz`、`bsdtar`）。
+  - **瀏覽與解壓**：預設使用內建的 `unrar-rs`（支援 RAR4 / RAR5、加密、固實與分割檔），也可在「設定 > 壓縮與封存」改用外部 `unrar` / `rar`（不支援加密的 RAR）。
 - **安全防護**：所有封存解壓均強制執行 zip-slip 路徑正規化檢查、禁止穿越既有 symlink 父目錄與宣告大小上限檢查；寫入封存先寫暫存檔再原子替換，取消或失敗不破壞既有檔案。
 
 ### 獨立 Lister 視窗與 Quick View（F3 / Ctrl+Q）
@@ -208,6 +208,7 @@ src/
     rename.rs       多重改名規則與兩階段執行
     archive.rs      統一封存入口與 ZIP 實作（編碼偵測、NFC 正規化、zip-slip 防護）
     archive_ext.rs  7z（sevenz-rust2）、tar.zst / zst（zstd + tar）與外部 RAR 後端
+    rar_builtin.rs  內建 RAR 讀取後端（unrar-rs）
     checksum.rs     SHA-256 / MD5 建立與驗證
     split.rs        檔案分割與合併（.001/.crc + CRC-32）
     search.rs       遞迴檔名／內容／進階條件搜尋
@@ -232,5 +233,5 @@ src/
 
 ## 授權與貢獻
 
-- 授權：[MIT License](LICENSE)。
+- 授權：[MIT License](LICENSE)。內建 RAR 功能使用的 `unrar-rs` 另附 unRAR 授權限制，見 [licenses/unrar-rs.txt](licenses/unrar-rs.txt)。
 - 貢獻：專案尚在早期階段，暫不接受外部 Pull Request（僅協作者可建立）；待專案成熟後再開放。歡迎透過 Issues 回報問題。

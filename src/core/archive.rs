@@ -19,13 +19,14 @@ use zip::{CompressionMethod, ZipWriter};
 
 use super::archive_ext;
 pub use super::archive_ext::{
-    ExternalArchiveTools, RarExtractorKind, detect_rar_extractor, detect_rar_packer,
-    external_archive_tools, rar_tool_status_summary, set_external_archive_tools,
+    ExternalArchiveTools, detect_rar_extractor, detect_rar_packer, external_archive_tools,
+    rar_tool_status_summary, set_external_archive_tools,
 };
 use super::entry::{EntryKind, FILE_ATTRIBUTE_DIRECTORY, FileEntry};
 use super::listing::{ListOptions, extension_of, sort_entries};
 use super::ops::{ConflictPolicy, JobProgress, OpError, OpReport, ProgressFn, scan_paths};
 use super::platform::{is_same_or_inside, local_datetime_to_system_time, same_path};
+use super::rar_builtin;
 use super::wildcard::matches_mask;
 
 pub(super) const COPY_BUFFER_BYTES: usize = 64 * 1024;
@@ -163,7 +164,7 @@ pub(super) fn wrong_password_error() -> io::Error {
     )
 }
 
-/// 使用者本次執行期間輸入過的 ZIP / 7z 密碼，以封存檔路徑為鍵。只存於記憶體，不寫入設定或日誌。
+/// 使用者本次執行期間輸入過的 ZIP / 7z / RAR 密碼，以封存檔路徑為鍵。只存於記憶體，不寫入設定或日誌。
 static ARCHIVE_PASSWORDS: LazyLock<RwLock<HashMap<PathBuf, String>>> =
     LazyLock::new(RwLock::default);
 
@@ -202,8 +203,8 @@ pub enum PasswordStatus {
 /// 驗證密碼時最多完整解密的大小；更大的項目只檢查加密檔頭。
 pub(super) const MAX_PASSWORD_PROBE_BYTES: u64 = 4 * 1024 * 1024;
 
-/// 檢查選取的 ZIP / 7z 項目能否解密。`candidate` 為使用者新輸入的密碼，驗證成功即記住；
-/// `None` 或空字串則檢查先前記住的密碼。`selections` 為空時只檢查能否列出檔名（7z 可加密檔名）。
+/// 檢查選取的 ZIP / 7z / RAR 項目能否解密。`candidate` 為使用者新輸入的密碼，驗證成功即記住；
+/// `None` 或空字串則檢查先前記住的密碼。`selections` 為空時只檢查能否列出檔名（7z 與 RAR 可加密檔名）。
 ///
 /// ZipCrypto 檔頭只有 1 byte 可驗證（1/256 誤判），因此挑最小的加密項目完整讀一次以核對 CRC。
 pub fn check_archive_password(
@@ -215,6 +216,10 @@ pub fn check_archive_password(
     match detect_archive_format(zip_path).unwrap_or(ArchiveFormat::Zip) {
         ArchiveFormat::SevenZ => {
             return archive_ext::check_7z_password(zip_path, selections, candidate);
+        }
+        // 外部 unrar/rar 不接受密碼，只有內建後端能解密。
+        ArchiveFormat::Rar if !external_archive_tools().external_rar => {
+            return rar_builtin::check_password(zip_path, selections, candidate);
         }
         ArchiveFormat::Zip if !selections.is_empty() => {}
         _ => return Ok(PasswordStatus::Ready),
