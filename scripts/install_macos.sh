@@ -23,8 +23,8 @@ fi
 
 echo "==> 安裝到 $DEST_APP"
 $SUDO rm -rf "$DEST_APP"
-# ditto 會保留簽章與擴充屬性，比 cp -R 可靠。
-$SUDO ditto "$SRC_APP" "$DEST_APP"
+# 直接搬移，不在 target/macos 多留一份。
+$SUDO mv "$SRC_APP" "$DEST_APP"
 
 echo "==> 驗證安裝結果"
 test -x "$DEST_APP/Contents/MacOS/rscommander"
