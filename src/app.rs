@@ -5221,6 +5221,8 @@ impl App {
                         self.quick_view = None;
                     }
                     self.switch_active_panel();
+                    // egui 也會用 Tab 移動焦點；取消它，否則焦點跑到命令列，方向鍵會失效。
+                    ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
                 }
             }
             Key::Escape => {
@@ -13438,6 +13440,32 @@ mod tests {
 
         drop(harness);
         drop(server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 回歸測試：Tab 換面板時焦點曾跑到命令列，之後方向鍵失效。
+    #[test]
+    fn arrow_keys_still_work_after_tab_switches_panel() {
+        let root = temp_root("tab_focus");
+        std::fs::write(root.join("a.txt"), b"a").unwrap();
+        std::fs::write(root.join("b.txt"), b"b").unwrap();
+        let mut harness = build_harness(&root, &root, &root);
+        harness.step();
+        harness.step();
+        for expected in [RIGHT, LEFT] {
+            harness.key_press(Key::Tab);
+            harness.step();
+            harness.step();
+            assert_eq!(harness.state().active, expected);
+            assert!(!harness.ctx.egui_wants_keyboard_input());
+            let before = harness.state().panels[expected].active_tab().cursor;
+            harness.key_press(Key::ArrowDown);
+            harness.step();
+            harness.step();
+            let after = harness.state().panels[expected].active_tab().cursor;
+            assert_ne!(before, after);
+        }
+        drop(harness);
         let _ = std::fs::remove_dir_all(&root);
     }
 

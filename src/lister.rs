@@ -780,222 +780,228 @@ impl ListerWindow {
         // 頂部工具列＋搜尋列。
         egui::Panel::top(("lister_top", self.id))
             .resizable(false)
-            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(6, 4)))
+            .frame(egui::Frame::new().inner_margin(egui::Margin::same(4)))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if is_loaded {
-                        if has_preview {
-                            let tone = if self.mode == ListerMode::Preview {
-                                Tone::Blue
-                            } else {
-                                Tone::Silver
-                            };
-                            if skin::button_tone(ui, tr!("Preview"), tone).clicked() {
-                                self.mode = ListerMode::Preview;
-                                self.ensure_mode_cache(ui.ctx());
-                            }
-                        }
-                        let text_tone = if self.mode == ListerMode::Text {
-                            Tone::Blue
-                        } else {
-                            Tone::Silver
-                        };
-                        if skin::button_tone(ui, tr!("Text"), text_tone).clicked() {
-                            self.mode = ListerMode::Text;
-                            self.ensure_mode_cache(ui.ctx());
-                            if self.find_open && !self.find_query.is_empty() {
-                                self.sync_search(false);
-                            }
-                        }
-                        let hex_tone = if self.mode == ListerMode::Hex {
-                            Tone::Blue
-                        } else {
-                            Tone::Silver
-                        };
-                        if skin::button_tone(ui, tr!("Hex"), hex_tone).clicked() {
-                            self.mode = ListerMode::Hex;
-                            self.ensure_mode_cache(ui.ctx());
-                        }
-                        ui.separator();
-
-                        if self.mode == ListerMode::Text {
-                            let wrap_tone = if self.word_wrap {
-                                Tone::Blue
-                            } else {
-                                Tone::Silver
-                            };
-                            if skin::button_tone(ui, tr!("Wrap"), wrap_tone).clicked() {
-                                self.word_wrap = !self.word_wrap;
-                            }
-                            let find_tone = if self.find_open {
-                                Tone::Blue
-                            } else {
-                                Tone::Silver
-                            };
-                            if skin::button_tone(ui, tr!("Find"), find_tone).clicked() {
-                                self.find_open = !self.find_open;
-                                if self.find_open {
-                                    self.find_focus_next = true;
-                                    if !self.find_query.is_empty() {
-                                        self.sync_search(false);
-                                    }
+                skin::with_toolbar_background(ui, 4.0, false, |ui| {
+                    ui.horizontal(|ui| {
+                        if is_loaded {
+                            if has_preview {
+                                let tone = if self.mode == ListerMode::Preview {
+                                    Tone::Blue
+                                } else {
+                                    Tone::Silver
+                                };
+                                if skin::button_tone(ui, tr!("Preview"), tone).clicked() {
+                                    self.mode = ListerMode::Preview;
+                                    self.ensure_mode_cache(ui.ctx());
                                 }
                             }
-                        } else if self.mode == ListerMode::Preview
-                            && matches!(&self.doc, ListerDoc::Loaded(loaded) if loaded.is_image)
-                        {
-                            let fit_label = if self.image_fit {
-                                tr!("Fit window")
+                            let text_tone = if self.mode == ListerMode::Text {
+                                Tone::Blue
                             } else {
-                                tr!("Actual size (100%)")
+                                Tone::Silver
                             };
-                            if skin::button(ui, fit_label).clicked() {
-                                self.image_fit = !self.image_fit;
+                            if skin::button_tone(ui, tr!("Text"), text_tone).clicked() {
+                                self.mode = ListerMode::Text;
+                                self.ensure_mode_cache(ui.ctx());
+                                if self.find_open && !self.find_query.is_empty() {
+                                    self.sync_search(false);
+                                }
+                            }
+                            let hex_tone = if self.mode == ListerMode::Hex {
+                                Tone::Blue
+                            } else {
+                                Tone::Silver
+                            };
+                            if skin::button_tone(ui, tr!("Hex"), hex_tone).clicked() {
+                                self.mode = ListerMode::Hex;
+                                self.ensure_mode_cache(ui.ctx());
+                            }
+                            ui.separator();
+
+                            if self.mode == ListerMode::Text {
+                                let wrap_tone = if self.word_wrap {
+                                    Tone::Blue
+                                } else {
+                                    Tone::Silver
+                                };
+                                if skin::button_tone(ui, tr!("Wrap"), wrap_tone).clicked() {
+                                    self.word_wrap = !self.word_wrap;
+                                }
+                                let find_tone = if self.find_open {
+                                    Tone::Blue
+                                } else {
+                                    Tone::Silver
+                                };
+                                if skin::button_tone(ui, tr!("Find"), find_tone).clicked() {
+                                    self.find_open = !self.find_open;
+                                    if self.find_open {
+                                        self.find_focus_next = true;
+                                        if !self.find_query.is_empty() {
+                                            self.sync_search(false);
+                                        }
+                                    }
+                                }
+                            } else if self.mode == ListerMode::Preview
+                                && matches!(&self.doc, ListerDoc::Loaded(loaded) if loaded.is_image)
+                            {
+                                let fit_label = if self.image_fit {
+                                    tr!("Fit window")
+                                } else {
+                                    tr!("Actual size (100%)")
+                                };
+                                if skin::button(ui, fit_label).clicked() {
+                                    self.image_fit = !self.image_fit;
+                                }
                             }
                         }
-                    }
 
-                    let follow_tone = if self.follow_cursor {
-                        Tone::Blue
-                    } else {
-                        Tone::Silver
-                    };
-                    if skin::button_tone(ui, tr!("Follow cursor"), follow_tone)
-                        .on_hover_text(tr!(
-                            "Automatically preview the item under the cursor in the main window"
-                        ))
-                        .clicked()
-                    {
-                        self.follow_cursor = !self.follow_cursor;
-                        if self.follow_cursor {
-                            self.identity.clear();
-                            self.needs_load = true;
-                            ui.ctx().request_repaint_of(ViewportId::ROOT);
-                        } else {
-                            self.title = format_lister_title(&self.source, false);
-                        }
-                    }
-
-                    if !matches!(self.source, ListerSource::Snapshot { .. })
-                        && skin::button(ui, tr!("Reload")).clicked()
-                    {
-                        self.needs_load = true;
-                        self.identity.clear();
-                        ui.ctx().request_repaint_of(ViewportId::ROOT);
-                    }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if skin::button(ui, tr!("Close")).clicked() {
-                            keep_open = false;
-                        }
-                    });
-                });
-
-                // 搜尋列（僅在文字模式展開）。
-                if self.find_open && self.mode == ListerMode::Text && is_loaded {
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label(tr!("Find:"));
-                        let resp = skin::field(
-                            ui,
-                            egui::TextEdit::singleline(&mut self.find_query)
-                                .desired_width(220.0)
-                                .hint_text(tr!("Search text..."))
-                                // 停用預設 Enter 交出焦點，讓 Enter 與 Shift+Enter 都能穩定保留焦點並跳轉。
-                                .return_key(None),
-                        );
-                        if self.find_focus_next {
-                            self.find_focus_next = false;
-                            resp.request_focus();
-                        }
-                        if resp.changed() {
-                            self.sync_search(true);
-                        }
-                        if resp.has_focus() && ui.ctx().input(|i| i.key_pressed(Key::Enter)) {
-                            let backward = ui.ctx().input(|i| i.modifiers.shift);
-                            self.step_search(!backward);
-                        }
-                        let case_tone = if self.find_case_sensitive {
+                        let follow_tone = if self.follow_cursor {
                             Tone::Blue
                         } else {
                             Tone::Silver
                         };
-                        if skin::button_tone(ui, tr!("Aa"), case_tone)
-                            .on_hover_text(tr!("Match case"))
+                        if skin::button_tone(ui, tr!("Follow cursor"), follow_tone)
+                            .on_hover_text(tr!(
+                                "Automatically preview the item under the cursor in the main window"
+                            ))
                             .clicked()
                         {
-                            self.find_case_sensitive = !self.find_case_sensitive;
-                            self.sync_search(true);
-                        }
-                        if skin::button(ui, tr!("Prev")).clicked() {
-                            self.step_search(false);
-                        }
-                        if skin::button(ui, tr!("Next")).clicked() {
-                            self.step_search(true);
-                        }
-                        if !self.find_query.is_empty() {
-                            if self.find_matches.is_empty() {
-                                ui.colored_label(
-                                    Color32::from_rgb(0xd0, 0x38, 0x38),
-                                    RichText::new(tr!("No matches")).small(),
-                                );
+                            self.follow_cursor = !self.follow_cursor;
+                            if self.follow_cursor {
+                                self.identity.clear();
+                                self.needs_load = true;
+                                ui.ctx().request_repaint_of(ViewportId::ROOT);
                             } else {
-                                let cur = self.find_current.map(|i| i + 1).unwrap_or(0);
-                                ui.label(
-                                    RichText::new(tr!(
-                                        "{} / {} line(s)",
-                                        cur,
-                                        self.find_matches.len()
-                                    ))
-                                    .small(),
-                                );
+                                self.title = format_lister_title(&self.source, false);
                             }
                         }
-                        if skin::small_button(ui, "x").clicked() {
-                            self.find_open = false;
+
+                        if !matches!(self.source, ListerSource::Snapshot { .. })
+                            && skin::button(ui, tr!("Reload")).clicked()
+                        {
+                            self.needs_load = true;
+                            self.identity.clear();
+                            ui.ctx().request_repaint_of(ViewportId::ROOT);
                         }
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if skin::button(ui, tr!("Close")).clicked() {
+                                keep_open = false;
+                            }
+                        });
                     });
-                }
+
+                    // 搜尋列（僅在文字模式展開）。
+                    if self.find_open && self.mode == ListerMode::Text && is_loaded {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(tr!("Find:"));
+                            let resp = skin::field(
+                                ui,
+                                egui::TextEdit::singleline(&mut self.find_query)
+                                    .desired_width(220.0)
+                                    .hint_text(tr!("Search text..."))
+                                    // 停用預設 Enter 交出焦點，讓 Enter 與 Shift+Enter 都能穩定保留焦點並跳轉。
+                                    .return_key(None),
+                            );
+                            if self.find_focus_next {
+                                self.find_focus_next = false;
+                                resp.request_focus();
+                            }
+                            if resp.changed() {
+                                self.sync_search(true);
+                            }
+                            if resp.has_focus() && ui.ctx().input(|i| i.key_pressed(Key::Enter)) {
+                                let backward = ui.ctx().input(|i| i.modifiers.shift);
+                                self.step_search(!backward);
+                            }
+                            let case_tone = if self.find_case_sensitive {
+                                Tone::Blue
+                            } else {
+                                Tone::Silver
+                            };
+                            if skin::button_tone(ui, tr!("Aa"), case_tone)
+                                .on_hover_text(tr!("Match case"))
+                                .clicked()
+                            {
+                                self.find_case_sensitive = !self.find_case_sensitive;
+                                self.sync_search(true);
+                            }
+                            if skin::button(ui, tr!("Prev")).clicked() {
+                                self.step_search(false);
+                            }
+                            if skin::button(ui, tr!("Next")).clicked() {
+                                self.step_search(true);
+                            }
+                            if !self.find_query.is_empty() {
+                                if self.find_matches.is_empty() {
+                                    ui.colored_label(
+                                        Color32::from_rgb(0xd0, 0x38, 0x38),
+                                        RichText::new(tr!("No matches")).small(),
+                                    );
+                                } else {
+                                    let cur = self.find_current.map(|i| i + 1).unwrap_or(0);
+                                    ui.label(
+                                        RichText::new(tr!(
+                                            "{} / {} line(s)",
+                                            cur,
+                                            self.find_matches.len()
+                                        ))
+                                        .small(),
+                                    );
+                                }
+                            }
+                            if skin::small_button(ui, "x").clicked() {
+                                self.find_open = false;
+                            }
+                        });
+                    }
+                });
             });
 
         // 底部狀態列。
         let status_summary = self.build_status_summary();
         egui::Panel::bottom(("lister_bottom", self.id))
             .resizable(false)
-            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(6, 3)))
+            .frame(egui::Frame::new().inner_margin(egui::Margin::same(4)))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&status_summary.left)
-                                .small()
-                                .color(text_gray()),
-                        )
-                        .truncate(),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if status_summary.truncated {
-                            ui.colored_label(
-                                error_red(),
-                                RichText::new(tr!("(truncated preview)")).small(),
-                            );
-                        }
-                        if !status_summary.right.is_empty() {
-                            ui.label(
-                                RichText::new(&status_summary.right)
+                skin::with_toolbar_background(ui, 4.0, true, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&status_summary.left)
                                     .small()
                                     .color(text_gray()),
-                            );
-                        }
-                        if let ListerDoc::Loaded(loaded) = &self.doc
-                            && let Some(notice) = &loaded.notice
-                        {
-                            ui.add(
-                                egui::Label::new(RichText::new(notice).small().color(error_red()))
-                                    .truncate(),
                             )
-                            .on_hover_text(notice);
-                        }
+                            .truncate(),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if status_summary.truncated {
+                                ui.colored_label(
+                                    error_red(),
+                                    RichText::new(tr!("(truncated preview)")).small(),
+                                );
+                            }
+                            if !status_summary.right.is_empty() {
+                                ui.label(
+                                    RichText::new(&status_summary.right)
+                                        .small()
+                                        .color(text_gray()),
+                                );
+                            }
+                            if let ListerDoc::Loaded(loaded) = &self.doc
+                                && let Some(notice) = &loaded.notice
+                            {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(notice).small().color(error_red()),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(notice);
+                            }
+                        });
                     });
                 });
             });
