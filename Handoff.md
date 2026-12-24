@@ -1,6 +1,6 @@
 # RSCommander Handoff
 
-> 更新時間：2026-12-23，在 **0.13.0** 基礎上已完成 **遠端連線（FTP / FTPS / SFTP）**（`suppaftp` + `russh` + `russh-sftp`，含連線管理員、記憶體憑證不落盤、虛擬遠端面板瀏覽、背景佇列上傳下載、遠端建資料夾／改名／就地改名／遞迴刪除與 F3 遠端檔案預覽）以及 **Background Transfer Manager（背景作業佇列）**（含 `Queue (F2)` 非阻斷入列、前景進度視窗 `Pause`/`Resume` 與一鍵轉 `Background`、FIFO 循序排隊／調序／移除／取消／失敗重試、狀態列動態徽章與關閉確認）；加上既有之多格式封存（7z / `tar.zst` / `.zst` / 外部 RAR）、目錄熱清單、自訂欄位與三種面板檢視模式、七大分頁設定、獨立 Lister 視窗、繁體中文 i18n、TC / macOS 雙快速鍵方案、SHA-256 / MD5 校驗、檔案分割合併與慢點兩下就地編輯檔名。加上 **系統選單列 / 系統匣 / Linux 全域選單**（見第 3 節首段）。下一個任務建議見第 4 節。
+> 更新時間：2026-12-24，在 **0.13.0** 基礎上已完成 **遠端連線（FTP / FTPS / SFTP）**（`suppaftp` + `russh` + `russh-sftp`，含連線管理員、記憶體憑證不落盤、虛擬遠端面板瀏覽、背景佇列上傳下載、遠端建資料夾／改名／就地改名／遞迴刪除與 F3 遠端檔案預覽）以及 **Background Transfer Manager（背景作業佇列）**（含 `Queue (F2)` 非阻斷入列、前景進度視窗 `Pause`/`Resume` 與一鍵轉 `Background`、FIFO 循序排隊／調序／移除／取消／失敗重試、狀態列動態徽章與關閉確認）；加上既有之多格式封存（7z / `tar.zst` / `.zst` / 外部 RAR）、目錄熱清單、自訂欄位與三種面板檢視模式、七大分頁設定、獨立 Lister 視窗、繁體中文 i18n、TC / macOS 雙快速鍵方案、SHA-256 / MD5 校驗、檔案分割合併與慢點兩下就地編輯檔名。加上 **系統選單列 / 系統匣 / Linux 全域選單**（見第 3 節首段）。下一個任務建議見第 4 節。
 > 專案根目錄：macOS `/Users/tenyi/Projects/RSCommander`；最近一個 session 在 Windows `D:\Git\RSCommander`（git repo，main 分支）；Linux（Omarchy / Hyprland）為 `/home/tenyi/Projects/RSCommander`。
 > 使用者語言：繁體中文；文件與回覆用繁中，UI 原始字串用英文（同時是翻譯 key）且避免非 ASCII 裝飾字元；繁中譯文在 `src/i18n/zh_tw.rs`。
 
@@ -18,7 +18,7 @@
 ## 2. 目前狀態
 
 - 版本：`Cargo.toml` = **0.13.0**（edition 2024）；UI 狀態列顯示 `RSCommander 0.13`。
-- 測試：目前版本在 Windows **298** passed；Linux 最後一次是 `f318227` 的 **307**；macOS 由使用者在 `d57473e`（`panel_ui` 拆完）跑過並通過，未記錄通過數。`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告。
+- 測試：目前版本在 Windows **309** passed；Linux 最後一次是 `f318227` 的 **307**；macOS 由使用者在 `41293bf`（`archive_ext` 修正後）跑過並通過，未記錄通過數。`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告。
 - 沒有 CI：GitHub Actions 常分配不到 macOS 執行機，已移除 `.github/workflows/ci.yml`（可從 git 歷史取回）。改動平台相關程式碼後，要自行在三個平台各跑一次第 6 節的檢查。
 - 打包：`./scripts/package_macos.sh` 與 `./scripts/install_macos.sh` 可建置並安裝 `RSCommander.app`。
 - Git：工作都在 `main` 上，且已全部 push 到 `origin/main`（程式碼最新 `f318227`）。先前已合併 `feat/remote-ftp-sftp`、`feat/background-transfer-manager`、0.13.0 四大主題分支與 `chore/release-0.13.0`。
@@ -479,10 +479,13 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 - （Windows）桌面自動化（Computer Use）注意：`computer_app_state` 的視窗截圖與實際畫面有約 17–20 px 的垂直偏移（視窗含標題列），用視窗截圖座標點擊會偏高而點不到按鈕；改用 `computer_desktop_state` 的整個桌面截圖（1920x1080，與實際螢幕 1:1）以 `scope: "desktop"` 點擊才準確。
 - （Windows）同一點：`SendInput` 送出的按鍵會遺失 Alt/Ctrl 修飾鍵（Alt+O 變成純字元 o，觸發 quick search）；要驗證快捷鍵得改用程式內狀態或改由按鈕點擊驗證。
 
-## 8. 目前測試分佈（Linux 307 / Windows 298；macOS 見第 2 節）
+## 8. 目前測試分佈（Linux 307 / Windows 309；macOS 見第 2 節）
 
 - 右鍵選單新增 10 個：檔案、空白區、分頁與路徑列選單的啟用狀態與動作（`context_menu` 8 個），以及實際右鍵刪除／移動的對象與目標面板（`app` 2 個）。「貼上」「開啟終端機」「在檔案管理員中顯示」只測到送出動作，未實際執行。
-- `archive_ext` 新增 20 個：失敗／取消時保留既有檔案、不安全項目與連結、衝突規則、RAR 清單解析、外部工具輸出與取消；並修正 tar.zst 打包中取消卡住、檔案變動造成封存檔損壞、外部工具大量輸出時互等。RAR 的列出／讀取／解壓流程讀取全域工具設定，尚無端到端測試。
+- `archive_ext` 新增 20 個：失敗／取消時保留既有檔案、不安全項目與連結、衝突規則、RAR 清單解析、外部工具輸出與取消；並修正 tar.zst 打包中取消卡住、檔案變動造成封存檔損壞、外部工具大量輸出時互等。
+- RAR 完整流程新增 12 個測試（`lsar` 那個只在 unix，路徑分隔符那個只在 Windows）：`list_rar_entries_with`、`read_rar_entry_with`、`extract_rar_with` 可直接指定工具，測試用假工具腳本，不碰全域設定與系統程式；並修正讀取 RAR 內檔案時大量 stderr 造成卡住。
+- RAR 以 UnRAR 7.30 中文版、英文版與 `Rar.exe` 實測後修正：清單改用 `unrar l` 並依行格式判讀（原本的 `lt` 欄位名稱會隨語言改變，中文版清單是空的），修改時間可讀到但只到分鐘；Windows 讀取子資料夾內檔案時改傳 `\`。太舊的 unrar（實測 3.00 beta）表格格式不同，不支援。
+- RAR 已知問題（未修、未寫測試）：bsdtar 把 `[1]` 當萬用字元、資料夾清單沒有結尾 `/`；7z 讀不存在的項目回傳成功與空內容；unar 沒解出檔案時會殘留暫存目錄。
 - 縮圖檢視新增 1 個：卡片點擊、Ctrl 點選、檔案／空白處右鍵選單與雙擊開啟（`app`）。
 - 分頁拖放新增 2 個：分頁移動／移出／插入（`panel`）與滑鼠拖放（`app`）。
 - 選單功能新增約 43 個：選單樹結構（`menu`，含分隔線與系統匣）、視窗內選單列（`menubar`，kittest 實際開選單）、D-Bus 選單（`menu_dbus`：dbusmenu / GMenuModel / Actions 簽章與內容、事件與喚醒）、X11 註冊（`menu_x11`：視窗 ID 與屬性）、半寬視窗工具列回歸測試與大小寫平台測試。
@@ -504,6 +507,6 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 ## 10. 建議給下一個 session 的開場
 
 > 請接手 `/Users/tenyi/Projects/RSCommander`（Rust 乾淨室重製 Total Commander 風格檔案管理器，git repo，macOS；回覆、思考與文件一律用繁體中文，UI 字串只用 ASCII）。
-> 目前版本 0.13.0（edition 2024）、`cargo test --lib` 通過數 Linux 307 / Windows 298；新工作請先開分支。先讀 `Handoff.md`（第 4 節待辦、第 7 節 egui_kittest 注意事項）與 `src/icons.rs`。
+> 目前版本 0.13.0（edition 2024）、`cargo test --lib` 通過數 Linux 307 / Windows 309；新工作請先開分支。先讀 `Handoff.md`（第 4 節待辦、第 7 節 egui_kittest 注意事項）與 `src/icons.rs`。
 > 使用者偏好 3D 寫實 / iOS 5 擬物化風格；背景作業佇列（Background Transfer Manager）、多格式封存（ZIP/7z/tar.zst/zst/RAR）、目錄熱清單、自訂欄位與檢視模式、獨立 Lister 視窗與七大分頁設定均已完成。
 > 完成後更新 README、`Handoff.md` 與版本號；驗證 `cargo fmt --check`、`cargo test --offline`、`cargo clippy --all-targets --offline -- -D warnings`、`cargo build --release --offline`。

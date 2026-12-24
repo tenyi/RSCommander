@@ -1321,84 +1321,37 @@ fn parse_iso_datetime(text: &str) -> Option<SystemTime> {
     local_datetime_to_system_time(year, month, day, hour, minute, second)
 }
 
-/// 解析 `unrar lt` / `rar lt` 的技術列表輸出。
-pub(super) fn parse_rar_lt_output(stdout: &str) -> Vec<RawArchiveEntry> {
-    let mut entries = Vec::new();
-    let mut cur_name: Option<String> = None;
-    let mut cur_is_dir = false;
-    let mut cur_size = 0u64;
-    let mut cur_mtime: Option<SystemTime> = None;
+/// 解析 `unrar l` / `rar l` 的表格輸出。
+/// 標題文字會隨 unrar 的語言改變，因此只依每行的格式判讀：
+/// `[*]屬性 大小 YYYY-MM-DD HH:MM  名稱`（`*` 代表加密），其他行一律略過。
+fn parse_rar_list_output(stdout: &str) -> Vec<RawArchiveEntry> {
+    stdout.lines().filter_map(parse_rar_list_line).collect()
+}
 
-    let flush = |entries: &mut Vec<RawArchiveEntry>,
-                 cur_name: &mut Option<String>,
-                 cur_is_dir: &mut bool,
-                 cur_size: &mut u64,
-                 cur_mtime: &mut Option<SystemTime>| {
-        if let Some(raw_name) = cur_name.take() {
-            let inner = normalized_archive_name(&normalize_nfc(&raw_name));
-            if !inner.is_empty() && !is_macos_metadata_entry(&inner) {
-                entries.push(RawArchiveEntry {
-                    inner,
-                    is_dir: *cur_is_dir,
-                    size: if *cur_is_dir { 0 } else { *cur_size },
-                    modified: *cur_mtime,
-                });
-            }
-        }
-        *cur_is_dir = false;
-        *cur_size = 0;
-        *cur_mtime = None;
-    };
-
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            flush(
-                &mut entries,
-                &mut cur_name,
-                &mut cur_is_dir,
-                &mut cur_size,
-                &mut cur_mtime,
-            );
-            continue;
-        }
-        if let Some((key, val)) = trimmed.split_once(':') {
-            let key = key.trim();
-            let val = val.trim();
-            match key {
-                "Name" => {
-                    flush(
-                        &mut entries,
-                        &mut cur_name,
-                        &mut cur_is_dir,
-                        &mut cur_size,
-                        &mut cur_mtime,
-                    );
-                    cur_name = Some(val.to_string());
-                }
-                "Type" => {
-                    cur_is_dir = val.eq_ignore_ascii_case("Directory");
-                }
-                "Size" => {
-                    if let Ok(sz) = val.parse::<u64>() {
-                        cur_size = sz;
-                    }
-                }
-                "mtime" => {
-                    cur_mtime = parse_iso_datetime(val);
-                }
-                _ => {}
-            }
-        }
+fn parse_rar_list_line(line: &str) -> Option<RawArchiveEntry> {
+    let mut rest = line.strip_prefix('*').unwrap_or(line);
+    let mut fields = [""; 4];
+    for field in &mut fields {
+        (*field, rest) = rest.trim_start().split_once(' ')?;
     }
-    flush(
-        &mut entries,
-        &mut cur_name,
-        &mut cur_is_dir,
-        &mut cur_size,
-        &mut cur_mtime,
-    );
-    entries
+    let [attrs, size, date, time] = fields;
+    if date.split('-').count() != 3 || time.split(':').count() != 2 {
+        return None;
+    }
+    // 時間與名稱之間固定兩個空格，其餘空格屬於名稱。
+    let name = rest.strip_prefix(' ')?;
+    let inner = normalized_archive_name(&normalize_nfc(name));
+    if inner.is_empty() || is_macos_metadata_entry(&inner) {
+        return None;
+    }
+    // Windows 屬性如 `...D...`，Unix 屬性如 `drwxr-xr-x`。
+    let is_dir = attrs.contains('D') || attrs.starts_with('d');
+    Some(RawArchiveEntry {
+        inner,
+        is_dir,
+        size: if is_dir { 0 } else { size.parse().unwrap_or(0) },
+        modified: parse_iso_datetime(&format!("{date} {time}")),
+    })
 }
 
 /// 解析 `7z l -slt` / `7zz l -slt` 的鍵值列表輸出。
@@ -1526,17 +1479,26 @@ pub(super) fn list_rar_entries(path: &Path) -> io::Result<Vec<RawArchiveEntry>> 
             ),
         ));
     };
+    list_rar_entries_with(kind, &bin, path)
+}
+
+/// 以指定的工具列出 RAR 項目。
+fn list_rar_entries_with(
+    kind: RarExtractorKind,
+    bin: &Path,
+    path: &Path,
+) -> io::Result<Vec<RawArchiveEntry>> {
     let archive_arg = safe_cli_arg(path);
     let output = match kind {
-        RarExtractorKind::Unrar | RarExtractorKind::Rar => Command::new(&bin)
-            .args(["lt", "-p-", "--", &archive_arg])
+        RarExtractorKind::Unrar | RarExtractorKind::Rar => Command::new(bin)
+            .args(["l", "-p-", "--", &archive_arg])
             .stdin(Stdio::null())
             .output()?,
-        RarExtractorKind::SevenZip => Command::new(&bin)
+        RarExtractorKind::SevenZip => Command::new(bin)
             .args(["l", "-slt", "-p", "--", &archive_arg])
             .stdin(Stdio::null())
             .output()?,
-        RarExtractorKind::Bsdtar => Command::new(&bin)
+        RarExtractorKind::Bsdtar => Command::new(bin)
             .args(["tf", &archive_arg])
             .stdin(Stdio::null())
             .output()?,
@@ -1573,7 +1535,7 @@ pub(super) fn list_rar_entries(path: &Path) -> io::Result<Vec<RawArchiveEntry>> 
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let entries = match kind {
-        RarExtractorKind::Unrar | RarExtractorKind::Rar => parse_rar_lt_output(&stdout),
+        RarExtractorKind::Unrar | RarExtractorKind::Rar => parse_rar_list_output(&stdout),
         RarExtractorKind::SevenZip => parse_7z_slt_output(&stdout),
         RarExtractorKind::Bsdtar => parse_plain_list_output(&stdout),
         RarExtractorKind::Unar => {
@@ -1599,6 +1561,8 @@ fn read_child_stdout_limited(
         .stdout
         .take()
         .ok_or_else(|| io::Error::other("stdout pipe unavailable"))?;
+    // stderr 要同時讀，否則警告塞滿管線後工具會停住，stdout 也等不到結尾。
+    let stderr = drain_pipe(child.stderr.take());
     let data = read_limited(&mut stdout, 0, max_bytes)?;
     drop(stdout);
     if data.truncated {
@@ -1606,12 +1570,12 @@ fn read_child_stdout_limited(
         let _ = child.wait();
         return Ok(data);
     }
-    let mut stderr_buf = Vec::new();
-    if let Some(mut stderr) = child.stderr.take() {
-        let _ = stderr.read_to_end(&mut stderr_buf);
-    }
     let status = child.wait()?;
     if !status.success() {
+        let stderr_buf = stderr
+            .join()
+            .unwrap_or_else(|_| Ok(Vec::new()))
+            .unwrap_or_default();
         let detail = String::from_utf8_lossy(&stderr_buf).trim().to_string();
         return Err(io::Error::other(tr!(
             "Failed to read RAR entry via {}: {}",
@@ -1628,13 +1592,6 @@ pub(super) fn read_rar_entry(
     name: &str,
     max_bytes: Option<u64>,
 ) -> io::Result<ArchiveEntryData> {
-    let target = normalize_nfc(&normalized_archive_name(name));
-    let Some(rel) = safe_relative_path(&target) else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            tr!("Invalid archive entry path: {}", name),
-        ));
-    };
     let tools = external_archive_tools();
     let Some((kind, bin)) = detect_rar_extractor(&tools) else {
         return Err(io::Error::new(
@@ -1644,10 +1601,30 @@ pub(super) fn read_rar_entry(
             ),
         ));
     };
+    read_rar_entry_with(kind, &bin, path, name, max_bytes)
+}
+
+/// 以指定的工具讀取 RAR 內的單一項目。
+fn read_rar_entry_with(
+    kind: RarExtractorKind,
+    bin: &Path,
+    path: &Path,
+    name: &str,
+    max_bytes: Option<u64>,
+) -> io::Result<ArchiveEntryData> {
+    let target = normalize_nfc(&normalized_archive_name(name));
+    let Some(rel) = safe_relative_path(&target) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            tr!("Invalid archive entry path: {}", name),
+        ));
+    };
     let archive_arg = safe_cli_arg(path);
     match kind {
         RarExtractorKind::Unrar | RarExtractorKind::Rar => {
-            let child = Command::new(&bin)
+            // Windows 版只認得 `\` 分隔的項目路徑。
+            let target = target.replace('/', std::path::MAIN_SEPARATOR_STR);
+            let child = Command::new(bin)
                 .args(["p", "-inul", "-p-", "--", &archive_arg, &target])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -1656,7 +1633,7 @@ pub(super) fn read_rar_entry(
             read_child_stdout_limited(child, kind.label(), max_bytes)
         }
         RarExtractorKind::SevenZip => {
-            let child = Command::new(&bin)
+            let child = Command::new(bin)
                 .args(["x", "-so", "-p", "--", &archive_arg, &target])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -1665,7 +1642,7 @@ pub(super) fn read_rar_entry(
             read_child_stdout_limited(child, kind.label(), max_bytes)
         }
         RarExtractorKind::Bsdtar => {
-            let child = Command::new(&bin)
+            let child = Command::new(bin)
                 .args(["xOf", &archive_arg, &target])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -1676,7 +1653,7 @@ pub(super) fn read_rar_entry(
         RarExtractorKind::Unar => {
             // unar 不支援輸出至 stdout，改解壓到隔離暫存目錄後讀取並立即清除。
             let stage = make_staging_dir("rar_view")?;
-            let status = Command::new(&bin)
+            let status = Command::new(bin)
                 .args([
                     "-quiet",
                     "-no-directory",
@@ -1816,7 +1793,30 @@ pub(super) fn extract_rar_controlled(
             ),
         )));
     };
+    extract_rar_with(
+        kind,
+        &bin,
+        archive_path,
+        selections,
+        dest_dir,
+        policy,
+        cancel,
+        progress,
+    )
+}
 
+/// 以指定的工具解壓 RAR 中選取的項目。
+#[allow(clippy::too_many_arguments)]
+fn extract_rar_with(
+    kind: RarExtractorKind,
+    bin: &Path,
+    archive_path: &Path,
+    selections: &[String],
+    dest_dir: &Path,
+    policy: ConflictPolicy,
+    cancel: &AtomicBool,
+    progress: ProgressFn,
+) -> Result<OpReport, OpError> {
     let running_msg = tr!("Running {}...", kind.label());
     let mut state = JobProgress {
         phase: tr!("Extracting").to_string(),
@@ -1833,7 +1833,7 @@ pub(super) fn extract_rar_controlled(
     let archive_arg = safe_cli_arg(archive_path);
     let stage_str = stage.to_string_lossy().into_owned();
 
-    let mut cmd = Command::new(&bin);
+    let mut cmd = Command::new(bin);
     match kind {
         RarExtractorKind::Unrar | RarExtractorKind::Rar => {
             let mut dest_with_sep = stage_str.clone();
@@ -2087,35 +2087,49 @@ pub(super) fn dedup_raw_entries(raw: Vec<RawArchiveEntry>) -> Vec<RawArchiveEntr
 mod tests {
     use super::*;
 
+    /// 表格取自 UnRAR 7.30 的實際輸出，另加 Unix 屬性與不安全路徑。
     #[test]
-    fn parses_rar_lt_output_files_and_dirs() {
-        let sample = "\
-RAR 7.00
+    fn parses_rar_list_output_files_and_dirs() {
+        let sample = r"
+Archive comment:
+-----------
+fake: 1
 
 Archive: demo.rar
 Details: RAR 5
 
-        Name: folder
-        Type: Directory
-       mtime: 2026-01-15 10:20:30
-
-        Name: folder/hello.txt
-        Type: File
-        Size: 1234
-       mtime: 2026-01-15 10:21:00
-
-        Name: ../evil.txt
-        Type: File
-        Size: 10
+ Attributes       Size     Date    Time   Name
+----------- ----------  ---------- -----  ----
+*   ..A....       1234  2026-01-15 10:21  dir\a  b.txt
+    ...D...          0  2026-01-15 10:20  dir
+ -rw-r--r--          5  2026-01-15 10:20  unix.txt
+ drwxr-xr-x          0  2026-01-15 10:20  sub
+    ..A....         10  2026-01-15 10:20  ..\evil.txt
+    ..A....          ?  ????-??-?? ??:??  odd.txt
+----------- ----------  ---------- -----  ----
+                  1249                    6
 ";
-        let entries = parse_rar_lt_output(sample);
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].inner, "folder");
-        assert!(entries[0].is_dir);
-        assert_eq!(entries[1].inner, "folder/hello.txt");
-        assert!(!entries[1].is_dir);
-        assert_eq!(entries[1].size, 1234);
-        assert!(entries[1].modified.is_some());
+        let entries = parse_rar_list_output(sample);
+        let got: Vec<_> = entries
+            .iter()
+            .map(|e| (e.inner.as_str(), e.is_dir, e.size))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("dir/a  b.txt", false, 1234),
+                ("dir", true, 0),
+                ("unix.txt", false, 5),
+                ("sub", true, 0),
+                ("odd.txt", false, 0),
+            ]
+        );
+        assert_eq!(
+            entries[0].modified,
+            parse_iso_datetime("2026-01-15 10:21:00")
+        );
+        assert!(entries[0].modified.is_some());
+        assert!(entries[4].modified.is_none());
     }
 
     #[test]
@@ -2710,14 +2724,7 @@ Size = 99
     // ---- RAR 外部工具 ----
 
     #[test]
-    fn rar_parsers_tolerate_odd_fields_and_missing_trailing_blank() {
-        let rar = parse_rar_lt_output(
-            "Name: dir\\a: b.txt\nType: File\nSize: ?\nmtime: broken\n\nName: last.txt\nSize: 7",
-        );
-        // 名稱含冒號的項目無法安全寫出，視為無效；最後一筆沒有空行也要收錄。
-        assert_eq!(rar.len(), 1);
-        assert_eq!((rar[0].inner.as_str(), rar[0].size), ("last.txt", 7));
-
+    fn slt_parser_tolerates_odd_fields_and_missing_trailing_blank() {
         let seven = parse_7z_slt_output(
             "Path = ignored.rar\n----------\nPath = dir\nAttributes = D_ drwxr-xr-x\nSize = 9\n\nPath = dir\\k = v.txt\nSize = bad\nModified = 2026",
         );
@@ -2876,5 +2883,454 @@ Size = 99
             matches!(outcome, Ok(Some(len)) if len >= 4000 * line.len()),
             "10 秒內沒有結束：{outcome:?}"
         );
+    }
+
+    // ---- RAR 完整流程（假工具，不碰全域設定與系統上的程式） ----
+
+    /// 建立假的外部工具：把收到的引數逐行記到同目錄的 `args.log`，再執行 `windows`／`unix` 內容。
+    fn fake_tool(root: &TempRoot, name: &str, windows: &str, unix: &str) -> PathBuf {
+        if cfg!(windows) {
+            let tool = root.join(&format!("{name}.cmd"));
+            let mut script = String::from("@echo off\r\ntype nul >\"%~dp0args.log\"\r\n");
+            for i in 1..=9 {
+                script += &format!(">>\"%~dp0args.log\" echo(%~{i}\r\n");
+            }
+            script += windows;
+            fs::write(&tool, script).unwrap();
+            tool
+        } else {
+            let tool = root.join(name);
+            let source = root.join(&format!("{name}.src"));
+            let head = "#!/bin/sh\nD=$(dirname \"$0\")\nprintf '%s\\n' \"$@\" > \"$D/args.log\"\n";
+            fs::write(&source, format!("{head}{unix}\n")).unwrap();
+            // 由子行程寫出執行檔，避免其他測試同時 fork 時造成 ETXTBSY。
+            let made = Command::new("sh")
+                .args(["-c", "cp \"$1\" \"$2\" && chmod 755 \"$2\"", "sh"])
+                .args([&source, &tool])
+                .status()
+                .unwrap();
+            assert!(made.success());
+            tool
+        }
+    }
+
+    /// 印出同目錄 `out.txt` 的假工具。
+    fn printing_tool(root: &TempRoot, output: &str) -> PathBuf {
+        fs::write(root.join("out.txt"), output).unwrap();
+        fake_tool(root, "tool", "type \"%~dp0out.txt\"", "cat \"$D/out.txt\"")
+    }
+
+    /// 印錯誤訊息並失敗的假工具。
+    fn failing_tool(root: &TempRoot) -> PathBuf {
+        fake_tool(
+            root,
+            "tool",
+            "echo broken 1>&2\r\nexit /b 3",
+            "echo broken 1>&2; exit 3",
+        )
+    }
+
+    /// 把 `payload` 目錄複製到暫存目錄的假解壓工具；暫存目錄的引數位置依工具而異。
+    fn extracting_tool(root: &TempRoot, kind: RarExtractorKind) -> PathBuf {
+        let (windows, unix) = match kind {
+            RarExtractorKind::Unrar | RarExtractorKind::Rar => ("set \"S=%~6\"", "S=$6"),
+            RarExtractorKind::SevenZip => ("set \"S=%~4\"\r\nset \"S=%S:~2%\"", "S=${4#-o}"),
+            RarExtractorKind::Unar | RarExtractorKind::Bsdtar => ("set \"S=%~4\"", "S=$4"),
+        };
+        // `%S:~2%` 必須在 set 之後另起一行才會展開。
+        fake_tool(
+            root,
+            "tool",
+            &format!("{windows}\r\nxcopy \"%~dp0payload\" \"%S%\\.\" /E /I /Q /Y >nul"),
+            &format!("{unix}; cp -R \"$D/payload/.\" \"$S\""),
+        )
+    }
+
+    fn logged_args(root: &TempRoot) -> Vec<String> {
+        let log = fs::read_to_string(root.join("args.log")).unwrap();
+        let mut args: Vec<String> = log.lines().map(str::to_string).collect();
+        while args.last().is_some_and(|a| a.is_empty()) {
+            args.pop();
+        }
+        args
+    }
+
+    /// 從記錄的引數取出解壓用的暫存目錄。
+    fn logged_stage(root: &TempRoot) -> PathBuf {
+        let args = logged_args(root);
+        let stage = args
+            .iter()
+            .find(|a| a.contains("rscommander_rar_"))
+            .unwrap_or_else(|| panic!("沒有暫存目錄引數：{args:?}"));
+        PathBuf::from(stage.strip_prefix("-o").unwrap_or(stage))
+    }
+
+    fn extract_rar(
+        kind: RarExtractorKind,
+        tool: &Path,
+        names: &[&str],
+        dest: &Path,
+        policy: ConflictPolicy,
+        cancel: &AtomicBool,
+    ) -> Result<OpReport, OpError> {
+        extract_rar_with(
+            kind,
+            tool,
+            Path::new("demo.rar"),
+            &sels(names),
+            dest,
+            policy,
+            cancel,
+            &mut |_| {},
+        )
+    }
+
+    #[test]
+    fn rar_listing_runs_each_tool_and_parses_its_output() {
+        let rar_list = "\r\nArchive: demo.rar\r\nDetails: RAR 5\r\n\r\n Attributes       Size     Date    Time   Name\r\n----------- ----------  ---------- -----  ----\r\n    ...D...          0  2026-01-15 10:20  dir\r\n    ..A....          8  2026-01-15 10:20  dir\\sub.txt\r\n----------- ----------  ---------- -----  ----\r\n                     8                    2\r\n";
+        let seven_list = "\nListing archive: demo.rar\n\n--\nPath = demo.rar\nType = Rar5\n\n----------\nPath = dir\nFolder = +\nSize = 0\nAttributes = D\n\nPath = dir\\sub.txt\nFolder = -\nSize = 8\nAttributes = A\n\n";
+        let cases = [
+            (
+                RarExtractorKind::Unrar,
+                rar_list,
+                &["l", "-p-", "--", "demo.rar"][..],
+                8,
+            ),
+            (
+                RarExtractorKind::Rar,
+                rar_list,
+                &["l", "-p-", "--", "demo.rar"][..],
+                8,
+            ),
+            (
+                RarExtractorKind::SevenZip,
+                seven_list,
+                &["l", "-slt", "-p", "--", "demo.rar"][..],
+                8,
+            ),
+            (
+                RarExtractorKind::Bsdtar,
+                "dir/\r\ndir/sub.txt\r\n",
+                &["tf", "demo.rar"][..],
+                0,
+            ),
+        ];
+        for (kind, output, args, size) in cases {
+            let root = TempRoot::new("rar_list");
+            let tool = printing_tool(&root, output);
+            let entries = list_rar_entries_with(kind, &tool, Path::new("demo.rar")).unwrap();
+            let got: Vec<_> = entries
+                .iter()
+                .map(|e| (e.inner.as_str(), e.is_dir, e.size))
+                .collect();
+            assert_eq!(
+                got,
+                [("dir", true, 0), ("dir/sub.txt", false, size)],
+                "{kind:?}"
+            );
+            assert_eq!(logged_args(&root), args, "{kind:?}");
+        }
+    }
+
+    /// unar 要靠旁邊的 lsar 列清單；Windows 不能直接執行沒有副檔名的 lsar 腳本。
+    #[cfg(unix)]
+    #[test]
+    fn rar_listing_with_unar_uses_sibling_lsar() {
+        let root = TempRoot::new("rar_lsar");
+        fs::write(root.join("out.txt"), "demo.rar: RAR 5\ndir/\ndir/sub.txt\n").unwrap();
+        fake_tool(&root, "lsar", "", "cat \"$D/out.txt\"");
+        let unar = root.join("unar");
+        let entries =
+            list_rar_entries_with(RarExtractorKind::Unar, &unar, Path::new("demo.rar")).unwrap();
+        let got: Vec<_> = entries
+            .iter()
+            .map(|e| (e.inner.as_str(), e.is_dir))
+            .collect();
+        assert_eq!(got, [("dir", true), ("dir/sub.txt", false)]);
+        assert_eq!(logged_args(&root), ["--", "demo.rar"]);
+    }
+
+    #[test]
+    fn rar_listing_failure_reports_tool_message() {
+        let root = TempRoot::new("rar_list_fail");
+        let tool = failing_tool(&root);
+        let list = |tool: &Path| {
+            list_rar_entries_with(RarExtractorKind::Unrar, tool, Path::new("demo.rar"))
+                .err()
+                .unwrap()
+                .to_string()
+        };
+        assert!(list(&tool).contains("broken"));
+        // stderr 沒內容時改用 stdout 的訊息。
+        let tool = fake_tool(
+            &root,
+            "tool",
+            "echo not RAR archive\r\nexit /b 1",
+            "echo not RAR archive; exit 1",
+        );
+        assert!(list(&tool).contains("not RAR archive"));
+    }
+
+    #[test]
+    fn rar_entry_is_read_from_tool_output() {
+        let cases = [
+            (
+                RarExtractorKind::Unrar,
+                &["p", "-inul", "-p-", "--", "demo.rar", "a.txt"][..],
+            ),
+            (
+                RarExtractorKind::Rar,
+                &["p", "-inul", "-p-", "--", "demo.rar", "a.txt"][..],
+            ),
+            (
+                RarExtractorKind::SevenZip,
+                &["x", "-so", "-p", "--", "demo.rar", "a.txt"][..],
+            ),
+            (RarExtractorKind::Bsdtar, &["xOf", "demo.rar", "a.txt"][..]),
+        ];
+        for (kind, args) in cases {
+            let root = TempRoot::new("rar_read");
+            let tool = printing_tool(&root, "hello world");
+            let read = |max| read_rar_entry_with(kind, &tool, Path::new("demo.rar"), "a.txt", max);
+            let data = read(None).unwrap();
+            assert_eq!(
+                (data.bytes.as_slice(), data.truncated),
+                (&b"hello world"[..], false)
+            );
+            assert_eq!(logged_args(&root), args, "{kind:?}");
+            let data = read(Some(5)).unwrap();
+            assert_eq!(
+                (data.bytes.as_slice(), data.truncated),
+                (&b"hello"[..], true)
+            );
+
+            let tool = failing_tool(&root);
+            let err = read_rar_entry_with(kind, &tool, Path::new("demo.rar"), "a.txt", None)
+                .err()
+                .unwrap();
+            assert!(err.to_string().contains("broken"), "{kind:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn rar_entry_with_unsafe_name_never_starts_the_tool() {
+        let root = TempRoot::new("rar_unsafe");
+        let tool = printing_tool(&root, "secret");
+        let err = read_rar_entry_with(
+            RarExtractorKind::Unrar,
+            &tool,
+            Path::new("demo.rar"),
+            "../a.txt",
+            None,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!root.join("args.log").exists());
+    }
+
+    #[test]
+    fn rar_entry_via_unar_reads_staged_file_and_cleans_up() {
+        let root = TempRoot::new("rar_unar_read");
+        fs::write(root.dir("payload").join("a.txt"), "hello").unwrap();
+        let read = |tool: &Path| {
+            read_rar_entry_with(
+                RarExtractorKind::Unar,
+                tool,
+                Path::new("demo.rar"),
+                "a.txt",
+                None,
+            )
+        };
+        let data = read(&extracting_tool(&root, RarExtractorKind::Unar)).unwrap();
+        assert_eq!(data.bytes, b"hello");
+        assert!(!logged_stage(&root).exists());
+
+        assert!(read(&failing_tool(&root)).is_err());
+        assert!(!logged_stage(&root).exists());
+    }
+
+    /// 每種工具都先解到暫存目錄，再只搬出選取的項目。
+    #[test]
+    fn rar_extraction_moves_only_selected_items_from_stage() {
+        for kind in [
+            RarExtractorKind::Unrar,
+            RarExtractorKind::Rar,
+            RarExtractorKind::SevenZip,
+            RarExtractorKind::Unar,
+            RarExtractorKind::Bsdtar,
+        ] {
+            let root = TempRoot::new("rar_extract");
+            let payload = root.dir("payload");
+            fs::write(payload.join("a.txt"), "hello").unwrap();
+            fs::write(payload.join("other.txt"), "no").unwrap();
+            fs::write(root.dir("payload/dir").join("sub.txt"), "sub").unwrap();
+            root.dir("payload/dir/empty");
+            let out = root.dir("out");
+            let tool = extracting_tool(&root, kind);
+            let report = extract_rar(
+                kind,
+                &tool,
+                &["a.txt", "dir/"],
+                &out,
+                ConflictPolicy::Skip,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            assert_eq!(
+                (report.copied_files, report.copied_bytes),
+                (2, 8),
+                "{kind:?}"
+            );
+            assert_eq!(names_in(&out), ["a.txt", "dir"], "{kind:?}");
+            assert_eq!(names_in(&out.join("dir")), ["empty", "sub.txt"], "{kind:?}");
+            assert_eq!(fs::read_to_string(out.join("a.txt")).unwrap(), "hello");
+            assert!(!logged_stage(&root).exists(), "{kind:?}");
+        }
+    }
+
+    /// 封存檔的資料夾與磁碟上的同名檔案衝突：Skip 保留檔案，Overwrite 換成資料夾。
+    #[test]
+    fn rar_extraction_conflicts_follow_policy() {
+        let kind = RarExtractorKind::Unrar;
+        let root = TempRoot::new("rar_conflict");
+        fs::write(root.dir("payload").join("a.txt"), "new").unwrap();
+        root.dir("payload/d");
+        let tool = extracting_tool(&root, kind);
+        let out = root.dir("out");
+        fs::write(out.join("d"), "a file").unwrap();
+        fs::write(out.join("a.txt"), "old").unwrap();
+        let run = |policy| {
+            let never = AtomicBool::new(false);
+            extract_rar(kind, &tool, &["a.txt", "d/"], &out, policy, &never).unwrap()
+        };
+
+        let report = run(ConflictPolicy::Skip);
+        assert_eq!((report.copied_files, report.skipped), (0, 2));
+        assert_eq!(fs::read_to_string(out.join("d")).unwrap(), "a file");
+        assert_eq!(fs::read_to_string(out.join("a.txt")).unwrap(), "old");
+
+        let report = run(ConflictPolicy::Overwrite);
+        assert_eq!((report.copied_files, report.skipped), (1, 0));
+        assert!(out.join("d").is_dir());
+        assert_eq!(fs::read_to_string(out.join("a.txt")).unwrap(), "new");
+        assert_eq!(names_in(&out), ["a.txt", "d"]);
+    }
+
+    /// 工具失敗或使用者取消時，既有檔案不變，暫存目錄也要清掉。
+    #[test]
+    fn rar_extraction_failure_and_cancel_leave_destination_untouched() {
+        let kind = RarExtractorKind::Unrar;
+        let root = TempRoot::new("rar_abort");
+        let out = root.dir("out");
+        fs::write(out.join("a.txt"), "old").unwrap();
+        let policy = ConflictPolicy::Overwrite;
+
+        // 先解出部分檔案才失敗，也不可搬進目的地。
+        fs::write(root.dir("payload").join("a.txt"), "partial").unwrap();
+        let tool = fake_tool(
+            &root,
+            "tool",
+            "xcopy \"%~dp0payload\" \"%~6\\.\" /E /I /Q /Y >nul\r\necho broken 1>&2\r\nexit /b 3",
+            "cp -R \"$D/payload/.\" \"$6\"; echo broken 1>&2; exit 3",
+        );
+        let never = AtomicBool::new(false);
+        match extract_rar(kind, &tool, &["a.txt"], &out, policy.clone(), &never) {
+            Err(OpError::Io(err)) => assert!(err.to_string().contains("broken"), "{err}"),
+            _ => panic!("工具失敗應回報 I/O 錯誤"),
+        }
+        assert!(!logged_stage(&root).exists());
+        assert_eq!(fs::read_to_string(out.join("a.txt")).unwrap(), "old");
+
+        // 工具結束後、搬移第一個檔案時取消：第一個進度回呼是啟動工具，之後才是搬移。
+        fs::write(root.join("payload").join("b.txt"), "b").unwrap();
+        let tool = extracting_tool(&root, kind);
+        let cancel = AtomicBool::new(false);
+        let result = extract_rar_with(
+            kind,
+            &tool,
+            Path::new("demo.rar"),
+            &sels(&["a.txt", "b.txt"]),
+            &out,
+            policy,
+            &cancel,
+            &mut |p| {
+                if p.items_done == 1 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+        );
+        match result {
+            Err(OpError::Cancelled(report)) => assert_eq!(report.copied_files, 1),
+            _ => panic!("應回報取消"),
+        }
+        assert!(!logged_stage(&root).exists());
+        assert_eq!(names_in(&out), ["a.txt"]);
+    }
+
+    /// 工具先印大量警告到 stderr，才輸出檔案內容。
+    #[test]
+    fn rar_entry_read_survives_large_stderr() {
+        use std::sync::mpsc;
+
+        let line = "Warning: some long message about the archive being slightly damaged";
+        let root = TempRoot::new("rar_stderr");
+        fs::write(root.join("err.txt"), format!("{line}\n").repeat(4000)).unwrap();
+        let tool = fake_tool(
+            &root,
+            "tool",
+            "type \"%~dp0err.txt\" 1>&2\r\necho hello",
+            "cat \"$D/err.txt\" 1>&2; echo hello",
+        );
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let data = read_rar_entry_with(
+                RarExtractorKind::Unrar,
+                &tool,
+                Path::new("demo.rar"),
+                "a.txt",
+                None,
+            );
+            let _ = tx.send(data.map(|d| String::from_utf8_lossy(&d.bytes).trim().to_string()));
+        });
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(text) => assert_eq!(text.unwrap(), "hello"),
+            Err(_) => panic!("10 秒內沒有讀完"),
+        }
+    }
+
+    /// 文字取自繁體中文版 UnRAR 7.30 的實際輸出。
+    #[test]
+    fn rar_listing_understands_localized_unrar() {
+        let root = TempRoot::new("rar_zh");
+        let tool = printing_tool(
+            &root,
+            "\r\nUNRAR 7.30 x64 自由軟體\r\n\r\n壓縮檔: demo.rar\r\n詳細內容: RAR 5\r\n\r\n 屬性             大小     日期    時間   名稱\r\n----------- ----------  ---------- -----  ----\r\n    ..A....          5  2026-01-15 10:20  中文.txt\r\n    ...D...          0  2026-01-15 10:20  dir\r\n----------- ----------  ---------- -----  ----\r\n                     5                    2\r\n",
+        );
+        let entries =
+            list_rar_entries_with(RarExtractorKind::Unrar, &tool, Path::new("demo.rar")).unwrap();
+        let got: Vec<_> = entries
+            .iter()
+            .map(|e| (e.inner.as_str(), e.is_dir, e.size))
+            .collect();
+        assert_eq!(got, [("中文.txt", false, 5), ("dir", true, 0)]);
+        assert!(entries.iter().all(|e| e.modified.is_some()));
+    }
+
+    /// Windows 版 unrar 只接受 `\`：實測 `dir/sub.txt` 回傳 10，`dir\sub.txt` 成功。
+    #[cfg(windows)]
+    #[test]
+    fn rar_entry_in_subfolder_uses_native_separator_for_unrar() {
+        let root = TempRoot::new("rar_sep");
+        let tool = printing_tool(&root, "sub");
+        read_rar_entry_with(
+            RarExtractorKind::Unrar,
+            &tool,
+            Path::new("demo.rar"),
+            "dir/sub.txt",
+            None,
+        )
+        .unwrap();
+        assert_eq!(logged_args(&root).last().unwrap(), r"dir\sub.txt");
     }
 }
