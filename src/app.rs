@@ -692,6 +692,8 @@ pub struct App {
     quick_view: Option<QuickViewState>,
     /// 獨立 Lister／Quick View 視窗清單（原生環境為獨立作業系統視窗）。
     lister_windows: Vec<ListerHandle>,
+    /// 已關閉、等待清除殘留的 Lister 視窗（見 `ListerHandle::release`）。
+    closing_listers: Vec<ListerHandle>,
     /// 獨立 Lister 視窗遞增 ID，確保每個 ViewportId 唯一。
     next_lister_id: u64,
     /// 使用者選擇的字型家族名稱；空字串代表使用內建字型。
@@ -1004,6 +1006,7 @@ impl App {
             clipboard: None,
             quick_view: None,
             lister_windows: Vec::new(),
+            closing_listers: Vec::new(),
             next_lister_id: 1,
             font_family,
             font_size,
@@ -7362,13 +7365,12 @@ impl eframe::App for App {
         self.last_window_size = ui.max_rect().size();
         self.follow_system_theme(ui.ctx());
         // 主視窗隱藏期間關閉的 Lister 先移除，避免接下來的按鍵又找到它。
-        self.lister_windows.retain(|w| {
-            let closed = w.lock().is_closed();
-            if closed {
-                w.release(ui.ctx());
-            }
-            !closed
-        });
+        self.closing_listers.extend(
+            self.lister_windows
+                .extract_if(.., |window| window.lock().is_closed()),
+        );
+        self.closing_listers
+            .retain(|window| !window.release(ui.ctx()));
         self.poll_job();
         // 測試預設不監看，避免背景重新讀取影響其他測試。
         #[cfg(not(test))]

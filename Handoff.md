@@ -26,6 +26,15 @@
 
 ## 3. 近期已完成
 
+### Linux 實機操作驗證（2026-12-25）
+
+在隔離的 headless sway 中操作除錯版 App，以模擬鍵盤輸入；沒有測滑鼠。
+
+- **通過**：磁碟列在掛載與卸載後自動更新（以獨立 mount namespace 掛載 tmpfs，不是實體隨身碟）；主視窗隱藏時佇列自動接續第二筆；DOCX、XLSX、PDF 預覽與加密 PDF 的密碼提示；英文刪除訊息顯示 Trash 並移入垃圾桶；外部 `unrar` 讀取檔案參照；從 Folio 剪下後移動；X11 視窗的 Ctrl+C／X／V（Ctrl 以 XKB 狀態模擬）。
+- **已修正：主視窗在別的工作區時關閉檢視器，會留下黑色空白視窗**（Wayland）。eframe 在檢視器還看得見時，仍會跑隱藏主視窗的 UI；`ListerHandle::release` 因此早於檢視器的最後一輪執行，把視窗接回主視窗名下，之後主視窗不再重繪，就沒有人移除它。現在 `release` 會等檢視器跑完最後一輪（`DetachState`），檢視器也被隱藏時 0.5 秒後才由主視窗接手。修正後以 Esc 與 compositor 關閉各測兩次都通過；X11、macOS 與 Windows 未測。
+- **待查：工具列第二排變成黑色**。視窗縮到半寬時出現過一次，持續到該次執行結束；重啟後連試 5 次沒有重現。
+- **未測**：加密 PDF 輸入密碼後的畫面（密碼欄沒有自動取得焦點，模擬輸入沒進去）。
+
 ### macOS 實機操作與視窗修正（2026-12-25，`fix/lister-blank-window`）
 
 - **畫面操作通過**：RAR（內建與外部模式的瀏覽、F3、F5 解壓；內建模式的加密檔名詢問密碼）、原生選單列、系統匣、獨立 Lister、跨磁碟區丟垃圾桶與 Finder「還原」。
@@ -34,14 +43,14 @@
 - **主視窗最小化或完全被遮住時**，eframe 只呼叫 `App::logic`，不呼叫 `App::ui`。佇列接續、關閉確認與選單／系統匣事件已移到 `logic`；新增背景工作時也要放在那裡。
 - **macOS 分頁**：系統設定「偏好使用標籤頁：永遠」會把檢視器併入主視窗，`main.rs` 已停用自動併分頁。
 - 底部列寬度不足時，核取方塊會換行，不再蓋住「壓縮」按鈕。
-- 以上修正在 Linux 已通過編譯與自動測試，尚未操作畫面；Windows 尚未編譯與測試。
+- 以上修正在 Linux 的結果見上一節；Windows 尚未編譯與測試。
 
 ### Linux 檔案剪貼簿（2026-12-24，`feat/linux-file-clipboard`）
 
 - **與其他檔案管理員互通**（`src/core/clipboard_linux.rs`）：同時提供 `x-special/gnome-copied-files`、`text/uri-list` + `application/x-kde-cutselection` 與純文字路徑，可分辨複製與剪下。
 - Wayland 用 data-control 協定（`wl-clipboard-rs`）；compositor 不支援（例如 GNOME）或 X11 時改用 X11 `CLIPBOARD`。讀取最多等 2 秒；清空時只清自己提供的內容。
 - **修正 Ctrl+C／X／V 在檔案面板無效（所有平台）**：eframe 預設把這些按鍵轉成 `Cut`／`Copy`／`Paste` 事件，快速鍵處理收不到；`egui_kittest` 直接送按鍵，所以測試沒發現。現在 `main.rs` 設 `clipboard_shortcuts: false`，由 `src/clipboard_keys.rs` 依焦點分配。**macOS 與 Windows 尚未實機驗證**（檔案面板、文字框與 Lister 搜尋框的剪貼）。
-- 驗證：隔離的 headless sway 中，Wayland 與 X11 的實際讀寫（含 5 萬個檔案、非 UTF-8 檔名）通過；Wayland 另以實際 App 按鍵確認複製、剪下、貼上外部檔案，以及文字框的剪貼。另以 Folio 0.8.7 確認雙向複製、剪下到 Folio 與「在檔案管理員中顯示」，以及 Lister 搜尋框的剪貼。未驗證：從 Folio 剪下、X11 視窗的實際按鍵、GNOME／KDE 桌面、與 Nautilus／Dolphin 實際互貼。
+- 驗證：隔離的 headless sway 中，Wayland 與 X11 的實際讀寫（含 5 萬個檔案、非 UTF-8 檔名）通過；Wayland 另以實際 App 按鍵確認複製、剪下、貼上外部檔案，以及文字框的剪貼。另以 Folio 0.8.7 確認雙向複製、剪下到 Folio 與「在檔案管理員中顯示」，以及 Lister 搜尋框的剪貼。從 Folio 剪下與 X11 視窗的按鍵已於 2026-12-25 驗證。未驗證：GNOME／KDE 桌面、與 Nautilus／Dolphin 實際互貼。
 - 限制：結束本程式後剪貼簿內容消失（除非有剪貼簿管理員）。
 
 ### Linux 平台層與外部 RAR 修正（2026-12-24，`fix/linux-platform`）
@@ -546,9 +555,9 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 - 設定畫面限制：已完整提供七大分頁（含斜體、工具列自訂、自訂欄位與各面板檢視／分割比例）；只影響比例字型（等寬字型維持內建）；粗體／斜體依賴同家族有安裝對應字型檔，找不到時優雅退回並提示。
 - Linux 跨磁碟區丟垃圾桶：改用該磁碟區的 `.Trash/<uid>` 或 `.Trash-<uid>`（`TrashBin::open_on_volume`）；無法建立時回報錯誤，不會改為永久刪除。
 - macOS 跨磁碟區丟垃圾桶：`rename` 傳回 `EXDEV` 時改用 `NSFileManager.trashItemAtURL`，移到該磁碟區的 `.Trashes/<uid>`；失敗時回報錯誤，不會改為永久刪除。測試會用 `hdiutil` 掛載暫時的映像檔。磁碟第一次建立 `.Trashes` 時，Finder 的垃圾桶可能要重新掛載後才顯示該項目；之後會立即顯示。實體隨身碟尚未測試。
-- Lister 用延遲型子視窗（`ListerHandle`），主視窗隱藏時仍可操作與關閉；「跟隨游標」模式的重新載入仍要等主視窗出現。關閉靠 `ListerHandle::detach` 利用 egui 移除子視窗的規則，升級 egui 時留意 `hidden_main_window_does_not_block_closing` 測試。macOS 已實機驗證，Windows 尚未。
+- Lister 用延遲型子視窗（`ListerHandle`），主視窗隱藏時仍可操作與關閉；「跟隨游標」模式的重新載入仍要等主視窗出現。關閉靠 `ListerHandle::detach` 利用 egui 移除子視窗的規則，升級 egui 時留意 `hidden_main_window_does_not_block_closing` 測試。macOS 已實機驗證；Linux Wayland 已於 2026-12-25 修正並驗證（見第 3 節），macOS 尚未複測此修正，Windows 尚未驗證。
 - 面板自動更新：`core/watch.rs` 的 `DirWatcher` 在背景每秒掃描兩側作用中分頁的資料夾（掃描慢時自動拉長間隔），有變化才重新讀取；對話框、選單、改名或按住滑鼠時延後。封存檔、遠端與搜尋結果不監看。測試中預設不啟動，需要時呼叫 `start_dir_watcher`。
-- 磁碟列自動更新：`core/watch.rs` 的 `spawn_drive_watcher` 用獨立執行緒每 2 秒比對磁碟根目錄清單，掛載或卸載後才送出新清單；按住滑鼠時延後套用。macOS 已用映像檔確認偵測；Linux 已通過編譯與自動測試，尚未實際掛載驗證；Windows 尚未編譯驗證。
+- 磁碟列自動更新：`core/watch.rs` 的 `spawn_drive_watcher` 用獨立執行緒每 2 秒比對磁碟根目錄清單，掛載或卸載後才送出新清單；按住滑鼠時延後套用。macOS 已用映像檔確認偵測；Linux 已用 tmpfs 掛載確認；Windows 尚未編譯驗證。
 - 回收筒：取消只在頂層項目之間生效；macOS 檔案剪貼簿依賴 `osascript`。
 
 ## 10. 建議給下一個 session 的開場
