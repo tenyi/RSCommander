@@ -451,7 +451,10 @@ pub(super) fn is_macos_metadata_entry(normalized_inner: &str) -> bool {
 /// 合併交給 [`detect_legacy_encoding`] 偵測整份壓縮檔的傳統編碼。
 fn detect_archive_encoding(archive: &mut ZipArchive<File>) -> Option<&'static Encoding> {
     // 檔名全為 ASCII（最常見）時不必讀任何 local header。
-    if archive.file_names().all(str::is_ascii) {
+    if archive
+        .file_names()
+        .all(|name| name.is_ok_and(|name| name.is_ascii()))
+    {
         return None;
     }
     let mut legacy_names = Vec::new();
@@ -539,7 +542,10 @@ fn entry_name(
 ) -> String {
     let raw = zf.name_raw();
     if raw.is_ascii() {
-        return zf.name().to_string();
+        return zf
+            .name()
+            .unwrap_or_else(|_| String::from_utf8_lossy(raw))
+            .into_owned();
     }
     if let Ok(utf8) = std::str::from_utf8(raw) {
         return normalize_nfc(utf8);
@@ -550,7 +556,7 @@ fn entry_name(
             return normalize_nfc(&decoded);
         }
     }
-    normalize_nfc(zf.name())
+    normalize_nfc(&zf.name().unwrap_or_else(|_| String::from_utf8_lossy(raw)))
 }
 
 fn entry_modified(zf: &zip::read::ZipFile<'_, File>) -> Option<SystemTime> {

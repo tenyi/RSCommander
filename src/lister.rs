@@ -2044,8 +2044,8 @@ mod tests {
             load_image_texture(&ctx, &png_bytes, "test_oversized").unwrap();
         assert_eq!((orig_w, orig_h), (2200, 100));
         let max_side = ctx.input(|i| i.max_texture_side);
-        assert!(texture.size()[0] <= max_side);
-        assert!(texture.size()[1] <= max_side);
+        assert!(texture.resolution()[0] <= max_side);
+        assert!(texture.resolution()[1] <= max_side);
     }
 
     #[test]

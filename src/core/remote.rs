@@ -1008,12 +1008,10 @@ impl SftpBackend {
         };
 
         let (ssh, sftp, initial_dir) = runtime.block_on(async {
-            let ssh_cfg = russh::client::Config {
-                preferred,
-                inactivity_timeout: Some(Duration::from_secs(300)),
-                keepalive_interval: Some(Duration::from_secs(30)),
-                ..Default::default()
-            };
+            let mut ssh_cfg = russh::client::Config::default();
+            ssh_cfg.preferred = preferred;
+            ssh_cfg.inactivity_timeout = Some(Duration::from_secs(300));
+            ssh_cfg.keepalive_interval = Some(Duration::from_secs(30));
             let addr = (profile.host.trim(), profile.port);
             let mut handle = tokio::time::timeout(
                 CONNECT_TIMEOUT,
@@ -2525,11 +2523,10 @@ pub(crate) mod mock_ssh {
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
-            let config = Arc::new(russh::server::Config {
-                keys: vec![host_key(seed)],
-                auth_rejection_time: std::time::Duration::ZERO,
-                ..Default::default()
-            });
+            let mut config = russh::server::Config::default();
+            config.keys = vec![host_key(seed)];
+            config.auth_rejection_time = std::time::Duration::ZERO;
+            let config = Arc::new(config);
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
