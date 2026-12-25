@@ -379,6 +379,7 @@ pub(super) fn extract(
         items_total: wanted.len() as u64,
         bytes_done: 0,
         bytes_total: wanted.iter().map(|m| m.entry.size).sum(),
+        work_ratio: None,
     };
     emit(progress, &state, tr!("Preparing..."));
     let mut report = OpReport::default();

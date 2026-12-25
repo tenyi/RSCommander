@@ -477,6 +477,7 @@ pub(super) fn extract_7z_controlled(
         items_total: total_entries,
         bytes_done: 0,
         bytes_total: total_bytes,
+        work_ratio: None,
     };
     emit(progress, &state, tr!("Preparing..."));
 
@@ -777,6 +778,7 @@ pub(super) fn extract_tar_zst_controlled(
         items_total: total_entries,
         bytes_done: 0,
         bytes_total: total_bytes,
+        work_ratio: None,
     };
     emit(progress, &state, tr!("Preparing..."));
 
@@ -1070,6 +1072,7 @@ pub(super) fn extract_zst_controlled(
         items_total: 1,
         bytes_done: 0,
         bytes_total: compressed_size,
+        work_ratio: None,
     };
     emit(progress, &state, &display_name);
 
@@ -1638,6 +1641,7 @@ fn extract_rar_with(
         items_total: 1,
         bytes_done: 0,
         bytes_total: 0,
+        work_ratio: None,
     };
     emit(progress, &state, &running_msg);
 

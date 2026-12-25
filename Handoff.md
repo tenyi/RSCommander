@@ -18,13 +18,26 @@
 ## 2. 目前狀態
 
 - 版本：`Cargo.toml` = **0.13.0**（edition 2024）；UI 狀態列顯示 `RSCommander 0.13`。
-- 測試：目前版本在 Windows **335** passed；Linux 為 **387**；macOS 為 **387**（2026-12-25）。`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告。
+- 測試：目前版本在 Windows **381** passed；Linux 為 **387**；macOS 為 **387**（2026-12-25）。`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告。
 - 沒有 CI：GitHub Actions 常分配不到 macOS 執行機，已移除 `.github/workflows/ci.yml`（可從 git 歷史取回）。改動平台相關程式碼後，要自行在三個平台各跑一次第 6 節的檢查。
 - 打包：`./scripts/package_macos.sh` 與 `./scripts/install_macos.sh` 可建置並安裝 `RSCommander.app`。
 - Git：工作都在 `main` 上，且已全部 push 到 `origin/main`（已含 `fix/remote-session-prune` 的遠端連線清理修正）。先前已合併 `feat/remote-ftp-sftp`、`feat/background-transfer-manager`、0.13.0 四大主題分支與 `chore/release-0.13.0`。
 - 未 commit（刻意）：`.gitignore` 排除的 `.projectmem/` 與 `.codegraph/` 資料夾。新工作請先開分支再改。
 
 ## 3. 近期已完成
+
+### Windows 系統匣圖示、IFileOperation 回收筒細部進度／即時取消與二進位 fixture 修正（2026-12-25）
+
+- **Windows 系統匣圖示（`src/tray.rs`、`src/app.rs`、`src/settings_ui.rs`、`Cargo.toml`）**：
+  - 於 Windows 啟用 `tray-icon` + `muda` 通知區域圖示（`Shell_NotifyIconW`，不使用固定 GUID 以免未簽章執行檔換路徑後註冊失敗）；右鍵顯示原生彈出選單，左鍵放開或左鍵雙擊透過 `TrayIconEvent` 還原並聚焦主視窗。
+  - 「設定 → 一般 → 介面配置」於 Windows 顯示「顯示系統匣圖示」開關，並在儲存設定後即時同步系統匣的開關狀態、App Icon 樣式與選單語系（Windows / macOS / Linux 共用 `sync_tray_after_settings`）。
+  - `reveal_main_window` 同時檢查 `viewport().minimized == Some(true)` 與 `visible() == Some(false)`，確保 Windows 最小化狀態下從系統匣觸發指令也能還原視窗。
+- **Windows 資源回收筒 `IFileOperation`（`src/core/platform.rs`、`src/core/ops.rs`、`src/app.rs`、`Cargo.toml`）**：
+  - 以 COM `IFileOperation` + `IFileOperationProgressSink`（`windows 0.62` / `windows-core 0.62`）取代 `SHFileOperationW`，以 `FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOFX_EARLYFAILURE` 執行（無法進回收筒時回報錯誤，絕不靜默永久刪除）。
+  - 透過 `UpdateProgress`、`PreDeleteItem` 與 `PostDeleteItem` 即時回報單一大型資料夾內細部進度（`JobProgress::work_ratio`，於進度視窗顯示 `0/1 items (45%)`）與目前處理項目；於回呼內檢查暫停閘門與取消旗標並立刻回傳 `COPYENGINE_E_USER_CANCELLED` 中斷操作。
+  - 新增單元測試與 COM 實機測試（於首次回呼即取消，確認資料夾原封不動、不污染真實回收筒）及 `egui_kittest` UI 測試。
+- **Windows `.gitattributes`**：新增 `tests/fixtures/** binary`，避免 Windows `core.autocrlf=true` 將 `tests/fixtures/documents/encrypted.pdf` 做 `LF -> CRLF` 轉換導致測試失敗。
+- 以上改動已於 Windows 通過 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 與 `cargo test`；macOS 與 Linux 尚未重新編譯確認。
 
 ### macOS 實機操作與視窗修正（2026-12-25，`fix/lister-blank-window`）
 
@@ -90,7 +103,7 @@
 - **macOS 原生選單列（`src/menu_macos.rs`）**：`muda` 建立 `NSMenu` 並 `init_for_nsapp()`
   （Apple 應用程式選單 + 六個頂層選單 + ⌘, 設定 + ⌘Q 結束）；只有 App 層級項目綁 ⌘ 等價鍵，
   其餘快捷鍵仍由 egui 處理，避免 AppKit 吃掉按鍵。已在 macOS 實測顯示、切換檢視模式與打勾。
-- **系統匣圖示（`src/tray.rs`）**：macOS 用 `NSStatusItem`（只顯示圖示，左鍵開選單），Linux 用 KSNI（不需要 GTK）；
+- **系統匣圖示（`src/tray.rs`）**：Windows 用 Win32 `Shell_NotifyIconW`（右鍵開選單、左鍵／雙擊顯示視窗），macOS 用 `NSStatusItem`（只顯示圖示，左鍵開選單），Linux 用 KSNI（不需要 GTK）；
   ID 固定為 `rscommander`（桌面環境靠 ID 記住釘選狀態）。
 - **Linux 全域選單（`src/menu_dbus.rs`）**：session bus 上以 `org.rscommander.RSCommander` 匯出
   - `com.canonical.dbusmenu`（`/MenuBar`）：`GetLayout` 回傳 `(u(ia{sv}av))` 含遞迴子節點，
@@ -520,7 +533,7 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 - （Windows）桌面自動化（Computer Use）注意：`computer_app_state` 的視窗截圖與實際畫面有約 17–20 px 的垂直偏移（視窗含標題列），用視窗截圖座標點擊會偏高而點不到按鈕；改用 `computer_desktop_state` 的整個桌面截圖（1920x1080，與實際螢幕 1:1）以 `scope: "desktop"` 點擊才準確。
 - （Windows）同一點：`SendInput` 送出的按鍵會遺失 Alt/Ctrl 修飾鍵（Alt+O 變成純字元 o，觸發 quick search）；要驗證快捷鍵得改用程式內狀態或改由按鈕點擊驗證。
 
-## 8. 目前測試分佈（Linux 387 / Windows 335；macOS 見第 2 節）
+## 8. 目前測試分佈（Linux 387 / Windows 381；macOS 見第 2 節）
 
 - 右鍵選單新增 10 個：檔案、空白區、分頁與路徑列選單的啟用狀態與動作（`context_menu` 8 個），以及實際右鍵刪除／移動的對象與目標面板（`app` 2 個）。「貼上」「開啟終端機」「在檔案管理員中顯示」只測到送出動作，未實際執行。
 - `archive_ext` 新增 20 個：失敗／取消時保留既有檔案、不安全項目與連結、衝突規則、RAR 清單解析、外部工具輸出與取消；並修正 tar.zst 打包中取消卡住、檔案變動造成封存檔損壞、外部工具大量輸出時互等。
@@ -549,7 +562,7 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 - Lister 用延遲型子視窗（`ListerHandle`），主視窗隱藏時仍可操作與關閉；「跟隨游標」模式的重新載入仍要等主視窗出現。關閉靠 `ListerHandle::detach` 利用 egui 移除子視窗的規則，升級 egui 時留意 `hidden_main_window_does_not_block_closing` 測試。macOS 已實機驗證，Windows 尚未。
 - 面板自動更新：`core/watch.rs` 的 `DirWatcher` 在背景每秒掃描兩側作用中分頁的資料夾（掃描慢時自動拉長間隔），有變化才重新讀取；對話框、選單、改名或按住滑鼠時延後。封存檔、遠端與搜尋結果不監看。測試中預設不啟動，需要時呼叫 `start_dir_watcher`。
 - 磁碟列自動更新：`core/watch.rs` 的 `spawn_drive_watcher` 用獨立執行緒每 2 秒比對磁碟根目錄清單，掛載或卸載後才送出新清單；按住滑鼠時延後套用。macOS 已用映像檔確認偵測，Windows 與 Linux 尚未編譯驗證。
-- 回收筒：取消只在頂層項目之間生效；macOS 檔案剪貼簿依賴 `osascript`。
+- 回收筒：Windows 已改用 `IFileOperation` 支援單一大型資料夾內進度與即時取消；macOS / Linux 取消在頂層項目之間生效；macOS 檔案剪貼簿依賴 `osascript`。
 
 ## 10. 建議給下一個 session 的開場
 
