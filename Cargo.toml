@@ -82,6 +82,18 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std"
 # 其他磁碟區的垃圾桶（NSFileManager；已由 arboard 等間接引入）。
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSError", "NSFileManager", "NSString", "NSURL"] }
 
+# Windows 系統匣圖示（NotifyIcon）、系統匣選單與 IFileOperation 資源回收筒進度回呼。
+[target.'cfg(target_os = "windows")'.dependencies]
+muda = { version = "0.20", default-features = false }
+tray-icon = { version = "0.25", default-features = false }
+windows = { version = "0.62", default-features = false, features = [
+    "std",
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+] }
+windows-core = { version = "0.62", default-features = false, features = ["std"] }
+
 # Vendored egui_commonmark_backend with a line-height patch (see vendor/egui_commonmark_backend/PATCHES.md).
 [patch.crates-io]
 egui_commonmark_backend = { path = "vendor/egui_commonmark_backend" }

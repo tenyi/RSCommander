@@ -984,6 +984,7 @@ fn extract_zip_selection_controlled(
         items_total: total_entries,
         bytes_done: 0,
         bytes_total: total_bytes,
+        work_ratio: None,
     };
     emit(progress, &state, tr!("Preparing..."));
 
@@ -1251,6 +1252,7 @@ pub fn create_archive_controlled(
         items_total: totals.entries,
         bytes_done: 0,
         bytes_total: totals.bytes,
+        work_ratio: None,
     };
     emit(progress, &state, tr!("Preparing..."));
 
