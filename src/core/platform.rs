@@ -127,6 +127,22 @@ fn resolve_existing(path: &Path) -> std::path::PathBuf {
     }
 }
 
+#[cfg(all(test, windows))]
+pub(crate) fn create_test_dir_junction(target: &Path, link: &Path) {
+    let output = std::process::Command::new("cmd")
+        .args(["/D", "/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .expect("spawn cmd mklink /J");
+    assert!(
+        output.status.success(),
+        "mklink /J failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
 #[cfg(windows)]
 mod windows_impl {
     use super::DriveInfo;
@@ -2330,6 +2346,47 @@ mod tests {
         assert!(is_same_or_inside(&parent, &link));
         assert!(is_same_or_inside(&parent, &link.join("not_yet")));
         assert!(!is_same_or_inside(&parent.join("child"), &root));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_junction_is_same_entry_and_inside_check() {
+        let root = std::env::temp_dir().join(format!(
+            "rscommander_junction_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let real = root.join("real");
+        let dir = real.join("dir");
+        let other = root.join("other");
+        let link = root.join("link");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let file = real.join("f.txt");
+        std::fs::write(&file, "precious").unwrap();
+        let hardlink = other.join("f.txt");
+        std::fs::hard_link(&file, &hardlink).unwrap();
+        create_test_dir_junction(&real, &link);
+
+        // 途經目錄 Junction 指向同一檔案／資料夾（含大小寫差異）。
+        assert!(is_same_entry(&file, &link.join("f.txt")));
+        assert!(is_same_entry(&file, &link.join("F.TXT")));
+        assert!(is_same_entry(&dir, &link.join("dir")));
+        assert!(is_same_entry(&dir, &link.join("DIR")));
+        // Junction 本身與目標資料夾不同；不同資料夾的硬連結視為不同項目。
+        assert!(!is_same_entry(&real, &link));
+        assert!(!is_same_entry(&file, &hardlink));
+        // is_same_or_inside 須穿透目錄 Junction（包含尚未存在的子路徑）。
+        assert!(is_same_or_inside(&real, &link));
+        assert!(is_same_or_inside(&real, &link.join("dir")));
+        assert!(is_same_or_inside(&real, &link.join("not_yet")));
+        assert!(!is_same_or_inside(&dir, &root));
+
+        let _ = std::fs::remove_dir(&link);
         let _ = std::fs::remove_dir_all(&root);
     }
 

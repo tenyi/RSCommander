@@ -1688,16 +1688,18 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    #[cfg(unix)]
     #[test]
     fn same_folder_through_symlink_never_loses_the_source() {
-        use std::os::unix::fs::symlink;
         let root = temp_dir("same_entry");
         let (real, link) = (root.join("real"), root.join("link"));
         fs::create_dir_all(real.join("dir")).unwrap();
         fs::write(real.join("f"), "precious").unwrap();
         fs::write(real.join("dir/g"), "precious").unwrap();
-        symlink(&real, &link).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        #[cfg(windows)]
+        crate::core::platform::create_test_dir_junction(&real, &link);
+
         for name in ["f", "dir"] {
             let src = real.join(name);
             let sources = std::slice::from_ref(&src);
@@ -1706,9 +1708,23 @@ mod tests {
             let cancel = AtomicBool::new(false);
             move_item_controlled(&src, &link.join(name), true, &cancel, &mut |_| {}).unwrap();
         }
+        // 經由目錄連結也不可將資料夾複製進自身子樹，且大小寫不同時在不分大小寫系統視為同一項目。
+        assert!(
+            execute_copy(
+                std::slice::from_ref(&real),
+                &link.join("dir"),
+                ConflictPolicy::Overwrite,
+            )
+            .is_err()
+        );
+        if crate::core::platform::CASE_INSENSITIVE_FS {
+            assert!(validate_copy_to(&real.join("f"), &link.join("F")).is_err());
+        }
         assert_eq!(fs::read(real.join("f")).unwrap(), b"precious");
         assert_eq!(fs::read(real.join("dir/g")).unwrap(), b"precious");
         assert_eq!(names(&real), ["dir", "f"]);
+        #[cfg(windows)]
+        let _ = fs::remove_dir(&link);
         let _ = fs::remove_dir_all(&root);
     }
 
