@@ -4,21 +4,6 @@
 > 專案根目錄：macOS `/Users/tenyi/Projects/RSCommander`；最近一個 session 在 Windows `D:\Git\RSCommander`（git repo，main 分支）；Linux（Omarchy / Hyprland）為 `/home/tenyi/Projects/RSCommander`。
 > 使用者語言：繁體中文；文件與回覆用繁中，UI 原始字串用英文（同時是翻譯 key）且避免非 ASCII 裝飾字元；繁中譯文在 `src/i18n/zh_tw.rs`。
 
-## 0. 目前待辦：在 macOS 操作 App 畫面確認 RAR
-
-核心已於 2026-12-25 在 macOS 驗證：在沒有語系的環境（與從 Finder 開啟相同）使用 Homebrew `unrar` 6.00 beta 2，以 `tests/fixtures/rar/` 的 RAR4、RAR5、固實與兩種分割檔比對，內建與外部模式的清單、讀取與解壓結果一致，中文與空格檔名正常；加密檔在外部模式會提示改用內建模式。
-
-驗證時修正：外部模式讀取檔案參照（`rar -oi` 把相同內容存成參照）時，`unrar p` 印出空內容且結束碼為 0，F3 顯示空白；現在改由內建模式取得內容。
-
-只剩畫面操作未確認。從 Finder 開啟打包後的 App，在 `Settings > Archives` 選「Built-in」與「External unrar/rar」各做一次，可用 `tests/fixtures/rar/plain.rar`：
-
-- [ ] 進入封存檔，`dir` 顯示為資料夾，大小與修改時間有顯示。
-- [ ] 對 `dir/深 層/a  b.txt` 按 F3，看得到內容。
-- [ ] 把 `dir` 解壓（F5）到另一個面板。
-- [ ] 只在「Built-in」：開啟 `enc_names.rar` 會詢問密碼，輸入 `secret` 後能瀏覽與解壓。
-
-完成後刪除本節。
-
 ## 1. 專案目標與限制
 
 - 以 **Rust** 乾淨室重製 Total Commander 風格的雙面板檔案管理器；現在同時支援 Windows 與 macOS。
@@ -33,13 +18,23 @@
 ## 2. 目前狀態
 
 - 版本：`Cargo.toml` = **0.13.0**（edition 2024）；UI 狀態列顯示 `RSCommander 0.13`。
-- 測試：目前版本在 Windows **335** passed；Linux 為 **387**；macOS 為 **379**（2026-12-25）。`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告。
+- 測試：目前版本在 Windows **335** passed；Linux 為 **387**；macOS 為 **384**（2026-12-25）。`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告。
 - 沒有 CI：GitHub Actions 常分配不到 macOS 執行機，已移除 `.github/workflows/ci.yml`（可從 git 歷史取回）。改動平台相關程式碼後，要自行在三個平台各跑一次第 6 節的檢查。
 - 打包：`./scripts/package_macos.sh` 與 `./scripts/install_macos.sh` 可建置並安裝 `RSCommander.app`。
 - Git：工作都在 `main` 上，且已全部 push 到 `origin/main`（已含 `fix/remote-session-prune` 的遠端連線清理修正）。先前已合併 `feat/remote-ftp-sftp`、`feat/background-transfer-manager`、0.13.0 四大主題分支與 `chore/release-0.13.0`。
 - 未 commit（刻意）：`.gitignore` 排除的 `.projectmem/` 與 `.codegraph/` 資料夾。新工作請先開分支再改。
 
 ## 3. 近期已完成
+
+### macOS 實機操作與視窗修正（2026-12-25，`fix/lister-blank-window`）
+
+- **畫面操作通過**：RAR（內建與外部模式的瀏覽、F3、F5 解壓；內建模式的加密檔名詢問密碼）、原生選單列、系統匣、獨立 Lister、跨磁碟區丟垃圾桶與 Finder「還原」。
+- **外部 RAR**：`unrar p` 對檔案參照（`rar -oi`）印出空內容且結束碼為 0，所以改由內建模式取得內容。此情況只有測試與命令列驗證，沒有在畫面上操作。
+- **檢視器關閉後留下空白視窗（所有平台都可能發生）**：`detach` 讓子視窗的父視窗成為自己，主視窗恢復後 egui 不會移除它。現在由 `ListerHandle::release` 登記回主視窗名下再移除。
+- **主視窗最小化或完全被遮住時**，eframe 只呼叫 `App::logic`，不呼叫 `App::ui`。佇列接續、關閉確認與選單／系統匣事件已移到 `logic`；新增背景工作時也要放在那裡。
+- **macOS 分頁**：系統設定「偏好使用標籤頁：永遠」會把檢視器併入主視窗，`main.rs` 已停用自動併分頁。
+- 底部列寬度不足時，核取方塊會換行，不再蓋住「壓縮」按鈕。
+- 以上修正尚未在 Windows 與 Linux 編譯與測試。
 
 ### Linux 檔案剪貼簿（2026-12-24，`feat/linux-file-clipboard`）
 
@@ -94,8 +89,8 @@
     測試用 `item_label(cmd)` 組出完整 label 再查詢。
 - **macOS 原生選單列（`src/menu_macos.rs`）**：`muda` 建立 `NSMenu` 並 `init_for_nsapp()`
   （Apple 應用程式選單 + 六個頂層選單 + ⌘, 設定 + ⌘Q 結束）；只有 App 層級項目綁 ⌘ 等價鍵，
-  其餘快捷鍵仍由 egui 處理，避免 AppKit 吃掉按鍵。**尚未在 macOS 編譯與實測**。
-- **系統匣圖示（`src/tray.rs`）**：macOS 用 `NSStatusItem`，Linux 用 KSNI（不需要 GTK）；
+  其餘快捷鍵仍由 egui 處理，避免 AppKit 吃掉按鍵。已在 macOS 實測顯示、切換檢視模式與打勾。
+- **系統匣圖示（`src/tray.rs`）**：macOS 用 `NSStatusItem`（只顯示圖示，左鍵開選單），Linux 用 KSNI（不需要 GTK）；
   ID 固定為 `rscommander`（桌面環境靠 ID 記住釘選狀態）。
 - **Linux 全域選單（`src/menu_dbus.rs`）**：session bus 上以 `org.rscommander.RSCommander` 匯出
   - `com.canonical.dbusmenu`（`/MenuBar`）：`GetLayout` 回傳 `(u(ia{sv}av))` 含遞迴子節點，
@@ -122,7 +117,7 @@
   - 早期記載的「gdbus 呼叫 `GetLayout` 正確回應」**不代表協定正確**：當時簽章缺子節點陣列，
     真正的桌面環境讀不了；已修正並以簽章單元測試保護。
   - **只有單元測試、沒有實機驗證**：`EventSink` 喚醒重繪、X11 視窗屬性與 Registrar 註冊。
-  - **完全沒驗證**：GNOME / KDE 上全域選單實際出現（Omarchy 沒有全域選單列）、macOS 的 NSMenu / NSStatusItem。
+  - **完全沒驗證**：GNOME / KDE 上全域選單實際出現（Omarchy 沒有全域選單列）。
   - KDE Wayland：在虛擬 KWin 6.6.7（`kwin_wayland --virtual`）以 `WAYLAND_DEBUG=1` 確認送出
     `create` / `set_address` 且無協定錯誤；**面板的 Global Menu 實際顯示與點擊尚未驗證**。
 - **已知限制**：Wayland 上只有 KDE 有全域選單。
@@ -401,7 +396,7 @@
 1. **外掛與設定匯入**：`wincmd.ini` 目錄熱清單匯入已完成；其他設定（含 FTP 連線）暫不做，目前沒有使用需求。不做原版外掛 ABI（只適用 Windows，且會在程式內執行第三方程式碼）。
 2. **封存與系統整合補強**：加密 ZIP / 7z 的建立、開啟與解壓已完成（見 `check_archive_password`）。維持擬物化圖示，不做原生 Shell icon。
 3. **遠端連線進階補強**：`known_hosts` 主機金鑰驗證、下載續傳與上傳續傳皆已完成（見 `verify_host_key`、`PartialDownload`、`UploadMode`）。上傳的已知限制：唯讀檔、符號連結，以及不允許建立暫存檔或改名的伺服器仍為直接覆寫，中斷會損壞遠端檔案；取代後擁有者可能改為登入帳號，FTP 權限靠 `SITE CHMOD` 盡力還原；中斷後未再上傳的 `rscmd-part-*` 會留在伺服器上，直到之後有上傳在同一個資料夾完成，才刪除超過 7 天未更新的（`remove_stale_partials`）；`-old` 結尾的是使用者原檔備份，不會自動刪除。
-4. **選單 / 系統匣驗證與補強**：在 macOS 編譯並實測 `menu_macos.rs` / `tray.rs`（並重跑完整測試確認大小寫修改）；在 GNOME（AppMenu 擴充套件）、KDE（X11）與 KDE（Wayland，看面板是否顯示、點擊是否執行）實測全域選單。
+4. **選單 / 系統匣驗證與補強**：macOS 已實測完成。尚需在 GNOME（AppMenu 擴充套件）、KDE（X11）與 KDE（Wayland，看面板是否顯示、點擊是否執行）實測全域選單。
 
 ## 5. 重要程式位置 / 架構速查
 
@@ -550,8 +545,8 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 - Shift+F5 限制：單選才可改名（多選沿用目標資料夾模式）；不支援封存內使用。
 - 設定畫面限制：已完整提供七大分頁（含斜體、工具列自訂、自訂欄位與各面板檢視／分割比例）；只影響比例字型（等寬字型維持內建）；粗體／斜體依賴同家族有安裝對應字型檔，找不到時優雅退回並提示。
 - Linux 跨磁碟區丟垃圾桶：改用該磁碟區的 `.Trash/<uid>` 或 `.Trash-<uid>`（`TrashBin::open_on_volume`）；無法建立時回報錯誤，不會改為永久刪除。
-- macOS 跨磁碟區丟垃圾桶：`rename` 傳回 `EXDEV` 時改用 `NSFileManager.trashItemAtURL`，移到該磁碟區的 `.Trashes/<uid>`；失敗時回報錯誤，不會改為永久刪除。測試會用 `hdiutil` 掛載暫時的映像檔。
-- Lister 用延遲型子視窗（`ListerHandle`），主視窗隱藏時仍可操作與關閉；「跟隨游標」模式的重新載入仍要等主視窗出現。關閉靠 `ListerHandle::detach` 利用 egui 移除子視窗的規則，升級 egui 時留意 `hidden_main_window_does_not_block_closing` 測試。macOS 與 Windows 尚未實機驗證。
+- macOS 跨磁碟區丟垃圾桶：`rename` 傳回 `EXDEV` 時改用 `NSFileManager.trashItemAtURL`，移到該磁碟區的 `.Trashes/<uid>`；失敗時回報錯誤，不會改為永久刪除。測試會用 `hdiutil` 掛載暫時的映像檔。磁碟第一次建立 `.Trashes` 時，Finder 的垃圾桶可能要重新掛載後才顯示該項目；之後會立即顯示。實體隨身碟尚未測試。
+- Lister 用延遲型子視窗（`ListerHandle`），主視窗隱藏時仍可操作與關閉；「跟隨游標」模式的重新載入仍要等主視窗出現。關閉靠 `ListerHandle::detach` 利用 egui 移除子視窗的規則，升級 egui 時留意 `hidden_main_window_does_not_block_closing` 測試。macOS 已實機驗證，Windows 尚未。
 - 面板自動更新：`core/watch.rs` 的 `DirWatcher` 在背景每秒掃描兩側作用中分頁的資料夾（掃描慢時自動拉長間隔），有變化才重新讀取；對話框、選單、改名或按住滑鼠時延後。封存檔、遠端與搜尋結果不監看。測試中預設不啟動，需要時呼叫 `start_dir_watcher`。
 - 回收筒：取消只在頂層項目之間生效；macOS 檔案剪貼簿依賴 `osascript`。
 
