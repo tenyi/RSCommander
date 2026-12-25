@@ -1,110 +1,23 @@
 # RSCommander Handoff
 
-> 更新時間：2026-12-24，在 **0.13.0** 基礎上已完成 **遠端連線（FTP / FTPS / SFTP）**（`suppaftp` + `russh` + `russh-sftp`，含連線管理員、記憶體憑證不落盤、虛擬遠端面板瀏覽、背景佇列上傳下載、遠端建資料夾／改名／就地改名／遞迴刪除與 F3 遠端檔案預覽）以及 **Background Transfer Manager（背景作業佇列）**（含 `Queue (F2)` 非阻斷入列、前景進度視窗 `Pause`/`Resume` 與一鍵轉 `Background`、FIFO 循序排隊／調序／移除／取消／失敗重試、狀態列動態徽章與關閉確認）；加上既有之多格式封存（7z / `tar.zst` / `.zst` / 外部 RAR）、目錄熱清單、自訂欄位與三種面板檢視模式、七大分頁設定、獨立 Lister 視窗、繁體中文 i18n、TC / macOS 雙快速鍵方案、SHA-256 / MD5 校驗、檔案分割合併與慢點兩下就地編輯檔名。加上 **系統選單列 / 系統匣 / Linux 全域選單**（見第 3 節首段）。下一個任務建議見第 4 節。
+> 更新時間：2026-12-25，在 **0.13.0** 基礎上已完成 **遠端連線（FTP / FTPS / SFTP）**（`suppaftp` + `russh` + `russh-sftp`，含連線管理員、記憶體憑證不落盤、虛擬遠端面板瀏覽、背景佇列上傳下載、遠端建資料夾／改名／就地改名／遞迴刪除與 F3 遠端檔案預覽）以及 **Background Transfer Manager（背景作業佇列）**（含 `Queue (F2)` 非阻斷入列、前景進度視窗 `Pause`/`Resume` 與一鍵轉 `Background`、FIFO 循序排隊／調序／移除／取消／失敗重試、狀態列動態徽章與關閉確認）；加上既有之多格式封存（7z / `tar.zst` / `.zst` / 外部 RAR）、目錄熱清單、自訂欄位與三種面板檢視模式、七大分頁設定、獨立 Lister 視窗、繁體中文 i18n、TC / macOS 雙快速鍵方案、SHA-256 / MD5 校驗、檔案分割合併與慢點兩下就地編輯檔名。加上 **系統選單列 / 系統匣 / Linux 全域選單**（見第 3 節首段）。下一個任務建議見第 4 節。
 > 專案根目錄：macOS `/Users/tenyi/Projects/RSCommander`；最近一個 session 在 Windows `D:\Git\RSCommander`（git repo，main 分支）；Linux（Omarchy / Hyprland）為 `/home/tenyi/Projects/RSCommander`。
 > 使用者語言：繁體中文；文件與回覆用繁中，UI 原始字串用英文（同時是翻譯 key）且避免非 ASCII 裝飾字元；繁中譯文在 `src/i18n/zh_tw.rs`。
 
-## 0. 目前待辦：在 macOS 驗證 RAR（內建與外部兩種模式）
+## 0. 目前待辦：在 macOS 操作 App 畫面確認 RAR
 
-RAR 的瀏覽與解壓可在 `Settings > Archives` 選「Built-in」（`unrar-rs`，預設）或「External unrar/rar」。Windows 已通過（通過數見第 2 節）；macOS 已測過外部 `unrar`，發現的問題都已修正，但修正後與內建模式在 macOS 都尚未執行過。做完後把結果填回第 2 節，並刪除本節。
+核心已於 2026-12-25 在 macOS 驗證：在沒有語系的環境（與從 Finder 開啟相同）使用 Homebrew `unrar` 6.00 beta 2，以 `tests/fixtures/rar/` 的 RAR4、RAR5、固實與兩種分割檔比對，內建與外部模式的清單、讀取與解壓結果一致，中文與空格檔名正常；加密檔在外部模式會提示改用內建模式。
 
-### macOS 測試結果（2026-12-24，測的是 `1d8a4fa`，尚無內建模式；只測試、未改程式）
+驗證時修正：外部模式讀取檔案參照（`rar -oi` 把相同內容存成參照）時，`unrar p` 印出空內容且結束碼為 0，F3 顯示空白；現在改由內建模式取得內容。
 
-環境：Homebrew `unrar` 6.00 beta 2（arm64）、`7zz` 26.06、系統內建 `bsdtar` 3.5.3；沒有 `rar`、`unar`。
+只剩畫面操作未確認。從 Finder 開啟打包後的 App，在 `Settings > Archives` 選「Built-in」與「External unrar/rar」各做一次，可用 `tests/fixtures/rar/plain.rar`：
 
-**結論：`unrar` 的參數與輸出格式和程式現用的相同，解壓正常；但中文檔名在清單裡會被截斷（已修正，待複測）。**
+- [ ] 進入封存檔，`dir` 顯示為資料夾，大小與修改時間有顯示。
+- [ ] 對 `dir/深 層/a  b.txt` 按 F3，看得到內容。
+- [ ] 把 `dir` 解壓（F5）到另一個面板。
+- [ ] 只在「Built-in」：開啟 `enc_names.rar` 會詢問密碼，輸入 `secret` 後能瀏覽與解壓。
 
-#### 已修正，待複測（原待修 1）：RAR 中文檔名被截斷
-
-執行 `unrar`／`rar` 讀取時，在 macOS 設定 `LC_CTYPE=en_US.UTF-8` 並移除 `LC_ALL`（`rar_command`）。複測時請從 Finder 開啟打包後的 App、選外部模式，用含中文檔名的 RAR 檢查清單、F3 與解壓。Linux 只在語系不是 UTF-8 時改用 `C.UTF-8`。
-
-只影響外部模式；預設的內建模式不執行 `unrar`。
-
-- **症狀**：macOS 上行程沒有 UTF-8 語系時（從 Finder 開啟的 App 通常如此），`unrar l` 的檔名從第一個中文字起全部消失。例如 `116年度名單.xlsx` 只列出 `116`，`dir/深 層/a b.txt` 只列出 `dir/`。
-- **影響**（以專案的公開函式實測）：F3 讀取失敗，錯誤訊息的原因是空的；選取該檔解壓會**回報成功，實際解出 0 個檔案**；子資料夾還可能多出一個同名的假檔案。
-- **範圍**：只有列表受影響。`unrar x` 解出的中文檔名完整，`unrar p` 給完整檔名也能讀取。
-- **已驗證的解法**：執行 `unrar` 時替子行程設定 `LC_CTYPE=en_US.UTF-8`，列表、F3、解壓就全部正常。`-scu`、`-scuc`、`-scfc`、`-scur` 參數都無效。修改位置是 `src/core/archive_ext.rs` 的 `list_rar_entries_with`；`rar` 未安裝，未測。
-- 重現（在 macOS 終端機，換成含中文檔名的 `.rar`）：
-
-```bash
-env -i /opt/homebrew/bin/unrar l -p- -- demo.rar                        # 檔名被截斷
-env -i LC_CTYPE=en_US.UTF-8 /opt/homebrew/bin/unrar l -p- -- demo.rar   # 正常
-```
-
-- 選取的項目一個都沒解出時，內建與外部模式現在都會回報錯誤。
-
-#### 已解決（原待修 2）：Homebrew 的 `7zz` 無法解壓 RAR
-
-程式不再使用 `7zz` 與 `bsdtar`；沒有 `unrar`／`rar` 時用內建模式即可。
-
-#### 已修正（原待修 3）：測試偶爾失敗
-
-`make_staging_dir` 改為加流水號並用 `create_dir`，不再共用既有目錄；同時解壓兩個 RAR 也不會混檔。以下為原紀錄：
-
-`rar_extraction_moves_only_selected_items_from_stage` 第一次執行時失敗（得到 `(2, 10)`，預期 `(2, 8)`），之後單獨跑 3 次、`archive_ext` 整組跑 30 次都通過。很可能是 `make_staging_dir` 只用行程 ID 加時間命名，又用 `create_dir_all`，平行測試因此共用同一個暫存目錄：多出的位元組數正好符合另一個測試的內容。
-
-#### 已測與未測
-
-- 已測：真實的 RAR5 檔（Windows 建立）CRC 全過，解壓結果與 `bsdtar` 雜湊一致；自製的 RAR5 檔（未壓縮）含子資料夾、中文、空格、`[1]` 檔名，解壓正確；損壞檔回傳結束碼 3。
-- 未測：步驟 1 的 `cargo fmt --check`、`cargo clippy` 與完整 `cargo test`；步驟 3 的 App 畫面操作；加密檔、分割檔、RAR4。
-
-### 步驟 1：取得程式並跑檢查
-
-```bash
-cd /Users/tenyi/Projects/RSCommander
-git switch main
-git pull --ff-only
-cargo fetch            # 新增了 unrar-rs，之後才能用 --offline
-cargo fmt --check
-cargo clippy --all-targets
-cargo test
-```
-
-通過標準：三項檢查都成功、clippy 零警告、測試 0 failed、0 ignored。記下通過數（不必和 Windows 相同，各平台專屬測試不同）。
-
-RAR 測試使用 `tests/fixtures/rar/` 的樣本與假工具腳本，不需要安裝 RAR；要單獨重跑時：
-
-```bash
-cargo test --lib rar
-```
-
-### 步驟 2：確認外部工具
-
-```bash
-for t in unrar rar; do printf '%s: ' "$t"; command -v "$t" || echo 無; done
-```
-
-外部模式依序使用設定中指定的 unrar、rar，再自動找 `unrar`、`rar`；不再使用 unar、7z、bsdtar。實際選到哪個可在 `Settings > Archives` 看到。
-
-### 步驟 3：用 App 實際操作
-
-有 `rar` 時建立測試檔（沒有就從別處拿一個含子資料夾的 `.rar`）；兩段指令要在同一個終端機執行：
-
-```bash
-T=$(mktemp -d)
-mkdir -p "$T/src/dir/深 層"
-echo hi > "$T/src/dir/深 層/a b.txt"
-echo one > "$T/src/top.txt"
-(cd "$T/src" && rar a -r ../demo.rar .)
-echo "$T/demo.rar"
-```
-
-```bash
-cargo run --release -- "$T"
-```
-
-以下每一項在「Built-in」與「External unrar/rar」各做一次：
-
-- [ ] 進入 `demo.rar`：看得到 `dir` 和 `top.txt`，`dir` 顯示為資料夾，中文與空格檔名正常。
-- [ ] 檔案大小與修改時間有顯示（外部模式的時間只到分鐘，屬正常）。
-- [ ] 對子資料夾裡的 `a b.txt` 按 F3，看得到內容 `hi`。
-- [ ] 把 `dir` 解壓（F5）到另一個面板，檔案內容正確。
-
-只在「Built-in」做（外部模式不支援加密的 RAR）：用 `rar a -hpsecret -r ../enc.rar .` 建一個加密檔，開啟時要詢問密碼，輸入 `secret` 後能瀏覽與解壓。
-
-### 失敗時
-
-記下步驟、測試名稱、完整錯誤訊息與步驟 2 的結果；清單有問題時，再附上 `unrar l -v -p- -- demo.rar` 的輸出。內建模式的程式在 `src/core/rar_builtin.rs`；外部模式在 `src/core/archive_ext.rs` 的 `list_rar_entries_with`、`parse_rar_list_line`、`read_rar_entry_with`、`extract_rar_with`。
+完成後刪除本節。
 
 ## 1. 專案目標與限制
 
@@ -120,7 +33,7 @@ cargo run --release -- "$T"
 ## 2. 目前狀態
 
 - 版本：`Cargo.toml` = **0.13.0**（edition 2024）；UI 狀態列顯示 `RSCommander 0.13`。
-- 測試：目前版本在 Windows **335** passed；Linux 為 **387**；macOS 由使用者在 `8df4594`（RAR 三項修正後）回報通過，未記錄通過數與細項。`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告。
+- 測試：目前版本在 Windows **335** passed；Linux 為 **387**；macOS 為 **379**（2026-12-25）。`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告。
 - 沒有 CI：GitHub Actions 常分配不到 macOS 執行機，已移除 `.github/workflows/ci.yml`（可從 git 歷史取回）。改動平台相關程式碼後，要自行在三個平台各跑一次第 6 節的檢查。
 - 打包：`./scripts/package_macos.sh` 與 `./scripts/install_macos.sh` 可建置並安裝 `RSCommander.app`。
 - Git：工作都在 `main` 上，且已全部 push 到 `origin/main`（已含 `fix/remote-session-prune` 的遠端連線清理修正）。先前已合併 `feat/remote-ftp-sftp`、`feat/background-transfer-manager`、0.13.0 四大主題分支與 `chore/release-0.13.0`。
