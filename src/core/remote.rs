@@ -1636,6 +1636,7 @@ pub fn download_controlled(
         items_total: items.len() as u64,
         bytes_done: 0,
         bytes_total: items.iter().filter(|i| !i.is_dir).map(|i| i.size).sum(),
+        work_ratio: None,
     };
     progress(&state);
 
@@ -2227,6 +2228,7 @@ pub fn upload_controlled(
         items_total: items_total as u64,
         bytes_done: 0,
         bytes_total,
+        work_ratio: None,
     };
     progress(&state);
 
@@ -2393,6 +2395,7 @@ pub fn delete_remote_controlled(
         items_total: items.len() as u64,
         bytes_done: 0,
         bytes_total: 0,
+        work_ratio: None,
     };
     progress(&state);
 

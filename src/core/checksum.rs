@@ -525,6 +525,7 @@ pub fn create_checksums_controlled(
         items_total: 0,
         bytes_done: 0,
         bytes_total: 0,
+        work_ratio: None,
     });
 
     // 單一校驗檔：相對路徑以校驗檔所在資料夾為基準（驗證時也以此解析），並略過輸出檔本身。
@@ -586,6 +587,7 @@ pub fn create_checksums_controlled(
             items_total,
             bytes_done,
             bytes_total,
+            work_ratio: None,
         });
 
         let digest = match hash_file(&target.path, algo, cancel, &mut |chunk| {
@@ -597,6 +599,7 @@ pub fn create_checksums_controlled(
                 items_total,
                 bytes_done,
                 bytes_total,
+                work_ratio: None,
             });
         }) {
             Ok(d) => d,
@@ -646,6 +649,7 @@ pub fn create_checksums_controlled(
             items_total,
             bytes_done,
             bytes_total,
+            work_ratio: None,
         });
     }
 
@@ -898,6 +902,7 @@ pub fn verify_checksum_file_controlled(
         items_total: 0,
         bytes_done: 0,
         bytes_total: 0,
+        work_ratio: None,
     });
 
     let content = read_checksum_text(checksum_file)?;
@@ -959,6 +964,7 @@ pub fn verify_checksum_file_controlled(
             items_total,
             bytes_done,
             bytes_total,
+            work_ratio: None,
         });
 
         let status =
@@ -989,6 +995,7 @@ pub fn verify_checksum_file_controlled(
                             items_total,
                             bytes_done,
                             bytes_total,
+                            work_ratio: None,
                         });
                     }) {
                         Ok(actual) if actual == line.expected => {
@@ -1029,6 +1036,7 @@ pub fn verify_checksum_file_controlled(
         items_total,
         bytes_done,
         bytes_total,
+        work_ratio: None,
     });
 
     Ok(ChecksumVerifyReport {

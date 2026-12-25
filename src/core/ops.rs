@@ -11,12 +11,15 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(windows)]
+use super::platform::{RecycleError, RecycleUpdate};
 use super::platform::{TrashBin, is_same_or_inside, path_key, same_path, strip_extended_prefix};
 
 const COPY_BUFFER_BYTES: usize = 64 * 1024;
-/// 移到資源回收筒 / 垃圾桶的單批數量：Windows 採小批次減少 `SHFileOperationW` 呼叫與復原碎片；
-/// Unix 的 `rename` 屬輕量 syscall，逐項移動可提供最細取消粒度。
-const RECYCLE_BATCH_SIZE: usize = if cfg!(windows) { 32 } else { 1 };
+/// Unix 的 `rename` 屬輕量 syscall，逐項移動可提供最細取消粒度；
+/// Windows 改由 `IFileOperation` 透過 `IFileOperationProgressSink` 回報細部進度與即時取消。
+#[cfg(not(windows))]
+const RECYCLE_BATCH_SIZE: usize = 1;
 
 /// How to resolve existing destination paths during copy / move.
 #[derive(Clone, Debug)]
@@ -69,10 +72,16 @@ pub struct JobProgress {
     pub items_total: u64,
     pub bytes_done: u64,
     pub bytes_total: u64,
+    /// 細部作業進度比例（0.0..=1.0）。當單一項目內部進行且無法預知精確位元組數時
+    /// （例如 Windows `IFileOperation` 回收大型資料夾），優先以此比例顯示進度。
+    pub work_ratio: Option<f32>,
 }
 
 impl JobProgress {
     pub fn items_ratio(&self) -> f32 {
+        if let Some(ratio) = self.work_ratio {
+            return ratio.clamp(0.0, 1.0);
+        }
         if self.items_total == 0 {
             0.0
         } else {
@@ -457,6 +466,7 @@ pub fn execute_copy_controlled(
         items_total: totals.entries,
         bytes_done: 0,
         bytes_total: totals.bytes,
+        work_ratio: None,
     };
     emit(progress, &state, tr!("Preparing..."));
     let mut report = OpReport::default();
@@ -498,6 +508,7 @@ pub fn execute_copy_to_controlled(
         items_total: totals.entries,
         bytes_done: 0,
         bytes_total: totals.bytes,
+        work_ratio: None,
     };
     emit(progress, &state, tr!("Preparing..."));
     let mut report = OpReport::default();
@@ -703,6 +714,7 @@ pub fn delete_items_controlled(
         items_total: totals.entries,
         bytes_done: 0,
         bytes_total: totals.bytes,
+        work_ratio: None,
     };
     emit(progress, &state, tr!("Preparing..."));
     let mut report = OpReport::default();
@@ -759,9 +771,12 @@ fn delete_item(
     }
 }
 
-/// 把項目移到資源回收筒 / 垃圾桶：以頂層項目計數（不遞迴掃描子樹），
-/// 批次／項目之間檢查取消並回報進度。已移走的項目不會還原；
-/// 取消時 `OpError::Cancelled` 的報告記錄已移走的頂層項目數量。
+/// 把項目移到資源回收筒 / 垃圾桶：
+/// - Windows 透過 COM `IFileOperation` + `IFileOperationProgressSink`，在單一大型資料夾內
+///   也會回報細部進度並即時回應暫停／取消；
+/// - Unix 以頂層項目逐項搬移並在項目間檢查取消。
+///
+/// 已移走的項目不會還原；取消時 `OpError::Cancelled` 的報告記錄已移走的頂層項目數量。
 pub fn recycle_items_controlled(
     paths: &[PathBuf],
     cancel: &AtomicBool,
@@ -772,11 +787,63 @@ pub fn recycle_items_controlled(
     }
     check_cancel(cancel, &OpReport::default())?;
     let bin = TrashBin::open()?;
-    recycle_each(paths, RECYCLE_BATCH_SIZE, cancel, progress, &mut |batch| {
-        bin.recycle(batch)
-    })
+    #[cfg(windows)]
+    {
+        let mut state = JobProgress {
+            phase: tr!("Recycling").to_string(),
+            current: tr!("Preparing...").to_string(),
+            items_done: 0,
+            items_total: paths.len() as u64,
+            bytes_done: 0,
+            bytes_total: 0,
+            work_ratio: None,
+        };
+        progress(&state);
+        let mut on_update = |update: RecycleUpdate| {
+            state.current = update.current;
+            state.items_done = update.items_done;
+            state.work_ratio = update.work_ratio;
+            progress(&state);
+        };
+        match bin.recycle_controlled(paths, cancel, &mut on_update) {
+            Ok(removed) => {
+                state.items_done = removed.max(paths.len() as u64);
+                state.work_ratio = None;
+                emit(progress, &state, "");
+                Ok(OpReport {
+                    removed,
+                    ..Default::default()
+                })
+            }
+            Err(RecycleError::Cancelled { removed }) => Err(OpError::Cancelled(OpReport {
+                removed,
+                ..Default::default()
+            })),
+            Err(RecycleError::Io { err, removed }) => {
+                if removed > 0 {
+                    Err(OpError::Io(io::Error::new(
+                        err.kind(),
+                        tr!(
+                            "{} ({} item(s) already moved to the Recycle Bin)",
+                            err,
+                            removed
+                        ),
+                    )))
+                } else {
+                    Err(OpError::Io(err))
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        recycle_each(paths, RECYCLE_BATCH_SIZE, cancel, progress, &mut |batch| {
+            bin.recycle(batch)
+        })
+    }
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn recycle_each(
     paths: &[PathBuf],
     batch_size: usize,
@@ -791,6 +858,7 @@ fn recycle_each(
         items_total: paths.len() as u64,
         bytes_done: 0,
         bytes_total: 0,
+        work_ratio: None,
     };
     let mut report = OpReport::default();
     let step = batch_size.max(1);
@@ -920,6 +988,7 @@ pub fn move_item_controlled(
         items_total: stats.entries.max(1),
         bytes_done: 0,
         bytes_total: stats.bytes,
+        work_ratio: None,
     };
     let name = src
         .file_name()
@@ -992,6 +1061,7 @@ pub fn execute_move_to_dir_controlled(
         items_total: total.entries,
         bytes_done: 0,
         bytes_total: total.bytes,
+        work_ratio: None,
     };
     emit(progress, &state, tr!("Preparing..."));
     let mut report = OpReport::default();
@@ -1744,5 +1814,25 @@ mod tests {
         assert!(second.exists());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn job_progress_items_ratio_prefers_clamped_work_ratio() {
+        let mut p = JobProgress {
+            phase: "Recycling".into(),
+            current: "HugeFolder".into(),
+            items_done: 0,
+            items_total: 1,
+            bytes_done: 0,
+            bytes_total: 0,
+            work_ratio: Some(0.45),
+        };
+        assert!((p.items_ratio() - 0.45).abs() < 1e-6);
+        p.work_ratio = Some(1.5);
+        assert_eq!(p.items_ratio(), 1.0);
+        p.work_ratio = Some(-0.2);
+        assert_eq!(p.items_ratio(), 0.0);
+        p.work_ratio = None;
+        assert_eq!(p.items_ratio(), 0.0);
     }
 }

@@ -705,6 +705,7 @@ where
         items_total: 0,
         bytes_done: 0,
         bytes_total: 0,
+        work_ratio: None,
     };
 
     thread::spawn(move || {

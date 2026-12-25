@@ -1027,7 +1027,11 @@ fn render_settings_general_tab(
             settings_checkbox_row(ui, &mut prefs.show_menubar, tr!("Show menu bar"));
             settings_row_separator(ui, palette);
         }
-        if cfg!(any(target_os = "macos", target_os = "linux")) {
+        if cfg!(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "windows"
+        )) {
             settings_checkbox_row(ui, &mut prefs.show_tray_icon, tr!("Show tray icon"));
             settings_row_separator(ui, palette);
         }
@@ -2602,7 +2606,11 @@ mod tests {
         );
         assert_eq!(
             count(&harness, Role::CheckBox, "Show tray icon"),
-            usize::from(cfg!(any(target_os = "macos", target_os = "linux")))
+            usize::from(cfg!(any(
+                target_os = "macos",
+                target_os = "linux",
+                target_os = "windows"
+            )))
         );
     }
 
