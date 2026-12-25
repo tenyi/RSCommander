@@ -13,6 +13,7 @@ mod clipboard_keys;
 pub mod context_menu;
 pub mod core;
 pub(crate) mod dialogs;
+pub(crate) mod docview;
 pub mod icons;
 pub mod keymap;
 pub(crate) mod lister;

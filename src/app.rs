@@ -95,6 +95,7 @@ use crate::dialogs::sync::{SyncDialog, render_sync_dialog};
 use crate::dialogs::transfer::{
     MoveDialog, TransferDialog, TransferKind, render_move_dialog, render_transfer_dialog,
 };
+use crate::docview::{DocView, is_document_extension};
 use crate::i18n::{self, Language};
 use crate::icons::{self, Icon, IconSet};
 use crate::keymap::{Command, Keymap, Shortcut};
@@ -127,6 +128,9 @@ const RIGHT: usize = 1;
 
 /// 使用者自選字型在 `FontDefinitions::font_data` 裡的 key。
 const USER_FONT_DATA_KEY: &str = "rsc-user-font-data";
+
+/// 遠端文件預覽可完整下載的最大檔案大小（位元組）。
+const MAX_REMOTE_DOCUMENT_BYTES: usize = 32 * 1024 * 1024;
 
 /// 慢點兩下就地編輯檔名的等待時間（確認非雙擊開啟後才進入編輯）。
 const SLOW_CLICK_RENAME_DELAY: Duration = Duration::from_millis(400);
@@ -299,6 +303,7 @@ enum QuickPreview {
     Folder(String),
     Content(ViewerContent),
     Markdown(crate::mdview::MarkdownView),
+    Document(Box<DocView>),
     Image {
         texture: egui::TextureHandle,
         width: u32,
@@ -1742,7 +1747,7 @@ impl App {
             }
         } else if let Some(arch) = archive {
             self.view_archive_entry(&arch.zip_path, &entry);
-        } else if is_archive_file(&entry.path) && !via_shell {
+        } else if !via_shell && opens_as_archive(&entry.path, new_tab) {
             match self.prefs.archive_open_action {
                 ArchiveOpenAction::Browse => {
                     if new_tab {
@@ -1798,7 +1803,7 @@ impl App {
             }
         } else if let Some(arch) = archive {
             self.view_archive_entry(&arch.zip_path, &entry);
-        } else if is_archive_file(&entry.path) {
+        } else if opens_as_archive(&entry.path, false) {
             match self.prefs.archive_open_action {
                 ArchiveOpenAction::Browse => self.open_archive_panel(panel, &entry.path, ""),
                 ArchiveOpenAction::Extract => {
@@ -3791,6 +3796,11 @@ impl App {
         let total_size = entry.size;
         let max_bytes = if is_image_extension(&display_name) {
             (MAX_IMAGE_BYTES as usize).min(8 * 1024 * 1024)
+        } else if is_document_extension(&display_name)
+            && total_size <= MAX_REMOTE_DOCUMENT_BYTES as u64
+        {
+            // 文件必須完整才能解析；太大的檔案退回一般的開頭預覽。
+            MAX_REMOTE_DOCUMENT_BYTES
         } else {
             self.prefs.viewer_max_mb.saturating_mul(1024 * 1024)
         };
@@ -7970,6 +7980,22 @@ pub(crate) enum Outcome {
     Settings(Box<SettingsSave>),
 }
 
+/// 開啟檔案時是否當成封存檔處理。
+///
+/// Office 文件本身是 ZIP，但一般開啟時交給系統預設程式；明確要求開新分頁時仍可瀏覽內容。
+fn opens_as_archive(path: &Path, new_tab: bool) -> bool {
+    let is_document = path
+        .file_name()
+        .is_some_and(|name| is_document_extension(&name.to_string_lossy()))
+        // 舊版格式無法預覽，但副檔名為 .doc 的檔案內容可能其實是 docx（ZIP）。
+        || path.extension().is_some_and(|ext| {
+            ["doc", "dot", "ppt", "pps", "pot"]
+                .iter()
+                .any(|legacy| ext.eq_ignore_ascii_case(legacy))
+        });
+    (new_tab || !is_document) && is_archive_file(path)
+}
+
 fn build_quick_preview(
     ctx: &egui::Context,
     tab: &Tab,
@@ -8011,6 +8037,21 @@ fn build_quick_preview(
             tr!("Folder\n{}", display_path(&entry.path))
         };
         return (key, QuickPreview::Folder(text));
+    }
+    // OOXML 檔案本身是 ZIP，須先於封存檔摘要判斷。
+    if is_document_extension(&entry.name) {
+        let view = if let Some(arch) = &tab.archive {
+            let Some(inner) = inner_path_from_entry(&arch.zip_path, &entry.path) else {
+                return (
+                    key,
+                    QuickPreview::Empty(tr!("Cannot resolve archive entry").to_string()),
+                );
+            };
+            DocView::open_archive_entry(arch.zip_path.clone(), inner, &entry.name)
+        } else {
+            DocView::open_file(entry.path.clone(), &entry.name)
+        };
+        return (key, QuickPreview::Document(Box::new(view)));
     }
     if !tab.is_archive()
         && let Some(format) = detect_archive_format(&entry.path)
@@ -8147,6 +8188,7 @@ fn render_quick_preview_ui(
             render_viewer_content_ui(ui, content, height, viewer_opts);
         }
         QuickPreview::Markdown(view) => view.ui(ui, height),
+        QuickPreview::Document(view) => view.ui(ui, height),
         QuickPreview::Image {
             texture,
             width,
@@ -9944,6 +9986,107 @@ mod tests {
         let all = ["a.txt".to_string()];
         assert!(needs_archive_password(&zip_path, &all));
         assert!(accept_archive_password(&zip_path, &all, "secret").is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn office_documents_open_with_the_default_app() {
+        let root = temp_root("open_docs");
+        for (name, bytes) in crate::docview::tests::samples() {
+            std::fs::write(root.join(name), bytes).unwrap();
+        }
+        std::fs::copy(root.join("a.docx"), root.join("a.zip")).unwrap();
+        assert!(!opens_as_archive(&root.join("a.docx"), false));
+        assert!(!opens_as_archive(&root.join("a.xlsx"), false));
+        assert!(opens_as_archive(&root.join("a.docx"), true));
+        assert!(!opens_as_archive(&root.join("a.pdf"), true));
+        assert!(opens_as_archive(&root.join("a.zip"), false));
+        for name in ["old.doc", "old.PPT"] {
+            // 真正的舊版格式（OLE 檔頭）與改名的 docx 都交給預設程式。
+            std::fs::write(root.join(name), b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1").unwrap();
+            assert!(!opens_as_archive(&root.join(name), false));
+            std::fs::copy(root.join("a.docx"), root.join(name)).unwrap();
+            assert!(!opens_as_archive(&root.join(name), false));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quick_view_unlocks_an_encrypted_document() {
+        let root = temp_root("quickview_password");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let [_, (name, plain), _] = crate::docview::tests::samples();
+        let bytes = msoffice_crypto::encrypt_ooxml(&plain, "ui-pass").unwrap();
+        std::fs::write(left.join(name), bytes).unwrap();
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        let tab = harness.state_mut().panels[LEFT].active_tab_mut();
+        let idx = tab.entries.iter().position(|e| e.name == name).unwrap();
+        tab.set_cursor(idx);
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::Q);
+        let wait_for = |harness: &mut egui_kittest::Harness<'static, App>, label: &str| {
+            let found = (0..500).any(|_| {
+                harness.step();
+                thread::sleep(Duration::from_millis(10));
+                harness.query_by_label(label).is_some()
+            });
+            assert!(found, "{label}");
+        };
+        wait_for(&mut harness, "This document is password protected.");
+        harness
+            .get_by_role_and_label(egui::Role::PasswordInput, "Password:")
+            .click();
+        harness.step();
+        harness.step();
+        assert!(harness.ctx.egui_wants_keyboard_input());
+        harness.event(egui::Event::Text("ui-pass".to_string()));
+        harness.step();
+        // 輸入密碼時，打字不可觸發面板的快速搜尋。
+        assert!(harness.state().quick_search.is_empty());
+        harness.get_by_label("Unlock").click();
+        wait_for(&mut harness, "Bolt");
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quick_view_renders_documents() {
+        let root = temp_root("quickview_docs");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        for (name, bytes) in crate::docview::tests::samples() {
+            std::fs::write(left.join(name), bytes).unwrap();
+        }
+        let mut harness = build_harness(&root, &left, &right);
+        // 測試字型沒有中文字；文件內容本來就可能含有字型缺少的字元。
+        harness
+            .ctx
+            .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+        harness.step();
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::Q);
+        harness.step();
+        // 每種格式各檢查一個只會出現在文件內容中的標籤。
+        for (name, label) in [
+            ("a.docx", "Bold plain+new"),
+            ("a.xlsx", "Bolt"),
+            ("a.pdf", "Page 1 / 1"),
+        ] {
+            let tab = harness.state_mut().panels[LEFT].active_tab_mut();
+            let idx = tab.entries.iter().position(|e| e.name == name).unwrap();
+            tab.set_cursor(idx);
+            let found = (0..500).any(|_| {
+                harness.step();
+                thread::sleep(Duration::from_millis(10));
+                harness.query_by_label(label).is_some()
+            });
+            assert!(found, "{name}: {label}");
+        }
+        drop(harness);
         let _ = std::fs::remove_dir_all(&root);
     }
 

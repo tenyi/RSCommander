@@ -50,6 +50,7 @@
 ### 独立 Lister 窗口与 Quick View（F3 / Ctrl+Q）
 - **独立 Lister 窗口（F3）**：以原生多窗口打开非阻塞查看器（最多 16 个，同一文件聚焦并重新加载），支持 **Preview**（图片／Markdown＋Mermaid 图表，深浅色同步）／**Text**（虚拟化换行、实时搜索 `Find` / `Aa` / `Prev` / `Next`）／**Hex**（前 64 KiB）实时切换、Reload 与「跟随光标（Follow cursor）」。
 - **内嵌 Quick View（`Ctrl+Q`）**：在另一面板实时预览文本、图片、Markdown＋Mermaid、文件夹与压缩包摘要，顶部提供 `Pop out` 一键弹出为独立跟随窗口。
+- **文档预览（Quick View 与 Lister 共用）**：PDF（逐页绘制、缩放）、Excel／ODS（`xlsx`/`xlsm`/`xlsb`/`xls`/`ods`，工作表标签与网格）、Word（`docx`）与 PowerPoint（`pptx`，仅列出文本、表格与图片）。后台加载，无需安装 Office 或其他程序；Lister 的 Text 模式可搜索提取出的文本。
 
 ### 搜索、比较、同步与工具
 - **Find Files（`Alt+F7`）**：名称掩码、内容搜索、高级条件（日期区间 / 不早于 / 文件大小上下限 / 属性筛选）、后台取消、**Feed to listbox** 送至面板列表，并支持在搜索结果中直接用独立 Lister 窗口查看。
@@ -170,6 +171,7 @@ src/
   app.rs            egui 双面板 UI、查看模式与缩略图缓存、对话框、后台任务、目录热列表、就地重命名
   panel.rs          标签页与面板状态（压缩包浏览、历史、滚动／光标记忆、比较与搜索结果列表）
   lister.rs         独立 Lister／Quick View 多窗口（文本搜索、Hex、图片缩略图与 Markdown 预览）
+  docview/          PDF、电子表格、Word／PowerPoint 文档预览（后台加载）
   transfer_queue.rs 后台作业队列（FIFO、暂停／恢复、调序、取消、重试、历史记录）
   viewer.rs         文件安全读取、行索引、Unicode 安全搜索与 Hex 加载
   mdview.rs         Markdown 渲染与 Mermaid 图表栅格化
@@ -213,7 +215,7 @@ src/
 - 远程连接：SFTP 以 `~/.ssh/known_hosts` 核对主机密钥，首次连接须确认指纹，密钥变更时拒绝连接（不支持主机证书与通配符条目）；纯 FTP 不加密传输。
 - 移到回收站／废纸篓以顶层项目为单位取消；macOS 跨磁盘卷移至废纸篓会报告错误，文件剪贴板通过 `osascript` 运作。
 - 压缩包内浏览为只读（不支持直接删除／重命名／添加，须先解压）；RAR 压缩与加密依赖外部 `rar` 程序。
-- Quick View / Lister 图片支持 PNG / JPEG / GIF（首帧）/ BMP / WebP，不支持视频／音频／PDF。
+- Quick View / Lister 图片支持 PNG / JPEG / GIF（首帧）/ BMP / WebP，不支持视频／音频。文档预览可输入密码打开加密文件（密码仅保存在内存中），不支持旧版 `doc`/`ppt`，单文件上限 128 MiB（远程 32 MiB）；Word 不还原分页、页眉页脚，电子表格不显示数字格式、合并单元格与图表。
 - Find Files 不搜索压缩包内部、不跟随 symlink、不支持正则表达式。
 - Compare by content 文本逐行 diff 上限 4 MiB，与压缩包内项目比较时单文件上限 64 MiB；Compare file lists 只看文件大小与修改时间并跳过 symlink，含子文件夹时标记整个文件夹，复制时请留意冲突列表；Synchronize directories 跳过 symlink 并显示跳过数量，取消「移至回收站／废纸篓」选项时为永久删除且无 undo。
 - 尚未实现：`wincmd.ini` 其他设置导入（目前仅支持目录热列表，位于「管理」）。不支持 WLX / WCX / WFX / WDX 插件与原生 Shell 图标。

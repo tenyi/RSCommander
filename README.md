@@ -50,6 +50,7 @@
 ### 獨立 Lister 視窗與 Quick View（F3 / Ctrl+Q）
 - **獨立 Lister 視窗（F3）**：以原生多視窗開啟非阻斷式檢視器（最多 16 個，同檔案聚焦重載），支援 **Preview**（圖片／Markdown＋Mermaid 圖表，深淺色同步）／**Text**（虛擬化換行、即時搜尋 `Find` / `Aa` / `Prev` / `Next`）／**Hex**（前 64 KiB）即時切換、Reload 與「跟隨游標（Follow cursor）」。
 - **內嵌 Quick View（Ctrl+Q）**：在另一面板即時預覽文字、圖片、Markdown＋Mermaid、資料夾與封存檔摘要，頂部提供 `Pop out` 一鍵彈出為獨立跟隨視窗。
+- **文件預覽（Quick View 與 Lister 共用）**：PDF（逐頁繪製、縮放）、Excel／ODS（`xlsx`/`xlsm`/`xlsb`/`xls`/`ods`，工作表分頁與格線）、Word（`docx`）與 PowerPoint（`pptx`，只列出文字、表格與圖片）。背景載入，不需要安裝 Office 或其他程式；Lister 的 Text 模式可搜尋擷取出的文字。
 
 ### 搜尋、比較、同步與工具
 - **Find Files（Alt+F7）**：名稱遮罩、內容搜尋、進階條件（日期區間 / 不早於 / 檔案大小上下限 / 屬性篩選）、背景取消、**Feed to listbox** 送至面板清單，並支援在搜尋結果直接以獨立 Lister 視窗檢視。
@@ -184,6 +185,7 @@ src/
   app.rs            egui 雙面板 UI、檢視模式與縮圖快取、對話框、背景工作、目錄熱清單、就地改名
   panel.rs          分頁與面板狀態（封存瀏覽、歷史、捲動／游標記憶、比較與搜尋結果清單）
   lister.rs         獨立 Lister／Quick View 多視窗（文字搜尋、Hex、圖片縮圖與 Markdown 預覽）
+  docview/          PDF、試算表、Word／PowerPoint 文件預覽（背景載入）
   transfer_queue.rs 背景作業佇列（FIFO、暫停／恢復、調序、取消、重試、歷史紀錄）
   viewer.rs         檔案安全讀取、行索引、Unicode 安全搜尋與 Hex 載入
   mdview.rs         Markdown 渲染與 Mermaid 圖表點陣化
@@ -228,7 +230,7 @@ src/
 - 遠端連線：SFTP 以 `~/.ssh/known_hosts` 核對主機金鑰，首次連線須確認指紋，金鑰變更時拒絕連線（不支援主機憑證與萬用字元項目）；純 FTP 不加密傳輸。
 - 移到回收筒／垃圾桶以頂層項目為單位取消；macOS 跨磁碟區移至垃圾桶會回報錯誤，檔案剪貼簿透過 `osascript` 運作。Linux 的剪貼簿內容由本程式即時提供，結束程式後就無法再貼上（除非桌面有剪貼簿管理員）。
 - 封存內瀏覽為唯讀（不支援直接刪除／改名／新增，須先解壓）；RAR 壓縮與加密依賴外部 `rar` 程式。
-- Quick View / Lister 圖片支援 PNG / JPEG / GIF（首幀）/ BMP / WebP，不支援影片／音訊／PDF。
+- Quick View / Lister 圖片支援 PNG / JPEG / GIF（首幀）/ BMP / WebP，不支援影片／音訊。文件預覽可輸入密碼開啟加密檔（密碼只存於記憶體），不支援舊版 `doc`/`ppt`，單檔上限 128 MiB（遠端 32 MiB）；Word 不重現分頁、頁首頁尾，試算表不顯示數字格式、合併儲存格與圖表。
 - Find Files 不搜尋封存內部、不跟隨 symlink、不支援正則表達式。
 - Compare by content 文字逐行 diff 上限 4 MiB，與封存檔內項目比對時單檔上限 64 MiB；Compare file lists 只看檔案大小與修改時間並略過 symlink，含子資料夾時標記整個資料夾，複製時請留意衝突清單；Synchronize directories 略過 symlink 並顯示略過數量，取消「移至資源回收筒／垃圾桶」選項時為永久刪除無 undo。
 - 尚未實作：`wincmd.ini` 其他設定匯入（目前只支援目錄熱清單）。不支援 WLX / WCX / WFX / WDX 外掛與原生 Shell 圖示。
