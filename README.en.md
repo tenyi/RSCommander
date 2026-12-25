@@ -47,9 +47,9 @@ A **Rust** re-creation of a Total Commander-style dual-pane file manager (clean-
   - **Browsing and extraction**: uses the built-in `unrar-rs` by default (RAR4 / RAR5, encrypted, solid and split archives); "Settings > Archives" can switch to the external `unrar` / `rar` instead (which cannot open encrypted RAR archives here).
 - **Safety**: every archive extraction enforces zip-slip path normalization, refuses to traverse existing symlinked parent directories, and checks declared size limits. Archives are written to a temporary file first and then atomically replaced, so cancelling or failing never damages existing files.
 
-### Standalone Lister window and Quick View (F3 / Ctrl+Q)
+### Standalone Lister window and Quick View (F3 / Ctrl+Y)
 - **Standalone Lister window (F3)**: opens a non-blocking viewer in a native window (up to 16; the same file refocuses and reloads). Switch live between **Preview** (images / Markdown + Mermaid diagrams, synced with light / dark theme), **Text** (virtualized word wrap, live search with `Find` / `Aa` / `Prev` / `Next`) and **Hex** (first 64 KiB). Includes Reload and "Follow cursor".
-- **Inline Quick View (`Ctrl+Q`)**: instantly previews text, images, Markdown + Mermaid, folders and archive summaries in the other pane. The `Pop out` button at the top turns it into a standalone follow-cursor window.
+- **Inline Quick View (`Ctrl+Y`)**: instantly previews text, images, Markdown + Mermaid, folders and archive summaries in the other pane. The `Pop out` button at the top turns it into a standalone follow-cursor window.
 - **Document preview (Quick View and Lister)**: PDF (page rendering, zoom), Excel / ODS (`xlsx`/`xlsm`/`xlsb`/`xls`/`ods`, sheet tabs and grid), Word (`docx`) and PowerPoint (`pptx`, text, tables and pictures only). Loads in the background and needs no Office or other program; the Lister Text mode searches the extracted text.
 
 ### Search, compare, synchronize and tools
@@ -103,7 +103,7 @@ cargo run --release -- ~/Downloads ~/Documents
 ./scripts/install_linux.sh --user
 ```
 
-Windows (requires Rust 1.95+, edition 2024, MSVC Build Tools):
+Windows (requires Rust 1.98+, edition 2024, MSVC Build Tools):
 
 ```powershell
 cargo test --offline
@@ -132,8 +132,8 @@ cargo build --release --offline
 | `Ctrl+A` / `Ctrl+Minus` | Select all / deselect all |
 | `Ctrl+S` | Quick filter |
 | `F2` / `Ctrl+R` | Refresh |
-| `F3` / `Ctrl+Q` | Open standalone Lister window / toggle Quick View |
-| `Ctrl+Shift+Q` | Open Quick View in a separate window (`Ctrl+Q` closes it) |
+| `F3` / `Ctrl+Y` | Open standalone Lister window / toggle Quick View |
+| `Ctrl+Shift+Y` | Open Quick View in a separate window (`Ctrl+Y` closes it) |
 | `F4` / `Shift+F4` | Edit with external editor / new text file |
 | `F5` / `Shift+F5` / `Alt+F5` | Copy or extract / copy-and-rename in same directory / pack into archive |
 | `F6` / `Shift+F6` | Move or rename / rename in same directory (slow double-click also renames in place) |

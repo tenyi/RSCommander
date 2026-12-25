@@ -625,8 +625,8 @@ impl Keymap {
             (k(Key::F6).ctrl(), SortSize),
             (k(Key::F2), Refresh),
             (k(Key::R).ctrl(), Refresh),
-            (k(Key::Q).ctrl(), QuickView),
-            (k(Key::Q).ctrl().shift(), QuickViewWindow),
+            (k(Key::Y).ctrl(), QuickView),
+            (k(Key::Y).ctrl().shift(), QuickViewWindow),
             (k(Key::F2).shift(), CompareLists),
             (k(Key::F2).alt().shift(), CompareListsRecursive),
             (k(Key::C).alt().shift(), ListDifferences),
@@ -772,8 +772,8 @@ impl Keymap {
             (k(Key::R).ctrl(), Refresh),
             (k(Key::Y).cmd(), QuickView),
             (k(Key::Y).cmd().shift(), QuickViewWindow),
-            (k(Key::Q).ctrl(), QuickView),
-            (k(Key::Q).ctrl().shift(), QuickViewWindow),
+            (k(Key::Y).ctrl(), QuickView),
+            (k(Key::Y).ctrl().shift(), QuickViewWindow),
             (k(Key::F2).shift(), CompareLists),
             (k(Key::F2).alt().shift(), CompareListsRecursive),
             (k(Key::C).alt().shift(), ListDifferences),
@@ -1032,6 +1032,37 @@ mod tests {
                     "duplicate binding {} in {preset:?}",
                     shortcut.label()
                 );
+            }
+        }
+    }
+
+    /// egui 會攔截結束程式的快速鍵（Linux／Windows 為 `Ctrl+Q`，比對時忽略多按的
+    /// Shift 與 Alt），綁在上面的指令會連帶關閉程式。
+    #[test]
+    fn default_bindings_avoid_egui_quit_shortcuts() {
+        let quit_shortcuts = eframe::egui::Options::default().quit_shortcuts;
+        assert!(!quit_shortcuts.is_empty());
+        for preset in KeymapPreset::available() {
+            for (shortcut, command) in &Keymap::for_preset(*preset).bindings {
+                let pressed = Modifiers {
+                    alt: shortcut.alt,
+                    ctrl: shortcut.ctrl,
+                    shift: shortcut.shift,
+                    mac_cmd: shortcut.cmd,
+                    command: if cfg!(target_os = "macos") {
+                        shortcut.cmd
+                    } else {
+                        shortcut.ctrl
+                    },
+                };
+                for quit in &quit_shortcuts {
+                    assert!(
+                        shortcut.key != quit.logical_key
+                            || !pressed.matches_logically(quit.modifiers),
+                        "{command:?} uses {}, which quits the app",
+                        shortcut.label()
+                    );
+                }
             }
         }
     }

@@ -1977,8 +1977,8 @@ mod tests {
         for theme in IconTheme::ALL {
             for icon in THEMED_ICONS {
                 let img = build_icon_image(theme, icon);
-                assert!(img.size[0] >= 64 && img.size[1] >= 64);
-                let visible = img.pixels.iter().filter(|p| p.a() > 20).count();
+                assert!(img.width() >= 64 && img.height() >= 64);
+                let visible = img.pixels().iter().filter(|p| p.a() > 20).count();
                 assert!(
                     visible > 100,
                     "{theme:?}/{icon:?} has too few visible pixels"

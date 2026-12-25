@@ -597,13 +597,13 @@ pub(super) fn write_7z_items(
     report: &mut OpReport,
 ) -> Result<(), OpError> {
     let mut writer = SevenZWriter::create(temp_path).map_err(|e| OpError::Io(sevenz_err(e)))?;
-    let aes = (!password.is_empty()).then(|| AesEncoderOptions {
-        num_cycles_power: SEVENZ_KDF_CYCLES_POWER,
-        ..AesEncoderOptions::new(Password::from(password))
+    let aes = (!password.is_empty()).then(|| {
+        let mut aes = AesEncoderOptions::new(Password::from(password));
+        aes.num_cycles_power = SEVENZ_KDF_CYCLES_POWER;
+        aes
     });
     writer.set_encrypt_header(aes.is_some());
-    // 每個檔案與檔頭各用新的隨機 IV，否則相同開頭會產生相同密文；
-    // salt 共用，金鑰只需衍生一次。
+    // 每個檔案與檔頭的隨機 IV 由 writer 產生；salt 共用，金鑰只需衍生一次。
     let methods = || {
         let mut methods = vec![EncoderConfiguration::new(if compress {
             EncoderMethod::LZMA2
@@ -611,8 +611,7 @@ pub(super) fn write_7z_items(
             EncoderMethod::COPY
         })];
         if let Some(aes) = &aes {
-            let iv = AesEncoderOptions::new(Password::empty()).iv;
-            methods.push(AesEncoderOptions { iv, ..aes.clone() }.into());
+            methods.push(aes.clone().into());
         }
         methods
     };

@@ -47,9 +47,9 @@
   - **瀏覽與解壓**：預設使用內建的 `unrar-rs`（支援 RAR4 / RAR5、加密、固實與分割檔），也可在「設定 > 壓縮與封存」改用外部 `unrar` / `rar`（不支援加密的 RAR）。
 - **安全防護**：所有封存解壓均強制執行 zip-slip 路徑正規化檢查、禁止穿越既有 symlink 父目錄與宣告大小上限檢查；寫入封存先寫暫存檔再原子替換，取消或失敗不破壞既有檔案。
 
-### 獨立 Lister 視窗與 Quick View（F3 / Ctrl+Q）
+### 獨立 Lister 視窗與 Quick View（F3 / Ctrl+Y）
 - **獨立 Lister 視窗（F3）**：以原生多視窗開啟非阻斷式檢視器（最多 16 個，同檔案聚焦重載），支援 **Preview**（圖片／Markdown＋Mermaid 圖表，深淺色同步）／**Text**（虛擬化換行、即時搜尋 `Find` / `Aa` / `Prev` / `Next`）／**Hex**（前 64 KiB）即時切換、Reload 與「跟隨游標（Follow cursor）」。
-- **內嵌 Quick View（Ctrl+Q）**：在另一面板即時預覽文字、圖片、Markdown＋Mermaid、資料夾與封存檔摘要，頂部提供 `Pop out` 一鍵彈出為獨立跟隨視窗。
+- **內嵌 Quick View（Ctrl+Y）**：在另一面板即時預覽文字、圖片、Markdown＋Mermaid、資料夾與封存檔摘要，頂部提供 `Pop out` 一鍵彈出為獨立跟隨視窗。
 - **文件預覽（Quick View 與 Lister 共用）**：PDF（逐頁繪製、縮放）、Excel／ODS（`xlsx`/`xlsm`/`xlsb`/`xls`/`ods`，工作表分頁與格線）、Word（`docx`）與 PowerPoint（`pptx`，只列出文字、表格與圖片）。背景載入，不需要安裝 Office 或其他程式；Lister 的 Text 模式可搜尋擷取出的文字。
 
 ### 搜尋、比較、同步與工具
@@ -114,7 +114,7 @@ cargo run --release -- ~/Downloads ~/Documents
 ./scripts/install_linux.sh --user
 ```
 
-Windows（需 Rust 1.95+、edition 2024、MSVC Build Tools）：
+Windows（需 Rust 1.98+、edition 2024、MSVC Build Tools）：
 
 ```powershell
 cargo test --offline
@@ -143,8 +143,8 @@ cargo build --release --offline
 | `Ctrl+A` / `Ctrl+Minus` | 全選 / 全不選 |
 | `Ctrl+S` | 快速篩選 |
 | `F2` / `Ctrl+R` | 重新整理 |
-| `F3` / `Ctrl+Q` | 開啟獨立 Lister 檢視視窗 / 切換 Quick View |
-| `Ctrl+Shift+Q` | 在獨立視窗開啟 Quick View（開啟時按 `Ctrl+Q` 關閉） |
+| `F3` / `Ctrl+Y` | 開啟獨立 Lister 檢視視窗 / 切換 Quick View |
+| `Ctrl+Shift+Y` | 在獨立視窗開啟 Quick View（開啟時按 `Ctrl+Y` 關閉） |
 | `F4` / `Shift+F4` | 外部編輯器編輯 / 新建文字檔 |
 | `F5` / `Shift+F5` / `Alt+F5` | 複製或解壓 / 同目錄複製改名 / 多格式打包封存 |
 | `F6` / `Shift+F6` | 移動或改名 / 同目錄改名（另支援慢點兩下就地改名） |

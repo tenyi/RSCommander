@@ -18,13 +18,20 @@
 ## 2. 目前狀態
 
 - 版本：`Cargo.toml` = **0.13.0**（edition 2024）；UI 狀態列顯示 `RSCommander 0.13`。
-- 測試：目前版本在 Windows **381** passed；Linux 為 **423**；macOS 為 **390**（2026-12-25；Windows 與 macOS 的數字早於 `fix/safe-overwrite`，尚未重跑）。`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告。
+- 測試：目前版本在 Windows **381** passed；Linux 為 **424**；macOS 為 **390**（2026-12-25；Windows 與 macOS 的數字早於 `fix/safe-overwrite`，尚未重跑）。`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告。
 - 沒有 CI：GitHub Actions 常分配不到 macOS 執行機，已移除 `.github/workflows/ci.yml`（可從 git 歷史取回）。改動平台相關程式碼後，要自行在三個平台各跑一次第 6 節的檢查。
 - 打包：`./scripts/package_macos.sh` 與 `./scripts/install_macos.sh` 可建置並安裝 `RSCommander.app`。
 - Git：工作都在 `main` 上，且已全部 push 到 `origin/main`（已含 `fix/remote-session-prune` 的遠端連線清理修正）。先前已合併 `feat/remote-ftp-sftp`、`feat/background-transfer-manager`、0.13.0 四大主題分支與 `chore/release-0.13.0`。
 - 未 commit（刻意）：`.gitignore` 排除的 `.projectmem/` 與 `.codegraph/` 資料夾。新工作請先開分支再改。
 
 ## 3. 近期已完成
+
+### 相依套件全面升級（2026-12-25，`chore/update-deps`）
+
+- 直接相依全部升到最新版：`zip` 9.10.1、`eframe`／`egui_extras`／`egui_kittest` 0.38.1、`egui_commonmark` 0.27（vendor 行高修補已移植）、`resvg` 0.51、`sevenz-rust2` 0.30、`russh` 0.67.1、`unrar-rs` 0.16.15、`muda` 0.22、`tray-icon` 0.29、`zbus` 6、`x11rb` 0.14、`windows`／`windows-core` 0.101。
+- RustSec 漏洞公告已全部消除；只剩 `zvariant`、`zvariant_derive`、`zbus_names` 三則停止維護通知，由其他套件間接引入。
+- 7z 的隨機 IV 改由 `sevenz-rust2` 為每個檔案與檔頭產生。`narrow_window_keeps_right_panel_inside` 改為比較左右欄位的距離，不再依賴 egui 的內距。
+- 驗證：Linux 測試全部通過，並在隔離的 headless sway 確認主畫面、Markdown／Mermaid 預覽與 ZIP 瀏覽。Windows（`x86_64-pc-windows-gnu`）與 macOS（`aarch64-apple-darwin`）在 Linux 上交叉執行 `cargo clippy --all-targets`，零警告；**兩者的測試與實機操作都還沒跑**。
 
 ### 複製與移動的覆寫安全（2026-12-25，`fix/safe-overwrite`）
 
@@ -100,7 +107,7 @@
 
 ### Quick View 獨立視窗指令、Compare / Sync 進階（2026-12-22，macOS）
 
-- **Quick View**：新增 `Command::QuickViewWindow`（`Ctrl+Shift+Q`，macOS 另有 `Cmd+Shift+Y`）直接開啟獨立視窗；獨立視窗開啟時 `Ctrl+Q` 改為關閉它。
+- **Quick View**：新增 `Command::QuickViewWindow`（`Ctrl+Shift+Y`，macOS 另有 `Cmd+Shift+Y`）直接開啟獨立視窗；獨立視窗開啟時 `Ctrl+Y` 改為關閉它。原本的 `Ctrl+Q`／`Ctrl+Shift+Q` 會被 egui 預設的 `Options::quit_shortcuts` 攔截而結束程式，已改用 Y；`Ctrl+Q` 在 Linux／Windows 保留為結束程式。
 - **Compare by content**：對話框新增 `Ignore whitespace`；以 `CompareSource`（磁碟檔案／封存項目）支援封存檔內比對，封存項目整個載入記憶體，單檔上限 64 MiB。
 - **Synchronize directories**：列出單側空資料夾（`SyncItem::is_dir`），掃描後若又有內容則拒絕刪除；新增 `Delete to Recycle Bin / Trash`，預設沿用 `delete_to_trash`，移動失敗不會退回永久刪除。
 - **Compare file lists 含子資料夾**：`Command::CompareListsRecursive`（`Alt+Shift+F2`）在背景遞迴掃描（可暫停／取消），標記有差異的整個資料夾；無法讀取的子資料夾視為不同並在狀態列提示。指令總數 68。
@@ -429,7 +436,6 @@
 **Release 前**（2026-12-25 檢查，目前不建議發佈）：
 
 - 在 Windows 與 macOS 執行第 6 節的檢查，確認 `fix/safe-overwrite` 的改動；Windows 另需實機測試檔案剪貼簿、檢視器關閉與磁碟插拔。
-- `zip` 8.6.0 有 8 則 RustSec 公告，升到 9.0.5 以上可全部消除。多數只影響沒用到的解壓 API；相關的是 RUSTSEC-2026-0545（遭竄改的 AES 加密 ZIP 可能不會報錯）。
 - 補齊發佈流程：Windows 打包腳本、git tag、macOS 正式簽章與公證（目前只有 ad-hoc 簽章）、第三方授權聲明彙整（`install_linux.sh` 漏裝 `licenses/foxit-fonts.txt`）。
 - 待確認：複製具名管道（FIFO）可能卡住且無法取消（由程式碼判斷，尚未實測）。
 
@@ -489,7 +495,7 @@ docs/
   features.md
 ```
 
-- 快捷鍵：`Alt+C` start_compare；`Alt+S` start_sync_dirs；`Alt+O` start_settings；`Ctrl+D`/`Cmd+B` start_hotlist；`Ctrl+F`/`Cmd+K` Remote Connections；`Ctrl+Shift+F`/`Cmd+Shift+K` Disconnect Remote；`Ctrl+Shift+B`/`Cmd+Shift+B` Background Transfer Manager；`Ctrl+F1`/`F2`/`Shift+F1` 檢視模式；`Shift+F2` start_compare_lists；`Shift+F5` start_copy_in_place；`Alt+F7` Finder；`Alt+F5` Pack Archive；`Ctrl+Q` Quick View。
+- 快捷鍵：`Alt+C` start_compare；`Alt+S` start_sync_dirs；`Alt+O` start_settings；`Ctrl+D`/`Cmd+B` start_hotlist；`Ctrl+F`/`Cmd+K` Remote Connections；`Ctrl+Shift+F`/`Cmd+Shift+K` Disconnect Remote；`Ctrl+Shift+B`/`Cmd+Shift+B` Background Transfer Manager；`Ctrl+F1`/`F2`/`Shift+F1` 檢視模式；`Shift+F2` start_compare_lists；`Shift+F5` start_copy_in_place；`Alt+F7` Finder；`Alt+F5` Pack Archive；`Ctrl+Y` Quick View。
 - Compare by content 選取配對：`core/compare.rs::pick_compare_pair(left: &CompareSide, right: &CompareSide, active_is_left: bool) -> Result<ComparePair, ComparePickError>`；`CompareSide { selected, cursor: CursorTarget, files }`、`CompareFile { name, path }`、`CursorTarget::{Empty, NotAFile, File}`；`panel.rs::Tab::compare_side()` 從面板 entries 建構（`selected` / `files` 依顯示順序、只含一般檔案）；`start_compare` 直接呼叫並將 `ComparePickError` 轉為狀態列錯誤。
 - 設定畫面：`Modal::Settings(Box<SettingsDialog>)`（七大分頁：`General / Display / Appearance / Operation / Tools / Archives / Shortcuts`）；`Outcome::Settings(Box<SettingsSave>)` → `App::save_config` 立即寫檔；`DisplaySettings` 含 `family / size / bold / italic / theme / dark_theme / theme_mode / icon_theme / app_icon / language / show_hidden / dirs_first / prefs`；字型以 `fonts::find_style_variant` 匹配粗體／斜體字型檔，找不到時優雅退回並提示。
 - 對話框元件一律用 `skin::button` / `button_tone` / `enabled_button` / `checkbox` / `field` / `field_sized` / `dialog_header_strip`，不要再用 `ui.button` / `ui.checkbox` / `ui.add(TextEdit)`。
@@ -526,8 +532,8 @@ cargo test --offline
 cargo build --release --offline
 ```
 
-- Rust 版本：1.100.1 / cargo 1.100.1；eframe 0.37 / egui_extras 0.37 / edition 2024（eframe 需 rustc >= 1.95）。
-- 離線 `Cargo.lock` 已存在；相依：`eframe`（wgpu, default_fonts, system_fonts, clipboard）、`egui_extras`、`egui_commonmark 0.26`（vendor 修補行高於 `vendor/egui_commonmark_backend/`）、`fermaid 0.5.2`、`resvg 0.45`、`zip =8.6.0`（deflate-flate2）、`flate2 =1.1`、`image =0.25.10`（png/jpeg/gif/bmp/webp）、`libc 0.2`（僅 unix）；dev: `egui_kittest 0.37`。
+- Rust 版本：1.100.1 / cargo 1.100.1；eframe 0.38 / egui_extras 0.38 / edition 2024（`unrar-rs` 需 rustc >= 1.97.1）。
+- 離線 `Cargo.lock` 已存在；相依：`eframe`（wgpu, default_fonts, system_fonts, clipboard）、`egui_extras`、`egui_commonmark 0.27`（vendor 修補行高於 `vendor/egui_commonmark_backend/`）、`fermaid 0.5.2`、`resvg 0.51`、`zip 9.10`（deflate-flate2）、`flate2 =1.1`、`image =0.25.10`（png/jpeg/gif/bmp/webp）、`libc 0.2`（僅 unix）；dev: `egui_kittest 0.38`。
 - Release 煙霧測試（PowerShell）：
 
 ```powershell
@@ -563,7 +569,7 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 - （Windows）桌面自動化（Computer Use）注意：`computer_app_state` 的視窗截圖與實際畫面有約 17–20 px 的垂直偏移（視窗含標題列），用視窗截圖座標點擊會偏高而點不到按鈕；改用 `computer_desktop_state` 的整個桌面截圖（1920x1080，與實際螢幕 1:1）以 `scope: "desktop"` 點擊才準確。
 - （Windows）同一點：`SendInput` 送出的按鍵會遺失 Alt/Ctrl 修飾鍵（Alt+O 變成純字元 o，觸發 quick search）；要驗證快捷鍵得改用程式內狀態或改由按鈕點擊驗證。
 
-## 8. 目前測試分佈（Linux 423 / Windows 381；macOS 見第 2 節）
+## 8. 目前測試分佈（Linux 424 / Windows 381；macOS 見第 2 節）
 
 - 檔案覆寫安全（`core::ops`）新增 8 個：中途取消（檔案與資料夾互相取代、新檔案）、來源無法讀取、唯讀目標、檔案與資料夾互相取代、保留修改時間、經 symlink 指向同一資料夾、硬連結、跨檔案系統移動（只在 Linux，用 `/dev/shm`；找不到第二個檔案系統時略過）。
 - 右鍵選單新增 10 個：檔案、空白區、分頁與路徑列選單的啟用狀態與動作（`context_menu` 8 個），以及實際右鍵刪除／移動的對象與目標面板（`app` 2 個）。「貼上」「開啟終端機」「在檔案管理員中顯示」只測到送出動作，未實際執行。
@@ -598,6 +604,6 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 ## 10. 建議給下一個 session 的開場
 
 > 請接手 `/Users/tenyi/Projects/RSCommander`（Rust 乾淨室重製 Total Commander 風格檔案管理器，git repo，macOS；回覆、思考與文件一律用繁體中文，UI 字串只用 ASCII）。
-> 目前版本 0.13.0（edition 2024）、`cargo test --lib` 通過數 Linux 423 / Windows 381；新工作請先開分支。先讀 `Handoff.md`（第 4 節待辦、第 7 節 egui_kittest 注意事項）與 `src/icons.rs`。
+> 目前版本 0.13.0（edition 2024）、`cargo test --lib` 通過數 Linux 424 / Windows 381；新工作請先開分支。先讀 `Handoff.md`（第 4 節待辦、第 7 節 egui_kittest 注意事項）與 `src/icons.rs`。
 > 使用者偏好 3D 寫實 / iOS 5 擬物化風格；背景作業佇列（Background Transfer Manager）、多格式封存（ZIP/7z/tar.zst/zst/RAR）、目錄熱清單、自訂欄位與檢視模式、獨立 Lister 視窗與七大分頁設定均已完成。
 > 完成後更新 README、`Handoff.md` 與版本號；驗證 `cargo fmt --check`、`cargo test --offline`、`cargo clippy --all-targets --offline -- -D warnings`、`cargo build --release --offline`。

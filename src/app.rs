@@ -970,10 +970,10 @@ impl App {
             // 因此由 handler 轉送到自己的 channel，並要求重繪避免點擊延遲到下一次輸入。
             let (tx, rx) = mpsc::channel::<muda::MenuEvent>();
             let repaint = ctx.clone();
-            muda::MenuEvent::set_event_handler(Some(move |event| {
+            muda::MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event| {
                 let _ = tx.send(event);
                 repaint.request_repaint();
-            }));
+            })));
             Some(rx)
         };
         #[cfg(target_os = "windows")]
@@ -9023,10 +9023,15 @@ mod tests {
         };
         assert!(max_right("Date") <= 760.0, "右面板日期欄不應超出視窗");
         assert!(max_right("View mode") <= 760.0, "右面板路徑列不應超出視窗");
-        let split = right_panel_x(&harness);
+        // 比較兩側同一欄標題的距離，不受 egui 版本間的內距差異影響。
+        let left_x = harness
+            .query_all_by_label_contains("Name")
+            .map(|n| n.rect().min.x)
+            .fold(f32::MAX, f32::min);
+        let distance = right_panel_x(&harness) - left_x;
         assert!(
-            (split - 386.0).abs() <= 2.0,
-            "左右面板應平分，實際分界 {split}"
+            (distance - 380.0).abs() <= 2.0,
+            "左右面板應平分，實際距離 {distance}"
         );
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
@@ -10178,7 +10183,7 @@ mod tests {
         let tab = harness.state_mut().panels[LEFT].active_tab_mut();
         let idx = tab.entries.iter().position(|e| e.name == name).unwrap();
         tab.set_cursor(idx);
-        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::Q);
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::Y);
         let wait_for = |harness: &mut egui_kittest::Harness<'static, App>, label: &str| {
             let found = (0..500).any(|_| {
                 harness.step();
@@ -10220,7 +10225,7 @@ mod tests {
             .ctx
             .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
         harness.step();
-        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::Q);
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::Y);
         harness.step();
         // 每種格式各檢查一個只會出現在文件內容中的標籤。
         for (name, label) in [
@@ -10270,7 +10275,7 @@ mod tests {
             tab.set_cursor(idx);
         }
         harness.step();
-        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::Q);
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::Y);
         harness.step();
         harness.step();
         {
@@ -10319,8 +10324,8 @@ mod tests {
             &harness.state().quick_view.as_ref().unwrap().preview,
             QuickPreview::Markdown(_)
         ));
-        // Ctrl+Q toggles Quick View off.
-        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::Q);
+        // Ctrl+Y toggles Quick View off.
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::Y);
         harness.step();
         harness.step();
         assert!(harness.state().quick_view.is_none());
@@ -10549,7 +10554,7 @@ mod tests {
         harness.step();
 
         // 先開內嵌 Quick View，再點 Pop out 彈出成獨立跟隨視窗。
-        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::Q);
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::Y);
         harness.step();
         harness.step();
         assert!(harness.state().quick_view.is_some());
@@ -10647,7 +10652,7 @@ mod tests {
     }
 
     #[test]
-    fn quick_view_window_shortcut_opens_once_and_ctrl_q_closes_it() {
+    fn quick_view_window_shortcut_opens_once_and_ctrl_y_closes_it() {
         let root = temp_root("quick_view_window");
         let left = root.join("left");
         let right = root.join("right");
@@ -10661,7 +10666,7 @@ mod tests {
 
         // 不經內嵌 Quick View 直接開啟；重按只聚焦，不會開第二個。
         for _ in 0..2 {
-            harness.key_press_modifiers(ctrl_shift, Key::Q);
+            harness.key_press_modifiers(ctrl_shift, Key::Y);
             harness.step();
             harness.step();
             assert!(harness.state().quick_view.is_none());
@@ -10669,16 +10674,16 @@ mod tests {
             assert!(harness.state().lister_windows[0].lock().follow_cursor);
         }
 
-        // 鎖定檔案的 F3 視窗不受 Ctrl+Q 影響。
+        // 鎖定檔案的 F3 視窗不受 Ctrl+Y 影響。
         harness.state_mut().open_lister_file(left.join("note.txt"));
-        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::Q);
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::Y);
         harness.step();
         assert!(harness.state().quick_view.is_none());
         assert_eq!(harness.state().lister_windows.len(), 1);
         assert!(!harness.state().lister_windows[0].lock().follow_cursor);
 
-        // 獨立視窗關閉後，Ctrl+Q 恢復為開啟內嵌 Quick View。
-        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::Q);
+        // 獨立視窗關閉後，Ctrl+Y 恢復為開啟內嵌 Quick View。
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::Y);
         harness.step();
         assert!(harness.state().quick_view.is_some());
 
@@ -13790,6 +13795,7 @@ mod tests {
                 rect: tray_icon::Rect::default(),
                 button: tray_icon::MouseButton::Left,
                 button_state: tray_icon::MouseButtonState::Up,
+                activation_token: None,
             })
             .unwrap();
             let commands = hidden_logic(app, Vec::new());
