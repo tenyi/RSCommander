@@ -749,17 +749,22 @@ pub struct App {
     pending_inline_rename: Option<PendingInlineRename>,
     /// 目前進行中的就地編輯檔名狀態。
     inline_rename: Option<InlineRenameState>,
-    /// 系統匣圖示（macOS 選單列圖示 / Linux 狀態列圖示）。
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[allow(dead_code)]
+    /// 系統匣圖示（Windows 通知區域 / macOS 選單列圖示 / Linux 狀態列圖示）。
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     tray: Option<crate::tray::Tray>,
+    /// 測試使用隔離設定檔時為 true，避免建立真實 OS 系統匣圖示。
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    isolated_config: bool,
     /// 原生選單項目 ID → 應用程式動作（macOS 選單列與系統匣選單共用）。
     #[allow(dead_code)]
     native_menu_actions: HashMap<String, MenuEntry>,
     /// muda 選單事件（macOS 選單列 / 系統匣）。設了 event handler 後
     /// `MenuEvent::receiver()` 收不到事件，所以由 handler 轉送到這裡。
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     native_menu_rx: Option<Receiver<muda::MenuEvent>>,
+    /// Windows 系統匣圖示點擊事件（左鍵／雙擊還原並聚焦主視窗）。
+    #[cfg(target_os = "windows")]
+    tray_event_rx: Option<Receiver<tray_icon::TrayIconEvent>>,
     /// macOS 原生選單列（維護檢視模式的打勾狀態）。
     #[cfg(target_os = "macos")]
     native_menu: Option<crate::menu_macos::NativeMenu>,
@@ -790,7 +795,7 @@ impl App {
         // 有顯式指定 config_path_override（例如測試隔離設定檔）時，不可 fallback 讀使用者真實的 user_path()。
         let config_fallback = config_path_override.is_none();
         // 測試使用隔離設定檔時不建立原生選單、系統匣圖示與 D-Bus 服務。
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         let isolated_config = config_path_override.is_some();
         let (config_path, loaded) = match config_path_override {
             Some(path) => {
@@ -920,7 +925,10 @@ impl App {
         };
 
         // 原生選單與系統匣圖示只在真實執行時建立（測試用隔離設定檔時不建立）。
-        #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(unused_mut))]
+        #[cfg_attr(
+            not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+            allow(unused_mut)
+        )]
         let mut native_menu_actions: HashMap<String, MenuEntry> = HashMap::new();
         #[cfg(target_os = "macos")]
         let native_menu = if isolated_config {
@@ -931,7 +939,7 @@ impl App {
                 menu
             })
         };
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         let tray = if isolated_config || !prefs.show_tray_icon {
             None
         } else {
@@ -952,7 +960,7 @@ impl App {
             ));
             (Some(rx), Some(handle))
         };
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         let native_menu_rx = if isolated_config {
             None
         } else {
@@ -961,6 +969,18 @@ impl App {
             let (tx, rx) = mpsc::channel::<muda::MenuEvent>();
             let repaint = ctx.clone();
             muda::MenuEvent::set_event_handler(Some(move |event| {
+                let _ = tx.send(event);
+                repaint.request_repaint();
+            }));
+            Some(rx)
+        };
+        #[cfg(target_os = "windows")]
+        let tray_event_rx = if isolated_config {
+            None
+        } else {
+            let (tx, rx) = mpsc::channel::<tray_icon::TrayIconEvent>();
+            let repaint = ctx.clone();
+            tray_icon::TrayIconEvent::set_event_handler(Some(move |event| {
                 let _ = tx.send(event);
                 repaint.request_repaint();
             }));
@@ -1037,11 +1057,15 @@ impl App {
             pending_outcome: None,
             pending_inline_rename: None,
             inline_rename: None,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             tray,
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            isolated_config,
             native_menu_actions,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             native_menu_rx,
+            #[cfg(target_os = "windows")]
+            tray_event_rx,
             #[cfg(target_os = "macos")]
             native_menu,
             #[cfg(target_os = "linux")]
@@ -3561,6 +3585,7 @@ impl App {
                 items_total,
                 bytes_done: 0,
                 bytes_total,
+                work_ratio: None,
             },
             clear_cut_on_success,
             started: Instant::now(),
@@ -4762,7 +4787,16 @@ impl App {
                 };
                 ui.label(RichText::new(status_line).small().color(text_gray()));
                 let items_text = if progress.items_total > 0 {
-                    tr!("{}/{} items", progress.items_done, progress.items_total)
+                    let base = tr!("{}/{} items", progress.items_done, progress.items_total);
+                    if let Some(ratio) = progress.work_ratio {
+                        format!(
+                            "{} ({}%)",
+                            base,
+                            (ratio.clamp(0.0, 1.0) * 100.0).round() as u32
+                        )
+                    } else {
+                        base
+                    }
                 } else {
                     tr!("{} items", progress.items_done)
                 };
@@ -6371,8 +6405,8 @@ impl App {
         }
     }
 
-    /// 取出原生選單（macOS 選單列 / 系統匣 / Linux D-Bus）送回的事件並執行。
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    /// 取出原生選單（Windows 系統匣 / macOS 選單列與系統匣 / Linux 系統匣與 D-Bus）送回的事件並執行。
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn poll_native_menu(&mut self, ctx: &egui::Context) {
         let mut picked = Vec::new();
         if let Some(rx) = &self.native_menu_rx {
@@ -6380,6 +6414,18 @@ impl App {
                 if let Some(entry) = self.native_menu_actions.get(&event.id().0).copied() {
                     picked.push(entry);
                 }
+            }
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(rx) = &self.tray_event_rx {
+            let mut activate = false;
+            while let Ok(event) = rx.try_recv() {
+                if crate::tray::is_activate_event(&event) {
+                    activate = true;
+                }
+            }
+            if activate {
+                picked.push(MenuEntry::Action(AppAction::ShowWindow));
             }
         }
         for entry in picked {
@@ -6399,6 +6445,30 @@ impl App {
         #[cfg(target_os = "macos")]
         if let Some(native) = &self.native_menu {
             native.set_view_mode(self.effective_view_mode(self.active));
+        }
+    }
+
+    /// 設定儲存後同步系統匣顯示狀態、圖示樣式與選單語系。
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    fn sync_tray_after_settings(&mut self, icon_changed: bool, language_changed: bool) {
+        if self.isolated_config {
+            return;
+        }
+        if !self.prefs.show_tray_icon {
+            self.tray = None;
+            return;
+        }
+        if let Some(tray) = &self.tray {
+            if icon_changed {
+                tray.set_icon(self.app_icon);
+            }
+            if language_changed {
+                let actions = tray.rebuild_menu();
+                self.native_menu_actions.extend(actions);
+            }
+        } else if let Some((tray, actions)) = crate::tray::install(self.app_icon) {
+            self.native_menu_actions.extend(actions);
+            self.tray = Some(tray);
         }
     }
 
@@ -7280,6 +7350,10 @@ impl App {
                     || self.dirs_first != settings.dirs_first
                     || self.prefs.dirs_sort_by_name != settings.prefs.dirs_sort_by_name
                     || self.prefs.natural_sort != settings.prefs.natural_sort;
+                #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+                let tray_icon_changed = self.app_icon != settings.app_icon;
+                #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+                let tray_language_changed = self.language != settings.language;
                 self.keymap = keymap;
                 self.font_family = settings.family.trim().to_string();
                 self.font_size = settings.size;
@@ -7296,6 +7370,8 @@ impl App {
                 self.panel_view_modes[LEFT] = settings.prefs.left_view_mode;
                 self.panel_view_modes[RIGHT] = settings.prefs.right_view_mode;
                 self.prefs = settings.prefs;
+                #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+                self.sync_tray_after_settings(tray_icon_changed, tray_language_changed);
                 set_external_archive_tools(ExternalArchiveTools {
                     rar_path: self.prefs.rar_path.clone(),
                     unrar_path: self.prefs.unrar_path.clone(),
@@ -7337,7 +7413,11 @@ impl App {
 
 /// 主視窗最小化或被完全遮住時叫到最前面，讓使用者看得到對話框或指令結果。
 fn reveal_main_window(ctx: &egui::Context) {
-    if ctx.input(|i| i.viewport().visible()) == Some(false) {
+    let hidden = ctx.input(|i| {
+        let v = i.viewport();
+        v.minimized == Some(true) || v.visible() == Some(false)
+    });
+    if hidden {
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
@@ -7349,7 +7429,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_transfer_queue(ctx);
         self.handle_close_request(ctx);
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         self.poll_native_menu(ctx);
     }
 
@@ -13686,13 +13766,30 @@ mod tests {
         assert!(commands.contains(&ViewportCommand::Minimized(false)));
         assert!(app.confirm_close_job);
 
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         {
             let (tx, rx) = mpsc::channel();
             app.native_menu_rx = Some(rx);
             app.native_menu_actions
                 .insert("show".into(), MenuEntry::Action(AppAction::ShowWindow));
             tx.send(muda::MenuEvent { id: "show".into() }).unwrap();
+            let commands = hidden_logic(app, Vec::new());
+            assert!(commands.contains(&ViewportCommand::Minimized(false)));
+            assert!(commands.contains(&ViewportCommand::Focus));
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let (tx, rx) = mpsc::channel();
+            app.tray_event_rx = Some(rx);
+            tx.send(tray_icon::TrayIconEvent::Click {
+                id: tray_icon::TrayIconId::new("rscommander"),
+                position: tray_icon::dpi::PhysicalPosition::new(0.0, 0.0),
+                rect: tray_icon::Rect::default(),
+                button: tray_icon::MouseButton::Left,
+                button_state: tray_icon::MouseButtonState::Up,
+            })
+            .unwrap();
             let commands = hidden_logic(app, Vec::new());
             assert!(commands.contains(&ViewportCommand::Minimized(false)));
             assert!(commands.contains(&ViewportCommand::Focus));
@@ -14645,6 +14742,52 @@ mod tests {
             harness.state().panels[LEFT].active_tab().path,
             left.join("docs")
         );
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recycle_job_ui_shows_work_ratio_and_cancel_sets_flag() {
+        let root = temp_root("recycle_work_ratio_ui");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+
+        let (_tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        harness.state_mut().job = Some(BackgroundJob {
+            kind: JobKind::Recycle,
+            channel: JobChannel::Other(rx),
+            cancel: Arc::clone(&cancel),
+            pause_gate: Arc::new(PauseGate::new(false)),
+            progress: JobProgress {
+                phase: "Recycling".into(),
+                current: "HugeFolder".into(),
+                items_done: 0,
+                items_total: 1,
+                bytes_done: 0,
+                bytes_total: 0,
+                work_ratio: Some(0.45),
+            },
+            clear_cut_on_success: false,
+            started: Instant::now(),
+            paused_accum: Duration::ZERO,
+            paused_since: None,
+        });
+        harness.step();
+        harness.step();
+
+        // 單一大型資料夾進行中時，進度條應顯示細部百分比；按下 Cancel 立刻設旗標。
+        harness.get_by_label("0/1 items (45%)");
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Cancel")
+            .click();
+        harness.step();
+        assert!(cancel.load(Ordering::Relaxed));
 
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);

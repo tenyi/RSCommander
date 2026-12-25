@@ -92,10 +92,26 @@ fn resolve_existing(path: &Path) -> std::path::PathBuf {
 #[cfg(windows)]
 mod windows_impl {
     use super::DriveInfo;
+    use std::collections::HashMap;
     use std::ffi::c_void;
     use std::io;
+    use std::marker::PhantomData;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
+    use windows::Win32::Foundation::{E_ABORT, ERROR_CANCELLED, RPC_E_CHANGED_MODE};
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
+        CoInitializeEx, CoTaskMemFree, CoUninitialize, IBindCtx,
+    };
+    use windows::Win32::UI::Shell::{
+        COPYENGINE_E_USER_CANCELLED, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+        FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FileOperation, IFileOperation,
+        IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem,
+        SHCreateItemFromParsingName, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
+    };
+    use windows_core::{HRESULT, HSTRING, PCWSTR, PWSTR, Ref};
 
     #[repr(C)]
     struct FileTimeRaw {
@@ -125,18 +141,6 @@ mod windows_impl {
         daylight_name: [u16; 32],
         daylight_date: WinSystemTime,
         daylight_bias: i32,
-    }
-
-    #[repr(C)]
-    struct ShFileOpStructW {
-        hwnd: *mut c_void,
-        w_func: u32,
-        p_from: *const u16,
-        p_to: *mut u16,
-        f_flags: u16,
-        f_any_operations_aborted: i32,
-        h_name_mappings: *mut c_void,
-        lpsz_progress_title: *const u16,
     }
 
     #[repr(C)]
@@ -206,7 +210,6 @@ mod windows_impl {
             dir: *const u16,
             show: i32,
         ) -> *mut c_void;
-        fn SHFileOperationW(op: *mut ShFileOpStructW) -> i32;
     }
 
     fn wide(text: &str) -> Vec<u16> {
@@ -541,16 +544,528 @@ mod windows_impl {
         }
     }
 
-    /// 資源回收筒批次工作階段（Windows 端不需額外狀態，直接轉發至 `SHFileOperationW`）。
-    pub struct TrashBin;
+    /// 資源回收筒單次進度回報（由 `IFileOperationProgressSink` 產生）。
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct RecycleUpdate {
+        pub current: String,
+        pub items_done: u64,
+        pub work_ratio: Option<f32>,
+    }
+
+    /// 資源回收筒作業錯誤（區分使用者取消與 I/O 失敗，並附帶已移走頂層項目數）。
+    #[derive(Debug)]
+    pub enum RecycleError {
+        Cancelled { removed: u64 },
+        Io { err: io::Error, removed: u64 },
+    }
+
+    /// 單一執行緒 COM STA 初始化守衛（`IFileOperation` 必須在 STA 上運作）。
+    struct ComGuard {
+        should_uninit: bool,
+        // COM STA 綁定呼叫執行緒，不可跨執行緒傳送。
+        _not_send: PhantomData<*mut ()>,
+    }
+
+    impl ComGuard {
+        fn init_sta() -> io::Result<Self> {
+            let hr =
+                unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+            if hr.is_ok() {
+                Ok(Self {
+                    should_uninit: true,
+                    _not_send: PhantomData,
+                })
+            } else if hr == RPC_E_CHANGED_MODE {
+                Ok(Self {
+                    should_uninit: false,
+                    _not_send: PhantomData,
+                })
+            } else {
+                Err(hresult_to_io_error(hr))
+            }
+        }
+    }
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    fn is_cancel_hresult(hr: HRESULT) -> bool {
+        hr == COPYENGINE_E_USER_CANCELLED
+            || hr == E_ABORT
+            || hr == HRESULT::from_win32(ERROR_CANCELLED.0)
+    }
+
+    pub(super) fn hresult_to_io_error(hr: HRESULT) -> io::Error {
+        let code = hr.0 as u32;
+        if (code & 0xFFFF_0000) == 0x8007_0000 {
+            io::Error::from_raw_os_error((code & 0xFFFF) as i32)
+        } else {
+            let err = windows_core::Error::from_hresult(hr);
+            io::Error::other(err.message())
+        }
+    }
+
+    fn pwstr_to_string_and_free(pwstr: PWSTR) -> Option<String> {
+        if pwstr.is_null() {
+            return None;
+        }
+        let text = unsafe { pwstr.to_string() }.ok();
+        unsafe { CoTaskMemFree(Some(pwstr.0 as *const c_void)) };
+        text
+    }
+
+    fn shell_item_display_name(item: &IShellItem) -> Option<String> {
+        let pwstr = unsafe { item.GetDisplayName(SIGDN_NORMALDISPLAY) }.ok()?;
+        pwstr_to_string_and_free(pwstr)
+    }
+
+    fn shell_item_path_key(item: &IShellItem) -> Option<String> {
+        let pwstr = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }.ok()?;
+        pwstr_to_string_and_free(pwstr).map(|s| super::path_key(Path::new(&s)))
+    }
+
+    /// 追蹤 `IFileOperationProgressSink` 進度與頂層完成數的純狀態機（供單元測試直接驗證）。
+    pub(super) struct RecycleTracker {
+        remaining_top_level: HashMap<String, usize>,
+        removed: u64,
+        current: String,
+        work_ratio: Option<f32>,
+        cancelled: bool,
+        first_error: Option<HRESULT>,
+    }
+
+    impl RecycleTracker {
+        pub(super) fn new(top_level_keys: HashMap<String, usize>, initial_current: String) -> Self {
+            Self {
+                remaining_top_level: top_level_keys,
+                removed: 0,
+                current: initial_current,
+                work_ratio: None,
+                cancelled: false,
+                first_error: None,
+            }
+        }
+
+        pub(super) fn on_update_progress(
+            &mut self,
+            work_total: u32,
+            work_sofar: u32,
+        ) -> RecycleUpdate {
+            if work_total > 0 {
+                self.work_ratio = Some((work_sofar as f32 / work_total as f32).clamp(0.0, 1.0));
+            }
+            self.snapshot()
+        }
+
+        pub(super) fn on_pre_delete(&mut self, name: Option<String>) -> RecycleUpdate {
+            if let Some(name) = name
+                && !name.is_empty()
+            {
+                self.current = name;
+            }
+            self.snapshot()
+        }
+
+        pub(super) fn on_post_delete(
+            &mut self,
+            path_key: Option<&str>,
+            hr: HRESULT,
+        ) -> Option<RecycleUpdate> {
+            if hr.is_ok() {
+                if let Some(key) = path_key
+                    && let Some(count) = self.remaining_top_level.get_mut(key)
+                    && *count > 0
+                {
+                    *count -= 1;
+                    self.removed += 1;
+                    return Some(self.snapshot());
+                }
+                None
+            } else if is_cancel_hresult(hr) {
+                self.cancelled = true;
+                None
+            } else {
+                self.first_error.get_or_insert(hr);
+                None
+            }
+        }
+
+        fn snapshot(&self) -> RecycleUpdate {
+            RecycleUpdate {
+                current: self.current.clone(),
+                items_done: self.removed,
+                work_ratio: self.work_ratio,
+            }
+        }
+
+        pub(super) fn finish(
+            self,
+            perform_result: windows_core::Result<()>,
+            aborted: bool,
+            cancel_flag: bool,
+        ) -> Result<u64, RecycleError> {
+            if cancel_flag
+                || self.cancelled
+                || aborted
+                || matches!(&perform_result, Err(e) if is_cancel_hresult(e.code()))
+            {
+                return Err(RecycleError::Cancelled {
+                    removed: self.removed,
+                });
+            }
+            if let Err(err) = perform_result {
+                let hr = self.first_error.unwrap_or_else(|| err.code());
+                return Err(RecycleError::Io {
+                    err: hresult_to_io_error(hr),
+                    removed: self.removed,
+                });
+            }
+            if let Some(hr) = self.first_error {
+                return Err(RecycleError::Io {
+                    err: hresult_to_io_error(hr),
+                    removed: self.removed,
+                });
+            }
+            Ok(self.removed)
+        }
+    }
+
+    struct ActiveBridge {
+        cancel: *const AtomicBool,
+        on_update: *mut dyn FnMut(RecycleUpdate),
+    }
+
+    // SAFETY: 只在 `PerformOperations()` 同步執行期間由 `BridgeGuard` 啟用，
+    // `BridgeGuard::drop` 在 `Unadvise` 之後立刻清空指標，保證離開函式前絕不會被存取。
+    unsafe impl Send for ActiveBridge {}
+
+    struct SinkInner {
+        tracker: RecycleTracker,
+        bridge: Option<ActiveBridge>,
+    }
+
+    #[windows_core::implement(IFileOperationProgressSink)]
+    struct RecycleProgressSink {
+        inner: Arc<Mutex<SinkInner>>,
+    }
+
+    impl RecycleProgressSink {
+        fn notify_and_check(&self, update: Option<RecycleUpdate>) -> windows_core::Result<()> {
+            let bridge = {
+                let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.bridge.as_ref().map(|b| (b.cancel, b.on_update))
+            };
+            let Some((cancel_ptr, cb_ptr)) = bridge else {
+                return Ok(());
+            };
+            // 先釋放 Mutex 再執行回呼（回呼可能因暫停按鈕而阻塞在 PauseGate）。
+            if let Some(update) = update {
+                unsafe { (*cb_ptr)(update) };
+            }
+            let cancelled = unsafe { (*cancel_ptr).load(Ordering::Relaxed) };
+            if cancelled {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.tracker.cancelled = true;
+                return Err(COPYENGINE_E_USER_CANCELLED.into());
+            }
+            Ok(())
+        }
+    }
+
+    impl IFileOperationProgressSink_Impl for RecycleProgressSink_Impl {
+        fn StartOperations(&self) -> windows_core::Result<()> {
+            self.notify_and_check(None)
+        }
+
+        fn FinishOperations(&self, _hrresult: HRESULT) -> windows_core::Result<()> {
+            Ok(())
+        }
+
+        fn PreRenameItem(
+            &self,
+            _dwflags: u32,
+            _psiitem: Ref<IShellItem>,
+            _psznewname: &PCWSTR,
+        ) -> windows_core::Result<()> {
+            Ok(())
+        }
+
+        fn PostRenameItem(
+            &self,
+            _dwflags: u32,
+            _psiitem: Ref<IShellItem>,
+            _psznewname: &PCWSTR,
+            _hrrename: HRESULT,
+            _psinewlycreated: Ref<IShellItem>,
+        ) -> windows_core::Result<()> {
+            Ok(())
+        }
+
+        fn PreMoveItem(
+            &self,
+            _dwflags: u32,
+            _psiitem: Ref<IShellItem>,
+            _psidestinationfolder: Ref<IShellItem>,
+            _psznewname: &PCWSTR,
+        ) -> windows_core::Result<()> {
+            Ok(())
+        }
+
+        fn PostMoveItem(
+            &self,
+            _dwflags: u32,
+            _psiitem: Ref<IShellItem>,
+            _psidestinationfolder: Ref<IShellItem>,
+            _psznewname: &PCWSTR,
+            _hrmove: HRESULT,
+            _psinewlycreated: Ref<IShellItem>,
+        ) -> windows_core::Result<()> {
+            Ok(())
+        }
+
+        fn PreCopyItem(
+            &self,
+            _dwflags: u32,
+            _psiitem: Ref<IShellItem>,
+            _psidestinationfolder: Ref<IShellItem>,
+            _psznewname: &PCWSTR,
+        ) -> windows_core::Result<()> {
+            Ok(())
+        }
+
+        fn PostCopyItem(
+            &self,
+            _dwflags: u32,
+            _psiitem: Ref<IShellItem>,
+            _psidestinationfolder: Ref<IShellItem>,
+            _psznewname: &PCWSTR,
+            _hrcopy: HRESULT,
+            _psinewlycreated: Ref<IShellItem>,
+        ) -> windows_core::Result<()> {
+            Ok(())
+        }
+
+        fn PreDeleteItem(
+            &self,
+            _dwflags: u32,
+            psiitem: Ref<IShellItem>,
+        ) -> windows_core::Result<()> {
+            let name = psiitem.as_ref().and_then(shell_item_display_name);
+            let update = {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.tracker.on_pre_delete(name)
+            };
+            self.notify_and_check(Some(update))
+        }
+
+        fn PostDeleteItem(
+            &self,
+            _dwflags: u32,
+            psiitem: Ref<IShellItem>,
+            hrdelete: HRESULT,
+            _psinewlycreated: Ref<IShellItem>,
+        ) -> windows_core::Result<()> {
+            let key = psiitem.as_ref().and_then(shell_item_path_key);
+            let update = {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.tracker.on_post_delete(key.as_deref(), hrdelete)
+            };
+            self.notify_and_check(update)
+        }
+
+        fn PreNewItem(
+            &self,
+            _dwflags: u32,
+            _psidestinationfolder: Ref<IShellItem>,
+            _psznewname: &PCWSTR,
+        ) -> windows_core::Result<()> {
+            Ok(())
+        }
+
+        fn PostNewItem(
+            &self,
+            _dwflags: u32,
+            _psidestinationfolder: Ref<IShellItem>,
+            _psznewname: &PCWSTR,
+            _psztemplatename: &PCWSTR,
+            _dwfileattributes: u32,
+            _hrnew: HRESULT,
+            _psinewitem: Ref<IShellItem>,
+        ) -> windows_core::Result<()> {
+            Ok(())
+        }
+
+        fn UpdateProgress(&self, iworktotal: u32, iworksofar: u32) -> windows_core::Result<()> {
+            let update = {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.tracker.on_update_progress(iworktotal, iworksofar)
+            };
+            self.notify_and_check(Some(update))
+        }
+
+        fn ResetTimer(&self) -> windows_core::Result<()> {
+            Ok(())
+        }
+
+        fn PauseTimer(&self) -> windows_core::Result<()> {
+            Ok(())
+        }
+
+        fn ResumeTimer(&self) -> windows_core::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct BridgeGuard<'a> {
+        file_op: &'a IFileOperation,
+        cookie: u32,
+        inner: &'a Arc<Mutex<SinkInner>>,
+    }
+
+    impl Drop for BridgeGuard<'_> {
+        fn drop(&mut self) {
+            let _ = unsafe { self.file_op.Unadvise(self.cookie) };
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.bridge = None;
+        }
+    }
+
+    /// 資源回收筒工作階段（持有 COM STA 初始化守衛，供單次批次或同步刪除共用）。
+    pub struct TrashBin {
+        _com: ComGuard,
+    }
 
     impl TrashBin {
         pub fn open() -> io::Result<Self> {
-            Ok(Self)
+            Ok(Self {
+                _com: ComGuard::init_sta()?,
+            })
         }
 
         pub fn recycle(&self, paths: &[std::path::PathBuf]) -> io::Result<()> {
-            recycle_paths(paths)
+            let cancel = AtomicBool::new(false);
+            let mut noop = |_: RecycleUpdate| {};
+            self.recycle_controlled(paths, &cancel, &mut noop)
+                .map(|_| ())
+                .map_err(|err| match err {
+                    RecycleError::Cancelled { .. } => {
+                        io::Error::new(io::ErrorKind::Interrupted, tr!("operation aborted"))
+                    }
+                    RecycleError::Io { err, .. } => err,
+                })
+        }
+
+        /// 使用 `IFileOperation` + `IFileOperationProgressSink` 將 `paths` 移至資源回收筒，
+        /// 支援單一大型資料夾內細部進度、暫停與即時取消；無法進回收筒時回報錯誤，不退回永久刪除。
+        pub fn recycle_controlled(
+            &self,
+            paths: &[std::path::PathBuf],
+            cancel: &AtomicBool,
+            on_update: &mut dyn FnMut(RecycleUpdate),
+        ) -> Result<u64, RecycleError> {
+            if paths.is_empty() {
+                return Ok(0);
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return Err(RecycleError::Cancelled { removed: 0 });
+            }
+
+            let file_op: IFileOperation =
+                unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER) }.map_err(
+                    |e| RecycleError::Io {
+                        err: hresult_to_io_error(e.code()),
+                        removed: 0,
+                    },
+                )?;
+            let flags = FOF_ALLOWUNDO
+                | FOFX_RECYCLEONDELETE
+                | FOF_SILENT
+                | FOF_NOCONFIRMATION
+                | FOF_NOERRORUI
+                | FOFX_EARLYFAILURE;
+            unsafe { file_op.SetOperationFlags(flags) }.map_err(|e| RecycleError::Io {
+                err: hresult_to_io_error(e.code()),
+                removed: 0,
+            })?;
+
+            let mut top_level_keys: HashMap<String, usize> = HashMap::with_capacity(paths.len());
+            for path in paths {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(RecycleError::Cancelled { removed: 0 });
+                }
+                // `SHCreateItemFromParsingName` 需要絕對路徑且不接受 `\\?\` 前綴。
+                let absolute = std::path::absolute(path)
+                    .map_err(|err| RecycleError::Io { err, removed: 0 })?;
+                let text = super::strip_extended_prefix(&absolute.to_string_lossy());
+                let wide_path = HSTRING::from(&text);
+                let item: IShellItem =
+                    unsafe { SHCreateItemFromParsingName(&wide_path, None::<&IBindCtx>) }.map_err(
+                        |e| RecycleError::Io {
+                            err: hresult_to_io_error(e.code()),
+                            removed: 0,
+                        },
+                    )?;
+                let key =
+                    shell_item_path_key(&item).unwrap_or_else(|| super::path_key(Path::new(&text)));
+                *top_level_keys.entry(key).or_insert(0) += 1;
+                unsafe { file_op.DeleteItem(&item, None::<&IFileOperationProgressSink>) }.map_err(
+                    |e| RecycleError::Io {
+                        err: hresult_to_io_error(e.code()),
+                        removed: 0,
+                    },
+                )?;
+            }
+
+            let initial_current = paths
+                .first()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+
+            // SAFETY: 透過 `BridgeGuard` 在離開本函式前先 `Unadvise` 再清掉指標，
+            // 確保 `cancel` 與 `on_update` 借用只在 `PerformOperations()` 期間被存取。
+            let cb_static: *mut (dyn FnMut(RecycleUpdate) + 'static) =
+                unsafe { std::mem::transmute::<*mut dyn FnMut(RecycleUpdate), _>(on_update) };
+            let inner = Arc::new(Mutex::new(SinkInner {
+                tracker: RecycleTracker::new(top_level_keys, initial_current),
+                bridge: Some(ActiveBridge {
+                    cancel: cancel as *const AtomicBool,
+                    on_update: cb_static,
+                }),
+            }));
+            let sink: IFileOperationProgressSink = RecycleProgressSink {
+                inner: Arc::clone(&inner),
+            }
+            .into();
+
+            let cookie = unsafe { file_op.Advise(&sink) }.map_err(|e| RecycleError::Io {
+                err: hresult_to_io_error(e.code()),
+                removed: 0,
+            })?;
+            let guard = BridgeGuard {
+                file_op: &file_op,
+                cookie,
+                inner: &inner,
+            };
+            let perform_result = unsafe { file_op.PerformOperations() };
+            drop(guard);
+
+            let aborted = unsafe { file_op.GetAnyOperationsAborted() }
+                .map(|b| b.as_bool())
+                .unwrap_or(false);
+            let tracker = {
+                let mut state = inner.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::replace(
+                    &mut state.tracker,
+                    RecycleTracker::new(HashMap::new(), String::new()),
+                )
+            };
+            tracker.finish(perform_result, aborted, cancel.load(Ordering::Relaxed))
         }
     }
 
@@ -558,37 +1073,7 @@ mod windows_impl {
         if paths.is_empty() {
             return Ok(());
         }
-        let mut from: Vec<u16> = Vec::new();
-        for path in paths {
-            // SHFileOperationW 不接受 `\\?\` 前綴；相對路徑會讓 FOF_ALLOWUNDO 失效而直接刪除。
-            let absolute = std::path::absolute(path)?;
-            let text = super::strip_extended_prefix(&absolute.to_string_lossy());
-            from.extend(text.encode_utf16());
-            from.push(0);
-        }
-        from.push(0); // double-NUL terminator
-
-        let mut op = ShFileOpStructW {
-            hwnd: std::ptr::null_mut(),
-            w_func: 3, // FO_DELETE
-            p_from: from.as_ptr(),
-            p_to: std::ptr::null_mut(),
-            f_flags: 0x0004 | 0x0010 | 0x0040 | 0x0400, // SILENT|NOCONFIRMATION|ALLOWUNDO|NOERRORUI
-            f_any_operations_aborted: 0,
-            h_name_mappings: std::ptr::null_mut(),
-            lpsz_progress_title: std::ptr::null(),
-        };
-        let rc = unsafe { SHFileOperationW(&mut op) };
-        if rc != 0 {
-            Err(io::Error::from_raw_os_error(rc))
-        } else if op.f_any_operations_aborted != 0 {
-            Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                tr!("operation aborted"),
-            ))
-        } else {
-            Ok(())
-        }
+        TrashBin::open()?.recycle(paths)
     }
 
     pub fn spawn_shell_command(command: &str, cwd: &Path) -> io::Result<()> {
@@ -1457,9 +1942,10 @@ pub use unix_impl::{
 };
 #[cfg(windows)]
 pub use windows_impl::{
-    TrashBin, clipboard_clear, clipboard_read_paths, clipboard_write_paths, drive_roots, drives,
-    format_local_datetime, format_local_datetime_with, free_space, local_datetime_to_system_time,
-    open_file, open_terminal, recycle_paths, reveal_in_file_manager, spawn_shell_command,
+    RecycleError, RecycleUpdate, TrashBin, clipboard_clear, clipboard_read_paths,
+    clipboard_write_paths, drive_roots, drives, format_local_datetime, format_local_datetime_with,
+    free_space, local_datetime_to_system_time, open_file, open_terminal, recycle_paths,
+    reveal_in_file_manager, spawn_shell_command,
 };
 
 #[cfg(test)]
@@ -1809,5 +2295,148 @@ mod tests {
         assert!(is_same_or_inside(&parent, &link.join("not_yet")));
         assert!(!is_same_or_inside(&parent.join("child"), &root));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_recycle_tracker_tracks_single_folder_work_progress_and_cancel() {
+        use std::collections::HashMap;
+        use windows::Win32::Foundation::E_ACCESSDENIED;
+        use windows::Win32::UI::Shell::COPYENGINE_E_USER_CANCELLED;
+        use windows_core::HRESULT;
+
+        let dir_key = path_key(Path::new(r"C:\Work\HugeFolder"));
+        let child_key = path_key(Path::new(r"C:\Work\HugeFolder\nested\a.bin"));
+        let mut keys = HashMap::new();
+        keys.insert(dir_key.clone(), 1);
+        let mut tracker = windows_impl::RecycleTracker::new(keys, "HugeFolder".into());
+
+        // 單一大型資料夾內：UpdateProgress 尚未得知總量（0）時不產生 NaN 或除以零。
+        let u0 = tracker.on_update_progress(0, 0);
+        assert_eq!(u0.work_ratio, None);
+        assert_eq!(u0.items_done, 0);
+
+        // 資料夾內進度推進到 25% 與 75%，頂層完成數仍為 0。
+        let u1 = tracker.on_update_progress(1000, 250);
+        assert_eq!(u1.work_ratio, Some(0.25));
+        assert_eq!(u1.items_done, 0);
+        let u2 = tracker.on_pre_delete(Some("a.bin".into()));
+        assert_eq!(u2.current, "a.bin");
+        assert_eq!(u2.work_ratio, Some(0.25));
+
+        // 子項目完成不應膨脹頂層項目計數。
+        assert!(
+            tracker
+                .on_post_delete(Some(&child_key), HRESULT(0))
+                .is_none()
+        );
+        let u3 = tracker.on_update_progress(1000, 750);
+        assert_eq!(u3.work_ratio, Some(0.75));
+        assert_eq!(u3.items_done, 0);
+
+        // 頂層資料夾完成後才把 items_done 推進為 1。
+        let u4 = tracker
+            .on_post_delete(Some(&dir_key), HRESULT(0))
+            .expect("top-level completion emits update");
+        assert_eq!(u4.items_done, 1);
+        assert_eq!(tracker.finish(Ok(()), false, false).unwrap(), 1);
+
+        // 多項目中斷取消：保留已移走的數量。
+        let k1 = path_key(Path::new(r"C:\Work\one.txt"));
+        let k2 = path_key(Path::new(r"C:\Work\two.txt"));
+        let mut multi = HashMap::new();
+        multi.insert(k1.clone(), 1);
+        multi.insert(k2, 1);
+        let mut tracker = windows_impl::RecycleTracker::new(multi, "one.txt".into());
+        tracker.on_post_delete(Some(&k1), HRESULT(0));
+        let err = tracker
+            .finish(Err(COPYENGINE_E_USER_CANCELLED.into()), true, true)
+            .unwrap_err();
+        assert!(matches!(err, RecycleError::Cancelled { removed: 1 }));
+
+        // 中途 I/O 失敗：保留已移走的數量與錯誤碼。
+        let mut multi2 = HashMap::new();
+        multi2.insert(k1.clone(), 1);
+        let mut tracker = windows_impl::RecycleTracker::new(multi2, "one.txt".into());
+        tracker.on_post_delete(Some(&k1), HRESULT(0));
+        tracker.on_post_delete(None, E_ACCESSDENIED);
+        let err = tracker
+            .finish(Err(E_ACCESSDENIED.into()), false, false)
+            .unwrap_err();
+        match err {
+            RecycleError::Io { err, removed } => {
+                assert_eq!(removed, 1);
+                assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+            }
+            other => panic!("expected Io error, got {other:?}"),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ifileoperation_reports_progress_and_cancels_before_deleting() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let root = std::env::temp_dir().join(format!(
+            "rscommander_ifileop_cancel_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let folder = root.join("large_folder");
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        for i in 0..20 {
+            std::fs::write(folder.join("sub").join(format!("file_{i}.txt")), b"payload").unwrap();
+        }
+
+        let bin = TrashBin::open().unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut seen: Vec<RecycleUpdate> = Vec::new();
+        let result = bin.recycle_controlled(std::slice::from_ref(&folder), &cancel, &mut |u| {
+            seen.push(u);
+            // 一收到 IFileOperation 回呼（UpdateProgress 或 PreDeleteItem）立刻取消，
+            // 驗證能即時中斷且不將資料夾移入使用者真實的資源回收筒。
+            cancel.store(true, Ordering::Relaxed);
+        });
+
+        assert!(
+            matches!(result, Err(RecycleError::Cancelled { removed: 0 })),
+            "expected Cancelled with removed=0, got {result:?}"
+        );
+        assert!(
+            !seen.is_empty(),
+            "expected at least one IFileOperationProgressSink callback"
+        );
+        assert!(
+            folder.join("sub").join("file_0.txt").exists(),
+            "cancelled recycle must leave the folder intact on disk"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ifileoperation_nonexistent_path_returns_not_found() {
+        use std::sync::atomic::AtomicBool;
+
+        let missing =
+            std::env::temp_dir().join(format!("rscommander_missing_{}.tmp", std::process::id()));
+        let _ = std::fs::remove_file(&missing);
+        let bin = TrashBin::open().unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut noop = |_: RecycleUpdate| {};
+        let err = bin
+            .recycle_controlled(std::slice::from_ref(&missing), &cancel, &mut noop)
+            .unwrap_err();
+        match err {
+            RecycleError::Io { err, removed } => {
+                assert_eq!(removed, 0);
+                assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+            }
+            other => panic!("expected NotFound Io error, got {other:?}"),
+        }
     }
 }

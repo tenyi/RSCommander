@@ -729,6 +729,7 @@ fn execute_sync_with(
         items_total: tasks.len() as u64,
         bytes_done: 0,
         bytes_total,
+        work_ratio: None,
     };
     emit(progress, &state, tr!("Preparing..."));
     let mut report = OpReport::default();

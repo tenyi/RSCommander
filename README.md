@@ -80,9 +80,7 @@
     其他 compositor 沒有註冊方式，請使用視窗內選單列。
   - 尚未在 GNOME / KDE 實機驗證；沒有全域選單的桌面（如 Hyprland）不受影響，
     仍使用視窗內選單列與系統匣圖示。
-- **系統匣圖示**：macOS 為選單列圖示（`NSStatusItem`），Linux 為 StatusNotifierItem
-  （KSNI，不需要 GTK），選單含顯示視窗 / 熱清單 / 搜尋 / 設定 / 結束。
-  可於「設定 → 一般 → 介面配置」切換「顯示選單列」與「顯示系統匣圖示」。
+- **系統匣圖示**：Windows 通知區域圖示（`Shell_NotifyIconW`，右鍵開選單、左鍵／雙擊還原並聚焦主視窗）、macOS 選單列圖示（`NSStatusItem`）與 Linux StatusNotifierItem（KSNI，不需要 GTK），選單含顯示視窗 / 熱清單 / 搜尋 / 設定 / 結束。可於「設定 → 一般 → 介面配置」即時切換「顯示選單列」與「顯示系統匣圖示」。
 
 ### 擬物化外觀、繁體中文 i18n 與七大分頁設定（Alt+O / Cmd,+）
 - **3D 擬物化風格（iOS 5 風格）**：支援淺色／深色／跟隨系統外觀、四種工具列圖示風格與十六種 App Icon 樣式（高解析去背內嵌 PNG 搭配 CPU SDF 光柵器備援；預設為活頁資料夾 TabsRust）、金屬漸層工具列／表頭／對話框標題條與光澤按鈕。
@@ -197,7 +195,7 @@ src/
   menu_macos.rs     macOS 原生選單列（muda NSMenu，含 ⌘Q 結束與 ⌘, 設定）
   menu_dbus.rs      Linux 全域選單匯出（dbusmenu + org.gtk.Menus / org.gtk.Actions）與 AppMenu 註冊
   menu_x11.rs       X11 視窗 ID 與全域選單視窗屬性（KDE / GTK）
-  tray.rs           系統匣圖示（macOS NSStatusItem / Linux KSNI）
+  tray.rs           系統匣圖示（Windows NotifyIcon / macOS NSStatusItem / Linux KSNI）
   icons.rs          高解析內嵌 PNG 圖示主題、App Icon 與 CPU SDF 光柵器
   skin.rs           iOS 5 擬物化外觀（漸層工具列、光澤按鈕、對話框標題條、深淺色配色）
   i18n/             tr! 巨集與繁體中文譯表（含完整度測試）
@@ -228,7 +226,7 @@ src/
 
 - 背景作業佇列為循序執行，不會同時並行多個作業。
 - 遠端連線：SFTP 以 `~/.ssh/known_hosts` 核對主機金鑰，首次連線須確認指紋，金鑰變更時拒絕連線（不支援主機憑證與萬用字元項目）；純 FTP 不加密傳輸。
-- 移到回收筒／垃圾桶以頂層項目為單位取消；其他磁碟區的項目會移到該磁碟區自己的垃圾桶（macOS、Linux），磁碟區不支援時回報錯誤。macOS 的檔案剪貼簿透過 `osascript` 運作。Linux 的剪貼簿內容由本程式即時提供，結束程式後就無法再貼上（除非桌面有剪貼簿管理員）。
+- 移到回收筒／垃圾桶：Windows 透過 `IFileOperation` 支援單一大型資料夾內細部進度、暫停與即時取消；macOS / Linux 以頂層項目為單位取消，其他磁碟區的項目會移到該磁碟區自己的垃圾桶，磁碟區不支援時回報錯誤。macOS 的檔案剪貼簿透過 `osascript` 運作。Linux 的剪貼簿內容由本程式即時提供，結束程式後就無法再貼上（除非桌面有剪貼簿管理員）。
 - 封存內瀏覽為唯讀（不支援直接刪除／改名／新增，須先解壓）；RAR 壓縮與加密依賴外部 `rar` 程式。
 - Quick View / Lister 圖片支援 PNG / JPEG / GIF（首幀）/ BMP / WebP，不支援影片／音訊。文件預覽可輸入密碼開啟加密檔（密碼只存於記憶體），不支援舊版 `doc`/`ppt`，單檔上限 128 MiB（遠端 32 MiB）；Word 不重現分頁、頁首頁尾，試算表不顯示數字格式、合併儲存格與圖表。
 - Find Files 不搜尋封存內部、不跟隨 symlink、不支援正則表達式。

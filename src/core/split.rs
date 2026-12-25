@@ -562,6 +562,7 @@ where
         items_total: u64::from(expected_parts),
         bytes_done: 0,
         bytes_total: file_size,
+        work_ratio: None,
     };
     on_progress(&progress);
 
@@ -782,6 +783,7 @@ where
         items_total: plan.parts.len() as u64,
         bytes_done: 0,
         bytes_total: plan.total_bytes,
+        work_ratio: None,
     };
     on_progress(&progress);
 

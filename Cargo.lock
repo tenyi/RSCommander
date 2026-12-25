@@ -4646,6 +4646,8 @@ dependencies = [
  "wayland-client",
  "wayland-protocols-plasma",
  "webpki-roots",
+ "windows",
+ "windows-core",
  "wl-clipboard-rs",
  "x11rb",
  "zbus",
