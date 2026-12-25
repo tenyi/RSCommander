@@ -1,5 +1,19 @@
 //! 繁體中文（台灣）介面字串。key 是原始碼中的英文字串。
 
+/// 刪除目的地的名稱：Windows 稱「資源回收筒」，macOS 與 Linux 稱「垃圾桶」。
+#[cfg(windows)]
+macro_rules! trash_name {
+    () => {
+        "資源回收筒"
+    };
+}
+#[cfg(not(windows))]
+macro_rules! trash_name {
+    () => {
+        "垃圾桶"
+    };
+}
+
 pub const ENTRIES: &[(&str, &str)] = &[
     ("Files", "檔案"),
     ("Show Window", "顯示視窗"),
@@ -10,7 +24,7 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("Copy", "複製"),
     ("Move", "移動"),
     ("Delete", "刪除"),
-    ("Recycle Bin", "資源回收筒"),
+    ("Recycle Bin", trash_name!()),
     ("Extract", "解壓縮"),
     ("Create ZIP", "建立 ZIP"),
     ("Synchronize", "同步"),
@@ -215,12 +229,12 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ),
     ("Preparing", "準備中"),
     ("Deleting", "刪除中"),
-    ("Recycling", "移至資源回收筒"),
+    ("Recycling", concat!("移至", trash_name!())),
     ("worker ended unexpectedly", "背景工作意外結束"),
     ("{} cancelled", "{}已取消"),
     (
         "{} cancelled ({} item(s) already moved)",
-        "{}已取消（已有 {} 個項目移至資源回收筒）",
+        concat!("{}已取消（已有 {} 個項目移至", trash_name!(), "）"),
     ),
     (
         "{} cancelled ({} item(s) already removed)",
@@ -228,7 +242,7 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ),
     (
         "{} ({} item(s) already moved to the Recycle Bin)",
-        "{}（已有 {} 個項目移至資源回收筒）",
+        concat!("{}（已有 {} 個項目移至", trash_name!(), "）"),
     ),
     ("{} failed", "{}失敗"),
     ("{} - in progress", "{} - 進行中"),
@@ -375,7 +389,7 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("Permanently deleted {} item(s)", "已永久刪除 {} 個項目"),
     (
         "Moved {} item(s) to the Recycle Bin",
-        "已將 {} 個項目移至資源回收筒",
+        concat!("已將 {} 個項目移至", trash_name!()),
     ),
     (
         "Extracted {} file(s), {} bytes{}",
@@ -452,7 +466,7 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ),
     (
         "These items will be moved to the Recycle Bin.",
-        "這些項目將移至資源回收筒。",
+        concat!("這些項目將移至", trash_name!(), "。"),
     ),
     ("The file is empty.", "檔案是空的。"),
     (
