@@ -11,6 +11,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use eframe::egui::mutex::{Mutex, MutexGuard};
 use eframe::egui::{
@@ -473,26 +474,49 @@ impl ListerHandle {
         }
         if window.closed {
             ui.ctx().request_repaint_of(ViewportId::ROOT);
-            if native && !std::mem::replace(&mut window.detached, true) {
-                let (id, builder) = (window.viewport_id(), window.viewport_builder());
-                drop(window);
-                self.detach(ui.ctx(), id, builder, cfg);
+            if native {
+                if window.detach == DetachState::Attached {
+                    window.detach = DetachState::Detached(Instant::now());
+                    let (id, builder) = (window.viewport_id(), window.viewport_builder());
+                    drop(window);
+                    self.detach(ui.ctx(), id, builder, cfg);
+                } else {
+                    window.detach = DetachState::Finished;
+                }
             }
         }
     }
 
-    /// 視窗關閉後由主視窗呼叫一次，清除 [`Self::detach`] 留下的殘留。
+    /// 視窗關閉後由主視窗每幀呼叫，清除 [`Self::detach`] 留下的殘留；回傳 `true` 表示已處理完。
+    ///
+    /// 主視窗隱藏時，eframe 仍可能因為 Lister 還看得見而跑一次主視窗的 UI，且早於 Lister 的
+    /// 最後一輪。此時不可登記：主視窗之後不再重繪，沒有人能移除它，而 Wayland 又不能隱藏
+    /// 視窗，結果留下黑色的空白視窗。所以先等 Lister 自己移除；它也被隱藏而不重繪時，逾時
+    /// 才由主視窗接手。
     ///
     /// egui 在視窗最後一輪結束時會重新建立它的空白狀態，且父視窗仍是它自己，因此不會被
     /// 移除，主視窗重繪時就變成空白視窗。這裡以隱藏的視窗登記回主視窗名下；主視窗下一輪
     /// 不再登記，便會移除。
-    pub(crate) fn release(&self, ctx: &egui::Context) {
-        if self.lock().detached {
-            let id = self.lock().viewport_id();
-            let hidden = ViewportBuilder::default().with_visible(false);
-            ctx.show_viewport_deferred(id, hidden, |_, _| {});
-            ctx.request_repaint();
+    pub(crate) fn release(&self, ctx: &egui::Context) -> bool {
+        let (id, detach) = {
+            let window = self.lock();
+            (window.viewport_id(), window.detach)
+        };
+        match detach {
+            DetachState::Attached => return true,
+            DetachState::Detached(since) => {
+                let waited = since.elapsed();
+                if waited < DETACH_TIMEOUT {
+                    ctx.request_repaint_after(DETACH_TIMEOUT - waited);
+                    return false;
+                }
+            }
+            DetachState::Finished => {}
         }
+        let hidden = ViewportBuilder::default().with_visible(false);
+        ctx.show_viewport_deferred(id, hidden, |_, _| {});
+        ctx.request_repaint();
+        true
     }
 
     /// 讓視窗不必等主視窗重繪就能關閉。
@@ -512,6 +536,19 @@ impl ListerHandle {
     }
 }
 
+/// 等 Lister 自己移除視窗的時間上限（見 [`ListerHandle::release`]）。
+const DETACH_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Lister 視窗關閉時脫離主視窗的進度。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DetachState {
+    Attached,
+    /// 已脫離，等待最後一輪繪製。
+    Detached(Instant),
+    /// 最後一輪繪製已執行，視窗已移除。
+    Finished,
+}
+
 /// 單一獨立 Lister／Quick View 視窗的完整狀態。
 pub(crate) struct ListerWindow {
     pub(crate) id: u64,
@@ -529,8 +566,8 @@ pub(crate) struct ListerWindow {
     needs_load: bool,
     /// 使用者已關閉此視窗，等主視窗下次繪製時移除。
     closed: bool,
-    /// 是否已脫離主視窗（見 [`ListerHandle::detach`]）。
-    detached: bool,
+    /// 關閉時脫離主視窗的進度（見 [`ListerHandle::detach`]）。
+    detach: DetachState,
     /// 是否需要在下一幀送出 Focus 指令把既有視窗帶到前景。
     pending_focus: bool,
     /// 搜尋列展開狀態與查詢字串。
@@ -560,7 +597,7 @@ impl ListerWindow {
             identity: String::new(),
             needs_load: true,
             closed: false,
-            detached: false,
+            detach: DetachState::Attached,
             pending_focus: false,
             find_open: false,
             find_query: String::new(),
@@ -2169,6 +2206,15 @@ mod tests {
         };
         let mut open = Vec::new();
         for events in [Vec::new(), vec![escape], Vec::new()] {
+            // 主視窗可能在 Lister 的最後一輪之前先跑一次；此時不可接手。
+            if handle.lock().is_closed() {
+                let output = ctx.run_ui(input(ViewportId::ROOT, Vec::new()), |ui| {
+                    assert!(!handle.release(ui.ctx()), "released too early");
+                });
+                let builder = &output.viewport_output[&id].builder;
+                assert_ne!(builder.visible, Some(false));
+                output.drop_without_applying_deltas();
+            }
             let output = ctx.run_ui(input(id, events), |ui| {
                 handle.draw(ui, ViewportClass::Deferred, cfg);
             });
@@ -2184,7 +2230,7 @@ mod tests {
         for pass in 0..2 {
             let output = ctx.run_ui(input(ViewportId::ROOT, Vec::new()), |ui| {
                 if pass == 0 {
-                    handle.release(ui.ctx());
+                    assert!(handle.release(ui.ctx()));
                 }
             });
             left.push(
