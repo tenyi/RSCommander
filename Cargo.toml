@@ -76,6 +76,8 @@ wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 muda = { version = "0.20", default-features = false }
 tray-icon = { version = "0.25", default-features = false }
+# 其他磁碟區的垃圾桶（NSFileManager；已由 arboard 等間接引入）。
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSError", "NSFileManager", "NSString", "NSURL"] }
 
 # Vendored egui_commonmark_backend with a line-height patch (see vendor/egui_commonmark_backend/PATCHES.md).
 [patch.crates-io]

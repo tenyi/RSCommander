@@ -835,10 +835,6 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("HOME is not set", "未設定 HOME"),
     ("invalid path", "無效的路徑"),
     (
-        "{} is on another volume; the Trash only accepts items from the home volume",
-        "{} 位於其他磁碟區；垃圾桶只接受家目錄所在磁碟區的項目",
-    ),
-    (
         "Cannot use the Trash on the volume of {}: {}",
         "無法使用 {} 所在磁碟區的垃圾桶：{}",
     ),
