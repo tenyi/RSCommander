@@ -29,16 +29,18 @@ pub fn install(icon_style: AppIconStyle) -> Option<(Tray, HashMap<String, MenuEn
     let icon_data = icons::app_icon_data(icon_style, 64);
     let icon = Icon::from_rgba(icon_data.rgba, icon_data.width, icon_data.height).ok()?;
     let (menu, actions) = build_menu();
-    let tray = TrayIconBuilder::new()
+    let builder = TrayIconBuilder::new()
         // 固定 ID：桌面環境的系統匣以 ID 記住「釘選」狀態，ID 變動就會失去釘選。
         .with_id("rscommander")
-        .with_title("RSCommander")
         .with_menu(Box::new(menu))
         .with_icon(icon)
         .with_tooltip("RSCommander")
-        .with_menu_on_left_click(false)
-        .build()
-        .ok()?;
+        // macOS 慣例是左鍵開啟選單。
+        .with_menu_on_left_click(cfg!(target_os = "macos"));
+    // Linux 的標題只供桌面環境辨識；macOS 會把它顯示在圖示旁，擠掉選單列空間。
+    #[cfg(target_os = "linux")]
+    let builder = builder.with_title("RSCommander");
+    let tray = builder.build().ok()?;
     Some((Tray { _icon: tray }, actions))
 }
 

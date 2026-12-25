@@ -481,6 +481,20 @@ impl ListerHandle {
         }
     }
 
+    /// 視窗關閉後由主視窗呼叫一次，清除 [`Self::detach`] 留下的殘留。
+    ///
+    /// egui 在視窗最後一輪結束時會重新建立它的空白狀態，且父視窗仍是它自己，因此不會被
+    /// 移除，主視窗重繪時就變成空白視窗。這裡以隱藏的視窗登記回主視窗名下；主視窗下一輪
+    /// 不再登記，便會移除。
+    pub(crate) fn release(&self, ctx: &egui::Context) {
+        if self.lock().detached {
+            let id = self.lock().viewport_id();
+            let hidden = ViewportBuilder::default().with_visible(false);
+            ctx.show_viewport_deferred(id, hidden, |_, _| {});
+            ctx.request_repaint();
+        }
+    }
+
     /// 讓視窗不必等主視窗重繪就能關閉。
     ///
     /// egui 只在「父視窗」跑完一輪而沒有再次登記子視窗時，才移除子視窗；主視窗隱藏時
@@ -2164,6 +2178,24 @@ mod tests {
         assert!(handle.lock().is_closed());
         assert!(open[0], "closed too early");
         assert!(!open[2], "the window is still open");
+
+        // 主視窗恢復後不可再出現殘留的空白視窗：清理的那一輪只能是隱藏的，之後完全移除。
+        let mut left = Vec::new();
+        for pass in 0..2 {
+            let output = ctx.run_ui(input(ViewportId::ROOT, Vec::new()), |ui| {
+                if pass == 0 {
+                    handle.release(ui.ctx());
+                }
+            });
+            left.push(
+                output
+                    .viewport_output
+                    .get(&id)
+                    .map(|viewport| viewport.builder.visible),
+            );
+            output.drop_without_applying_deltas();
+        }
+        assert_eq!(left, [Some(Some(false)), None]);
     }
 
     #[test]
