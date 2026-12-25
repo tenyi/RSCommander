@@ -818,6 +818,10 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ),
     ("Copying", "複製中"),
     ("Source and destination are identical.", "來源與目標相同。"),
+    (
+        "{} (the original item was kept as {})",
+        "{}（原項目保留為 {}）",
+    ),
     ("The item has no parent folder.", "項目沒有上層資料夾。"),
     ("Target already exists: {}", "目標已存在：{}"),
     (
