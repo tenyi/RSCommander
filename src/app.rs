@@ -5100,6 +5100,7 @@ impl App {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm_close_job = true;
+            reveal_main_window(ctx);
         }
     }
 
@@ -6425,7 +6426,10 @@ impl App {
     /// 執行選單項目：既有指令走 run_command，應用程式層級動作另外處理。
     fn run_menu_entry(&mut self, ctx: &egui::Context, entry: MenuEntry) {
         match entry {
-            MenuEntry::Command(cmd) => self.run_command(ctx, cmd),
+            MenuEntry::Command(cmd) => {
+                reveal_main_window(ctx);
+                self.run_command(ctx, cmd);
+            }
             MenuEntry::Action(AppAction::ShowWindow) => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -6685,6 +6689,15 @@ impl App {
                     {
                         clicked = Some(icon);
                     }
+                }
+                // 靠右的版面不會自動換行；剩餘寬度不足時先換行，以免蓋住前面的按鈕。
+                let labels = [tr!("Folders first"), tr!("Hidden")];
+                let needed: f32 = labels
+                    .iter()
+                    .map(|text| skin::checkbox_width(ui, text) + ui.spacing().item_spacing.x)
+                    .sum();
+                if ui.available_size_before_wrap().x < needed {
+                    ui.end_row();
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if skin::checkbox(ui, &mut self.dirs_first, tr!("Folders first")).changed() {
@@ -7299,7 +7312,24 @@ impl App {
     }
 }
 
+/// 主視窗最小化或被完全遮住時叫到最前面，讓使用者看得到對話框或指令結果。
+fn reveal_main_window(ctx: &egui::Context) {
+    if ctx.input(|i| i.viewport().visible()) == Some(false) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+}
+
 impl eframe::App for App {
+    /// 每次 `ui` 之前呼叫；主視窗最小化或被完全遮住時 eframe 只呼叫這裡，不呼叫 `ui`。
+    /// 不看畫面也必須持續的工作放在這裡：背景佇列接續下一項、關閉確認與系統匣選單。
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_transfer_queue(ctx);
+        self.handle_close_request(ctx);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        self.poll_native_menu(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         #[cfg(target_os = "linux")]
         self.register_global_menu(frame);
@@ -7309,21 +7339,23 @@ impl eframe::App for App {
         self.last_window_size = ui.max_rect().size();
         self.follow_system_theme(ui.ctx());
         // 主視窗隱藏期間關閉的 Lister 先移除，避免接下來的按鍵又找到它。
-        self.lister_windows.retain(|w| !w.lock().is_closed());
+        self.lister_windows.retain(|w| {
+            let closed = w.lock().is_closed();
+            if closed {
+                w.release(ui.ctx());
+            }
+            !closed
+        });
         self.poll_job();
         // 測試預設不監看，避免背景重新讀取影響其他測試。
         #[cfg(not(test))]
         self.start_dir_watcher(ui.ctx());
         self.poll_dir_watcher(ui.ctx());
-        self.poll_transfer_queue(ui.ctx());
         self.poll_remote_task(ui.ctx());
         self.poll_space_calc(ui.ctx());
         self.poll_inline_rename(ui.ctx());
         self.thumbnails.poll(ui.ctx());
-        self.handle_close_request(ui.ctx());
         self.handle_keyboard(ui.ctx());
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        self.poll_native_menu(ui.ctx());
         if self.job.is_none() {
             self.modal_ui(ui.ctx());
         }
@@ -13494,6 +13526,108 @@ mod tests {
         harness.step();
         assert!(harness.state().allow_close_with_job);
         assert!(!harness.state().transfer_queue.has_unfinished());
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bottom_checkboxes_never_cover_the_buttons() {
+        let root = temp_root("bottom_bar_wrap");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let mut harness = build_harness(&root, &left, &right);
+        let pack = harness.state().keymap.hint(Command::Pack);
+        for width in (780..1400).step_by(20) {
+            harness.set_size(Vec2::new(width as f32, 700.0));
+            harness.step();
+            harness.step();
+            let button = harness
+                .get_by_role_and_label(egui::Role::Button, &pack)
+                .rect();
+            let checkbox = harness
+                .get_by_role_and_label(egui::Role::CheckBox, "Hidden")
+                .rect();
+            assert!(
+                !button.shrink(0.5).intersects(checkbox.shrink(0.5)),
+                "width {width}: {button:?} {checkbox:?}"
+            );
+        }
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 主視窗最小化時 eframe 只呼叫 `logic`：佇列要繼續、關閉要確認、系統匣選單要有反應。
+    #[test]
+    fn minimized_window_keeps_queue_close_prompt_and_tray_working() {
+        use egui::{ViewportCommand, ViewportEvent, ViewportId};
+        let root = temp_root("minimized_logic");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        let ctx = harness.ctx.clone();
+        let hidden_logic = |app: &mut App, events: Vec<ViewportEvent>| {
+            let info = egui::ViewportInfo {
+                minimized: Some(true),
+                events,
+                ..Default::default()
+            };
+            let input = egui::RawInput {
+                viewports: std::iter::once((ViewportId::ROOT, info)).collect(),
+                ..Default::default()
+            };
+            let mut frame = eframe::Frame::_new_kittest();
+            ctx.run_logic(&input, |ctx| {
+                eframe::App::logic(app, ctx, &mut frame);
+            })
+            .viewport_commands
+            .remove(&ViewportId::ROOT)
+            .unwrap_or_default()
+        };
+        let queue_copy = |app: &mut App, name: &str| {
+            std::fs::write(left.join(name), name).unwrap();
+            app.transfer_queue.enqueue(TransferSpec::Copy {
+                sources: vec![left.join(name)],
+                dest_dir: right.clone(),
+                policy: ConflictPolicy::Overwrite,
+                clear_cut: false,
+                rename_to: None,
+            });
+        };
+
+        let app = harness.state_mut();
+        queue_copy(app, "one.txt");
+        queue_copy(app, "two.txt");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.transfer_queue.has_unfinished() && Instant::now() < deadline {
+            hidden_logic(app, Vec::new());
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(right.join("one.txt").exists() && right.join("two.txt").exists());
+
+        app.transfer_queue.set_paused(true);
+        queue_copy(app, "three.txt");
+        let commands = hidden_logic(app, vec![ViewportEvent::Close]);
+        assert!(commands.contains(&ViewportCommand::CancelClose));
+        assert!(commands.contains(&ViewportCommand::Minimized(false)));
+        assert!(app.confirm_close_job);
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let (tx, rx) = mpsc::channel();
+            app.native_menu_rx = Some(rx);
+            app.native_menu_actions
+                .insert("show".into(), MenuEntry::Action(AppAction::ShowWindow));
+            tx.send(muda::MenuEvent { id: "show".into() }).unwrap();
+            let commands = hidden_logic(app, Vec::new());
+            assert!(commands.contains(&ViewportCommand::Minimized(false)));
+            assert!(commands.contains(&ViewportCommand::Focus));
+        }
 
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);

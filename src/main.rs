@@ -19,6 +19,11 @@ fn main() -> eframe::Result {
         clipboard_shortcuts: false,
         ..Default::default()
     };
+    // 系統設定「偏好標籤頁：永遠」會把 Lister 併進主視窗並蓋住它；本程式的視窗一律獨立。
+    #[cfg(target_os = "macos")]
+    if let Some(main_thread) = objc2::MainThreadMarker::new() {
+        objc2_app_kit::NSWindow::setAllowsAutomaticWindowTabbing(false, main_thread);
+    }
     eframe::run_native(
         "RSCommander",
         options,
