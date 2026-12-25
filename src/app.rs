@@ -735,6 +735,8 @@ pub struct App {
     repaint_ctx: Option<egui::Context>,
     /// 監看兩側資料夾，其他程式改動檔案時自動更新面板。
     dir_watcher: Option<DirWatcher>,
+    /// 掛載或卸載磁碟後由背景送來的新磁碟清單。
+    drive_watcher: Option<Receiver<Vec<DriveInfo>>>,
     /// 左／右面板各自的檢視模式（Full / Brief / Thumbnails）。
     panel_view_modes: [ViewMode; 2],
     /// 縮圖檢視模式用的非同步圖片縮圖快取。
@@ -1028,6 +1030,7 @@ impl App {
             remote_tasks: Vec::new(),
             repaint_ctx: None,
             dir_watcher: None,
+            drive_watcher: None,
             panel_view_modes: [cfg.left_view_mode, cfg.right_view_mode],
             thumbnails: ThumbnailCache::new(),
             focus_path_input: None,
@@ -1341,6 +1344,30 @@ impl App {
         if self.dir_watcher.is_none() {
             let ctx = ctx.clone();
             self.dir_watcher = Some(DirWatcher::spawn(move || ctx.request_repaint()));
+        }
+    }
+
+    #[cfg(not(test))]
+    fn start_drive_watcher(&mut self, ctx: &egui::Context) {
+        if self.drive_watcher.is_none() {
+            let ctx = ctx.clone();
+            self.drive_watcher = Some(crate::core::watch::spawn_drive_watcher(move || {
+                ctx.request_repaint()
+            }));
+        }
+    }
+
+    /// 掛載或卸載磁碟後更新磁碟列；按住滑鼠時延後，避免按鈕在點擊途中移位。
+    fn poll_drive_watcher(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.pointer.any_down()) {
+            return;
+        }
+        if let Some(drives) = self
+            .drive_watcher
+            .as_ref()
+            .and_then(|rx| rx.try_iter().last())
+        {
+            self.drives = drives;
         }
     }
 
@@ -7349,8 +7376,12 @@ impl eframe::App for App {
         self.poll_job();
         // 測試預設不監看，避免背景重新讀取影響其他測試。
         #[cfg(not(test))]
-        self.start_dir_watcher(ui.ctx());
+        {
+            self.start_dir_watcher(ui.ctx());
+            self.start_drive_watcher(ui.ctx());
+        }
         self.poll_dir_watcher(ui.ctx());
+        self.poll_drive_watcher(ui.ctx());
         self.poll_remote_task(ui.ctx());
         self.poll_space_calc(ui.ctx());
         self.poll_inline_rename(ui.ctx());
@@ -11183,6 +11214,37 @@ mod tests {
             app.status
                 .starts_with("Compare lists: marked 1 left, 1 right")
         );
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn drive_bar_follows_mounted_volumes() {
+        let root = temp_root("drivebar");
+        let mut harness = build_harness(&root, &root, &root);
+        harness.step();
+        let (tx, rx) = std::sync::mpsc::channel();
+        harness.state_mut().drive_watcher = Some(rx);
+        let volume = |root: &str| DriveInfo {
+            root: root.to_string(),
+            kind: "Volume",
+            free_bytes: None,
+            total_bytes: None,
+        };
+        tx.send(vec![volume("/"), volume("/Volumes/RSCUSB/")])
+            .unwrap();
+        harness.step();
+        assert_eq!(harness.query_all_by_label("RSCUSB").count(), 2);
+        // 按住滑鼠時不更新，放開後才更新。
+        tx.send(vec![volume("/")]).unwrap();
+        let pos = egui::pos2(1.0, 1.0);
+        harness.drag_at(pos);
+        harness.step();
+        assert_eq!(harness.query_all_by_label("RSCUSB").count(), 2);
+        harness.drop_at(pos);
+        harness.step();
+        harness.step();
+        assert_eq!(harness.query_all_by_label("RSCUSB").count(), 0);
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -1,17 +1,20 @@
-//! 監看面板資料夾：背景執行緒定期掃描，內容有變化時通知 UI。
+//! 監看面板資料夾與磁碟清單：背景執行緒定期掃描，內容有變化時通知 UI。
 //!
 //! 用輪詢而不用系統通知，三個平台與網路磁碟行為一致；掃描不在 UI 執行緒，磁碟很慢也不卡畫面。
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use super::platform::{self, DriveInfo};
 
 const MIN_INTERVAL: Duration = Duration::from_secs(1);
 /// 掃描很慢的資料夾（項目極多、網路磁碟）依耗時拉長間隔，掃描時間最多約占 5%。
 const COST_FACTOR: u32 = 20;
+const DRIVE_INTERVAL: Duration = Duration::from_secs(2);
 
 /// 資料夾某一刻的狀態；`contents` 為 `None` 表示資料夾已不存在。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,9 +143,68 @@ fn run((mutex, wake): &(Mutex<Shared>, Condvar), on_change: &dyn Fn()) {
     }
 }
 
+/// 監看磁碟清單，掛載或卸載後送出新清單；啟動時一定先送一次。
+/// 使用獨立執行緒，沒有回應的磁碟不會卡住資料夾監看。接收端捨棄後，下次變化時執行緒結束。
+pub fn spawn_drive_watcher(
+    on_change: impl Fn() + Send + 'static,
+) -> mpsc::Receiver<Vec<DriveInfo>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        run_drives(DRIVE_INTERVAL, platform::drive_roots, || {
+            let sent = tx.send(platform::drives()).is_ok();
+            on_change();
+            sent
+        });
+    });
+    rx
+}
+
+/// `roots` 的結果改變時呼叫 `on_change`，直到它回傳 `false`。
+fn run_drives(
+    interval: Duration,
+    mut roots: impl FnMut() -> Vec<String>,
+    mut on_change: impl FnMut() -> bool,
+) {
+    let mut known = None;
+    loop {
+        let current = Some(roots());
+        if current != known {
+            known = current;
+            if !on_change() {
+                return;
+            }
+        }
+        thread::sleep(interval);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drive_watcher_reports_only_changes() {
+        let mut scans = [&["/"][..], &["/"], &["/", "/usb"], &["/", "/usb"], &["/"]].into_iter();
+        let mut reported_at = Vec::new();
+        let count = std::cell::Cell::new(0);
+        run_drives(
+            Duration::ZERO,
+            || {
+                count.set(count.get() + 1);
+                scans
+                    .next()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()
+            },
+            || {
+                reported_at.push(count.get());
+                reported_at.len() < 3
+            },
+        );
+        assert_eq!(reported_at, [1, 3, 5]);
+    }
 
     #[test]
     fn state_changes_with_names_sizes_and_removal() {
