@@ -2010,6 +2010,37 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ),
     ("Remote connection profile saved.", "已儲存遠端連線設定。"),
     (crate::keymap::FIXED_KEYS_HELP, FIXED_KEYS_HELP),
+    ("Cannot read this document.", "無法讀取此文件。"),
+    ("Cannot read document: {}", "無法讀取文件：{}"),
+    ("Cannot read workbook: {}", "無法讀取活頁簿：{}"),
+    (
+        "This workbook has no visible sheets.",
+        "此活頁簿沒有可顯示的工作表。",
+    ),
+    ("This document is password protected.", "此文件受密碼保護。"),
+    ("Wrong password.", "密碼錯誤。"),
+    ("Unlock", "解鎖"),
+    ("Cannot decrypt this document: {}", "無法解密此文件：{}"),
+    (
+        "Old binary Office formats are not supported.",
+        "不支援舊版二進位 Office 格式。",
+    ),
+    (
+        "Document too large for preview ({} bytes)",
+        "文件太大，無法預覽（{} 位元組）",
+    ),
+    ("{} page(s)", "共 {} 頁"),
+    ("{} sheet(s)", "共 {} 個工作表"),
+    ("{} slide(s)", "共 {} 張投影片"),
+    ("Document", "文件"),
+    ("Page {} / {}", "第 {} / {} 頁"),
+    ("Slide {}", "投影片 {}"),
+    ("Zoom in", "放大"),
+    ("Zoom out", "縮小"),
+    ("Fit width", "符合寬度"),
+    ("Cannot draw this page.", "無法繪製此頁。"),
+    ("[Picture]", "[圖片]"),
+    ("Extracted text", "擷取文字"),
 ];
 
 const FIXED_KEYS_HELP: &str = "\

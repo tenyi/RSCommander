@@ -50,6 +50,7 @@ A **Rust** re-creation of a Total Commander-style dual-pane file manager (clean-
 ### Standalone Lister window and Quick View (F3 / Ctrl+Q)
 - **Standalone Lister window (F3)**: opens a non-blocking viewer in a native window (up to 16; the same file refocuses and reloads). Switch live between **Preview** (images / Markdown + Mermaid diagrams, synced with light / dark theme), **Text** (virtualized word wrap, live search with `Find` / `Aa` / `Prev` / `Next`) and **Hex** (first 64 KiB). Includes Reload and "Follow cursor".
 - **Inline Quick View (`Ctrl+Q`)**: instantly previews text, images, Markdown + Mermaid, folders and archive summaries in the other pane. The `Pop out` button at the top turns it into a standalone follow-cursor window.
+- **Document preview (Quick View and Lister)**: PDF (page rendering, zoom), Excel / ODS (`xlsx`/`xlsm`/`xlsb`/`xls`/`ods`, sheet tabs and grid), Word (`docx`) and PowerPoint (`pptx`, text, tables and pictures only). Loads in the background and needs no Office or other program; the Lister Text mode searches the extracted text.
 
 ### Search, compare, synchronize and tools
 - **Find Files (`Alt+F7`)**: name masks, content search, advanced conditions (date range / not older than / file size limits / attribute filters), background cancel, **Feed to listbox** to send results to a panel list, and viewing results directly in a standalone Lister window.
@@ -170,6 +171,7 @@ src/
   app.rs            egui dual-pane UI, view modes and thumbnail cache, dialogs, background jobs, directory hotlist, in-place rename
   panel.rs          tab and panel state (archive browsing, history, scroll / cursor memory, compare and search result lists)
   lister.rs         standalone Lister / Quick View windows (text search, Hex, image thumbnails and Markdown preview)
+  docview/          PDF, spreadsheet, Word / PowerPoint document preview (background loading)
   transfer_queue.rs background job queue (FIFO, pause / resume, reorder, cancel, retry, history)
   viewer.rs         safe file reading, line index, Unicode-safe search and Hex loading
   mdview.rs         Markdown rendering and Mermaid diagram rasterization
@@ -213,7 +215,7 @@ src/
 - Remote connections: SFTP checks the server host key against `~/.ssh/known_hosts`: you confirm the fingerprint on first connection, and a changed key is rejected (host certificates and wildcard entries are not supported). Plain FTP is not encrypted.
 - Moving to Recycle Bin / Trash can be cancelled only per top-level item. On macOS, moving to Trash across volumes reports an error, and the file clipboard works through `osascript`.
 - Browsing inside archives is read-only (no direct delete / rename / add; extract first). RAR packing and encryption depend on the external `rar` program.
-- Quick View / Lister image support covers PNG / JPEG / GIF (first frame) / BMP / WebP. Video / audio / PDF are not supported.
+- Quick View / Lister image support covers PNG / JPEG / GIF (first frame) / BMP / WebP. Video / audio are not supported. Document preview opens encrypted files after asking for the password (kept in memory only), does not support legacy `doc`/`ppt`, and is limited to 128 MiB per file (32 MiB remote). Word pagination, headers and footers, and spreadsheet number formats, merged cells and charts are not reproduced.
 - Find Files does not search inside archives, does not follow symlinks and does not support regular expressions.
 - Compare by content: text line diff is capped at 4 MiB; comparisons involving an archive entry are limited to 64 MiB per file. Compare file lists checks only size and modification time and skips symlinks; with subfolders it marks whole folders, so review the conflict list when copying. Synchronize directories skips symlinks, and deletion is permanent with no undo when the Recycle Bin / Trash option is off.
 - Not yet implemented: importing other `wincmd.ini` settings (only the directory hotlist is supported, via Directory Hotlist > Manage). WLX / WCX / WFX / WDX plugins and native shell icons are not supported.

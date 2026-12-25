@@ -25,6 +25,7 @@ use crate::core::archive::{
 use crate::core::entry::FileEntry;
 use crate::core::format::{display_path, format_size};
 use crate::core::platform::same_path;
+use crate::docview::{DocView, is_document_extension, loading_ui};
 use crate::mdview::{MarkdownView, is_markdown_extension};
 use crate::panel::Tab;
 use crate::settings_ui::AppPrefs;
@@ -384,6 +385,8 @@ pub(crate) struct LoadedDoc {
     pub(crate) hex: Option<HexCache>,
     pub(crate) markdown: Option<MarkdownCache>,
     pub(crate) image: Option<ImageCache>,
+    /// PDF／Office 文件；內容在背景載入，`bytes` 只保留檔案開頭供 Hex 檢視。
+    pub(crate) document: Option<DocView>,
     /// 圖片無法預覽而改以文字／Hex 檢視時的原因，顯示於狀態列。
     pub(crate) notice: Option<String>,
 }
@@ -613,6 +616,33 @@ impl ListerWindow {
         let ListerDoc::Loaded(loaded) = &mut self.doc else {
             return;
         };
+        if let Some(document) = &mut loaded.document {
+            if !document.poll() {
+                return;
+            }
+            loaded.file_size = document.size();
+            if loaded.bytes.is_empty() {
+                loaded.bytes = document.take_head();
+            }
+            if self.mode == ListerMode::Text && loaded.text.is_none() {
+                let Some(text) = document.text() else {
+                    return;
+                };
+                loaded.text = Some(TextCache {
+                    lines: line_ranges(&text),
+                    text,
+                    encoding: tr!("Extracted text"),
+                    truncated: false,
+                    wrap: None,
+                });
+                // 文字晚於搜尋字串到達時，重新搜尋一次。
+                self.find_last = None;
+                if self.find_open && !self.find_query.is_empty() {
+                    self.sync_search(false);
+                }
+                return;
+            }
+        }
         match self.mode {
             ListerMode::Text => {
                 if loaded.text.is_none() {
@@ -775,7 +805,7 @@ impl ListerWindow {
         let is_loaded = matches!(self.doc, ListerDoc::Loaded(_));
         let has_preview = matches!(
             &self.doc,
-            ListerDoc::Loaded(loaded) if loaded.is_image || loaded.is_markdown
+            ListerDoc::Loaded(loaded) if loaded.is_image || loaded.is_markdown || loaded.document.is_some()
         );
 
         // 原生獨立視窗直接處理視窗專屬快捷鍵（EmbeddedWindow 避免與主視窗快捷鍵衝突）。
@@ -1110,6 +1140,16 @@ impl ListerWindow {
         let font_size = viewer_opts.effective_font_size();
         let avail_h = ui.available_height().max(80.0);
 
+        // 文件在背景載入；結果到達後才能建立文字與 Hex 快取。
+        self.ensure_mode_cache(ui.ctx());
+        if self.mode != ListerMode::Hex
+            && let ListerDoc::Loaded(loaded) = &mut self.doc
+            && let Some(document) = &mut loaded.document
+            && document.needs_password()
+        {
+            document.ui(ui, avail_h);
+            return;
+        }
         match &mut self.doc {
             ListerDoc::Empty(msg) | ListerDoc::Folder(msg) => {
                 egui::ScrollArea::vertical()
@@ -1126,7 +1166,9 @@ impl ListerWindow {
             }
             ListerDoc::Loaded(loaded) => match self.mode {
                 ListerMode::Preview => {
-                    if let Some(img) = &loaded.image {
+                    if let Some(document) = &mut loaded.document {
+                        document.ui(ui, avail_h);
+                    } else if let Some(img) = &loaded.image {
                         render_image_body(ui, img, avail_h, self.image_fit);
                     } else if let Some(md) = &mut loaded.markdown {
                         md.view.ui(ui, avail_h);
@@ -1157,11 +1199,15 @@ impl ListerWindow {
                             self.find_current,
                             &mut self.scroll_to_line,
                         );
+                    } else {
+                        loading_ui(ui);
                     }
                 }
                 ListerMode::Hex => {
                     if let Some(hex_cache) = &loaded.hex {
                         render_hex_body(ui, hex_cache, avail_h, font_size);
+                    } else {
+                        loading_ui(ui);
                     }
                 }
             },
@@ -1179,7 +1225,19 @@ impl ListerWindow {
             },
             ListerDoc::Loaded(loaded) => match self.mode {
                 ListerMode::Preview => {
-                    if let Some(img) = &loaded.image {
+                    if let Some(document) = &loaded.document {
+                        StatusSummary {
+                            left,
+                            right: format!(
+                                "{} | {}",
+                                document.summary(),
+                                format_size(document.size())
+                            )
+                            .trim_start_matches(" | ")
+                            .to_string(),
+                            truncated: false,
+                        }
+                    } else if let Some(img) = &loaded.image {
                         StatusSummary {
                             left,
                             right: format!(
@@ -1312,6 +1370,9 @@ fn load_from_source(
             {
                 return img_doc;
             }
+            if is_document_extension(display_name) && bytes.len() as u64 >= size {
+                return build_document_doc(DocView::open_bytes(bytes.clone(), display_name));
+            }
             build_bytes_doc(ctx, bytes.clone(), size, display_name, cfg)
         }
         ListerSource::Snapshot { .. } => (
@@ -1379,7 +1440,9 @@ fn load_from_tab_entry(
             ListerMode::Text,
         );
     }
+    // OOXML 檔案本身是 ZIP，不列出封存檔摘要。
     if !tab.is_archive()
+        && !is_document_extension(&entry.name)
         && let Some(format) = detect_archive_format(&entry.path)
     {
         let format_title = match format {
@@ -1454,6 +1517,9 @@ fn load_disk_file(
     name: &str,
     cfg: ListerRenderConfig,
 ) -> (ListerDoc, ListerMode) {
+    if is_document_extension(name) {
+        return build_document_doc(DocView::open_file(path.to_path_buf(), name));
+    }
     let image_err = if is_image_extension(name) {
         match read_image_file_bytes_checked(path) {
             Ok((bytes, file_size)) => match build_image_doc(ctx, bytes, file_size) {
@@ -1488,6 +1554,13 @@ fn load_archive_file(
     name: &str,
     cfg: ListerRenderConfig,
 ) -> (ListerDoc, ListerMode) {
+    if is_document_extension(name) {
+        return build_document_doc(DocView::open_archive_entry(
+            zip_path.to_path_buf(),
+            inner_path.to_string(),
+            name,
+        ));
+    }
     let limit = cfg.max_text_bytes.max(MAX_HEX_BYTES);
     let image_err = if is_image_extension(name) {
         match read_archive_entry(zip_path, inner_path, Some(MAX_IMAGE_BYTES + 1)) {
@@ -1566,10 +1639,30 @@ fn build_image_doc(
                 width,
                 height,
             }),
+            document: None,
             notice: None,
         })),
         ListerMode::Preview,
     ))
+}
+
+/// 建立在背景載入的 PDF／Office `ListerDoc`。
+fn build_document_doc(document: DocView) -> (ListerDoc, ListerMode) {
+    (
+        ListerDoc::Loaded(Box::new(LoadedDoc {
+            bytes: Vec::new(),
+            file_size: 0,
+            is_markdown: false,
+            is_image: false,
+            text: None,
+            hex: None,
+            markdown: None,
+            image: None,
+            document: Some(document),
+            notice: None,
+        })),
+        ListerMode::Preview,
+    )
 }
 
 /// 從一般檔案位元組建立文字／Hex／Markdown `ListerDoc`。
@@ -1598,6 +1691,7 @@ fn build_bytes_doc(
                 hex: Some(hex),
                 markdown: None,
                 image: None,
+                document: None,
                 notice: None,
             })),
             ListerMode::Hex,
@@ -1622,6 +1716,7 @@ fn build_bytes_doc(
             hex: None,
             markdown,
             image: None,
+            document: None,
             notice: None,
         })),
         mode,
@@ -1930,6 +2025,39 @@ mod tests {
             }
             _ => panic!("expected bytes fallback"),
         }
+    }
+
+    #[test]
+    fn document_text_can_be_searched() {
+        let [(name, bytes), ..] = crate::docview::tests::samples();
+        let source = ListerSource::RemoteBuffer {
+            display_name: name.to_string(),
+            remote_url: String::new(),
+            total_size: bytes.len() as u64,
+            bytes,
+        };
+        let ctx = egui::Context::default();
+        let cfg = ListerRenderConfig::from_prefs(&AppPrefs::default());
+        let mut window = ListerWindow::new(1, source, false, false);
+        window.sync_locked_content(&ctx, cfg);
+        assert_eq!(window.mode, ListerMode::Preview);
+        window.mode = ListerMode::Text;
+        window.find_open = true;
+        window.find_query = "NESTED".to_string();
+        for _ in 0..500 {
+            window.sync_locked_content(&ctx, cfg);
+            if !window.find_matches.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(window.find_matches, [3]);
+        window.mode = ListerMode::Hex;
+        window.sync_locked_content(&ctx, cfg);
+        let ListerDoc::Loaded(loaded) = &window.doc else {
+            panic!("expected a loaded document");
+        };
+        assert!(loaded.hex.as_ref().unwrap().lines[0].contains("50 4B 03 04"));
     }
 
     #[test]

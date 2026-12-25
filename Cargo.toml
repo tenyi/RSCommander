@@ -47,6 +47,12 @@ russh-sftp = "4.0.0"
 arboard = { version = "3.6", default-features = false }
 tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "time", "sync"] }
 unrar-rs = "=0.16.14"
+# 文件預覽（PDF、試算表、OOXML）；純 Rust，不需外部程式。
+hayro = "0.10.0"
+calamine = "0.41.0"
+roxmltree = "0.21"
+msoffice-crypto = { version = "0.1.1", features = ["legacy-binary"] }
+
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
