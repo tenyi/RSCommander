@@ -76,11 +76,33 @@ pub fn tr(text: &'static str) -> &'static str {
     translate(language(), text)
 }
 
+/// 英文 key 沿用 Windows 的「Recycle Bin」；macOS 與 Linux 的英文介面改稱「Trash」。
+#[cfg(not(windows))]
+fn english(text: &'static str) -> &'static str {
+    match text {
+        "Recycle Bin" => "Trash",
+        "Recycling" => "Moving to Trash",
+        "Moved {} item(s) to the Recycle Bin" => "Moved {} item(s) to the Trash",
+        "{} ({} item(s) already moved to the Recycle Bin)" => {
+            "{} ({} item(s) already moved to the Trash)"
+        }
+        "These items will be moved to the Recycle Bin." => {
+            "These items will be moved to the Trash."
+        }
+        _ => text,
+    }
+}
+
+#[cfg(windows)]
+fn english(text: &'static str) -> &'static str {
+    text
+}
+
 /// 依指定語言翻譯（不讀全域狀態，方便測試）。
 pub fn translate(lang: Language, text: &'static str) -> &'static str {
     lang.table()
         .and_then(|table| table.get(text).copied())
-        .unwrap_or(text)
+        .unwrap_or_else(|| english(text))
 }
 
 /// 把 `template` 裡的 `{}` 依序換成 `args`。
@@ -126,16 +148,28 @@ mod tests {
 
     #[test]
     fn delete_messages_use_platform_trash_name() {
-        let text = translate(
-            Language::TraditionalChinese,
-            "Moved {} item(s) to the Recycle Bin",
-        );
-        let name = if cfg!(windows) {
-            "資源回收筒"
+        let key = "Moved {} item(s) to the Recycle Bin";
+        let (zh, en) = if cfg!(windows) {
+            ("資源回收筒", "Recycle Bin")
         } else {
-            "垃圾桶"
+            ("垃圾桶", "Trash")
         };
-        assert_eq!(text, format!("已將 {{}} 個項目移至{name}"));
+        assert_eq!(
+            translate(Language::TraditionalChinese, key),
+            format!("已將 {{}} 個項目移至{zh}")
+        );
+        assert_eq!(
+            translate(Language::English, key),
+            format!("Moved {{}} item(s) to the {en}")
+        );
+        // 逐一核對：key 打錯會讓英文介面退回 Windows 用詞。
+        for (key, _) in zh_tw::ENTRIES {
+            let text = translate(Language::English, key);
+            assert_eq!(key.matches("{}").count(), text.matches("{}").count());
+            if !cfg!(windows) && !key.contains("Trash") {
+                assert!(!text.contains("Recycl"), "{text}");
+            }
+        }
     }
 
     #[test]
