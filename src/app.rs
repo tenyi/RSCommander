@@ -970,10 +970,10 @@ impl App {
             // 因此由 handler 轉送到自己的 channel，並要求重繪避免點擊延遲到下一次輸入。
             let (tx, rx) = mpsc::channel::<muda::MenuEvent>();
             let repaint = ctx.clone();
-            muda::MenuEvent::set_event_handler(Some(move |event| {
+            muda::MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event| {
                 let _ = tx.send(event);
                 repaint.request_repaint();
-            }));
+            })));
             Some(rx)
         };
         #[cfg(target_os = "windows")]
@@ -9023,10 +9023,15 @@ mod tests {
         };
         assert!(max_right("Date") <= 760.0, "右面板日期欄不應超出視窗");
         assert!(max_right("View mode") <= 760.0, "右面板路徑列不應超出視窗");
-        let split = right_panel_x(&harness);
+        // 比較兩側同一欄標題的距離，不受 egui 版本間的內距差異影響。
+        let left_x = harness
+            .query_all_by_label_contains("Name")
+            .map(|n| n.rect().min.x)
+            .fold(f32::MAX, f32::min);
+        let distance = right_panel_x(&harness) - left_x;
         assert!(
-            (split - 386.0).abs() <= 2.0,
-            "左右面板應平分，實際分界 {split}"
+            (distance - 380.0).abs() <= 2.0,
+            "左右面板應平分，實際距離 {distance}"
         );
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
@@ -13790,6 +13795,7 @@ mod tests {
                 rect: tray_icon::Rect::default(),
                 button: tray_icon::MouseButton::Left,
                 button_state: tray_icon::MouseButtonState::Up,
+                activation_token: None,
             })
             .unwrap();
             let commands = hidden_logic(app, Vec::new());

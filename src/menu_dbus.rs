@@ -13,14 +13,14 @@ use std::collections::HashMap;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, OnceLock};
 
-use zbus::zvariant::{OwnedValue, Value};
+use zbus::{OwnedVariant, Variant};
 
 use crate::menu::{MenuEntry, TOP_MENUS, visit_entries};
 
 /// dbusmenu 的屬性表。
-type PropMap = HashMap<String, OwnedValue>;
+type PropMap = HashMap<String, OwnedVariant>;
 /// dbusmenu 的版面節點：(id, 屬性, 子節點)；子節點是以 variant 包裝的同型別節點。
-type LayoutNode = (i32, PropMap, Vec<OwnedValue>);
+type LayoutNode = (i32, PropMap, Vec<OwnedVariant>);
 /// dbusmenu `GetLayout` 的回傳：(revision, 版面節點)，簽章 `(u(ia{sv}av))`。
 type LayoutReply = (u32, LayoutNode);
 /// org.gtk.Menus `Start` 的回傳：(group, menu id, 項目屬性列表)。
@@ -134,7 +134,7 @@ fn build_items() -> Vec<Item> {
 }
 
 /// 把屬性字典組成 D-Bus 的 `a{sv}`。
-fn props(entries: Vec<(&str, OwnedValue)>) -> HashMap<String, OwnedValue> {
+fn props(entries: Vec<(&str, OwnedVariant)>) -> HashMap<String, OwnedVariant> {
     entries
         .into_iter()
         .map(|(key, value)| (key.to_string(), value))
@@ -142,17 +142,17 @@ fn props(entries: Vec<(&str, OwnedValue)>) -> HashMap<String, OwnedValue> {
 }
 
 /// 產生字串屬性值。
-fn str_value(text: &str) -> OwnedValue {
-    Value::new(text.to_string())
+fn str_value(text: &str) -> OwnedVariant {
+    Variant::new(text.to_string())
         .try_to_owned()
-        .unwrap_or_else(|_| Value::new("").try_to_owned().unwrap())
+        .unwrap_or_else(|_| Variant::new("").try_to_owned().unwrap())
 }
 
 /// 產生布林屬性值。
-fn bool_value(flag: bool) -> OwnedValue {
-    Value::new(flag)
+fn bool_value(flag: bool) -> OwnedVariant {
+    Variant::new(flag)
         .try_to_owned()
-        .unwrap_or_else(|_| Value::new(false).try_to_owned().unwrap())
+        .unwrap_or_else(|_| Variant::new(false).try_to_owned().unwrap())
 }
 
 /// `com.canonical.dbusmenu` 介面實作。
@@ -195,7 +195,8 @@ impl DbusMenu {
         let mut children = Vec::new();
         if depth != 0 {
             for child in self.children_of(id) {
-                if let Ok(value) = Value::new(self.node(child, depth - 1).clone()).try_to_owned() {
+                if let Ok(value) = Variant::new(self.node(child, depth - 1).clone()).try_to_owned()
+                {
                     children.push(value);
                 }
             }
@@ -204,11 +205,11 @@ impl DbusMenu {
     }
 
     /// 單一節點本身的屬性（不含子節點）。
-    fn layout(&self, id: i32, _depth: i32) -> (i32, HashMap<String, OwnedValue>) {
+    fn layout(&self, id: i32, _depth: i32) -> (i32, HashMap<String, OwnedVariant>) {
         let Some(item) = self.find(id) else {
             return (0, props(vec![("children-display", str_value("submenu"))]));
         };
-        let mut entries: Vec<(&str, OwnedValue)> = vec![
+        let mut entries: Vec<(&str, OwnedVariant)> = vec![
             ("label", str_value(item.label)),
             ("visible", bool_value(true)),
             ("enabled", bool_value(true)),
@@ -258,7 +259,7 @@ impl DbusMenu {
 
     /// 取得單一屬性。
     #[zbus(name = "GetProperty")]
-    fn get_property(&self, id: i32, name: String) -> zbus::fdo::Result<OwnedValue> {
+    fn get_property(&self, id: i32, name: String) -> zbus::fdo::Result<OwnedVariant> {
         let (_, attributes) = self.layout(id, 0);
         Ok(attributes
             .get(&name)
@@ -272,7 +273,7 @@ impl DbusMenu {
         &self,
         id: i32,
         event_id: String,
-        _data: OwnedValue,
+        _data: OwnedVariant,
         _timestamp: u32,
     ) -> zbus::fdo::Result<()> {
         if event_id != "clicked" {
@@ -349,8 +350,8 @@ fn build_gmenu() -> Vec<Vec<GItem>> {
 }
 
 /// 取得 `(u, u)` 形式的選單連結值。
-fn link_value(menu: u32) -> OwnedValue {
-    Value::new((0u32, menu))
+fn link_value(menu: u32) -> OwnedVariant {
+    Variant::new((0u32, menu))
         .try_to_owned()
         .unwrap_or_else(|_| bool_value(false))
 }
@@ -417,7 +418,7 @@ impl GtkMenu {
 }
 
 /// `org.gtk.Actions` 的動作描述：(啟用, 參數簽章, 狀態)。
-type ActionDescription = (bool, zbus::zvariant::Signature, Vec<OwnedValue>);
+type ActionDescription = (bool, zbus::Signature, Vec<OwnedVariant>);
 
 /// `org.gtk.Actions` 介面實作：選單項目被點選時由這裡把指令送回主迴圈。
 pub struct GtkActions {
@@ -445,7 +446,7 @@ impl GtkActions {
 }
 
 fn describe() -> ActionDescription {
-    (true, zbus::zvariant::Signature::Unit, Vec::new())
+    (true, zbus::Signature::Unit, Vec::new())
 }
 
 #[zbus::interface(name = "org.gtk.Actions")]
@@ -478,7 +479,7 @@ impl GtkActions {
     fn activate(
         &self,
         name: String,
-        _parameter: Vec<OwnedValue>,
+        _parameter: Vec<OwnedVariant>,
         _platform_data: PropMap,
     ) -> zbus::fdo::Result<()> {
         match self.find(&name) {
@@ -492,7 +493,7 @@ impl GtkActions {
 
     /// 設定狀態：本選單沒有有狀態的動作，忽略。
     #[zbus(name = "SetState")]
-    fn set_state(&self, _name: String, _value: OwnedValue, _platform_data: PropMap) {}
+    fn set_state(&self, _name: String, _value: OwnedVariant, _platform_data: PropMap) {}
 }
 
 /// 已啟動的 D-Bus 選單服務。
@@ -532,7 +533,7 @@ impl DbusMenuHandle {
 /// 必須由服務選單的同一條連線送出：註冊服務是以訊息的發送者作為選單所在的 bus 名稱。
 /// 沒有註冊服務（多數桌面）時會失敗，這是正常情況。
 async fn register_window(connection: &zbus::Connection, window: u32) -> zbus::Result<()> {
-    let path = zbus::zvariant::ObjectPath::try_from(MENU_PATH)?;
+    let path = zbus::ObjectPath::try_from(MENU_PATH)?;
     connection
         .call_method(
             Some(REGISTRAR_NAME),
@@ -562,9 +563,7 @@ pub fn start(sink: EventSink) -> DbusMenuHandle {
                 .map_err(|err| err.to_string())?;
             runtime.block_on(async move {
                 let connection = zbus::connection::Builder::session()
-                    .map_err(|err| err.to_string())?
                     .name(BUS_NAME)
-                    .map_err(|err| err.to_string())?
                     .serve_at(
                         MENU_PATH,
                         DbusMenu {
@@ -572,11 +571,8 @@ pub fn start(sink: EventSink) -> DbusMenuHandle {
                             sink: sink.clone(),
                         },
                     )
-                    .map_err(|err| err.to_string())?
                     .serve_at(GMENU_PATH, GtkMenu::new())
-                    .map_err(|err| err.to_string())?
                     .serve_at(APP_PATH, GtkActions::new(sink.clone()))
-                    .map_err(|err| err.to_string())?
                     .build()
                     .await
                     .map_err(|err| err.to_string())?;
@@ -618,7 +614,7 @@ pub fn start(sink: EventSink) -> DbusMenuHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zbus::zvariant::Type;
+    use zbus::Type;
 
     fn menu() -> DbusMenu {
         DbusMenu {
@@ -901,8 +897,8 @@ mod tests {
 
     #[test]
     fn registrar_call_uses_a_valid_menu_object_path() {
-        assert!(zbus::zvariant::ObjectPath::try_from(MENU_PATH).is_ok());
+        assert!(zbus::ObjectPath::try_from(MENU_PATH).is_ok());
         assert!(zbus::names::BusName::try_from(REGISTRAR_NAME).is_ok());
-        assert!(zbus::zvariant::ObjectPath::try_from(REGISTRAR_PATH).is_ok());
+        assert!(zbus::ObjectPath::try_from(REGISTRAR_PATH).is_ok());
     }
 }

@@ -148,8 +148,8 @@ impl Images {
                 }
                 .to_rgba8();
                 let size = [small.width() as usize, small.height() as usize];
-                let mut color = ColorImage::from_rgba_unmultiplied(size, small.as_raw());
-                color.source_size = natural;
+                let color = ColorImage::from_rgba_unmultiplied(size, small.as_raw())
+                    .with_source_size(natural);
                 self.decoded.push(color);
                 self.decoded.len() - 1
             });

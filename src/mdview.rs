@@ -204,17 +204,18 @@ impl MarkdownView {
 /// 在背景執行緒預先載入系統字型，第一次顯示 Mermaid 圖表時不必在 UI 執行緒等待。
 pub fn warm_up_in_background() {
     std::thread::spawn(|| {
-        svg_options();
+        svg_fonts();
     });
 }
 
-/// SVG options with the system fonts loaded once (slow, so only on first use).
-fn svg_options() -> &'static resvg::usvg::Options<'static> {
-    static OPTIONS: OnceLock<resvg::usvg::Options<'static>> = OnceLock::new();
-    OPTIONS.get_or_init(|| {
-        let mut options = resvg::usvg::Options::default();
-        options.fontdb_mut().load_system_fonts();
-        options
+/// The system fonts, loaded once (slow, so only on first use).
+fn svg_fonts() -> &'static resvg::usvg::FontdbResolver {
+    static FONTS: OnceLock<resvg::usvg::FontdbResolver> = OnceLock::new();
+    FONTS.get_or_init(|| {
+        // 在這裡就載入，而不是等第一次繪製文字，背景預先載入才有效。
+        let mut db = resvg::usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        resvg::usvg::FontdbResolver::new(move || db)
     })
 }
 
@@ -223,7 +224,12 @@ fn rasterize(
     svg: &str,
     index: usize,
 ) -> Result<(egui::TextureHandle, egui::Vec2), String> {
-    let tree = resvg::usvg::Tree::from_str(svg, svg_options()).map_err(|e| e.to_string())?;
+    let resolvers = resvg::usvg::Resolvers {
+        font: svg_fonts(),
+        ..Default::default()
+    };
+    let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default(), &resolvers)
+        .map_err(|e| e.to_string())?;
     let size = tree.size();
     let (w, h) = (size.width(), size.height());
     if w <= 0.0 || h <= 0.0 {

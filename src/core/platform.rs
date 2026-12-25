@@ -633,9 +633,7 @@ mod windows_impl {
     }
 
     fn is_cancel_hresult(hr: HRESULT) -> bool {
-        hr == COPYENGINE_E_USER_CANCELLED
-            || hr == E_ABORT
-            || hr == HRESULT::from_win32(ERROR_CANCELLED.0)
+        hr == COPYENGINE_E_USER_CANCELLED || hr == E_ABORT || hr == HRESULT::from(ERROR_CANCELLED)
     }
 
     pub(super) fn hresult_to_io_error(hr: HRESULT) -> io::Error {
