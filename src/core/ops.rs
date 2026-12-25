@@ -1706,7 +1706,7 @@ mod tests {
 
         assert_eq!(snapshots.first().unwrap().current, "dir");
         let last = snapshots.last().unwrap();
-        assert_eq!(last.phase, "Recycling");
+        assert_eq!(last.phase, tr!("Recycling"));
         assert_eq!(last.current, "dir");
         assert_eq!((last.items_done, last.items_total), (1, 2));
         assert_eq!((last.bytes_done, last.bytes_total), (0, 0));
@@ -1733,7 +1733,7 @@ mod tests {
             recycle_each(&batch_paths, 2, &cancel, &mut noop, &mut fail_second_batch).unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("2 item(s) already moved to the Recycle Bin"),
+            msg.contains("2 item(s) already moved to the "),
             "unexpected error: {msg}"
         );
 
