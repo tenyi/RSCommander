@@ -76,6 +76,9 @@ wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 muda = { version = "0.20", default-features = false }
 tray-icon = { version = "0.25", default-features = false }
+# 停用視窗自動併成標籤頁（NSWindow）；已由 muda 等間接引入。
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSResponder", "NSWindow"] }
 # 其他磁碟區的垃圾桶（NSFileManager；已由 arboard 等間接引入）。
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSError", "NSFileManager", "NSString", "NSURL"] }
 

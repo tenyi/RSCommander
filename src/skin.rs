@@ -483,6 +483,19 @@ pub fn separator(ui: &mut Ui, height: f32) {
     );
 }
 
+/// [`checkbox`] 所需的寬度。
+pub fn checkbox_width(ui: &Ui, text: &str) -> f32 {
+    let font = TextStyle::Body.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font, Color32::PLACEHOLDER);
+    let gap = if text.is_empty() { 0.0 } else { CHECKBOX_GAP };
+    CHECKBOX_SIZE + gap + galley.size().x
+}
+
+const CHECKBOX_SIZE: f32 = 16.0;
+const CHECKBOX_GAP: f32 = 5.0;
+
 /// 擬物化核取方塊：未勾選為銀色光澤方塊，勾選後變藍色並帶白色勾號
 /// （取代 `ui.checkbox`）。
 pub fn checkbox(ui: &mut Ui, checked: &mut bool, text: impl AsRef<str>) -> Response {
@@ -491,10 +504,10 @@ pub fn checkbox(ui: &mut Ui, checked: &mut bool, text: impl AsRef<str>) -> Respo
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_string(), font, Color32::PLACEHOLDER);
-    let box_size = 16.0;
-    let gap = if text.is_empty() { 0.0 } else { 5.0 };
+    let box_size = CHECKBOX_SIZE;
+    let gap = if text.is_empty() { 0.0 } else { CHECKBOX_GAP };
     let size = Vec2::new(
-        box_size + gap + galley.size().x,
+        checkbox_width(ui, text),
         galley.size().y.max(box_size + 2.0),
     );
     let (rect, mut response) = ui.allocate_exact_size(size, Sense::click());
