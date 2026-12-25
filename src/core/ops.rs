@@ -6,14 +6,16 @@
 //! responsive. The plain functions are thin convenience wrappers.
 
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[cfg(windows)]
 use super::platform::{RecycleError, RecycleUpdate};
-use super::platform::{TrashBin, is_same_or_inside, path_key, same_path, strip_extended_prefix};
+use super::platform::{
+    TrashBin, is_same_entry, is_same_or_inside, path_key, strip_extended_prefix,
+};
 
 const COPY_BUFFER_BYTES: usize = 64 * 1024;
 /// Unix 的 `rename` 屬輕量 syscall，逐項移動可提供最細取消粒度；
@@ -234,6 +236,48 @@ fn path_exists(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
+/// 與 `dest` 同資料夾、尚未使用的暫存路徑。名稱不含原檔名，避免長檔名超過系統上限。
+fn temp_sibling(dest: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp = dest.with_file_name(format!(".rscommander-{}-{id}.tmp", std::process::id()));
+        if !path_exists(&temp) {
+            return temp;
+        }
+    }
+}
+
+/// 先把既有的 `dest` 改名放到一旁再執行 `create`：成功後才刪除舊項目；
+/// 失敗或取消時清掉未完成的結果並還原，使用者的原檔不會遺失。
+///
+/// `create` 失敗時 `dest` 會被刪除，所以它不可以在失敗前刪除來源。
+fn replace_existing_with(
+    dest: &Path,
+    create: impl FnOnce() -> Result<(), OpError>,
+) -> Result<(), OpError> {
+    let backup = temp_sibling(dest);
+    fs::rename(dest, &backup)?;
+    if let Err(err) = create() {
+        if path_exists(dest) {
+            let _ = remove_path(dest);
+        }
+        if let Err(restore) = fs::rename(&backup, dest) {
+            return Err(OpError::Io(io::Error::new(
+                restore.kind(),
+                tr!(
+                    "{} (the original item was kept as {})",
+                    err,
+                    backup.display()
+                ),
+            )));
+        }
+        return Err(err);
+    }
+    remove_path(&backup)?;
+    Ok(())
+}
+
 /// Sizes counted for progress reporting.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TreeStats {
@@ -349,7 +393,7 @@ pub fn validate_copy(sources: &[PathBuf], dest_dir: &Path) -> io::Result<()> {
             return Err(invalid_input(tr!("The source has no file name.")));
         };
         let dest = dest_dir.join(name);
-        if same_path(src, &dest) {
+        if is_same_entry(src, &dest) {
             return Err(invalid_input(tr!(
                 "Source and destination are identical. Choose another target folder."
             )));
@@ -392,7 +436,7 @@ pub fn validate_copy_to(src: &Path, dest: &Path) -> io::Result<()> {
     if !parent_meta.is_dir() {
         return Err(invalid_input(tr!("The target is not a folder.")));
     }
-    if same_path(src, dest) {
+    if is_same_entry(src, dest) {
         return Err(invalid_input(tr!(
             "The new name is identical to the current name."
         )));
@@ -425,7 +469,7 @@ pub fn validate_move_to_dir(sources: &[PathBuf], dest_dir: &Path) -> io::Result<
             return Err(invalid_input(tr!("The source has no file name.")));
         };
         let dest = dest_dir.join(name);
-        if same_path(src, &dest) {
+        if is_same_entry(src, &dest) {
             return Err(invalid_input(tr!(
                 "Source and destination are the same folder. Choose another target."
             )));
@@ -536,7 +580,7 @@ fn copy_item(
     state: &mut JobProgress,
 ) -> Result<(), OpError> {
     check_cancel(cancel, report)?;
-    if same_path(src, dest) {
+    if is_same_entry(src, dest) {
         return Err(OpError::Io(invalid_input(tr!(
             "Source and destination are identical."
         ))));
@@ -547,17 +591,23 @@ fn copy_item(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
 
+    let is_dir = meta.is_dir();
+    let exists = path_exists(dest);
+    if exists && !(is_dir && is_real_dir(dest)) && !policy.should_overwrite(dest) {
+        let sub = tree_stats(src);
+        report.skipped += 1;
+        state.items_done += sub.entries;
+        state.bytes_done += sub.bytes;
+        emit(progress, state, &name);
+        return Ok(());
+    }
+
     if meta.file_type().is_symlink() {
-        if path_exists(dest) {
-            if !policy.should_overwrite(dest) {
-                report.skipped += 1;
-                state.items_done += 1;
-                emit(progress, state, &name);
-                return Ok(());
-            }
-            remove_path(dest)?;
+        if exists {
+            replace_existing_with(dest, || Ok(copy_symlink(src, dest)?))?;
+        } else {
+            copy_symlink(src, dest)?;
         }
-        copy_symlink(src, dest)?;
         report.copied_files += 1;
         state.items_done += 1;
         state.bytes_done += meta.len();
@@ -565,60 +615,57 @@ fn copy_item(
         return Ok(());
     }
 
-    if meta.is_dir() {
-        if path_exists(dest) {
-            let dest_meta = fs::symlink_metadata(dest)?;
-            if !dest_meta.is_dir() {
-                if !policy.should_overwrite(dest) {
-                    let sub = tree_stats(src);
-                    report.skipped += 1;
-                    state.items_done += sub.entries;
-                    state.bytes_done += sub.bytes;
-                    emit(progress, state, &name);
-                    return Ok(());
-                }
-                remove_path(dest)?;
-            }
+    if is_dir {
+        if exists && !is_real_dir(dest) {
+            return replace_existing_with(dest, || {
+                copy_dir(src, dest, &name, policy, report, cancel, progress, state)
+            });
         }
-        if !path_exists(dest) {
-            fs::create_dir_all(dest)?;
-        }
-        state.items_done += 1;
-        emit(progress, state, &name);
-        for item in fs::read_dir(src)? {
-            let item = item?;
-            copy_item(
-                &item.path(),
-                &dest.join(item.file_name()),
-                policy,
-                report,
-                cancel,
-                progress,
-                state,
-            )?;
-        }
-        Ok(())
-    } else {
-        if path_exists(dest) {
-            if policy.should_overwrite(dest) {
-                remove_path(dest)?;
-            } else {
-                report.skipped += 1;
-                state.items_done += 1;
-                state.bytes_done += meta.len();
-                emit(progress, state, &name);
-                return Ok(());
-            }
-        }
-        copy_file_contents(src, dest, &meta, report, cancel, progress, state, &name)?;
-        report.copied_files += 1;
-        report.copied_bytes += meta.len();
-        state.items_done += 1;
-        emit(progress, state, &name);
-        Ok(())
+        return copy_dir(src, dest, &name, policy, report, cancel, progress, state);
     }
+
+    copy_file_contents(src, dest, &meta, report, cancel, progress, state, &name)?;
+    report.copied_files += 1;
+    report.copied_bytes += meta.len();
+    state.items_done += 1;
+    emit(progress, state, &name);
+    Ok(())
 }
 
+/// 把資料夾 `src` 的內容複製到 `dest`（不存在時建立，已存在時合併）。
+#[allow(clippy::too_many_arguments)]
+fn copy_dir(
+    src: &Path,
+    dest: &Path,
+    name: &str,
+    policy: &ConflictPolicy,
+    report: &mut OpReport,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&JobProgress),
+    state: &mut JobProgress,
+) -> Result<(), OpError> {
+    if !path_exists(dest) {
+        fs::create_dir_all(dest)?;
+    }
+    state.items_done += 1;
+    emit(progress, state, name);
+    for item in fs::read_dir(src)? {
+        let item = item?;
+        copy_item(
+            &item.path(),
+            &dest.join(item.file_name()),
+            policy,
+            report,
+            cancel,
+            progress,
+            state,
+        )?;
+    }
+    Ok(())
+}
+
+/// 複製單一檔案，保留修改時間與權限。`dest` 已存在時先寫入暫存檔，
+/// 內容完整後才取代，失敗或取消都不會動到原檔。
 #[allow(clippy::too_many_arguments)]
 fn copy_file_contents(
     src: &Path,
@@ -631,7 +678,16 @@ fn copy_file_contents(
     name: &str,
 ) -> Result<(), OpError> {
     let mut reader = File::open(src)?;
-    let mut writer = File::create(dest)?;
+    let replacing = path_exists(dest);
+    let target = if replacing {
+        temp_sibling(dest)
+    } else {
+        dest.to_path_buf()
+    };
+    let mut writer = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target)?;
     let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
     let result = (|| -> Result<(), OpError> {
         loop {
@@ -647,14 +703,34 @@ fn copy_file_contents(
             emit(progress, state, name);
         }
     })();
-    drop(writer);
-    if result.is_err() {
-        // Never leave a half-written destination behind.
-        let _ = fs::remove_file(dest);
-        return result;
+    // 先設定時間再設定權限：唯讀檔無法再寫入。
+    if result.is_ok()
+        && let Ok(modified) = meta.modified()
+    {
+        let _ = writer.set_times(FileTimes::new().set_modified(modified));
     }
-    let _ = fs::set_permissions(dest, meta.permissions());
-    Ok(())
+    drop(writer);
+    let result = result.and_then(|()| {
+        let _ = fs::set_permissions(&target, meta.permissions());
+        if replacing {
+            replace_with_temp(&target, dest)?;
+        }
+        Ok(())
+    });
+    if result.is_err() {
+        // Never leave a half-written file behind.
+        let _ = remove_path(&target);
+    }
+    result
+}
+
+/// 以完整的暫存檔取代 `dest`。
+fn replace_with_temp(temp: &Path, dest: &Path) -> Result<(), OpError> {
+    if !is_real_dir(dest) && fs::rename(temp, dest).is_ok() {
+        return Ok(());
+    }
+    // 目標是資料夾，或 Windows 的唯讀檔無法直接以 rename 取代。
+    replace_existing_with(dest, || Ok(fs::rename(temp, dest)?))
 }
 
 /// Recreate the symlink `src` at `dest` (the link itself, not its target).
@@ -917,10 +993,11 @@ pub fn move_item_controlled(
             tr!("Source not found: {}", src.display()),
         )));
     }
-    if same_path(src, dest) {
+    if is_same_entry(src, dest) {
         // Same path (including a case-only difference on Windows): use a
         // temporary name so case-only renames work reliably.
-        if src == dest {
+        // 檔名相同代表只是路徑寫法不同（例如途經 symlink），不需要移動。
+        if src.file_name() == dest.file_name() {
             return Ok(());
         }
         let Some(parent) = src.parent() else {
@@ -997,45 +1074,12 @@ pub fn move_item_controlled(
     emit(progress, &state, &name);
     check_cancel(cancel, &OpReport::default())?;
 
-    // 資料夾無法 rename 蓋過檔案：先移除被確認覆寫的目標檔。
-    if replacing && is_real_dir(src) {
-        remove_path(dest)?;
-    }
-    let renamed = match fs::rename(src, dest) {
-        // 同磁碟區的檔案 rename 會直接取代目標；失敗（例如 Windows 唯讀目標）時移除後再試一次。
-        Err(err) if replacing && !is_cross_device(&err) && path_exists(dest) => {
-            remove_path(dest)?;
-            fs::rename(src, dest)
-        }
-        other => other,
-    };
-    match renamed {
-        Ok(()) => {
-            state.items_done = state.items_total;
-            state.bytes_done = state.bytes_total;
-            emit(progress, &state, &name);
-            Ok(())
-        }
-        Err(err) if !is_cross_device(&err) => Err(OpError::Io(err)),
-        Err(_) => {
-            // Cross-volume move: copy then delete.
-            let mut report = OpReport::default();
-            copy_item(
-                src,
-                dest,
-                &ConflictPolicy::Overwrite,
-                &mut report,
-                cancel,
-                progress,
-                &mut state,
-            )?;
-            remove_path(src)?;
-            state.items_done = state.items_total;
-            state.bytes_done = state.bytes_total;
-            emit(progress, &state, &name);
-            Ok(())
-        }
-    }
+    let mut report = OpReport::default();
+    move_entry(src, dest, stats, &mut report, cancel, progress, &mut state)?;
+    state.items_done = state.items_total;
+    state.bytes_done = state.bytes_total;
+    emit(progress, &state, &name);
+    Ok(())
 }
 
 /// Move several sources into `dest_dir` with conflicts and cancellation.
@@ -1089,9 +1133,7 @@ pub fn execute_move_to_dir_controlled(
                 emit(progress, &state, &name_text);
                 continue;
             }
-            if policy.should_overwrite(&dest) {
-                remove_path(&dest)?;
-            } else {
+            if !policy.should_overwrite(&dest) {
                 report.skipped += 1;
                 state.items_done += stats.entries;
                 state.bytes_done += stats.bytes;
@@ -1125,8 +1167,8 @@ fn is_cross_device(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::CrossesDevices
 }
 
-/// Move `src` to a destination that does not exist: rename, or copy + delete
-/// when the rename crosses volumes.
+/// Move `src` to `dest`: rename, or copy + delete when the rename crosses
+/// volumes. 已存在的 `dest` 會被取代（呼叫端須先確認可覆寫），失敗或取消時保留原狀。
 fn move_entry(
     src: &Path,
     dest: &Path,
@@ -1136,26 +1178,77 @@ fn move_entry(
     progress: &mut dyn FnMut(&JobProgress),
     state: &mut JobProgress,
 ) -> Result<(), OpError> {
-    match fs::rename(src, dest) {
-        Ok(()) => {
-            state.items_done += stats.entries;
-            state.bytes_done += stats.bytes;
-            Ok(())
+    if is_same_entry(src, dest) {
+        return Err(OpError::Io(invalid_input(tr!(
+            "Source and destination are identical."
+        ))));
+    }
+    if is_hard_link_pair(src, dest) {
+        // 兩者已是同一份內容，Unix 的 rename 對此不做任何事；移除來源名稱即可。
+        remove_path(src)?;
+        state.items_done += stats.entries;
+        state.bytes_done += stats.bytes;
+        return Ok(());
+    }
+    let mut copied = false;
+    let mut rename_or_copy = || -> Result<(), OpError> {
+        match fs::rename(src, dest) {
+            Ok(()) => {
+                state.items_done += stats.entries;
+                state.bytes_done += stats.bytes;
+                Ok(())
+            }
+            Err(err) if is_cross_device(&err) => {
+                copied = true;
+                copy_item(
+                    src,
+                    dest,
+                    &ConflictPolicy::Overwrite,
+                    report,
+                    cancel,
+                    progress,
+                    state,
+                )
+            }
+            Err(err) => Err(OpError::Io(err)),
         }
-        Err(err) if is_cross_device(&err) => {
-            copy_item(
-                src,
-                dest,
-                &ConflictPolicy::Overwrite,
-                report,
-                cancel,
-                progress,
-                state,
-            )?;
-            remove_path(src)?;
-            Ok(())
+    };
+    // 資料夾與檔案無法以 rename 互相取代，須先把目標放到一旁。
+    let kinds_differ = path_exists(dest) && (is_real_dir(src) || is_real_dir(dest));
+    if kinds_differ {
+        replace_existing_with(dest, rename_or_copy)?;
+    } else if let Err(err) = rename_or_copy() {
+        // Windows 的唯讀目標不能直接取代，放到一旁再試；複製階段的錯誤則直接回報。
+        if copied || !path_exists(dest) {
+            return Err(err);
         }
-        Err(err) => Err(OpError::Io(err)),
+        replace_existing_with(dest, || Ok(fs::rename(src, dest)?))?;
+        state.items_done += stats.entries;
+        state.bytes_done += stats.bytes;
+    }
+    if copied {
+        // 複製完整成功後才刪除來源。
+        remove_path(src)?;
+    }
+    Ok(())
+}
+
+/// 兩個檔案是否為同一份內容的硬連結（只有 Unix 需要特別處理）。
+fn is_hard_link_pair(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
+            (Ok(a), Ok(b)) => {
+                a.is_file() && a.nlink() > 1 && (a.dev(), a.ino()) == (b.dev(), b.ino())
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
     }
 }
 
@@ -1198,7 +1291,6 @@ fn merge_move_dir(
                 emit(progress, state, &name);
                 continue;
             }
-            remove_path(&child_dest)?;
         }
         move_entry(
             &child_src,
@@ -1432,6 +1524,262 @@ mod tests {
         // Copying a folder into itself is refused.
         assert!(execute_copy(std::slice::from_ref(&src), &src, ConflictPolicy::Overwrite).is_err());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 資料夾內的檔名（排序後），用來確認沒有留下暫存檔。
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|item| item.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn src_and_dst(root: &Path) -> (PathBuf, PathBuf) {
+        let (src, dst) = (root.join("src"), root.join("dst"));
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        (src, dst)
+    }
+
+    /// 複製途中（已寫入部分資料後）取消。
+    fn copy_cancelled_midway(src: &Path, dst_dir: &Path) {
+        let cancel = AtomicBool::new(false);
+        let result = execute_copy_controlled(
+            &[src.to_path_buf()],
+            dst_dir,
+            ConflictPolicy::Overwrite,
+            &cancel,
+            &mut |p| {
+                if p.bytes_done > 0 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+        );
+        assert!(matches!(result, Err(OpError::Cancelled(_))));
+    }
+
+    #[test]
+    fn cancelled_overwrite_keeps_existing_destination() {
+        let root = temp_dir("cancel_overwrite");
+        let (src_dir, dst_dir) = src_and_dst(&root);
+        let big = vec![1u8; COPY_BUFFER_BYTES * 4];
+
+        // 檔案取代檔案。
+        fs::write(src_dir.join("file"), &big).unwrap();
+        fs::write(dst_dir.join("file"), "original").unwrap();
+        copy_cancelled_midway(&src_dir.join("file"), &dst_dir);
+        assert_eq!(fs::read(dst_dir.join("file")).unwrap(), b"original");
+
+        // 檔案取代資料夾。
+        fs::write(src_dir.join("mixed"), &big).unwrap();
+        fs::create_dir(dst_dir.join("mixed")).unwrap();
+        fs::write(dst_dir.join("mixed/keep"), "original").unwrap();
+        copy_cancelled_midway(&src_dir.join("mixed"), &dst_dir);
+        assert_eq!(fs::read(dst_dir.join("mixed/keep")).unwrap(), b"original");
+
+        // 資料夾取代檔案。
+        fs::create_dir(src_dir.join("folder")).unwrap();
+        fs::write(src_dir.join("folder/big"), &big).unwrap();
+        fs::write(dst_dir.join("folder"), "original").unwrap();
+        copy_cancelled_midway(&src_dir.join("folder"), &dst_dir);
+        assert_eq!(fs::read(dst_dir.join("folder")).unwrap(), b"original");
+
+        // 新檔案取消後不留下半成品，也沒有殘留的暫存檔。
+        fs::write(src_dir.join("new"), &big).unwrap();
+        copy_cancelled_midway(&src_dir.join("new"), &dst_dir);
+        assert_eq!(names(&dst_dir), ["file", "folder", "mixed"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn overwrite_replaces_across_item_kinds() {
+        let root = temp_dir("kinds");
+        let (src_dir, dst_dir) = src_and_dst(&root);
+        for moving in [false, true] {
+            fs::write(src_dir.join("file"), "new").unwrap();
+            fs::create_dir_all(src_dir.join("folder")).unwrap();
+            fs::write(src_dir.join("folder/x"), "new").unwrap();
+            fs::create_dir_all(dst_dir.join("file/old")).unwrap();
+            fs::write(dst_dir.join("folder"), "old").unwrap();
+
+            let sources = [src_dir.join("file"), src_dir.join("folder")];
+            if moving {
+                move_to_dir(&sources, &dst_dir, ConflictPolicy::Overwrite).unwrap();
+                assert!(names(&src_dir).is_empty());
+            } else {
+                execute_copy(&sources, &dst_dir, ConflictPolicy::Overwrite).unwrap();
+            }
+            assert_eq!(fs::read(dst_dir.join("file")).unwrap(), b"new");
+            assert_eq!(fs::read(dst_dir.join("folder/x")).unwrap(), b"new");
+            assert_eq!(names(&dst_dir), ["file", "folder"]);
+            fs::remove_dir_all(&dst_dir).unwrap();
+            fs::create_dir(&dst_dir).unwrap();
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn overwrite_replaces_readonly_destination() {
+        let root = temp_dir("readonly_dest");
+        let (src_dir, dst_dir) = src_and_dst(&root);
+        let (src, dest) = (src_dir.join("f"), dst_dir.join("f"));
+        for moving in [false, true] {
+            fs::write(&src, "new").unwrap();
+            fs::write(&dest, "old").unwrap();
+            let mut perms = fs::metadata(&dest).unwrap().permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(&dest, perms).unwrap();
+            let sources = std::slice::from_ref(&src);
+            if moving {
+                move_to_dir(sources, &dst_dir, ConflictPolicy::Overwrite).unwrap();
+            } else {
+                execute_copy(sources, &dst_dir, ConflictPolicy::Overwrite).unwrap();
+            }
+            assert_eq!(fs::read(&dest).unwrap(), b"new");
+            assert_eq!(names(&dst_dir), ["f"]);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_preserves_modification_time() {
+        let root = temp_dir("mtime");
+        let (src_dir, dst_dir) = src_and_dst(&root);
+        let src = src_dir.join("f");
+        fs::write(&src, "x").unwrap();
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let file = OpenOptions::new().write(true).open(&src).unwrap();
+        file.set_modified(time).unwrap();
+        drop(file);
+        // 第一次是新檔案，第二次是覆寫。
+        for _ in 0..2 {
+            execute_copy(
+                std::slice::from_ref(&src),
+                &dst_dir,
+                ConflictPolicy::Overwrite,
+            )
+            .unwrap();
+            let copied = fs::metadata(dst_dir.join("f")).unwrap();
+            assert_eq!(copied.modified().unwrap(), time);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_source_keeps_existing_destination() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_dir("unreadable");
+        let (src_dir, dst_dir) = src_and_dst(&root);
+        let src = src_dir.join("f");
+        fs::write(&src, "new").unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::write(dst_dir.join("f"), "original").unwrap();
+        // root 不受權限限制，略過。
+        if File::open(&src).is_err() {
+            let sources = std::slice::from_ref(&src);
+            assert!(execute_copy(sources, &dst_dir, ConflictPolicy::Overwrite).is_err());
+            assert_eq!(fs::read(dst_dir.join("f")).unwrap(), b"original");
+            assert_eq!(names(&dst_dir), ["f"]);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_folder_through_symlink_never_loses_the_source() {
+        use std::os::unix::fs::symlink;
+        let root = temp_dir("same_entry");
+        let (real, link) = (root.join("real"), root.join("link"));
+        fs::create_dir_all(real.join("dir")).unwrap();
+        fs::write(real.join("f"), "precious").unwrap();
+        fs::write(real.join("dir/g"), "precious").unwrap();
+        symlink(&real, &link).unwrap();
+        for name in ["f", "dir"] {
+            let src = real.join(name);
+            let sources = std::slice::from_ref(&src);
+            assert!(execute_copy(sources, &link, ConflictPolicy::Overwrite).is_err());
+            assert!(move_to_dir(sources, &link, ConflictPolicy::Overwrite).is_err());
+            let cancel = AtomicBool::new(false);
+            move_item_controlled(&src, &link.join(name), true, &cancel, &mut |_| {}).unwrap();
+        }
+        assert_eq!(fs::read(real.join("f")).unwrap(), b"precious");
+        assert_eq!(fs::read(real.join("dir/g")).unwrap(), b"precious");
+        assert_eq!(names(&real), ["dir", "f"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overwriting_a_hard_link_keeps_the_content() {
+        let root = temp_dir("hard_link");
+        let (src_dir, dst_dir) = src_and_dst(&root);
+        let (src, dest) = (src_dir.join("f"), dst_dir.join("f"));
+        fs::write(&src, "x").unwrap();
+        fs::hard_link(&src, &dest).unwrap();
+        let sources = std::slice::from_ref(&src);
+        move_to_dir(sources, &dst_dir, ConflictPolicy::Overwrite).unwrap();
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dest).unwrap(), b"x");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `/dev/shm` 與暫存資料夾在不同檔案系統時，測試跨磁碟移動。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cross_device_move_keeps_both_sides_until_complete() {
+        use std::os::unix::fs::MetadataExt;
+        let root = temp_dir("xdev");
+        let here = std::env::current_dir().unwrap();
+        let shm = Path::new("/dev/shm");
+        let Some(base) = [shm, here.as_path()].into_iter().find(|dir| {
+            fs::metadata(dir).is_ok_and(|m| m.dev() != fs::metadata(&root).unwrap().dev())
+        }) else {
+            let _ = fs::remove_dir_all(&root);
+            return;
+        };
+        let other = base.join(root.file_name().unwrap());
+        if fs::create_dir(&other).is_err() {
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+        let src = root.join("f");
+        let dest = other.join("f");
+        let big = vec![1u8; COPY_BUFFER_BYTES * 4];
+        fs::write(&src, &big).unwrap();
+        fs::write(&dest, "original").unwrap();
+        let modified = fs::metadata(&src).unwrap().modified().unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let result = execute_move_to_dir_controlled(
+            std::slice::from_ref(&src),
+            &other,
+            ConflictPolicy::Overwrite,
+            &cancel,
+            &mut |p| {
+                if p.bytes_done > 0 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+        );
+        assert!(matches!(result, Err(OpError::Cancelled(_))));
+        assert_eq!(fs::read(&dest).unwrap(), b"original");
+        assert_eq!(fs::read(&src).unwrap(), big);
+
+        move_to_dir(
+            std::slice::from_ref(&src),
+            &other,
+            ConflictPolicy::Overwrite,
+        )
+        .unwrap();
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dest).unwrap(), big);
+        assert_eq!(fs::metadata(&dest).unwrap().modified().unwrap(), modified);
+        assert_eq!(names(&other), ["f"]);
+        let _ = fs::remove_dir_all(&other);
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -55,6 +55,44 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
     path_key(a) == path_key(b)
 }
 
+/// 兩個路徑是否指向磁碟上的同一個項目，即使寫法不同（途經 symlink 資料夾、
+/// bind mount 等）。symlink 本身不追蹤；同一份內容的不同硬連結視為不同項目。
+pub fn is_same_entry(a: &Path, b: &Path) -> bool {
+    if same_path(a, b) {
+        return true;
+    }
+    let (Ok(meta_a), Ok(meta_b)) = (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b))
+    else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (meta_a.dev(), meta_a.ino()) != (meta_b.dev(), meta_b.ino()) {
+            return false;
+        }
+        // 部分網路檔案系統的 inode 編號不可靠，再比對大小與時間以免誤判。
+        if (meta_a.is_dir() || meta_a.nlink() == 1)
+            && meta_a.len() == meta_b.len()
+            && (meta_a.mtime(), meta_a.mtime_nsec()) == (meta_b.mtime(), meta_b.mtime_nsec())
+        {
+            return true;
+        }
+    }
+    #[cfg(not(unix))]
+    if meta_a.file_type() != meta_b.file_type() {
+        return false;
+    }
+    let (Some(parent_a), Some(parent_b)) = (a.parent(), b.parent()) else {
+        return false;
+    };
+    let names_match = match (a.file_name(), b.file_name()) {
+        (Some(x), Some(y)) => path_key(Path::new(x)) == path_key(Path::new(y)),
+        _ => false,
+    };
+    names_match && same_path(&resolve_existing(parent_a), &resolve_existing(parent_b))
+}
+
 /// True when `child` is `parent` itself or lies inside `parent`. Existing
 /// parts of both paths are resolved first, so a symlink cannot hide that the
 /// child is really inside the parent.

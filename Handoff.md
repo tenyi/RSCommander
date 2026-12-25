@@ -18,13 +18,21 @@
 ## 2. 目前狀態
 
 - 版本：`Cargo.toml` = **0.13.0**（edition 2024）；UI 狀態列顯示 `RSCommander 0.13`。
-- 測試：目前版本在 Windows **381** passed；Linux 為 **412**；macOS 為 **390**（2026-12-25）。`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告。
+- 測試：目前版本在 Windows **381** passed；Linux 為 **423**；macOS 為 **390**（2026-12-25；Windows 與 macOS 的數字早於 `fix/safe-overwrite`，尚未重跑）。`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告。
 - 沒有 CI：GitHub Actions 常分配不到 macOS 執行機，已移除 `.github/workflows/ci.yml`（可從 git 歷史取回）。改動平台相關程式碼後，要自行在三個平台各跑一次第 6 節的檢查。
 - 打包：`./scripts/package_macos.sh` 與 `./scripts/install_macos.sh` 可建置並安裝 `RSCommander.app`。
 - Git：工作都在 `main` 上，且已全部 push 到 `origin/main`（已含 `fix/remote-session-prune` 的遠端連線清理修正）。先前已合併 `feat/remote-ftp-sftp`、`feat/background-transfer-manager`、0.13.0 四大主題分支與 `chore/release-0.13.0`。
 - 未 commit（刻意）：`.gitignore` 排除的 `.projectmem/` 與 `.codegraph/` 資料夾。新工作請先開分支再改。
 
 ## 3. 近期已完成
+
+### 複製與移動的覆寫安全（2026-12-25，`fix/safe-overwrite`）
+
+- **修正覆寫失敗或取消時遺失目的端原檔**（`src/core/ops.rs`）：原本先刪除舊檔才複製。現在 `copy_file_contents` 先寫入同資料夾的暫存檔（`.rscommander-<pid>-<n>.tmp`），完整後才取代；檔案與資料夾互相取代時，由 `replace_existing_with` 把舊項目改名放到一旁，失敗就還原。連還原都失敗時，錯誤訊息會列出舊項目保留的路徑。跨磁碟移動在複製全部成功後才刪除來源。
+- **修正來源與目的為同一項目時刪掉來源**：在目的欄輸入指向同一資料夾的 symlink 路徑並確認覆寫，來源會消失。新增 `platform::is_same_entry`，Unix 比對裝置與 inode，Windows 比對解析後的上層路徑與檔名。
+- **複製與跨磁碟移動保留檔案的修改時間**。
+- 限制：覆寫時新舊兩份會暫時並存，需要較多空間；資料夾本身的修改時間不保留；程式被強制結束時可能留下暫存檔。
+- 驗證：Linux 通過 `cargo fmt --check`、`cargo clippy --all-targets` 與全部測試。**Windows 與 macOS 尚未編譯或測試**；Windows 的 `is_same_entry` 與唯讀目標取代走不同程式碼，要優先確認。
 
 ### Windows 系統匣圖示、IFileOperation 回收筒細部進度／即時取消與二進位 fixture 修正（2026-12-25）
 
@@ -418,6 +426,15 @@
 
 ## 4. 後續待辦（建議順序）
 
+**Release 前**（2026-12-25 檢查，目前不建議發佈）：
+
+- 在 Windows 與 macOS 執行第 6 節的檢查，確認 `fix/safe-overwrite` 的改動；Windows 另需實機測試檔案剪貼簿、檢視器關閉與磁碟插拔。
+- `zip` 8.6.0 有 8 則 RustSec 公告，升到 9.0.5 以上可全部消除。多數只影響沒用到的解壓 API；相關的是 RUSTSEC-2026-0545（遭竄改的 AES 加密 ZIP 可能不會報錯）。
+- 補齊發佈流程：Windows 打包腳本、git tag、macOS 正式簽章與公證（目前只有 ad-hoc 簽章）、第三方授權聲明彙整（`install_linux.sh` 漏裝 `licenses/foxit-fonts.txt`）。
+- 待確認：複製具名管道（FIFO）可能卡住且無法取消（由程式碼判斷，尚未實測）。
+
+**其他待辦**：
+
 0. **拆分 `app.rs`（進行中）**：把對話框搬到 `src/dialogs/`，每次一組、只搬不改邏輯。對話框已全部搬完，macOS 與 Linux 測試通過。面板繪製 `panel_ui`（原約 1,080 行）已拆成 8 個區塊函式並搬到 `src/app/panel_ui.rs`，macOS 與 Linux 測試通過。`app.rs` 19,259 → 約 13,630 行。表格與縮圖的檔案右鍵選單、點擊處理仍有重複，刻意未合併。搬移期間避免在其他機器同時改 `app.rs`。
 1. **外掛與設定匯入**：`wincmd.ini` 目錄熱清單匯入已完成；其他設定（含 FTP 連線）暫不做，目前沒有使用需求。不做原版外掛 ABI（只適用 Windows，且會在程式內執行第三方程式碼）。
 2. **封存與系統整合補強**：加密 ZIP / 7z 的建立、開啟與解壓已完成（見 `check_archive_password`）。維持擬物化圖示，不做原生 Shell icon。
@@ -546,8 +563,9 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 - （Windows）桌面自動化（Computer Use）注意：`computer_app_state` 的視窗截圖與實際畫面有約 17–20 px 的垂直偏移（視窗含標題列），用視窗截圖座標點擊會偏高而點不到按鈕；改用 `computer_desktop_state` 的整個桌面截圖（1920x1080，與實際螢幕 1:1）以 `scope: "desktop"` 點擊才準確。
 - （Windows）同一點：`SendInput` 送出的按鍵會遺失 Alt/Ctrl 修飾鍵（Alt+O 變成純字元 o，觸發 quick search）；要驗證快捷鍵得改用程式內狀態或改由按鈕點擊驗證。
 
-## 8. 目前測試分佈（Linux 412 / Windows 381；macOS 見第 2 節）
+## 8. 目前測試分佈（Linux 423 / Windows 381；macOS 見第 2 節）
 
+- 檔案覆寫安全（`core::ops`）新增 8 個：中途取消（檔案與資料夾互相取代、新檔案）、來源無法讀取、唯讀目標、檔案與資料夾互相取代、保留修改時間、經 symlink 指向同一資料夾、硬連結、跨檔案系統移動（只在 Linux，用 `/dev/shm`；找不到第二個檔案系統時略過）。
 - 右鍵選單新增 10 個：檔案、空白區、分頁與路徑列選單的啟用狀態與動作（`context_menu` 8 個），以及實際右鍵刪除／移動的對象與目標面板（`app` 2 個）。「貼上」「開啟終端機」「在檔案管理員中顯示」只測到送出動作，未實際執行。
 - `archive_ext` 新增 20 個：失敗／取消時保留既有檔案、不安全項目與連結、衝突規則、RAR 清單解析、外部工具輸出與取消；並修正 tar.zst 打包中取消卡住、檔案變動造成封存檔損壞、外部工具大量輸出時互等。
 - 設定視窗（`settings_ui`）新增 18 個，直接繪製對話框、不經過 `App`：還原預設（每個欄位恰好由一個分頁還原；介面語言不還原）、OK／Cancel 結果、各分頁的連動與停用、快速鍵過濾與增刪。並修正 2 個 bug：快速鍵搜尋框輸入第一個字後失去焦點（清除鈕改變了輸入框的自動 ID，改用固定 ID）；等待按鍵時切換分頁不會取消等待。
@@ -580,6 +598,6 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 ## 10. 建議給下一個 session 的開場
 
 > 請接手 `/Users/tenyi/Projects/RSCommander`（Rust 乾淨室重製 Total Commander 風格檔案管理器，git repo，macOS；回覆、思考與文件一律用繁體中文，UI 字串只用 ASCII）。
-> 目前版本 0.13.0（edition 2024）、`cargo test --lib` 通過數 Linux 412 / Windows 381；新工作請先開分支。先讀 `Handoff.md`（第 4 節待辦、第 7 節 egui_kittest 注意事項）與 `src/icons.rs`。
+> 目前版本 0.13.0（edition 2024）、`cargo test --lib` 通過數 Linux 423 / Windows 381；新工作請先開分支。先讀 `Handoff.md`（第 4 節待辦、第 7 節 egui_kittest 注意事項）與 `src/icons.rs`。
 > 使用者偏好 3D 寫實 / iOS 5 擬物化風格；背景作業佇列（Background Transfer Manager）、多格式封存（ZIP/7z/tar.zst/zst/RAR）、目錄熱清單、自訂欄位與檢視模式、獨立 Lister 視窗與七大分頁設定均已完成。
 > 完成後更新 README、`Handoff.md` 與版本號；驗證 `cargo fmt --check`、`cargo test --offline`、`cargo clippy --all-targets --offline -- -D warnings`、`cargo build --release --offline`。
