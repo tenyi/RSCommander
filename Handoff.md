@@ -18,7 +18,7 @@
 ## 2. 目前狀態
 
 - 版本：`Cargo.toml` = **0.13.0**（edition 2024）；UI 狀態列顯示 `RSCommander 0.13`。
-- 測試：目前版本在 Windows **335** passed；Linux 為 **387**；macOS 為 **386**（2026-12-25）。`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告。
+- 測試：目前版本在 Windows **335** passed；Linux 為 **387**；macOS 為 **387**（2026-12-25）。`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告。
 - 沒有 CI：GitHub Actions 常分配不到 macOS 執行機，已移除 `.github/workflows/ci.yml`（可從 git 歷史取回）。改動平台相關程式碼後，要自行在三個平台各跑一次第 6 節的檢查。
 - 打包：`./scripts/package_macos.sh` 與 `./scripts/install_macos.sh` 可建置並安裝 `RSCommander.app`。
 - Git：工作都在 `main` 上，且已全部 push 到 `origin/main`（已含 `fix/remote-session-prune` 的遠端連線清理修正）。先前已合併 `feat/remote-ftp-sftp`、`feat/background-transfer-manager`、0.13.0 四大主題分支與 `chore/release-0.13.0`。

@@ -125,6 +125,20 @@ mod tests {
     }
 
     #[test]
+    fn delete_messages_use_platform_trash_name() {
+        let text = translate(
+            Language::TraditionalChinese,
+            "Moved {} item(s) to the Recycle Bin",
+        );
+        let name = if cfg!(windows) {
+            "資源回收筒"
+        } else {
+            "垃圾桶"
+        };
+        assert_eq!(text, format!("已將 {{}} 個項目移至{name}"));
+    }
+
+    #[test]
     fn fill_replaces_placeholders_in_order() {
         assert_eq!(fill("{} of {}", &[&1, &"two"]), "1 of two");
         assert_eq!(fill("no args", &[]), "no args");
