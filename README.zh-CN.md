@@ -47,9 +47,9 @@
   - **浏览与解压**：默认使用内置的 `unrar-rs`（支持 RAR4 / RAR5、加密、固实与分卷），也可在「设置 > 压缩与归档」改用外部 `unrar` / `rar`（不支持加密的 RAR）。
 - **安全防护**：所有压缩包解压均强制执行 zip-slip 路径规范化检查、禁止穿越已有 symlink 父目录并检查声明大小上限；写入压缩包时先写临时文件再原子替换，取消或失败不会破坏已有文件。
 
-### 独立 Lister 窗口与 Quick View（F3 / Ctrl+Q）
+### 独立 Lister 窗口与 Quick View（F3 / Ctrl+Y）
 - **独立 Lister 窗口（F3）**：以原生多窗口打开非阻塞查看器（最多 16 个，同一文件聚焦并重新加载），支持 **Preview**（图片／Markdown＋Mermaid 图表，深浅色同步）／**Text**（虚拟化换行、实时搜索 `Find` / `Aa` / `Prev` / `Next`）／**Hex**（前 64 KiB）实时切换、Reload 与「跟随光标（Follow cursor）」。
-- **内嵌 Quick View（`Ctrl+Q`）**：在另一面板实时预览文本、图片、Markdown＋Mermaid、文件夹与压缩包摘要，顶部提供 `Pop out` 一键弹出为独立跟随窗口。
+- **内嵌 Quick View（`Ctrl+Y`）**：在另一面板实时预览文本、图片、Markdown＋Mermaid、文件夹与压缩包摘要，顶部提供 `Pop out` 一键弹出为独立跟随窗口。
 - **文档预览（Quick View 与 Lister 共用）**：PDF（逐页绘制、缩放）、Excel／ODS（`xlsx`/`xlsm`/`xlsb`/`xls`/`ods`，工作表标签与网格）、Word（`docx`）与 PowerPoint（`pptx`，仅列出文本、表格与图片）。后台加载，无需安装 Office 或其他程序；Lister 的 Text 模式可搜索提取出的文本。
 
 ### 搜索、比较、同步与工具
@@ -132,8 +132,8 @@ cargo build --release --offline
 | `Ctrl+A` / `Ctrl+Minus` | 全选 / 全不选 |
 | `Ctrl+S` | 快速筛选 |
 | `F2` / `Ctrl+R` | 刷新 |
-| `F3` / `Ctrl+Q` | 打开独立 Lister 查看窗口 / 切换 Quick View |
-| `Ctrl+Shift+Q` | 在独立窗口打开 Quick View（打开时按 `Ctrl+Q` 关闭） |
+| `F3` / `Ctrl+Y` | 打开独立 Lister 查看窗口 / 切换 Quick View |
+| `Ctrl+Shift+Y` | 在独立窗口打开 Quick View（打开时按 `Ctrl+Y` 关闭） |
 | `F4` / `Shift+F4` | 外部编辑器编辑 / 新建文本文件 |
 | `F5` / `Shift+F5` / `Alt+F5` | 复制或解压 / 同目录复制重命名 / 多格式打包压缩包 |
 | `F6` / `Shift+F6` | 移动或重命名 / 同目录重命名（另支持慢速双击就地重命名） |
