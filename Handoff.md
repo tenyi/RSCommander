@@ -37,7 +37,7 @@
   - 透過 `UpdateProgress`、`PreDeleteItem` 與 `PostDeleteItem` 即時回報單一大型資料夾內細部進度（`JobProgress::work_ratio`，於進度視窗顯示 `0/1 items (45%)`）與目前處理項目；於回呼內檢查暫停閘門與取消旗標並立刻回傳 `COPYENGINE_E_USER_CANCELLED` 中斷操作。
   - 新增單元測試與 COM 實機測試（於首次回呼即取消，確認資料夾原封不動、不污染真實回收筒）及 `egui_kittest` UI 測試。
 - **Windows `.gitattributes`**：新增 `tests/fixtures/** binary`，避免 Windows `core.autocrlf=true` 將 `tests/fixtures/documents/encrypted.pdf` 做 `LF -> CRLF` 轉換導致測試失敗。
-- 以上改動已於 Windows 通過 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 與 `cargo test`；macOS 與 Linux 尚未重新編譯確認。
+- 以上改動已於 Windows 通過 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 與 `cargo test`；macOS 也已通過相同檢查（390 個測試），Linux 尚未重新編譯確認。
 
 ### Linux 實機操作驗證（2026-12-25）
 
