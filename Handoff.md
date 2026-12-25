@@ -400,7 +400,7 @@
 0. **拆分 `app.rs`（進行中）**：把對話框搬到 `src/dialogs/`，每次一組、只搬不改邏輯。對話框已全部搬完，macOS 與 Linux 測試通過。面板繪製 `panel_ui`（原約 1,080 行）已拆成 8 個區塊函式並搬到 `src/app/panel_ui.rs`，macOS 與 Linux 測試通過。`app.rs` 19,259 → 約 13,630 行。表格與縮圖的檔案右鍵選單、點擊處理仍有重複，刻意未合併。搬移期間避免在其他機器同時改 `app.rs`。
 1. **外掛與設定匯入**：`wincmd.ini` 目錄熱清單匯入已完成；其他設定（含 FTP 連線）暫不做，目前沒有使用需求。不做原版外掛 ABI（只適用 Windows，且會在程式內執行第三方程式碼）。
 2. **封存與系統整合補強**：加密 ZIP / 7z 的建立、開啟與解壓已完成（見 `check_archive_password`）。維持擬物化圖示，不做原生 Shell icon。
-3. **遠端連線進階補強**：`known_hosts` 主機金鑰驗證、下載續傳與上傳續傳皆已完成（見 `verify_host_key`、`PartialDownload`、`UploadMode`）。上傳的已知限制：唯讀檔、符號連結，以及不允許建立暫存檔或改名的伺服器仍為直接覆寫，中斷會損壞遠端檔案；取代後擁有者可能改為登入帳號，FTP 權限靠 `SITE CHMOD` 盡力還原；中斷後未再上傳的 `rscmd-part-*` 會留在伺服器上。
+3. **遠端連線進階補強**：`known_hosts` 主機金鑰驗證、下載續傳與上傳續傳皆已完成（見 `verify_host_key`、`PartialDownload`、`UploadMode`）。上傳的已知限制：唯讀檔、符號連結，以及不允許建立暫存檔或改名的伺服器仍為直接覆寫，中斷會損壞遠端檔案；取代後擁有者可能改為登入帳號，FTP 權限靠 `SITE CHMOD` 盡力還原；中斷後未再上傳的 `rscmd-part-*` 會留在伺服器上，直到之後有上傳在同一個資料夾完成，才刪除超過 7 天未更新的（`remove_stale_partials`）；`-old` 結尾的是使用者原檔備份，不會自動刪除。
 4. **選單 / 系統匣驗證與補強**：在 macOS 編譯並實測 `menu_macos.rs` / `tray.rs`（並重跑完整測試確認大小寫修改）；在 GNOME（AppMenu 擴充套件）、KDE（X11）與 KDE（Wayland，看面板是否顯示、點擊是否執行）實測全域選單。
 
 ## 5. 重要程式位置 / 架構速查

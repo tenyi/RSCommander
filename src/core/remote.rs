@@ -1944,6 +1944,54 @@ fn upload_listing(
     }
 }
 
+/// 上傳暫存檔的檔名開頭，後接 `short_hash`。
+const PARTIAL_UPLOAD_PREFIX: &str = "rscmd-part-";
+
+/// 超過此天數沒有寫入的上傳暫存檔視為已放棄；較新的可能還會續傳，或正由其他電腦上傳。
+const STALE_PARTIAL_DAYS: u64 = 7;
+
+/// 是否為已放棄的上傳暫存檔。名稱必須完全符合，因為 `-old` 結尾的是使用者原檔的備份。
+/// 日期不可靠時一律保留。
+fn is_stale_partial(entry: &FileEntry, now: SystemTime) -> bool {
+    let named = entry
+        .name
+        .strip_prefix(PARTIAL_UPLOAD_PREFIX)
+        .is_some_and(|tag| {
+            tag.len() == 16 && tag.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        });
+    let days = entry
+        .modified
+        .filter(|time| *time > UNIX_EPOCH)
+        .and_then(|time| now.duration_since(time).ok())
+        .map_or(0, |age| age.as_secs() / 86_400);
+    // FTP 列表的近期日期沒有年份；跨年時若伺服器時區較快，剛寫入的檔案會被當成一年前。
+    named
+        && entry.kind == EntryKind::File
+        && days >= STALE_PARTIAL_DAYS
+        && !(364..=366).contains(&days)
+}
+
+/// 上傳完一個資料夾後，刪除其中已放棄的暫存檔；刪除失敗不影響上傳結果。
+fn remove_stale_partials(
+    backend: &mut RemoteBackend,
+    dir: &str,
+    listing: Option<&RemoteListing>,
+    cancel: &AtomicBool,
+) {
+    let now = SystemTime::now();
+    for entry in listing.into_iter().flat_map(HashMap::values) {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        // 取得名稱鎖，避免刪到同一行程中另一個作業正在續傳的檔案。
+        if is_stale_partial(entry, now)
+            && let Some(_active) = ActiveUpload::begin(&entry.name)
+        {
+            let _ = backend.remove_file(&join_remote_path(dir, &entry.name));
+        }
+    }
+}
+
 /// 目前行程正在寫入的遠端暫存檔。
 static ACTIVE_UPLOADS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
@@ -2045,7 +2093,7 @@ impl UploadMode {
     ) -> Result<bool, OpError> {
         let size = meta.len();
         let name = format!(
-            "rscmd-part-{}",
+            "{PARTIAL_UPLOAD_PREFIX}{}",
             short_hash(&format!(
                 "{}\n{remote_target}\n{}\n{size}\n{:?}",
                 self.endpoint,
@@ -2230,6 +2278,7 @@ pub fn upload_controlled(
         }
     }
 
+    remove_stale_partials(&mut backend, &dest_root, listing.as_ref(), cancel);
     backend.disconnect();
     Ok(report)
 }
@@ -2297,6 +2346,7 @@ fn upload_path_recursive(
                 depth + 1,
             )?;
         }
+        remove_stale_partials(backend, remote_target, child_listing.as_ref(), cancel);
     } else if meta.is_file() {
         let name = remote_file_name(remote_target);
         if !mode.overwrite && listing.is_some_and(|names| names.contains_key(name)) {
@@ -2524,6 +2574,17 @@ pub(crate) mod mock_ftp {
 
     use super::{RemoteConnectionSpec, RemoteCredentials, RemoteProfile, RemoteProtocol};
 
+    /// `LIST` 的日期欄位（`Jan 02 2026`）。
+    fn list_date(meta: &fs::Metadata) -> String {
+        use crate::core::{config::DateFormat, platform::format_local_datetime_with};
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let date = format_local_datetime_with(meta.modified().unwrap(), DateFormat::DateOnly);
+        let month: usize = date[5..7].parse().unwrap();
+        format!("{} {} {}", MONTHS[month - 1], &date[8..], &date[..4])
+    }
+
     /// 以本機資料夾作為根目錄的簡易 RFC 959 FTP 測試伺服器（僅監聽 `127.0.0.1`）。
     pub struct MockFtpServer {
         pub port: u16,
@@ -2738,8 +2799,11 @@ pub(crate) mod mock_ftp {
                             let size = if meta.is_dir() { 0 } else { meta.len() };
                             let name = e.file_name().to_string_lossy().into_owned();
                             let row = format!(
-                                "{} 1 user group {:>10} Jan 01 00:00 {}\r\n",
-                                perms, size, name
+                                "{} 1 user group {:>10} {} {}\r\n",
+                                perms,
+                                size,
+                                list_date(&meta),
+                                name
                             );
                             let _ = data.write_all(row.as_bytes());
                         }
@@ -3176,6 +3240,83 @@ mod tests {
             (remote("cancel"), files("cancel")),
             (b"keep me".to_vec(), 1)
         );
+        let _ = fs::remove_dir_all(&remote_root);
+        let _ = fs::remove_dir_all(&local_root);
+    }
+
+    #[test]
+    fn stale_partial_requires_exact_name_and_reliable_old_date() {
+        const DAY: u64 = 86_400;
+        let now = UNIX_EPOCH + Duration::from_secs(20_000 * DAY);
+        let stale = |name: &str, modified: Option<SystemTime>| {
+            let entry = FileEntry {
+                name: name.to_string(),
+                path: PathBuf::from(name),
+                kind: EntryKind::File,
+                size: 1,
+                modified,
+                attributes: 0,
+                extension: String::new(),
+            };
+            is_stale_partial(&entry, now)
+        };
+        let ago = |days: u64| Some(now - Duration::from_secs(days * DAY));
+        let name = "rscmd-part-0123456789abcdef";
+        assert!(stale(name, ago(7)) && stale(name, ago(200)) && stale(name, ago(400)));
+        // 太新、未來、未知，或可能是跨年誤判的日期。
+        assert!(!stale(name, ago(6)) && !stale(name, ago(365)));
+        assert!(!stale(name, Some(now + Duration::from_secs(DAY))));
+        assert!(!stale(name, None) && !stale(name, Some(UNIX_EPOCH)));
+        for other in [
+            "rscmd-part-0123456789abcdef-old",
+            "rscmd-part-notes.txt",
+            "rscmd-part-0123456789ABCDEF",
+            "my-rscmd-part-0123456789abcdef",
+        ] {
+            assert!(!stale(other, ago(30)), "{other}");
+        }
+    }
+
+    #[test]
+    fn finished_upload_removes_abandoned_partials() {
+        let remote_root = temp_dir("ftp_stale_srv");
+        let local_root = temp_dir("ftp_stale_local");
+        fs::create_dir_all(remote_root.join("dir")).unwrap();
+        fs::create_dir_all(remote_root.join("other")).unwrap();
+        fs::create_dir_all(local_root.join("dir")).unwrap();
+        fs::write(local_root.join("dir/new.txt"), b"new").unwrap();
+        let old = "rscmd-part-0123456789abcdef";
+        let recent = "rscmd-part-fedcba9876543210";
+        let backup = "rscmd-part-0123456789abcdef-old";
+        for dir in ["", "dir", "other"] {
+            for name in [old, recent, backup] {
+                let file = File::create(remote_root.join(dir).join(name)).unwrap();
+                if name != recent {
+                    let time = SystemTime::now() - Duration::from_secs(30 * 86_400);
+                    file.set_modified(time).unwrap();
+                }
+            }
+        }
+        let server = mock_ftp::MockFtpServer::start(remote_root.clone());
+        let upload = |cancelled: bool| {
+            let sources = [local_root.join("dir")];
+            let cancel = AtomicBool::new(cancelled);
+            upload_controlled(&server.spec(), &sources, "/", true, &cancel, |_| {})
+        };
+        let exists = |path: &str| remote_root.join(path).exists();
+
+        // 取消的作業不清理。
+        assert!(upload(true).is_err());
+        assert!(exists(old));
+
+        assert_eq!(upload(false).unwrap().copied_files, 1);
+        for dir in ["", "dir/"] {
+            assert!(!exists(&format!("{dir}{old}")), "{dir}");
+            assert!(exists(&format!("{dir}{recent}")), "{dir}");
+            assert!(exists(&format!("{dir}{backup}")), "{dir}");
+        }
+        // 沒有上傳到的資料夾不動。
+        assert!(exists(&format!("other/{old}")) && exists("dir/new.txt"));
         let _ = fs::remove_dir_all(&remote_root);
         let _ = fs::remove_dir_all(&local_root);
     }
