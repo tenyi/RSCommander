@@ -1483,6 +1483,12 @@ fn read_rar_entry_with(
     if suspicious && rar_builtin::is_encrypted(path, Some(&target)) {
         return Err(external_encrypted_error());
     }
+    // `rar -oi` 存成參照的檔案，unrar 會印出空內容且回報成功；改由內建模式取得原始內容。
+    if result.as_ref().is_ok_and(|data| data.bytes.is_empty())
+        && let Ok(data) = rar_builtin::read_entry(path, &target, max_bytes)
+    {
+        return Ok(data);
+    }
     result
 }
 
@@ -2760,6 +2766,16 @@ Details: RAR 5
             .err()
             .unwrap();
         assert!(err.to_string().contains("broken"), "{err}");
+    }
+
+    /// unrar 對檔案參照（`rar -oi`）印出空內容且結束碼為 0，不可顯示成空檔案。
+    #[test]
+    fn rar_file_reference_is_not_read_as_empty() {
+        let root = TempRoot::new("rar_reference");
+        let tool = printing_tool(&root, "");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rar/solid_ref.rar");
+        let data = read_rar_entry_with(&tool, &path, "top.txt", None).unwrap();
+        assert_eq!(data.bytes, b"hello rar\n".repeat(40));
     }
 
     #[test]
