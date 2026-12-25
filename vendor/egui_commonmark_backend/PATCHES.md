@@ -1,4 +1,4 @@
-# Local patches to egui_commonmark_backend 0.26.0
+# Local patches to egui_commonmark_backend 0.27.0
 
 Vendored from crates.io for RSCommander's Markdown Quick View.
 

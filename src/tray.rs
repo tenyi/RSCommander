@@ -126,6 +126,7 @@ mod tests {
             rect,
             button: MouseButton::Left,
             button_state: MouseButtonState::Up,
+            activation_token: None,
         }));
         assert!(is_activate_event(&TrayIconEvent::DoubleClick {
             id: id.clone(),
@@ -139,6 +140,7 @@ mod tests {
             rect,
             button: MouseButton::Left,
             button_state: MouseButtonState::Down,
+            activation_token: None,
         }));
         assert!(!is_activate_event(&TrayIconEvent::Click {
             id: id.clone(),
@@ -146,6 +148,7 @@ mod tests {
             rect,
             button: MouseButton::Right,
             button_state: MouseButtonState::Up,
+            activation_token: None,
         }));
         assert!(!is_activate_event(&TrayIconEvent::Move {
             id,

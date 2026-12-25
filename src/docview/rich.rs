@@ -248,7 +248,7 @@ impl RichView {
                             egui::TextureOptions::LINEAR,
                         )
                     });
-                    let natural = source.source_size;
+                    let natural = source.source_size();
                     let shown = width
                         .unwrap_or(natural.x)
                         .min(ui.available_width())

@@ -103,7 +103,7 @@ cargo run --release -- ~/Downloads ~/Documents
 ./scripts/install_linux.sh --user
 ```
 
-Windows (requires Rust 1.95+, edition 2024, MSVC Build Tools):
+Windows (requires Rust 1.98+, edition 2024, MSVC Build Tools):
 
 ```powershell
 cargo test --offline

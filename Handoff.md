@@ -26,6 +26,13 @@
 
 ## 3. 近期已完成
 
+### 相依套件全面升級（2026-12-25，`chore/update-deps`）
+
+- 直接相依全部升到最新版：`zip` 9.10.1、`eframe`／`egui_extras`／`egui_kittest` 0.38.1、`egui_commonmark` 0.27（vendor 行高修補已移植）、`resvg` 0.51、`sevenz-rust2` 0.30、`russh` 0.67.1、`unrar-rs` 0.16.15、`muda` 0.22、`tray-icon` 0.29、`zbus` 6、`x11rb` 0.14、`windows`／`windows-core` 0.101。
+- RustSec 漏洞公告已全部消除；只剩 `zvariant`、`zvariant_derive`、`zbus_names` 三則停止維護通知，由其他套件間接引入。
+- 7z 的隨機 IV 改由 `sevenz-rust2` 為每個檔案與檔頭產生。`narrow_window_keeps_right_panel_inside` 改為比較左右欄位的距離，不再依賴 egui 的內距。
+- 驗證：Linux 測試全部通過，並在隔離的 headless sway 確認主畫面、Markdown／Mermaid 預覽與 ZIP 瀏覽。Windows（`x86_64-pc-windows-gnu`）與 macOS（`aarch64-apple-darwin`）在 Linux 上交叉執行 `cargo clippy --all-targets`，零警告；**兩者的測試與實機操作都還沒跑**。
+
 ### 複製與移動的覆寫安全（2026-12-25，`fix/safe-overwrite`）
 
 - **修正覆寫失敗或取消時遺失目的端原檔**（`src/core/ops.rs`）：原本先刪除舊檔才複製。現在 `copy_file_contents` 先寫入同資料夾的暫存檔（`.rscommander-<pid>-<n>.tmp`），完整後才取代；檔案與資料夾互相取代時，由 `replace_existing_with` 把舊項目改名放到一旁，失敗就還原。連還原都失敗時，錯誤訊息會列出舊項目保留的路徑。跨磁碟移動在複製全部成功後才刪除來源。
@@ -429,7 +436,7 @@
 **Release 前**（2026-12-25 檢查，目前不建議發佈）：
 
 - 在 Windows 與 macOS 執行第 6 節的檢查，確認 `fix/safe-overwrite` 的改動；Windows 另需實機測試檔案剪貼簿、檢視器關閉與磁碟插拔。
-- `zip` 8.6.0 有 8 則 RustSec 公告，升到 9.0.5 以上可全部消除。多數只影響沒用到的解壓 API；相關的是 RUSTSEC-2026-0545（遭竄改的 AES 加密 ZIP 可能不會報錯）。
+- **Ctrl+Q 在 Linux 會直接結束程式**，不會切換 Quick View（實測；升級前後都一樣）。原因是 egui 預設的 `Options::quit_shortcuts`（Command+Q）；Windows 應該也一樣，尚未實測。
 - 補齊發佈流程：Windows 打包腳本、git tag、macOS 正式簽章與公證（目前只有 ad-hoc 簽章）、第三方授權聲明彙整（`install_linux.sh` 漏裝 `licenses/foxit-fonts.txt`）。
 - 待確認：複製具名管道（FIFO）可能卡住且無法取消（由程式碼判斷，尚未實測）。
 
@@ -526,8 +533,8 @@ cargo test --offline
 cargo build --release --offline
 ```
 
-- Rust 版本：1.100.1 / cargo 1.100.1；eframe 0.37 / egui_extras 0.37 / edition 2024（eframe 需 rustc >= 1.95）。
-- 離線 `Cargo.lock` 已存在；相依：`eframe`（wgpu, default_fonts, system_fonts, clipboard）、`egui_extras`、`egui_commonmark 0.26`（vendor 修補行高於 `vendor/egui_commonmark_backend/`）、`fermaid 0.5.2`、`resvg 0.45`、`zip =8.6.0`（deflate-flate2）、`flate2 =1.1`、`image =0.25.10`（png/jpeg/gif/bmp/webp）、`libc 0.2`（僅 unix）；dev: `egui_kittest 0.37`。
+- Rust 版本：1.100.1 / cargo 1.100.1；eframe 0.38 / egui_extras 0.38 / edition 2024（`unrar-rs` 需 rustc >= 1.97.1）。
+- 離線 `Cargo.lock` 已存在；相依：`eframe`（wgpu, default_fonts, system_fonts, clipboard）、`egui_extras`、`egui_commonmark 0.27`（vendor 修補行高於 `vendor/egui_commonmark_backend/`）、`fermaid 0.5.2`、`resvg 0.51`、`zip 9.10`（deflate-flate2）、`flate2 =1.1`、`image =0.25.10`（png/jpeg/gif/bmp/webp）、`libc 0.2`（僅 unix）；dev: `egui_kittest 0.38`。
 - Release 煙霧測試（PowerShell）：
 
 ```powershell

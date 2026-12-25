@@ -14,7 +14,7 @@ name = "rscommander"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.37.0", default-features = false, features = [
+eframe = { version = "0.38.1", default-features = false, features = [
     "wgpu",
     "default_fonts",
     "system_fonts",
@@ -22,15 +22,15 @@ eframe = { version = "0.37.0", default-features = false, features = [
     "wayland",
     "x11",
 ] }
-egui_extras = "0.37.0"
-# Pinned: the vendored egui_commonmark_backend patch only applies to 0.26.0.
-egui_commonmark = { version = "=0.26.0", default-features = false, features = ["pulldown_cmark"] }
+egui_extras = "0.38.1"
+# Pinned: the vendored egui_commonmark_backend patch only applies to 0.27.0.
+egui_commonmark = { version = "=0.27.0", default-features = false, features = ["pulldown_cmark"] }
 # Mermaid diagrams in the Markdown Quick View
 fermaid = "0.5.2"
-resvg = "0.45"
-zip = { version = "8.6.0", default-features = false, features = ["aes-crypto", "deflate-flate2"] }
+resvg = "0.51"
+zip = { version = "9.10.1", default-features = false, features = ["aes-crypto", "deflate-flate2"] }
 flate2 = "1.1"
-sevenz-rust2 = { version = "0.25.0", default-features = false, features = ["compress", "bzip2", "deflate", "ppmd", "zstd", "aes256", "util"] }
+sevenz-rust2 = { version = "0.30.0", default-features = false, features = ["compress", "bzip2", "deflate", "ppmd", "zstd", "aes256", "util"] }
 zstd = "0.14.3"
 tar = { version = "0.4.46", default-features = false }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
@@ -41,12 +41,12 @@ sha2 = "0.11.3"
 md-5 = "0.11.0"
 suppaftp = { version = "13.1.0", features = ["rustls-aws-lc-rs"] }
 webpki-roots = "1"
-russh = "0.66.2"
+russh = "0.67.1"
 russh-sftp = "4.0.0"
 # 獨立視窗的文字貼上；版本與功能沿用 egui-winit 已引入的。
 arboard = { version = "3.6", default-features = false }
 tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "time", "sync"] }
-unrar-rs = "=0.16.14"
+unrar-rs = "=0.16.15"
 # 文件預覽（PDF、試算表、OOXML）；純 Rust，不需外部程式。
 hayro = "0.10.0"
 calamine = "0.41.0"
@@ -59,14 +59,14 @@ libc = "0.2"
 
 # Linux 全域選單匯出（session bus 上的 dbusmenu / GMenuModel）與系統匣圖示。
 [target.'cfg(target_os = "linux")'.dependencies]
-zbus = { version = "5", default-features = false, features = ["tokio"] }
-muda = { version = "0.20", default-features = false, features = ["snapshot"] }
-tray-icon = { version = "0.25", default-features = false, features = ["ksni"] }
+zbus = { version = "6", default-features = false, features = ["tokio", "service"] }
+muda = { version = "0.22", default-features = false, features = ["snapshot"] }
+tray-icon = { version = "0.29", default-features = false, features = ["ksni"] }
 # Wayland 檔案剪貼簿（data-control；已由 arboard 間接引入）。
 wl-clipboard-rs = "0.9"
 # X11 檔案剪貼簿與全域選單註冊：取視窗 ID 並寫入視窗屬性（兩者皆已由 winit 間接引入）。
 raw-window-handle = "0.6"
-x11rb = "0.13"
+x11rb = "0.14"
 # KDE Wayland 全域選單（org_kde_kwin_appmenu）；三者皆已由 winit 間接引入。
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = "0.31"
@@ -74,8 +74,8 @@ wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 
 # macOS 原生選單列（NSMenu）與系統匣圖示（NSStatusItem）。
 [target.'cfg(target_os = "macos")'.dependencies]
-muda = { version = "0.20", default-features = false }
-tray-icon = { version = "0.25", default-features = false }
+muda = { version = "0.22", default-features = false }
+tray-icon = { version = "0.29", default-features = false }
 # 停用視窗自動併成標籤頁（NSWindow）；已由 muda 等間接引入。
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSResponder", "NSWindow"] }
@@ -84,15 +84,15 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 
 # Windows 系統匣圖示（NotifyIcon）、系統匣選單與 IFileOperation 資源回收筒進度回呼。
 [target.'cfg(target_os = "windows")'.dependencies]
-muda = { version = "0.20", default-features = false }
-tray-icon = { version = "0.25", default-features = false }
-windows = { version = "0.62", default-features = false, features = [
+muda = { version = "0.22", default-features = false }
+tray-icon = { version = "0.29", default-features = false }
+windows = { version = "0.101", default-features = false, features = [
     "std",
     "Win32_Foundation",
     "Win32_System_Com",
     "Win32_UI_Shell",
 ] }
-windows-core = { version = "0.62", default-features = false, features = ["std"] }
+windows-core = { version = "0.101", default-features = false, features = ["std", "proc-macros"] }
 
 # Vendored egui_commonmark_backend with a line-height patch (see vendor/egui_commonmark_backend/PATCHES.md).
 [patch.crates-io]
@@ -110,4 +110,4 @@ lto = "thin"
 strip = true
 
 [dev-dependencies]
-egui_kittest = { version = "0.37.0", features = ["eframe"] }
+egui_kittest = { version = "0.38.1", features = ["eframe"] }

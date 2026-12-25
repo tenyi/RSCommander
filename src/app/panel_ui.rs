@@ -544,7 +544,7 @@ fn render_thumbnail_card(
         None
     };
     if let Some(tex) = thumb_tex {
-        let sz = tex.size_vec2();
+        let sz = tex.resolution_vec2();
         let scale = (preview_area.width() / sz.x.max(1.0))
             .min(preview_area.height() / sz.y.max(1.0))
             .min(1.0);
