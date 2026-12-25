@@ -6620,21 +6620,17 @@ impl App {
                 // 不使用巢狀 right_to_left layout：在換行 layout 中它會取得整塊剩餘高度，
                 // 視窗變窄時會把工具列撐滿。直接併入同一個換行流程。
                 // 不換行：放不下時整段移到下一列，避免文字逐字折行讓工具列逐幀長高。
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(tr!(
-                            "{} free on active drive",
-                            self.panels[self.active]
-                                .active_tab()
-                                .free_bytes
-                                .map(format_size_short)
-                                .unwrap_or_else(|| "?".to_string())
-                        ))
-                        .small()
-                        .color(text_gray()),
-                    )
-                    .extend(),
-                );
+                // 壓縮檔與遠端目錄沒有剩餘空間資訊，此時不顯示。
+                if let Some(free) = self.panels[self.active].active_tab().free_bytes {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(tr!("{} free on active drive", format_size_short(free)))
+                                .small()
+                                .color(text_gray()),
+                        )
+                        .extend(),
+                    );
+                }
             });
         });
         match clicked {
@@ -9921,6 +9917,11 @@ mod tests {
 
         let mut harness = build_harness(&root, &left, &right);
         harness.step();
+        assert!(
+            harness
+                .query_by_label_contains("free on active drive")
+                .is_some()
+        );
         {
             let tab = harness.state_mut().panels[LEFT].active_tab_mut();
             let idx = tab
@@ -9940,6 +9941,12 @@ mod tests {
             let names: Vec<&str> = tab.entries.iter().map(|e| e.name.as_str()).collect();
             assert_eq!(names, vec!["..", "folder"]);
         }
+        // 壓縮檔內沒有剩餘空間資訊，工具列不顯示該欄。
+        assert!(
+            harness
+                .query_by_label_contains("free on active drive")
+                .is_none()
+        );
         {
             let tab = harness.state_mut().panels[LEFT].active_tab_mut();
             let idx = tab.entries.iter().position(|e| e.name == "folder").unwrap();
