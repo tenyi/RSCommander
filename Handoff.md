@@ -18,7 +18,7 @@
 ## 2. 目前狀態
 
 - 版本：`Cargo.toml` = **0.13.0**（edition 2024）；UI 狀態列顯示 `RSCommander 0.13`。
-- 測試：目前版本在 Windows **335** passed；Linux 為 **387**；macOS 為 **384**（2026-12-25）。`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告。
+- 測試：目前版本在 Windows **335** passed；Linux 為 **387**；macOS 為 **386**（2026-12-25）。`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告。
 - 沒有 CI：GitHub Actions 常分配不到 macOS 執行機，已移除 `.github/workflows/ci.yml`（可從 git 歷史取回）。改動平台相關程式碼後，要自行在三個平台各跑一次第 6 節的檢查。
 - 打包：`./scripts/package_macos.sh` 與 `./scripts/install_macos.sh` 可建置並安裝 `RSCommander.app`。
 - Git：工作都在 `main` 上，且已全部 push 到 `origin/main`（已含 `fix/remote-session-prune` 的遠端連線清理修正）。先前已合併 `feat/remote-ftp-sftp`、`feat/background-transfer-manager`、0.13.0 四大主題分支與 `chore/release-0.13.0`。
@@ -548,6 +548,7 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 - macOS 跨磁碟區丟垃圾桶：`rename` 傳回 `EXDEV` 時改用 `NSFileManager.trashItemAtURL`，移到該磁碟區的 `.Trashes/<uid>`；失敗時回報錯誤，不會改為永久刪除。測試會用 `hdiutil` 掛載暫時的映像檔。磁碟第一次建立 `.Trashes` 時，Finder 的垃圾桶可能要重新掛載後才顯示該項目；之後會立即顯示。實體隨身碟尚未測試。
 - Lister 用延遲型子視窗（`ListerHandle`），主視窗隱藏時仍可操作與關閉；「跟隨游標」模式的重新載入仍要等主視窗出現。關閉靠 `ListerHandle::detach` 利用 egui 移除子視窗的規則，升級 egui 時留意 `hidden_main_window_does_not_block_closing` 測試。macOS 已實機驗證，Windows 尚未。
 - 面板自動更新：`core/watch.rs` 的 `DirWatcher` 在背景每秒掃描兩側作用中分頁的資料夾（掃描慢時自動拉長間隔），有變化才重新讀取；對話框、選單、改名或按住滑鼠時延後。封存檔、遠端與搜尋結果不監看。測試中預設不啟動，需要時呼叫 `start_dir_watcher`。
+- 磁碟列自動更新：`core/watch.rs` 的 `spawn_drive_watcher` 用獨立執行緒每 2 秒比對磁碟根目錄清單，掛載或卸載後才送出新清單；按住滑鼠時延後套用。macOS 已用映像檔確認偵測，Windows 與 Linux 尚未編譯驗證。
 - 回收筒：取消只在頂層項目之間生效；macOS 檔案剪貼簿依賴 `osascript`。
 
 ## 10. 建議給下一個 session 的開場

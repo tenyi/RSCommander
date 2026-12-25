@@ -462,7 +462,8 @@ mod windows_impl {
         }
     }
 
-    pub fn drives() -> Vec<DriveInfo> {
+    /// 只列出磁碟機根目錄，不讀取磁碟機本身（光碟機、網路磁碟可能很慢）。
+    pub fn drive_roots() -> Vec<String> {
         let needed = unsafe { GetLogicalDriveStringsW(0, std::ptr::null_mut()) };
         if needed == 0 {
             return Vec::new();
@@ -485,6 +486,10 @@ mod windows_impl {
         }
 
         roots
+    }
+
+    pub fn drives() -> Vec<DriveInfo> {
+        drive_roots()
             .into_iter()
             .map(|root| {
                 let w = wide(&root);
@@ -996,6 +1001,10 @@ function run(argv) {
         out
     }
 
+    pub fn drive_roots() -> Vec<String> {
+        drives().into_iter().map(|drive| drive.root).collect()
+    }
+
     fn device_of(path: &Path) -> Option<u64> {
         use std::os::unix::fs::MetadataExt;
         std::fs::metadata(path).ok().map(|m| m.dev())
@@ -1442,13 +1451,13 @@ function run(argv) {
 pub(super) use unix_impl::percent_encode_path;
 #[cfg(not(windows))]
 pub use unix_impl::{
-    TrashBin, clipboard_clear, clipboard_read_paths, clipboard_write_paths, drives,
+    TrashBin, clipboard_clear, clipboard_read_paths, clipboard_write_paths, drive_roots, drives,
     format_local_datetime, format_local_datetime_with, free_space, local_datetime_to_system_time,
     open_file, open_terminal, recycle_paths, reveal_in_file_manager, spawn_shell_command,
 };
 #[cfg(windows)]
 pub use windows_impl::{
-    TrashBin, clipboard_clear, clipboard_read_paths, clipboard_write_paths, drives,
+    TrashBin, clipboard_clear, clipboard_read_paths, clipboard_write_paths, drive_roots, drives,
     format_local_datetime, format_local_datetime_with, free_space, local_datetime_to_system_time,
     open_file, open_terminal, recycle_paths, reveal_in_file_manager, spawn_shell_command,
 };
