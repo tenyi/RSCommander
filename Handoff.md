@@ -550,9 +550,10 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 - Shift+F5 限制：單選才可改名（多選沿用目標資料夾模式）；不支援封存內使用。
 - 設定畫面限制：已完整提供七大分頁（含斜體、工具列自訂、自訂欄位與各面板檢視／分割比例）；只影響比例字型（等寬字型維持內建）；粗體／斜體依賴同家族有安裝對應字型檔，找不到時優雅退回並提示。
 - Linux 跨磁碟區丟垃圾桶：改用該磁碟區的 `.Trash/<uid>` 或 `.Trash-<uid>`（`TrashBin::open_on_volume`）；無法建立時回報錯誤，不會改為永久刪除。
+- macOS 跨磁碟區丟垃圾桶：`rename` 傳回 `EXDEV` 時改用 `NSFileManager.trashItemAtURL`，移到該磁碟區的 `.Trashes/<uid>`；失敗時回報錯誤，不會改為永久刪除。測試會用 `hdiutil` 掛載暫時的映像檔。
 - Lister 用延遲型子視窗（`ListerHandle`），主視窗隱藏時仍可操作與關閉；「跟隨游標」模式的重新載入仍要等主視窗出現。關閉靠 `ListerHandle::detach` 利用 egui 移除子視窗的規則，升級 egui 時留意 `hidden_main_window_does_not_block_closing` 測試。macOS 與 Windows 尚未實機驗證。
 - 面板自動更新：`core/watch.rs` 的 `DirWatcher` 在背景每秒掃描兩側作用中分頁的資料夾（掃描慢時自動拉長間隔），有變化才重新讀取；對話框、選單、改名或按住滑鼠時延後。封存檔、遠端與搜尋結果不監看。測試中預設不啟動，需要時呼叫 `start_dir_watcher`。
-- 回收筒：取消只在頂層項目之間生效；macOS 跨磁碟區移至垃圾桶（EXDEV）會回報錯誤而非複製；檔案剪貼簿依賴 `osascript`。
+- 回收筒：取消只在頂層項目之間生效；macOS 檔案剪貼簿依賴 `osascript`。
 
 ## 10. 建議給下一個 session 的開場
 

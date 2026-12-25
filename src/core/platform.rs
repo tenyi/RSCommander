@@ -1085,6 +1085,7 @@ function run(argv) {
 
         /// 開啟（必要時建立）磁碟區根目錄 `root` 上的 XDG 垃圾桶：
         /// 優先用管理者建立的 `.Trash/<uid>`，否則用 `.Trash-<uid>`。
+        #[cfg_attr(target_os = "macos", allow(dead_code))] // macOS 只有測試使用。
         pub(super) fn open_on_volume(root: &Path) -> io::Result<Self> {
             use std::os::unix::fs::MetadataExt;
             const STICKY_BIT: u32 = 0o1000;
@@ -1102,6 +1103,7 @@ function run(argv) {
         }
 
         /// 建立只有自己能存取的垃圾桶目錄；既有目錄若是符號連結或屬於別人則拒絕使用。
+        #[cfg_attr(target_os = "macos", allow(dead_code))]
         fn create_private(root: &Path, base: &Path) -> io::Result<Self> {
             use std::os::unix::fs::{DirBuilderExt, MetadataExt};
             let mut builder = std::fs::DirBuilder::new();
@@ -1137,31 +1139,22 @@ function run(argv) {
             }
         }
 
-        /// 把指定路徑移進垃圾桶。項目在其他磁碟區時，macOS 回報錯誤，其他 Unix 改用
-        /// 該磁碟區自己的垃圾桶。一律只用 rename 搬移，失敗時原檔不變。
+        /// 把指定路徑移進垃圾桶；項目在其他磁碟區時改用該磁碟區自己的垃圾桶。
+        /// 失敗時原檔不變，不會改為永久刪除。
         pub fn recycle(&self, paths: &[PathBuf]) -> io::Result<()> {
             for path in paths {
                 match self.recycle_one(path) {
                     Err(err) if err.raw_os_error() == Some(libc::EXDEV) => {
-                        if cfg!(target_os = "macos") {
-                            return Err(io::Error::other(tr!(
-                                "{} is on another volume; the Trash only accepts items from the home volume",
-                                path.display()
-                            )));
-                        }
-                        volume_root(path)
-                            .and_then(|root| Self::open_on_volume(&root))
-                            .and_then(|bin| bin.recycle_one(path))
-                            .map_err(|err| {
-                                io::Error::new(
-                                    err.kind(),
-                                    tr!(
-                                        "Cannot use the Trash on the volume of {}: {}",
-                                        path.display(),
-                                        err
-                                    ),
-                                )
-                            })?;
+                        recycle_on_own_volume(path).map_err(|err| {
+                            io::Error::new(
+                                err.kind(),
+                                tr!(
+                                    "Cannot use the Trash on the volume of {}: {}",
+                                    path.display(),
+                                    err
+                                ),
+                            )
+                        })?;
                     }
                     result => result?,
                 }
@@ -1244,9 +1237,27 @@ function run(argv) {
         }
     }
 
+    /// 移進項目所在磁碟區的垃圾桶（`.Trashes/<uid>`），由系統建立目錄與處理同名。
+    #[cfg(target_os = "macos")]
+    fn recycle_on_own_volume(path: &Path) -> io::Result<()> {
+        use objc2_foundation::{NSFileManager, NSURL};
+        let url = NSURL::from_file_path(path)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, tr!("invalid path")))?;
+        NSFileManager::defaultManager()
+            .trashItemAtURL_resultingItemURL_error(&url, None)
+            .map_err(|err| io::Error::other(err.localizedDescription().to_string()))
+    }
+
+    /// 移進項目所在磁碟區的 XDG 垃圾桶。
+    #[cfg(not(target_os = "macos"))]
+    fn recycle_on_own_volume(path: &Path) -> io::Result<()> {
+        TrashBin::open_on_volume(&volume_root(path)?)?.recycle_one(path)
+    }
+
     /// 項目所在磁碟區的根目錄：從上層資料夾往上找，直到裝置改變為止。
     /// 不看項目本身，因為符號連結要跟著它所在的磁碟區，而不是它指向的位置。
-    pub(super) fn volume_root(path: &Path) -> io::Result<PathBuf> {
+    #[cfg(not(target_os = "macos"))]
+    fn volume_root(path: &Path) -> io::Result<PathBuf> {
         let origin = resolve_trash_origin(path)?;
         let mut root = origin
             .parent()
@@ -1589,6 +1600,107 @@ mod tests {
         assert!(!info_dir.join("missing.txt.trashinfo").exists());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 以暫時掛載的磁碟映像檔實測；映像檔外的垃圾桶用暫存目錄代替。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn items_on_another_volume_go_to_that_volumes_trash() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+
+        struct Image(PathBuf);
+        impl Image {
+            fn hdiutil(&self, args: &[&str]) -> bool {
+                Command::new("hdiutil")
+                    .args(args)
+                    .current_dir(&self.0)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            }
+        }
+        impl Drop for Image {
+            fn drop(&mut self) {
+                // 卸載失敗時保留暫存目錄，避免刪到仍掛載中的內容。
+                if self.hdiutil(&["detach", "-force", "vol"]) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("rscommander_dmg_{}", std::process::id()));
+        std::fs::create_dir_all(root.join("home_trash")).unwrap();
+        let image = Image(root.clone());
+        assert!(image.hdiutil(&["create", "-size", "8m", "-fs", "HFS+", "t.dmg"]));
+        assert!(image.hdiutil(&["attach", "-nobrowse", "-mountpoint", "vol", "t.dmg"]));
+        let vol = root.join("vol");
+        let bin = unix_impl::TrashBin::with_dirs(root.join("home_trash"), None);
+        let trash = vol.join(format!(".Trashes/{}", unsafe { libc::getuid() }));
+
+        let file = vol.join("中 文.txt");
+        std::fs::write(&file, "first").unwrap();
+        let dir = vol.join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("inner.txt"), "inner").unwrap();
+        // 符號連結只移動連結本身，不動它指向的檔案。
+        let target = vol.join("target.txt");
+        std::fs::write(&target, "target").unwrap();
+        let link = vol.join("link");
+        symlink(&target, &link).unwrap();
+        let dangling = vol.join("dangling");
+        symlink(vol.join("nowhere"), &dangling).unwrap();
+
+        bin.recycle(&[file.clone(), dir.clone(), link.clone(), dangling.clone()])
+            .unwrap();
+        for path in [&file, &dir, &link, &dangling] {
+            assert!(path.symlink_metadata().is_err(), "{}", path.display());
+        }
+        assert_eq!(
+            std::fs::read_to_string(trash.join("中 文.txt")).unwrap(),
+            "first"
+        );
+        assert!(trash.join("dir/inner.txt").exists());
+        assert!(trash.join("link").is_symlink() && trash.join("dangling").is_symlink());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "target");
+
+        // 垃圾桶內已有同名項目時兩份都保留。
+        std::fs::write(&file, "second").unwrap();
+        bin.recycle(std::slice::from_ref(&file)).unwrap();
+        assert!(!file.exists());
+        assert_eq!(
+            std::fs::read_to_string(trash.join("中 文.txt")).unwrap(),
+            "first"
+        );
+        // `.DS_Store` 由系統寫入，供 Finder「放回原處」使用。
+        let names = || {
+            let mut names: Vec<_> = std::fs::read_dir(&trash)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .filter(|n| n != ".DS_Store")
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names().len(), 5, "{:?}", names());
+        assert_eq!(
+            std::fs::read_dir(root.join("home_trash")).unwrap().count(),
+            0
+        );
+
+        // 唯讀磁碟區回報錯誤，原檔不變。
+        assert!(image.hdiutil(&["detach", "-force", "vol"]));
+        assert!(image.hdiutil(&[
+            "attach",
+            "-readonly",
+            "-nobrowse",
+            "-mountpoint",
+            "vol",
+            "t.dmg"
+        ]));
+        assert!(bin.recycle(std::slice::from_ref(&target)).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "target");
     }
 
     #[cfg(unix)]

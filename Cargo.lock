@@ -4626,6 +4626,7 @@ dependencies = [
  "md-5",
  "msoffice-crypto",
  "muda",
+ "objc2-foundation 0.3.2",
  "raw-window-handle",
  "resvg",
  "roxmltree 0.21.3",
