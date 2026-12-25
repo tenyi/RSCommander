@@ -18,7 +18,7 @@
 ## 2. 目前狀態
 
 - 版本：`Cargo.toml` = **0.13.0**（edition 2024）；UI 狀態列顯示 `RSCommander 0.13`。
-- 測試：目前版本在 Windows **381** passed；Linux 為 **412**；macOS 為 **387**（2026-12-25）。`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告。
+- 測試：目前版本在 Windows **381** passed；Linux 為 **412**；macOS 為 **390**（2026-12-25）。`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告。
 - 沒有 CI：GitHub Actions 常分配不到 macOS 執行機，已移除 `.github/workflows/ci.yml`（可從 git 歷史取回）。改動平台相關程式碼後，要自行在三個平台各跑一次第 6 節的檢查。
 - 打包：`./scripts/package_macos.sh` 與 `./scripts/install_macos.sh` 可建置並安裝 `RSCommander.app`。
 - Git：工作都在 `main` 上，且已全部 push 到 `origin/main`（已含 `fix/remote-session-prune` 的遠端連線清理修正）。先前已合併 `feat/remote-ftp-sftp`、`feat/background-transfer-manager`、0.13.0 四大主題分支與 `chore/release-0.13.0`。
@@ -56,7 +56,7 @@
 - **主視窗最小化或完全被遮住時**，eframe 只呼叫 `App::logic`，不呼叫 `App::ui`。佇列接續、關閉確認與選單／系統匣事件已移到 `logic`；新增背景工作時也要放在那裡。
 - **macOS 分頁**：系統設定「偏好使用標籤頁：永遠」會把檢視器併入主視窗，`main.rs` 已停用自動併分頁。
 - 底部列寬度不足時，核取方塊會換行，不再蓋住「壓縮」按鈕。
-- 以上修正在 Linux 的結果見上一節；Windows 尚未編譯與測試。
+- 以上修正在 Linux 的結果見上一節；Windows 已通過編譯與自動化測試，尚未實機操作驗證。
 - **複測通過（除錯版，隔離設定）**：
   - 檢視器關閉修正（`28601c8`）：主視窗最小化時，以 Esc、紅色關閉鈕與 Close 按鈕各關閉一次，都沒有留下空白視窗。
   - 剪貼簿按鍵：檔案面板的 Cmd+C／X／V、命令列文字框與 Lister 搜尋框的剪下、複製、貼上，以及與 Finder 雙向複製貼上。
