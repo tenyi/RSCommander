@@ -86,6 +86,12 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 [patch.crates-io]
 egui_commonmark_backend = { path = "vendor/egui_commonmark_backend" }
 
+# 開啟加密文件要重複計算大量雜湊，未最佳化時單次要好幾秒，測試會逾時。
+[profile.dev.package]
+hayro-syntax = { opt-level = 3 }
+msoffice-crypto = { opt-level = 3 }
+sha2 = { opt-level = 3 }
+
 [profile.release]
 opt-level = 2
 lto = "thin"
