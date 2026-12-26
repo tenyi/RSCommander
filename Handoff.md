@@ -1,6 +1,6 @@
 # RSCommander Handoff
 
-> 更新時間：2026-12-25，在 **0.13.0** 基礎上已完成 **遠端連線（FTP / FTPS / SFTP）**（`suppaftp` + `russh` + `russh-sftp`，含連線管理員、記憶體憑證不落盤、虛擬遠端面板瀏覽、背景佇列上傳下載、遠端建資料夾／改名／就地改名／遞迴刪除與 F3 遠端檔案預覽）以及 **Background Transfer Manager（背景作業佇列）**（含 `Queue (F2)` 非阻斷入列、前景進度視窗 `Pause`/`Resume` 與一鍵轉 `Background`、FIFO 循序排隊／調序／移除／取消／失敗重試、狀態列動態徽章與關閉確認）；加上既有之多格式封存（7z / `tar.zst` / `.zst` / 外部 RAR）、目錄熱清單、自訂欄位與三種面板檢視模式、七大分頁設定、獨立 Lister 視窗、繁體中文 i18n、TC / macOS 雙快速鍵方案、SHA-256 / MD5 校驗、檔案分割合併與慢點兩下就地編輯檔名。加上 **系統選單列 / 系統匣 / Linux 全域選單**（見第 3 節首段）。下一個任務建議見第 4 節。
+> 更新時間：2026-12-26，已升版至 **0.14.0**（含 Linux x86_64 GitHub Release）。相較 0.13.0 完成 **遠端連線（FTP / FTPS / SFTP / SMB）**（`suppaftp` + `russh` + `russh-sftp` + `smb2`／系統原生掛載，含連線管理員、SFTP 主機金鑰核對、續傳、記憶體憑證不落盤、虛擬遠端面板瀏覽、背景佇列上傳下載與 F3 預覽）、**Background Transfer Manager（背景作業佇列）**、**系統選單列／系統匣（Windows / macOS / Linux）／Linux 全域選單**、**內建 RAR 讀取與加密 ZIP / 7z**、**PDF 與 Office 文件預覽（Quick View / Lister）**、**面板與磁碟列自動更新**、**Linux 檔案剪貼簿**、**差異清單（Alt+Shift+C）**、**分頁滑鼠拖放**、**複製與移動覆寫安全**與**全相依套件升級**。下一個任務建議見第 4 節。
 > 專案根目錄：macOS `/Users/tenyi/Projects/RSCommander`；最近一個 session 在 Windows `D:\Git\RSCommander`（git repo，main 分支）；Linux（Omarchy / Hyprland）為 `/home/tenyi/Projects/RSCommander`。
 > 使用者語言：繁體中文；文件與回覆用繁中，UI 原始字串用英文（同時是翻譯 key）且避免非 ASCII 裝飾字元；繁中譯文在 `src/i18n/zh_tw.rs`。
 
@@ -17,14 +17,19 @@
 
 ## 2. 目前狀態
 
-- 版本：`Cargo.toml` = **0.13.0**（edition 2024）；UI 狀態列顯示 `RSCommander 0.13`。
-- 測試：目前版本在 Windows **388** passed（2026-12-25，已含 `fix/safe-overwrite`、`chore/update-deps` 與目錄 Junction 測試）；Linux 為 **424**；macOS 為 **390**（macOS 數字早於 `fix/safe-overwrite`，尚未重跑）。`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告。
+- 版本：`Cargo.toml` = **0.14.0**（edition 2024）；UI 狀態列顯示 `RSCommander 0.14`。
+- 測試：目前版本在 Linux 為 **438** passed（2026-12-26，已含 SMB 連線與 `0.14.0` 升版）；Windows **388** passed（2026-12-25，早於 SMB 連線，尚未重跑）；macOS **390**（早於 `fix/safe-overwrite` 與 SMB，尚未重跑）。`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告。
 - 沒有 CI：GitHub Actions 常分配不到 macOS 執行機，已移除 `.github/workflows/ci.yml`（可從 git 歷史取回）。改動平台相關程式碼後，要自行在三個平台各跑一次第 6 節的檢查。
-- 打包：`./scripts/package_macos.sh` 與 `./scripts/install_macos.sh` 可建置並安裝 `RSCommander.app`。
-- Git：工作都在 `main` 上，且已全部 push 到 `origin/main`（已含 `fix/remote-session-prune` 的遠端連線清理修正）。先前已合併 `feat/remote-ftp-sftp`、`feat/background-transfer-manager`、0.13.0 四大主題分支與 `chore/release-0.13.0`。
+- 打包：`./scripts/package_macos.sh` 與 `./scripts/install_macos.sh` 可建置並安裝 `RSCommander.app`；Linux 提供 `./scripts/install_linux.sh`，並已於本機建置打包 `v0.14.0` Linux `x86_64` Release。
+- Git：工作都在 `main` 上，且已全部 push 到 `origin/main`（含 `v0.14.0` tag 與 GitHub Release）。先前已合併 SMB 連線、`fix/safe-overwrite`、`chore/update-deps`、`feat/remote-ftp-sftp`、`feat/background-transfer-manager` 等分支。
 - 未 commit（刻意）：`.gitignore` 排除的 `.projectmem/` 與 `.codegraph/` 資料夾。新工作請先開分支再改。
 
 ## 3. 近期已完成
+
+### 0.14.0 升版與 SMB 遠端連線（2026-12-26）
+
+- **SMB 遠端連線（`src/core/smb_native.rs`、`src/core/remote.rs`、`src/dialogs/remote.rs`、`src/app.rs`）**：支援 `smb://` 網址解析與連線管理員設定，優先使用系統原生掛載（Linux GVFS/`/proc/mounts`、Windows UNC、macOS `/Volumes`），不適用或不可用時自動退回內建純 Rust `smb2` 連線；並修正 Windows 原生 UNC 忽略指定帳號的問題。
+- **0.14.0 釋出**：版本升至 `0.14.0`，同步三語 README、`Handoff.md` 與狀態列字串，於 Linux `x86_64` 建置打包並發布 GitHub Release `v0.14.0`（附 `LICENSE`、`licenses/unrar-rs.txt`、`licenses/foxit-fonts.txt` 與 `SHA256SUMS.txt`）。
 
 ### 相依套件全面升級（2026-12-25，`chore/update-deps`）
 
@@ -569,7 +574,7 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 - （Windows）桌面自動化（Computer Use）注意：`computer_app_state` 的視窗截圖與實際畫面有約 17–20 px 的垂直偏移（視窗含標題列），用視窗截圖座標點擊會偏高而點不到按鈕；改用 `computer_desktop_state` 的整個桌面截圖（1920x1080，與實際螢幕 1:1）以 `scope: "desktop"` 點擊才準確。
 - （Windows）同一點：`SendInput` 送出的按鍵會遺失 Alt/Ctrl 修飾鍵（Alt+O 變成純字元 o，觸發 quick search）；要驗證快捷鍵得改用程式內狀態或改由按鈕點擊驗證。
 
-## 8. 目前測試分佈（Linux 424 / Windows 388；macOS 見第 2 節）
+## 8. 目前測試分佈（Linux 438 / Windows 388；macOS 見第 2 節）
 
 - 檔案覆寫安全（`core::ops`／`core::platform`）新增 9 個：中途取消（檔案與資料夾互相取代、新檔案）、來源無法讀取（Unix）、唯讀目標、檔案與資料夾互相取代、保留修改時間、經 symlink／Windows 目錄 Junction 指向同一資料夾（跨平台共用）、Windows 目錄 Junction 的 `is_same_entry`／`is_same_or_inside`、硬連結（Unix）、跨檔案系統移動（只在 Linux，用 `/dev/shm`；找不到第二個檔案系統時略過）。
 - 右鍵選單新增 10 個：檔案、空白區、分頁與路徑列選單的啟用狀態與動作（`context_menu` 8 個），以及實際右鍵刪除／移動的對象與目標面板（`app` 2 個）。「貼上」「開啟終端機」「在檔案管理員中顯示」只測到送出動作，未實際執行。
@@ -604,6 +609,6 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 ## 10. 建議給下一個 session 的開場
 
 > 請接手 `/Users/tenyi/Projects/RSCommander`（Rust 乾淨室重製 Total Commander 風格檔案管理器，git repo，macOS；回覆、思考與文件一律用繁體中文，UI 字串只用 ASCII）。
-> 目前版本 0.13.0（edition 2024）、`cargo test --lib` 通過數 Linux 424 / Windows 388；新工作請先開分支。先讀 `Handoff.md`（第 4 節待辦、第 7 節 egui_kittest 注意事項）與 `src/icons.rs`。
+> 目前版本 0.14.0（edition 2024）、`cargo test --lib` 通過數 Linux 438 / Windows 388；新工作請先開分支。先讀 `Handoff.md`（第 4 節待辦、第 7 節 egui_kittest 注意事項）與 `src/icons.rs`。
 > 使用者偏好 3D 寫實 / iOS 5 擬物化風格；背景作業佇列（Background Transfer Manager）、多格式封存（ZIP/7z/tar.zst/zst/RAR）、目錄熱清單、自訂欄位與檢視模式、獨立 Lister 視窗與七大分頁設定均已完成。
 > 完成後更新 README、`Handoff.md` 與版本號；驗證 `cargo fmt --check`、`cargo test --offline`、`cargo clippy --all-targets --offline -- -D warnings`、`cargo build --release --offline`。

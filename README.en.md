@@ -4,7 +4,7 @@
 
 A **Rust** re-creation of a Total Commander-style dual-pane file manager (clean-room implementation; supports Windows, macOS and Linux). This repository contains only original source code and documentation. It does **not** contain any Total Commander binaries, icons, language files or help content.
 
-## Status: 0.13.0 (builds and runs on Windows / macOS / Linux; all tests pass on the three platforms)
+## Status: 0.14.0 (builds and runs on Windows / macOS / Linux; all tests pass on the three platforms)
 
 ### Core browsing and view modes
 - **Dual panes**: left / right panes, draggable divider, adjustable split ratio in Settings (20%–80%), highlighted active pane, `Tab` to switch.
@@ -30,9 +30,9 @@ A **Rust** re-creation of a Total Commander-style dual-pane file manager (clean-
 - **Pause / resume**: the foreground progress window and the queue both offer `Pause` / `Resume`, taking effect at every file and every 64 KiB block boundary.
 - **Queue management**: reorder or remove pending items, cancel the current job, retry failed or cancelled jobs, and keep the last 50 history entries. The status bar shows a live badge, and closing the window asks for confirmation while jobs are still running.
 
-### Remote connections (FTP / FTPS / SFTP, `Ctrl+F` / macOS `Cmd+K`)
+### Remote connections (FTP / FTPS / SFTP / SMB, `Ctrl+F` / macOS `Cmd+K`)
 - **Connection manager**: stores multiple connection profiles (host, port, user, protocol); open it from the toolbar `Remote` button or the menu. `Ctrl+Shift+F` (macOS `Cmd+Shift+K`) disconnects.
-- **Protocols**: FTP and Explicit FTPS (`suppaftp` + `rustls`); SFTP (`russh` + `russh-sftp`, with password and private-key authentication). For FTPS you can explicitly opt in to accepting self-signed certificates in the connection settings. An interrupted download resumes when you download the same file again, and an existing local file is untouched until the download completes.
+- **Protocols**: FTP and Explicit FTPS (`suppaftp` + `rustls`); SFTP (`russh` + `russh-sftp`, with password and private-key authentication); SMB (`smb://`, enter directly in the path bar or open via Connection Manager — prefers native OS mounts and falls back automatically to pure-Rust `smb2`). For FTPS you can explicitly opt in to accepting self-signed certificates in the connection settings. An interrupted download resumes when you download the same file again, and an existing local file is untouched until the download completes.
 - **Remote tabs**: browse remote directories in a virtual tab, with create folder, rename and in-place rename, recursive delete, and `F3` preview of the start of a remote file.
 - **Upload and download**: integrated with the background queue, streamed, and can be paused or cancelled. An upload goes to a temporary remote file (`rscmd-part-*`) and replaces the original only when complete; upload the same file again after an interruption to resume.
 - **Security**: passwords and private-key passphrases are kept in memory only, are never written to `rscommander.ini`, and never appear in `Debug` logs. Every remote file name is checked before building a path: it must not contain `/`, `\`, `\0`, `..` or line-break characters, which prevents path traversal and FTP command injection.
@@ -140,7 +140,7 @@ cargo build --release --offline
 | `F7` / `Shift+F7` | New folder (current pane / other pane) |
 | `F8` / `Delete` / `Shift+F8` | Move to Trash / Recycle Bin / delete permanently |
 | `Ctrl+M` | Multi-Rename Tool |
-| `Ctrl+F` (macOS: `Cmd+K`) / `Ctrl+Shift+F` (macOS: `Cmd+Shift+K`) | Remote connections (FTP / FTPS / SFTP) / disconnect remote session |
+| `Ctrl+F` (macOS: `Cmd+K`) / `Ctrl+Shift+F` (macOS: `Cmd+Shift+K`) | Remote connections (FTP / FTPS / SFTP / SMB) / disconnect remote session |
 | `Ctrl+Shift+B` (macOS: `Cmd+Shift+B`) | Background Transfer Manager |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / cut / paste files |
 | `Alt+F7` | Find Files advanced search (with Feed to listbox) |
@@ -192,7 +192,8 @@ src/
     listing.rs      directory listing, natural sort and filtering
     wildcard.rs     wildcard mask matching
     format.rs       size / date / attribute formatting
-    remote.rs       FTP / FTPS / SFTP remote connections (browse, create, rename, recursive delete, streamed upload / download, in-memory credentials)
+    remote.rs       FTP / FTPS / SFTP / SMB remote connections (browse, create, rename, recursive delete, streamed upload / download, in-memory credentials)
+    smb_native.rs   `smb://` URL parsing and native OS SMB mount integration (falls back to pure-Rust `smb2`)
     ops.rs          background copy, move, delete, Recycle Bin, create folder / file (with progress / cancel)
     rename.rs       multi-rename rules and two-phase execution
     archive.rs      unified archive entry point and ZIP implementation (encoding detection, NFC normalization, zip-slip protection)
