@@ -4,7 +4,7 @@
 
 以 **Rust** 重制 Total Commander 风格的双面板文件管理器（clean-room 实现，支持 Windows、macOS 与 Linux）。本仓库只包含自行编写的源代码与文档，**不包含** Total Commander 的二进制文件、图标、语言文件或帮助文件内容。
 
-## 当前状态：0.13.0（Windows / macOS / Linux 可编译、可启动，测试在三平台全部通过）
+## 当前状态：0.14.0（Windows / macOS / Linux 可编译、可启动，测试在三平台全部通过）
 
 ### 核心浏览与查看模式
 - **双面板**：左 / 右面板、可拖动分隔线、可在设置中调整分割比例（20%–80%）、活动面板高亮、`Tab` 切换。
@@ -30,9 +30,9 @@
 - **暂停／恢复**：前台进度窗口与队列都提供 `Pause` / `Resume`，在每个文件与每个 64 KiB 块边界即时生效。
 - **队列管理**：待执行项目可调整顺序、移除；可取消当前作业；失败或取消的作业可重试；保留最近 50 条历史记录。状态栏显示动态徽章，关闭窗口时若仍有作业会先确认。
 
-### 远程连接（FTP / FTPS / SFTP，`Ctrl+F` / macOS `Cmd+K`）
+### 远程连接（FTP / FTPS / SFTP / SMB，`Ctrl+F` / macOS `Cmd+K`）
 - **连接管理器**：保存多组连接配置（主机、端口、用户、协议），通过工具栏 `Remote` 按钮或菜单打开；`Ctrl+Shift+F`（macOS `Cmd+Shift+K`）断开连接。
-- **协议**：FTP 与 Explicit FTPS（`suppaftp` + `rustls`）；SFTP（`russh` + `russh-sftp`，支持密码与私钥认证）。FTPS 可在连接设置中明确勾选接受自签名证书。下载中断后再次下载同一个文件即可续传，完成前不会改动本地已有文件。
+- **协议**：FTP 与 Explicit FTPS（`suppaftp` + `rustls`）；SFTP（`russh` + `russh-sftp`，支持密码与私钥认证）；SMB（`smb://`，可在路径栏直接输入或通过连接管理器打开，优先使用系统原生挂载，不可用时自动回退至纯 Rust `smb2`）。FTPS 可在连接设置中明确勾选接受自签名证书。下载中断后再次下载同一个文件即可续传，完成前不会改动本地已有文件。
 - **远程标签页**：以虚拟标签页浏览远程目录，支持新建文件夹、重命名与就地重命名、递归删除，以及 `F3` 预览远程文件开头部分。
 - **上传与下载**：集成后台作业队列，流式传输并可暂停、取消。上传先写入远程临时文件（`rscmd-part-*`），完成后才替换原文件；中断后再次上传同一个文件即可续传。
 - **安全**：密码与私钥口令仅保存在内存中，绝不写入 `rscommander.ini`，也不会出现在 `Debug` 日志里；所有远程文件名在组成路径前都会验证不含 `/`、`\`、`\0`、`..` 与换行字符，防止路径穿越与 FTP 命令注入。
@@ -140,7 +140,7 @@ cargo build --release --offline
 | `F7` / `Shift+F7` | 新建文件夹（当前面板 / 另一面板） |
 | `F8` / `Delete` / `Shift+F8` | 移至废纸篓／回收站 / 永久删除 |
 | `Ctrl+M` | 批量重命名工具 |
-| `Ctrl+F`（macOS：`Cmd+K`） / `Ctrl+Shift+F`（macOS：`Cmd+Shift+K`） | 远程连接（FTP / FTPS / SFTP） / 断开远程连接 |
+| `Ctrl+F`（macOS：`Cmd+K`） / `Ctrl+Shift+F`（macOS：`Cmd+Shift+K`） | 远程连接（FTP / FTPS / SFTP / SMB） / 断开远程连接 |
 | `Ctrl+Shift+B`（macOS：`Cmd+Shift+B`） | 后台作业队列（Background Transfer Manager） |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | 复制 / 剪切 / 粘贴文件 |
 | `Alt+F7` | Find Files 高级搜索（含 Feed to listbox） |
@@ -192,7 +192,8 @@ src/
     listing.rs      目录枚举、自然排序与筛选
     wildcard.rs     通配符掩码匹配
     format.rs       大小 / 日期 / 属性格式化
-    remote.rs       FTP / FTPS / SFTP 远程连接（浏览、新建、重命名、递归删除、流式上传／下载、内存凭据）
+    remote.rs       FTP / FTPS / SFTP / SMB 远程连接（浏览、新建、重命名、递归删除、流式上传／下载、内存凭据）
+    smb_native.rs   `smb://` URL 解析与系统原生 SMB 挂载整合（无原生支持时回退至纯 Rust `smb2`）
     ops.rs          后台复制、移动、删除、回收站、新建目录／文件（可控进度／取消）
     rename.rs       批量重命名规则与两阶段执行
     archive.rs      统一压缩包入口与 ZIP 实现（编码检测、NFC 规范化、zip-slip 防护）
