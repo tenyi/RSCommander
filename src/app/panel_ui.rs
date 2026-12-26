@@ -731,37 +731,96 @@ fn render_file_table(
         // 不指定對齊：游標列已可見時不捲動，超出範圍才捲到剛好可見。
         builder = builder.scroll_to_row(cursor, None);
     }
+    let header_outer_rect = |ui: &egui::Ui, inner: egui::Rect| {
+        let margin = ui.visuals().table.cell_margin;
+        egui::Rect::from_min_max(
+            egui::pos2(
+                inner.min.x - f32::from(margin.left),
+                inner.min.y - f32::from(margin.top),
+            ),
+            egui::pos2(
+                inner.max.x + f32::from(margin.right),
+                inner.max.y + f32::from(margin.bottom),
+            ),
+        )
+    };
     let scroll_out = builder
         .header(20.0, |mut header| {
-            let mut header_cell = |ui: &mut egui::Ui, label: &str, col: SortColumn| {
-                ui.painter().add(skin::header_shape(ui.max_rect()));
+            let mut sort_header_col = |header: &mut TableRow<'_, '_>,
+                                       label: &str,
+                                       col: SortColumn| {
                 let text = sort_header_label(label, col, sort_col, sort_order);
-                if ui
-                    .add(egui::Button::new(RichText::new(text).strong()).frame(false))
-                    .on_hover_text(tr!("Click to sort"))
-                    .clicked()
-                {
+                let is_active = col == sort_col;
+                let mut inner_clicked = false;
+                let (_, cell_resp) = header.col(|ui| {
+                    let rect = ui.max_rect();
+                    let paint_rect = header_outer_rect(ui, rect);
+                    // 先只依文字寬度配置無互動佔位，讓表格雙擊分隔線自動調寬時不會被整格寬度撐住。
+                    let galley = egui::WidgetText::from(RichText::new(&text).strong()).into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Truncate),
+                        rect.width().max(1.0),
+                        TextStyle::Button,
+                    );
+                    let text_size = galley.size();
+                    let (text_rect, _) = ui.allocate_exact_size(text_size, egui::Sense::empty());
+                    // 整格表頭都能接收點擊與懸停（不再受限於文字寬度），並裁切到可見區域，
+                    // 避免窄視窗或拖寬欄位時表頭的互動區越界超出面板。
+                    let hit_rect = rect.intersect(ui.clip_rect());
+                    let id = ui.make_persistent_id(("sort_header", col as u8));
+                    let resp = ui.interact(hit_rect, id, egui::Sense::click());
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::Role::Button,
+                            ui.is_enabled(),
+                            text.as_str(),
+                        )
+                    });
+                    let cell_hovered = ui.response().hovered();
+                    let hovered = resp.hovered() || cell_hovered;
+                    let pressed = resp.is_pointer_button_down_on()
+                        || ui.response().is_pointer_button_down_on();
+                    ui.painter().add(skin::header_cell_shape(
+                        paint_rect, hovered, pressed, is_active,
+                    ));
+                    let text_pos =
+                        egui::pos2(text_rect.left(), rect.center().y - text_size.y * 0.5);
+                    ui.painter().with_clip_rect(rect).galley(
+                        text_pos,
+                        galley,
+                        ui.visuals().strong_text_color(),
+                    );
+                    let resp = resp.on_hover_text(tr!("Click to sort"));
+                    if hovered {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
+                        inner_clicked = true;
+                    }
+                });
+                if inner_clicked || cell_resp.clicked() {
                     out.actions.push(Action::Sort {
                         panel: panel_idx,
                         column: col,
                     });
                 }
             };
-            header.col(|ui| header_cell(ui, tr!("Name"), SortColumn::Name));
+            sort_header_col(&mut header, tr!("Name"), SortColumn::Name);
             for &col in &active_cols {
                 match col {
                     ColumnKind::Ext => {
-                        header.col(|ui| header_cell(ui, tr!("Ext"), SortColumn::Ext));
+                        sort_header_col(&mut header, tr!("Ext"), SortColumn::Ext);
                     }
                     ColumnKind::Size => {
-                        header.col(|ui| header_cell(ui, tr!("Size"), SortColumn::Size));
+                        sort_header_col(&mut header, tr!("Size"), SortColumn::Size);
                     }
                     ColumnKind::Date => {
-                        header.col(|ui| header_cell(ui, tr!("Date"), SortColumn::Date));
+                        sort_header_col(&mut header, tr!("Date"), SortColumn::Date);
                     }
                     ColumnKind::Attr => {
                         header.col(|ui| {
-                            ui.painter().add(skin::header_shape(ui.max_rect()));
+                            let paint_rect = header_outer_rect(ui, ui.max_rect());
+                            ui.painter().add(skin::header_shape(paint_rect));
                             ui.add(egui::Label::new(RichText::new(tr!("Attr")).strong()));
                         });
                     }
@@ -775,20 +834,13 @@ fn render_file_table(
         });
     ui.advance_cursor_after_rect(table_area);
     let latest_scroll_y = scroll_out.state.clamped_offset().y;
-    // 列表資料列下方的空白區域支援右鍵背景選單，不遮擋任何檔案列。
-    let table_rect = ui.max_rect();
-    // TableBuilder 在表頭與每列之間都會加上 item_spacing.y。
-    let spacing = ui.spacing().item_spacing.y;
-    let content_bottom =
-        table_rect.min.y + 20.0 + spacing + (entries.len() as f32 * (row_height + spacing))
-            - latest_scroll_y;
-    if content_bottom < table_rect.max.y - 2.0 {
+    // 列表資料列下方的空白區域支援右鍵背景選單；以捲動區實際範圍計算，不遮擋表頭與檔案列。
+    let body_rect = scroll_out.inner_rect;
+    let content_bottom = body_rect.top() + scroll_out.content_size.y - latest_scroll_y;
+    if content_bottom < body_rect.bottom() - 2.0 {
         let bg_rect = egui::Rect::from_min_max(
-            egui::Pos2::new(
-                table_rect.min.x,
-                content_bottom.max(table_rect.min.y + 20.0),
-            ),
-            table_rect.max,
+            egui::Pos2::new(body_rect.left(), content_bottom.max(body_rect.top())),
+            body_rect.max,
         );
         let bg_resp = ui.interact(
             bg_rect,
