@@ -27,7 +27,7 @@ use super::listing::{ListOptions, extension_of, sort_entries};
 use super::ops::{ConflictPolicy, JobProgress, OpError, OpReport, ProgressFn, scan_paths};
 use super::platform::{is_same_or_inside, local_datetime_to_system_time, same_path};
 use super::rar_builtin;
-use super::wildcard::matches_mask;
+use super::wildcard::matches_filter;
 
 pub(super) const COPY_BUFFER_BYTES: usize = 64 * 1024;
 
@@ -714,7 +714,7 @@ pub fn post_process_archive_entries(entries: &mut Vec<FileEntry>, options: &List
         if entry.is_hidden() && !options.show_hidden {
             return false;
         }
-        matches_mask(&options.filter, &entry.name)
+        matches_filter(&options.filter, &entry.name)
     });
     sort_entries(entries, options);
 }

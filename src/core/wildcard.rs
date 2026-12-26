@@ -20,6 +20,30 @@ pub fn matches_mask(pattern: &str, name: &str) -> bool {
     })
 }
 
+/// Quick Filter 比對：若區段含 `*` 或 `?` 採標準萬用字元比對，否則採不分大小寫子字串比對。
+pub fn matches_filter(pattern: &str, name: &str) -> bool {
+    let pattern = pattern.trim();
+    if pattern.is_empty() {
+        return true;
+    }
+    let lower_name = name.to_lowercase();
+    pattern.split(';').any(|part| {
+        let part = part.trim();
+        if part.is_empty() {
+            return false;
+        }
+        if part == "*" || part == "*.*" {
+            return true;
+        }
+        let lower_part = part.to_lowercase();
+        if lower_part.contains('*') || lower_part.contains('?') {
+            wildcard_match(&lower_part, &lower_name)
+        } else {
+            lower_name.contains(&lower_part)
+        }
+    })
+}
+
 fn wildcard_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let s: Vec<char> = text.chars().collect();
@@ -79,5 +103,14 @@ mod tests {
         assert!(matches_mask("a*b*c", "axxbyyc"));
         assert!(!matches_mask("a*b*c", "axxbyy"));
         assert!(matches_mask("*report*.pdf", "2026-report-final.pdf"));
+    }
+
+    #[test]
+    fn quick_filter_supports_substring_and_wildcards() {
+        assert!(matches_filter("rep", "2026-Report-final.pdf"));
+        assert!(!matches_filter("rep", "notes.txt"));
+        assert!(matches_filter("*.rs;toml", "Cargo.toml"));
+        assert!(matches_filter("*.rs;toml", "main.rs"));
+        assert!(!matches_filter("*.rs", "main.rs.bak"));
     }
 }

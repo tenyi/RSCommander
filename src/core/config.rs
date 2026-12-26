@@ -18,6 +18,8 @@ pub struct TabConfig {
     pub sort_column: SortColumn,
     pub sort_order: SortOrder,
     pub filter: String,
+    /// 分頁是否已鎖定（鎖定分頁不可被關閉，直到解鎖）。
+    pub locked: bool,
 }
 
 /// 目錄熱清單（Directory Hotlist）中的單一書籤項目。
@@ -38,6 +40,7 @@ impl Default for TabConfig {
             sort_column: SortColumn::Name,
             sort_order: SortOrder::Ascending,
             filter: String::new(),
+            locked: false,
         }
     }
 }
@@ -730,6 +733,8 @@ pub struct Config {
     pub slow_click_rename: bool,
     /// Total Commander 滑鼠模式：右鍵標記／取消選取項目。
     pub right_click_select: bool,
+    /// 左鍵單擊其他項目時清除現有多選（現代檔案管理員模式）。
+    pub left_click_clears_selection: bool,
     /// 自訂外部編輯器命令列（空字串＝系統預設，可用 `%1` 代表檔案路徑）。
     pub external_editor: String,
     /// 自訂外部終端機命令列（空字串＝系統預設，可用 `%d` 代表目錄路徑）。
@@ -850,6 +855,7 @@ impl Default for Config {
             single_click_open: false,
             slow_click_rename: true,
             right_click_select: false,
+            left_click_clears_selection: false,
             external_editor: String::new(),
             external_terminal: String::new(),
             viewer_word_wrap: false,
@@ -1137,6 +1143,7 @@ impl Config {
                 "single_click_open" => cfg.single_click_open = flag,
                 "slow_click_rename" => cfg.slow_click_rename = flag,
                 "right_click_select" => cfg.right_click_select = flag,
+                "left_click_clears_selection" => cfg.left_click_clears_selection = flag,
                 "external_editor" => cfg.external_editor = value.trim().to_string(),
                 "external_terminal" => cfg.external_terminal = value.trim().to_string(),
                 "viewer_word_wrap" => cfg.viewer_word_wrap = flag,
@@ -1280,6 +1287,14 @@ impl Config {
                         "_filter" => {
                             if let Some(tab) = side.last_mut() {
                                 tab.filter = value;
+                            }
+                        }
+                        "_locked" => {
+                            if let Some(tab) = side.last_mut() {
+                                tab.locked = matches!(
+                                    value.trim().to_ascii_lowercase().as_str(),
+                                    "1" | "true" | "yes"
+                                );
                             }
                         }
                         _ => {}
@@ -1431,6 +1446,11 @@ impl Config {
         bool_line(&mut out, "single_click_open", self.single_click_open);
         bool_line(&mut out, "slow_click_rename", self.slow_click_rename);
         bool_line(&mut out, "right_click_select", self.right_click_select);
+        bool_line(
+            &mut out,
+            "left_click_clears_selection",
+            self.left_click_clears_selection,
+        );
         out.push_str(&format!(
             "external_editor={}\n",
             encode_value(self.external_editor.trim())
@@ -1520,6 +1540,9 @@ impl Config {
                 sort_order_key(tab.sort_order)
             ));
             out.push_str(&format!("left_tab_filter={}\n", encode_value(&tab.filter)));
+            if tab.locked {
+                out.push_str("left_tab_locked=1\n");
+            }
         }
         for tab in &self.right_tabs {
             out.push_str(&format!("right_tab={}\n", encode_value(&tab.path)));
@@ -1529,6 +1552,9 @@ impl Config {
                 sort_order_key(tab.sort_order)
             ));
             out.push_str(&format!("right_tab_filter={}\n", encode_value(&tab.filter)));
+            if tab.locked {
+                out.push_str("right_tab_locked=1\n");
+            }
         }
         for command in &self.command_history {
             out.push_str(&format!("command={}\n", encode_value(command)));
@@ -1595,6 +1621,7 @@ mod tests {
                 sort_column: SortColumn::Size,
                 sort_order: SortOrder::Descending,
                 filter: "*.exe".to_string(),
+                locked: true,
             }],
             right_tabs: vec![TabConfig {
                 path: r"D:\Work = stuff".to_string(),
@@ -1691,6 +1718,7 @@ mod tests {
             single_click_open: true,
             slow_click_rename: false,
             right_click_select: true,
+            left_click_clears_selection: true,
             external_editor: "code -g \"%1\"".to_string(),
             external_terminal: "open -a iTerm \"%d\"".to_string(),
             viewer_word_wrap: true,
@@ -1776,6 +1804,7 @@ mod tests {
         assert!(parsed.single_click_open);
         assert!(!parsed.slow_click_rename);
         assert!(parsed.right_click_select);
+        assert!(parsed.left_click_clears_selection);
         assert_eq!(parsed.external_editor, "code -g \"%1\"");
         assert_eq!(parsed.external_terminal, "open -a iTerm \"%d\"");
         assert!(parsed.viewer_word_wrap);

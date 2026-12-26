@@ -18,7 +18,7 @@
 ## 2. 目前狀態
 
 - 版本：`Cargo.toml` = **0.14.0**（edition 2024）；UI 狀態列顯示 `RSCommander 0.14`。
-- 測試：目前版本在 Linux 為 **438** passed（2026-12-26，已含 SMB 連線與 `0.14.0` 升版）；Windows **388** passed（2026-12-25，早於 SMB 連線，尚未重跑）；macOS **390**（早於 `fix/safe-overwrite` 與 SMB，尚未重跑）。`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告。
+- 測試：目前版本在 Windows 為 **414** passed（2026-12-27，已含表頭排序點擊修正與 18 項基本檔案管理功能補強）；Linux **438** passed（2026-12-26，早於表頭點擊與 18 項補強，尚未重跑）；macOS **390**（早於 `fix/safe-overwrite`、SMB 與 18 項補強，尚未重跑）。`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告。
 - 沒有 CI：GitHub Actions 常分配不到 macOS 執行機，已移除 `.github/workflows/ci.yml`（可從 git 歷史取回）。改動平台相關程式碼後，要自行在三個平台各跑一次第 6 節的檢查。
 - 打包：`./scripts/package_macos.sh` 與 `./scripts/install_macos.sh` 可建置並安裝 `RSCommander.app`；Linux 提供 `./scripts/install_linux.sh`，並已於本機建置打包 `v0.14.0` Linux `x86_64` Release。
 - Git：工作都在 `main` 上，且已全部 push 到 `origin/main`（含 `v0.14.0` tag 與 GitHub Release）。先前已合併 SMB 連線、`fix/safe-overwrite`、`chore/update-deps`、`feat/remote-ftp-sftp`、`feat/background-transfer-manager` 等分支。
@@ -437,6 +437,42 @@
 - Synchronize directories（Alt+S）：`src/core/sync.rs`（`validate_sync_roots`、`scan_sync`、`SyncItem` 動作循環、`execute_sync_controlled` 保留 mtime）、`start_sync_dirs`、`SyncDialog`、`JobKind::Sync` 背景工作；測試 sync 核心 4 個、UI 1 個。
 
 ## 4. 後續待辦（建議順序）
+
+### 基本檔案管理功能補強清單（18 項，依序實作）
+
+> 2026-12-27 盤點並排定以下 18 項基本功能（依依賴關係與風險分為六個波次），將按順序逐一完成、補齊測試並更新進度：
+
+#### 波次 A：排序、導覽與連續選取
+- [x] **#15 點「日期」或「大小」排序時預設降冪（最新／最大優先）**：初次點擊 `Date` / `Size` 改為降冪，`Name` / `Ext` 維持升冪，再次點擊切換方向。
+- [x] **#16 `PageUp` / `PageDown` 依實際可視列數移動**：依面板實際可視列數（表格與縮圖皆適用）計算翻頁步長，取代寫死的 `20` 列。
+- [x] **#6 縮圖檢視（Thumbnails）方向鍵導覽**：依網格實際欄數支援 `Left` / `Right`（單格）與 `Up` / `Down`（跨列）鍵盤導覽。
+- [x] **#1 Shift + 點擊／Shift + 方向鍵連續區間選取**：維護選取錨點（anchor），支援 `Shift+Click` 與 `Shift+Up/Down/Left/Right/PageUp/PageDown/Home/End` 區間選取（表格與縮圖皆支援）。
+- [x] **#18 左鍵單擊其他檔案時清除多選（可設定）**：於「設定 → 操作 → 滑鼠與選取」新增選項，允許選擇現代檔案管理員習慣（左鍵點擊未選取項目時清除既有選取）或維持 TC 累積選取習慣。
+
+#### 波次 B：常用指令補齊、雙面板同步與底部命令列體驗
+- [x] **#9 補齊已有底層但缺快捷鍵／選單的常用指令**：加入 `InvertSelection`（反選）、`ToggleShowHidden`（切換隱藏檔）、`OpenTerminal`（開啟終端機）至 `Command`、預設快速鍵與頂部選單列。
+- [x] **#8 雙面板快速同步路徑與回根目錄**：新增 `Ctrl+Left` / `Ctrl+Right`（將游標資料夾或目前目錄開啟至左／右面板）、`SameFolder`（使對面面板切至同目錄）與 `Ctrl+\` 回磁碟／根目錄。
+- [x] **#17 底部命令列 `Tab` 路徑補全與 `Ctrl+Enter` 插入檔名**：面板焦點按 `Ctrl+Enter`（`Ctrl+Shift+Enter` 為完整路徑）插入游標項目至命令列；命令列內按 `Tab` 依目前面板目錄補全檔名與路徑。
+
+#### 波次 C：路徑列麵包屑、拖曳欄寬持久化與即時快速篩選列
+- [x] **#3 路徑列麵包屑點擊（Breadcrumb Path Bar）**：路徑列改為可點擊的層級區段（本機／封存／遠端皆適用），點擊空白區、編輯鈕或快捷鍵切換文字輸入模式。
+- [x] **#7 拖曳表頭調整欄寬持久化**：同步 `TableBuilder` 拖曳後的即時欄寬回 `prefs.col_width_*` 並寫入 `rscommander.ini`。
+- [x] **#5 即時快速篩選列（非阻斷式 `Ctrl+S`）**：改為面板底部非阻斷式即時輸入過濾列（輸入即過濾、`Esc` 清空關閉、`Enter` 聚焦列表）。
+
+#### 波次 D：資料夾大小顯示、分頁強化與 Branch View
+- [x] **#4 資料夾大小直接顯示在列表 `Size` 欄（`Space` / `Alt+Shift+Enter`）**：背景計算單一或全部資料夾大小，於 `Size` 欄直接顯示並參與排序。
+- [x] **#11 分頁基本補強**：支援鎖定分頁（Lock Tab，含設定持久化）、還原剛關閉的分頁（Reopen Closed Tab）與中鍵點擊資料夾開新分頁。
+- [x] **#12 Branch View（分支攤平檢視，`Ctrl+B`）**：背景掃描並將目前目錄及子目錄的所有檔案攤平於面板內顯示與操作。
+
+#### 波次 E：滑鼠拖放（Drag & Drop）
+- [x] **#2 檔案滑鼠拖放（Drag & Drop）**：支援面板間、子資料夾與分頁標籤的應用程式內拖放複製／移動，以及從系統檔案管理員拖入外部檔案。
+
+#### 波次 F：屬性修改、連結建立與操作復原
+- [x] **#10 修改檔案屬性／權限／時間戳（Change Attributes / `chmod`）**：跨平台修改 Unix 權限／Windows 屬性與修改時間（支援遞迴套用）。
+- [x] **#13 建立符號連結／硬連結（Create Symlink / Hardlink）**：跨平台建立檔案或資料夾的符號連結與硬連結對話框與指令。
+- [x] **#14 操作復原（Undo，`Ctrl+Z`）**：支援復原最近的可逆檔案操作（單檔改名、多重改名、無覆寫移動、新建空資料夾、建立連結）。
+
+---
 
 **Release 前**（2026-12-25 檢查，目前不建議發佈）：
 
