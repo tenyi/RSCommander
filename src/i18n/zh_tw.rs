@@ -1773,14 +1773,35 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("Queue: Paused ({})", "佇列：已暫停（{}）"),
     ("Queue: {} ({}%)", "佇列：{} 筆（{}%）"),
     ("Queue: {}", "佇列：{} 筆"),
-    // 遠端連線（FTP / FTPS / SFTP）
+    // 遠端連線（FTP / FTPS / SFTP / SMB）
     ("Remote", "遠端"),
-    ("Remote Connections (FTP / SFTP)", "遠端連線（FTP / SFTP）"),
+    (
+        "Remote Connections (FTP / SFTP / SMB)",
+        "遠端連線（FTP / SFTP / SMB）",
+    ),
     ("Disconnect Remote Session", "中斷遠端連線"),
     ("Remote Connections", "遠端連線管理"),
     (
-        "Connect to SFTP, FTPS, or FTP servers. Passwords are kept in memory only.",
-        "連線至 SFTP、FTPS 或 FTP 伺服器。密碼僅保留於記憶體中，不寫入設定檔。",
+        "Connect to SFTP, FTPS, FTP, or SMB servers. Passwords are kept in memory only.",
+        "連線至 SFTP、FTPS、FTP 或 SMB 伺服器。密碼僅保留於記憶體中，不寫入設定檔。",
+    ),
+    (
+        "Optional (blank = guest; DOMAIN\\user)",
+        "選填（留空為訪客；支援 DOMAIN\\user）",
+    ),
+    (
+        "/share/folder (blank = list shares)",
+        "/分享名稱/資料夾（留空列出所有分享）",
+    ),
+    ("Select a share first.", "請先選擇分享資料夾。"),
+    (
+        "Cannot rename across different SMB shares.",
+        "無法跨不同 SMB 分享改名或移動。",
+    ),
+    ("Connected to {} (native)", "已連線至 {}（系統原生掛載）"),
+    (
+        "Enter credentials to connect to {}",
+        "請輸入帳號與密碼以連線至 {}",
     ),
     ("Saved connections", "已儲存連線"),
     ("No saved connections yet.", "尚未儲存任何連線。"),

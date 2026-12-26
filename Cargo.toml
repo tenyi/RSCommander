@@ -43,6 +43,7 @@ suppaftp = { version = "13.1.0", features = ["rustls-aws-lc-rs"] }
 webpki-roots = "1"
 russh = "0.67.1"
 russh-sftp = "4.0.0"
+smb2 = "0.45"
 # 獨立視窗的文字貼上；版本與功能沿用 egui-winit 已引入的。
 arboard = { version = "3.6", default-features = false }
 tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "time", "sync"] }

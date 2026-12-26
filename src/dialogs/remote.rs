@@ -133,13 +133,13 @@ fn render_host_key_prompt(ui: &mut egui::Ui, dialog: &mut RemoteManagerDialog) -
     Outcome::Keep
 }
 
-/// 繪製遠端連線管理員（FTP / FTPS / SFTP）擬物化對話框。
+/// 繪製遠端連線管理員（FTP / FTPS / SFTP / SMB）擬物化對話框。
 pub(crate) fn render_remote_manager_dialog(
     ctx: &egui::Context,
     dialog: &mut RemoteManagerDialog,
 ) -> Outcome {
     let mut outcome = Outcome::Keep;
-    egui::Window::new(tr!("Remote Connections (FTP / SFTP)"))
+    egui::Window::new(tr!("Remote Connections (FTP / SFTP / SMB)"))
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
@@ -148,7 +148,7 @@ pub(crate) fn render_remote_manager_dialog(
             skin::dialog_header_strip(ui, tr!("Remote Connections"));
             ui.label(
                 RichText::new(tr!(
-                    "Connect to SFTP, FTPS, or FTP servers. Passwords are kept in memory only."
+                    "Connect to SFTP, FTPS, FTP, or SMB servers. Passwords are kept in memory only."
                 ))
                 .small()
                 .color(text_gray()),
@@ -300,12 +300,15 @@ pub(crate) fn render_remote_manager_dialog(
                                 ui.end_row();
 
                                 ui.label(tr!("Username:"));
-                                skin::field(
-                                    ui,
+                                let mut user_edit =
                                     egui::TextEdit::singleline(&mut dialog.draft.username)
                                         .desired_width(310.0)
-                                        .font(TextStyle::Monospace),
-                                );
+                                        .font(TextStyle::Monospace);
+                                if dialog.draft.protocol == RemoteProtocol::Smb {
+                                    user_edit = user_edit
+                                        .hint_text(tr!("Optional (blank = guest; DOMAIN\\user)"));
+                                }
+                                skin::field(ui, user_edit);
                                 ui.end_row();
 
                                 let pw_label = if dialog.draft.protocol == RemoteProtocol::Sftp
@@ -326,12 +329,17 @@ pub(crate) fn render_remote_manager_dialog(
                                 ui.end_row();
 
                                 ui.label(tr!("Remote folder:"));
+                                let dir_hint = if dialog.draft.protocol == RemoteProtocol::Smb {
+                                    tr!("/share/folder (blank = list shares)")
+                                } else {
+                                    "/"
+                                };
                                 skin::field(
                                     ui,
                                     egui::TextEdit::singleline(&mut dialog.draft.remote_dir)
                                         .desired_width(310.0)
                                         .font(TextStyle::Monospace)
-                                        .hint_text("/"),
+                                        .hint_text(dir_hint),
                                 );
                                 ui.end_row();
 

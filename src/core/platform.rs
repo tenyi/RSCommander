@@ -1516,7 +1516,8 @@ function run(argv) {
     }
 
     /// 掛載點：根目錄 + macOS 家目錄與 `/Volumes/*`（略過指回 `/` 的開機磁碟連結與系統隱藏的磁碟區）、
-    /// Linux `/run/media/<user>/*`（Arch、Fedora）、`/media/<user>/*`（Debian、Ubuntu）與 `/mnt/*`。
+    /// Linux `/run/media/<user>/*`（Arch、Fedora）、`/media/<user>/*`（Debian、Ubuntu）、`/mnt/*`，
+    /// 以及 `/proc/mounts` 中的 SMB/CIFS 與 GVFS 網路掛載點。
     pub fn drives() -> Vec<DriveInfo> {
         let mut out = vec![drive("/".to_string(), tr!("Fixed"))];
         if cfg!(target_os = "macos")
@@ -1535,7 +1536,55 @@ function run(argv) {
                 push_mounts(&mut out, &base, &[root_dev, device_of(&base)]);
             }
         }
+        #[cfg(target_os = "linux")]
+        push_linux_network_mounts(&mut out);
         out
+    }
+
+    #[cfg(target_os = "linux")]
+    fn push_linux_network_mounts(out: &mut Vec<DriveInfo>) {
+        use crate::core::smb_native::parse_proc_smb_mounts;
+
+        let push_or_mark_network = |out: &mut Vec<DriveInfo>, dir: &Path| {
+            let trimmed = dir.to_string_lossy().trim_end_matches('/').to_string();
+            if trimmed.is_empty() {
+                return;
+            }
+            let root = format!("{trimmed}/");
+            if let Some(existing) = out.iter_mut().find(|d| d.root == root) {
+                existing.kind = tr!("Network");
+            } else {
+                out.push(drive(root, tr!("Network")));
+            }
+        };
+
+        if let Ok(content) = std::fs::read_to_string("/proc/mounts") {
+            let mut mounts = parse_proc_smb_mounts(&content);
+            mounts.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
+            for mount in mounts {
+                if mount.mount_point.is_dir() {
+                    push_or_mark_network(out, &mount.mount_point);
+                }
+            }
+        }
+
+        let gvfs_root = if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+            PathBuf::from(dir).join("gvfs")
+        } else {
+            let uid = unsafe { libc::getuid() };
+            PathBuf::from(format!("/run/user/{uid}/gvfs"))
+        };
+        if let Ok(entries) = std::fs::read_dir(&gvfs_root) {
+            let mut gvfs_dirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            gvfs_dirs.sort();
+            for dir in gvfs_dirs {
+                push_or_mark_network(out, &dir);
+            }
+        }
     }
 
     pub fn drive_roots() -> Vec<String> {

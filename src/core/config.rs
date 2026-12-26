@@ -1891,6 +1891,16 @@ mod tests {
             key_path: String::new(),
             accept_invalid_certs: true,
         });
+        cfg.remote_profiles.push(RemoteProfile {
+            name: "Office SMB".to_string(),
+            protocol: RemoteProtocol::Smb,
+            host: "192.168.1.10".to_string(),
+            port: 445,
+            username: r"WORKGROUP\alice".to_string(),
+            remote_dir: "/docs/2026".to_string(),
+            key_path: String::new(),
+            accept_invalid_certs: false,
+        });
         // 缺少 host 的殘缺項目不應被序列化或保留。
         cfg.remote_profiles.push(RemoteProfile {
             name: "Broken".to_string(),
@@ -1901,8 +1911,9 @@ mod tests {
         let text = cfg.serialize();
         assert!(!text.contains("password"));
         let parsed = Config::parse(&text);
-        assert_eq!(parsed.remote_profiles.len(), 2);
+        assert_eq!(parsed.remote_profiles.len(), 3);
         assert_eq!(parsed.remote_profiles[0], cfg.remote_profiles[0]);
         assert_eq!(parsed.remote_profiles[1], cfg.remote_profiles[1]);
+        assert_eq!(parsed.remote_profiles[2], cfg.remote_profiles[2]);
     }
 }

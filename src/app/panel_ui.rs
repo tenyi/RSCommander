@@ -261,17 +261,23 @@ fn render_path_bar(
         if prefs.show_drive_bar {
             let home = std::env::home_dir();
             for drive in drives {
-                let label = drive.root.trim_end_matches(['\\', '/']);
-                let label = if label.is_empty() { "/" } else { label };
-                // 掛載點只顯示最後一段名稱（例如 /Volumes/USB -> USB）。
-                let label = label
+                let trimmed = drive.root.trim_end_matches(['\\', '/']);
+                let fallback = if trimmed.is_empty() { "/" } else { trimmed };
+                // 掛載點只顯示最後一段名稱（例如 /Volumes/USB -> USB）；
+                // Linux GVFS SMB 掛載則精簡為 `server/share`。
+                let last = fallback
                     .rsplit(['/', '\\'])
                     .find(|s| !s.is_empty())
-                    .unwrap_or(label);
-                let (icon, label) = if home.as_deref() == Some(Path::new(&drive.root)) {
+                    .unwrap_or(fallback);
+                let gvfs_label = crate::core::smb_native::parse_gvfs_smb_dirname(last)
+                    .map(|g| format!("{}/{}", g.server, g.share));
+                let (icon, label): (Icon, &str) = if home.as_deref() == Some(Path::new(&drive.root))
+                {
                     (Icon::Folder, tr!("Home"))
+                } else if let Some(short) = gvfs_label.as_deref() {
+                    (Icon::Drive, short)
                 } else {
-                    (Icon::Drive, label)
+                    (Icon::Drive, last)
                 };
                 if skin::bar_button(ui, icons, Some(icon), label, Tone::Silver, label)
                     .on_hover_text(format!("{} ({})", drive.root, drive.kind))

@@ -313,7 +313,7 @@ impl Command {
             Command::CombineFiles => tr!("Combine Files"),
             Command::CommandHistory => tr!("Command history"),
             Command::TransferManager => tr!("Background Transfer Manager"),
-            Command::RemoteConnect => tr!("Remote Connections (FTP / SFTP)"),
+            Command::RemoteConnect => tr!("Remote Connections (FTP / SFTP / SMB)"),
             Command::RemoteDisconnect => tr!("Disconnect Remote Session"),
         }
     }
