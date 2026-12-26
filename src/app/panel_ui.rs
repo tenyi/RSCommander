@@ -2,14 +2,14 @@
 //!
 //! 繪製時只收集互動結果，全部畫完後才由 `App::panel_ui` 依序套用。
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use eframe::egui::{self, Align, Color32, Key, Layout, RichText, Stroke, TextStyle, Vec2};
 use egui_extras::{Column, TableBuilder, TableRow};
 
 use super::{
-    Action, App, InlineRenameEvent, InlineRenameState, LEFT, TabDragPayload, ThumbnailCache,
-    accent_blue, error_red, inline_rename_select_len, text_gray,
+    Action, App, FileDragPayload, InlineRenameEvent, InlineRenameState, LEFT, TabDragPayload,
+    ThumbnailCache, accent_blue, error_red, inline_rename_select_len, text_gray,
 };
 use crate::context_menu::{
     BackgroundMenuContext, ContextMenuAction, EntryMenuContext, PathMenuContext, TabMenuContext,
@@ -23,7 +23,7 @@ use crate::core::format::{
     format_attributes, format_datetime_with, format_size, format_size_short, format_size_with,
 };
 use crate::core::listing::{SortColumn, SortOrder};
-use crate::core::platform::DriveInfo;
+use crate::core::platform::{DriveInfo, strip_extended_prefix};
 use crate::core::split::is_combinable_file;
 use crate::icons::{Icon, IconSet, icon_for_extension};
 use crate::keymap::{Command, Keymap};
@@ -51,6 +51,130 @@ fn sort_header_label(
     }
 }
 
+/// 麵包屑區段的點擊導覽目標。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BreadcrumbTarget {
+    Fs(PathBuf),
+    Archive {
+        zip_path: PathBuf,
+        inner_dir: String,
+    },
+    Remote(String),
+}
+
+/// 路徑列中的單一麵包屑區段。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BreadcrumbSegment {
+    pub(crate) label: String,
+    pub(crate) target: BreadcrumbTarget,
+}
+
+/// 將本機路徑拆解為層級麵包屑區段（跨平台處理 Windows 磁碟機／UNC 與 Unix `/`）。
+fn fs_breadcrumb_segments(path: &Path) -> Vec<BreadcrumbSegment> {
+    let cleaned = PathBuf::from(strip_extended_prefix(&path.to_string_lossy()));
+    let mut out: Vec<BreadcrumbSegment> = Vec::new();
+    let mut acc = PathBuf::new();
+    let mut pending_prefix: Option<String> = None;
+
+    for comp in cleaned.components() {
+        match comp {
+            Component::Prefix(prefix) => {
+                acc.push(prefix.as_os_str());
+                pending_prefix = Some(prefix.as_os_str().to_string_lossy().into_owned());
+            }
+            Component::RootDir => {
+                acc.push(comp.as_os_str());
+                let label = if let Some(prefix) = pending_prefix.take() {
+                    format!("{prefix}\\")
+                } else {
+                    "/".to_string()
+                };
+                out.push(BreadcrumbSegment {
+                    label,
+                    target: BreadcrumbTarget::Fs(acc.clone()),
+                });
+            }
+            Component::Normal(part) => {
+                if let Some(prefix) = pending_prefix.take() {
+                    out.push(BreadcrumbSegment {
+                        label: prefix,
+                        target: BreadcrumbTarget::Fs(acc.clone()),
+                    });
+                }
+                acc.push(part);
+                out.push(BreadcrumbSegment {
+                    label: part.to_string_lossy().into_owned(),
+                    target: BreadcrumbTarget::Fs(acc.clone()),
+                });
+            }
+            Component::CurDir | Component::ParentDir => {}
+        }
+    }
+    if let Some(prefix) = pending_prefix.take() {
+        out.push(BreadcrumbSegment {
+            label: prefix,
+            target: BreadcrumbTarget::Fs(acc),
+        });
+    }
+    out
+}
+
+/// 依分頁目前位置（本機、封存檔、遠端或搜尋結果）產生麵包屑區段清單。
+pub(crate) fn breadcrumb_segments(tab: &Tab) -> Vec<BreadcrumbSegment> {
+    if let Some(feed) = &tab.search_feed {
+        return fs_breadcrumb_segments(&feed.root);
+    }
+    if let Some(rem) = &tab.remote {
+        let mut out = vec![BreadcrumbSegment {
+            label: rem.endpoint.clone(),
+            target: BreadcrumbTarget::Remote("/".to_string()),
+        }];
+        let mut acc = String::new();
+        for part in rem.remote_dir.split('/').filter(|s| !s.is_empty()) {
+            acc.push('/');
+            acc.push_str(part);
+            out.push(BreadcrumbSegment {
+                label: part.to_string(),
+                target: BreadcrumbTarget::Remote(acc.clone()),
+            });
+        }
+        return out;
+    }
+    if let Some(arch) = &tab.archive {
+        let mut out = arch
+            .zip_path
+            .parent()
+            .map(fs_breadcrumb_segments)
+            .unwrap_or_default();
+        let zip_name = arch
+            .zip_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "archive".to_string());
+        out.push(BreadcrumbSegment {
+            label: zip_name,
+            target: BreadcrumbTarget::Archive {
+                zip_path: arch.zip_path.clone(),
+                inner_dir: String::new(),
+            },
+        });
+        let mut acc = String::new();
+        for part in arch.inner_dir.split('/').filter(|s| !s.is_empty()) {
+            acc.push_str(part);
+            acc.push('/');
+            out.push(BreadcrumbSegment {
+                label: part.to_string(),
+                target: BreadcrumbTarget::Archive {
+                    zip_path: arch.zip_path.clone(),
+                    inner_dir: acc.clone(),
+                },
+            });
+        }
+        return out;
+    }
+    fs_breadcrumb_segments(&tab.path)
+}
+
 /// 繪製單一面板時各區塊共用的唯讀資訊。
 #[derive(Clone, Copy)]
 struct PanelView<'a> {
@@ -69,6 +193,8 @@ struct PanelOutput {
     menu_actions: Vec<ContextMenuAction>,
     inline_event: Option<InlineRenameEvent>,
     inline_drawn: bool,
+    measured_col_widths: Vec<(ColumnKind, f32)>,
+    header_drag_active: bool,
 }
 
 /// 分頁列：切換、關閉、新增與拖放分頁。
@@ -89,8 +215,12 @@ fn render_tab_bar(ui: &mut egui::Ui, view: PanelView<'_>, panel: &Panel, out: &m
     let new_tab_hint = keymap.hint(Command::NewTab);
     let bar = ui.horizontal_wrapped(|ui| {
         let tab_count = panel.tabs.len();
+        let can_reopen_closed = panel.can_reopen_closed_tab();
         for (idx, tab) in panel.tabs.iter().enumerate() {
             let mut title = tab.tab_title();
+            if tab.locked {
+                title.insert(0, '*');
+            }
             if !tab.filter.is_empty() {
                 title.push_str(" [*]");
             }
@@ -110,7 +240,7 @@ fn render_tab_bar(ui: &mut egui::Ui, view: PanelView<'_>, panel: &Panel, out: &m
                 tab_icon,
                 &title,
                 tone,
-                tab_count > 1,
+                tab_count > 1 && !tab.locked,
                 &close_tab_hint,
             );
             let tab_resp = tab_resp.interact(egui::Sense::drag());
@@ -146,7 +276,27 @@ fn render_tab_bar(ui: &mut egui::Ui, view: PanelView<'_>, panel: &Panel, out: &m
                     });
                 }
             }
-            if close {
+            if tab_resp.dnd_hover_payload::<FileDragPayload>().is_some()
+                && !tab.is_archive()
+                && !tab.is_remote()
+            {
+                ui.painter().rect_stroke(
+                    tab_resp.rect,
+                    3.0,
+                    egui::Stroke::new(2.0, accent_blue()),
+                    egui::StrokeKind::Inside,
+                );
+                if let Some(payload) = tab_resp.dnd_release_payload::<FileDragPayload>() {
+                    let is_move = ui.input(|i| i.modifiers.shift);
+                    actions.push(Action::DropFiles {
+                        target_panel: panel_idx,
+                        sources: payload.paths.clone(),
+                        dest_dir: tab.path.clone(),
+                        is_move,
+                    });
+                }
+            }
+            if close || (tab_resp.middle_clicked() && !tab_resp.dragged()) {
                 actions.push(Action::CloseTab {
                     panel: panel_idx,
                     idx,
@@ -169,6 +319,8 @@ fn render_tab_bar(ui: &mut egui::Ui, view: PanelView<'_>, panel: &Panel, out: &m
                         panel: panel_idx,
                         idx,
                         tab_count,
+                        is_locked: tab.locked,
+                        can_reopen_closed,
                     },
                 ) {
                     menu_actions.push(act);
@@ -200,12 +352,14 @@ fn render_tab_bar(ui: &mut egui::Ui, view: PanelView<'_>, panel: &Panel, out: &m
     }
 }
 
-/// 路徑列：上一層、歷程、磁碟機按鈕、路徑輸入框與檢視模式。
+/// 路徑列：上一層、歷程、磁碟機按鈕、麵包屑／路徑輸入框與檢視模式。
+#[allow(clippy::too_many_arguments)]
 fn render_path_bar(
     ui: &mut egui::Ui,
     view: PanelView<'_>,
     tab: &mut Tab,
     drives: &[DriveInfo],
+    editing_this_path: bool,
     focus_this_path: bool,
     out: &mut PanelOutput,
 ) {
@@ -305,40 +459,60 @@ fn render_path_bar(
         }
         let avail = (ui.available_width() - reserve).max(90.0);
         let in_archive_path = tab.is_archive();
-        let resp = skin::field_sized(
-            ui,
-            [avail, 21.0],
-            egui::TextEdit::singleline(&mut tab.path_input)
-                .font(TextStyle::Monospace)
-                .hint_text(tr!("Path - press Enter to go")),
-        );
-        if focus_this_path {
-            resp.request_focus();
-        }
-        if resp.clicked() || resp.has_focus() || resp.secondary_clicked() {
-            actions.push(Action::ActivatePanel(panel_idx));
-        }
-        resp.context_menu(|ui| {
-            if let Some(act) = render_path_menu(
+        if editing_this_path {
+            let path_edit_id = ui.make_persistent_id(("path_bar_edit", panel_idx));
+            let resp = skin::field_sized(
                 ui,
-                icons,
-                PathMenuContext {
-                    panel: panel_idx,
-                    in_archive: in_archive_path,
-                },
-            ) {
-                menu_actions.push(act);
+                [avail, 21.0],
+                egui::TextEdit::singleline(&mut tab.path_input)
+                    .id(path_edit_id)
+                    .font(TextStyle::Monospace)
+                    .hint_text(tr!("Path - press Enter to go")),
+            );
+            if focus_this_path {
+                resp.request_focus();
+                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), path_edit_id) {
+                    let len = tab.path_input.chars().count();
+                    state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::two(
+                            egui::text::CCursor::new(0),
+                            egui::text::CCursor::new(len),
+                        )));
+                    state.store(ui.ctx(), path_edit_id);
+                }
             }
-        });
-        if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-            actions.push(Action::NavigateText {
-                panel: panel_idx,
-                text: tab.path_input.clone(),
+            if resp.clicked() || resp.has_focus() || resp.secondary_clicked() {
+                actions.push(Action::ActivatePanel(panel_idx));
+            }
+            resp.context_menu(|ui| {
+                if let Some(act) = render_path_menu(
+                    ui,
+                    icons,
+                    PathMenuContext {
+                        panel: panel_idx,
+                        in_archive: in_archive_path,
+                    },
+                ) {
+                    menu_actions.push(act);
+                }
             });
-        }
-        if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
-            tab.path_input = tab.display_path();
-            resp.surrender_focus();
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                actions.push(Action::NavigateText {
+                    panel: panel_idx,
+                    text: tab.path_input.clone(),
+                });
+                actions.push(Action::EndPathEdit(panel_idx));
+            } else if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                tab.path_input = tab.display_path();
+                resp.surrender_focus();
+                actions.push(Action::EndPathEdit(panel_idx));
+            } else if !focus_this_path && resp.lost_focus() {
+                tab.path_input = tab.display_path();
+                actions.push(Action::EndPathEdit(panel_idx));
+            }
+        } else {
+            render_breadcrumb_bar(ui, view, tab, avail, in_archive_path, actions, menu_actions);
         }
         if is_remote_tab {
             let disconnect_tip = keymap.hint(Command::RemoteDisconnect);
@@ -388,6 +562,186 @@ fn render_path_bar(
     });
 }
 
+/// 麵包屑路徑列：可點擊每一層路徑直接切換目錄；點擊空白區切換成文字輸入模式。
+fn render_breadcrumb_bar(
+    ui: &mut egui::Ui,
+    view: PanelView<'_>,
+    tab: &Tab,
+    avail: f32,
+    in_archive_path: bool,
+    actions: &mut Vec<Action>,
+    menu_actions: &mut Vec<ContextMenuAction>,
+) {
+    let PanelView {
+        panel_idx, icons, ..
+    } = view;
+    let display = tab.display_path();
+    let (bar_rect, bar_resp) = ui.allocate_exact_size(Vec2::new(avail, 21.0), egui::Sense::click());
+    bar_resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::GenericContainer, ui.is_enabled(), &display)
+    });
+    let visuals = ui.visuals();
+    let bg = visuals.extreme_bg_color;
+    let border = visuals.widgets.noninteractive.bg_stroke;
+    let text_color = visuals.text_color();
+    let hover_fill = visuals.widgets.hovered.weak_bg_fill;
+    ui.painter()
+        .rect(bar_rect, 3.0, bg, border, egui::StrokeKind::Inside);
+
+    let segments = breadcrumb_segments(tab);
+    let inner_rect = bar_rect.shrink2(Vec2::new(4.0, 1.0));
+    let font_id = TextStyle::Monospace.resolve(ui.style());
+    let sep_color = text_gray();
+
+    // 量測各區段寬度；若放不下則省略前段中間部分（保留首段 + "..." + 尾段）。
+    let seg_widths: Vec<f32> = segments
+        .iter()
+        .map(|seg| {
+            let w = ui.fonts_mut(|f| {
+                f.layout_no_wrap(seg.label.clone(), font_id.clone(), text_color)
+                    .size()
+                    .x
+            });
+            w + 8.0
+        })
+        .collect();
+    let sep_w = 12.0_f32;
+    let total_w: f32 =
+        seg_widths.iter().sum::<f32>() + sep_w * seg_widths.len().saturating_sub(1) as f32;
+    let mut visible_indices: Vec<Option<usize>> = Vec::new();
+    if total_w <= inner_rect.width() || segments.len() <= 2 {
+        for i in 0..segments.len() {
+            visible_indices.push(Some(i));
+        }
+    } else {
+        // 保留第一段、省略號與盡可能多的尾端區段。
+        let ellipsis_w = 24.0 + sep_w;
+        let mut used = seg_widths[0] + sep_w + ellipsis_w;
+        let mut tail: Vec<usize> = Vec::new();
+        for i in (1..segments.len()).rev() {
+            let need = seg_widths[i] + if tail.is_empty() { 0.0 } else { sep_w };
+            if used + need <= inner_rect.width() || tail.is_empty() {
+                used += need;
+                tail.push(i);
+            } else {
+                break;
+            }
+        }
+        tail.reverse();
+        visible_indices.push(Some(0));
+        if tail.first().copied().unwrap_or(1) > 1 {
+            visible_indices.push(None); // 省略號
+        }
+        for i in tail {
+            visible_indices.push(Some(i));
+        }
+    }
+
+    let mut segment_clicked = false;
+    let mut segment_right_clicked = false;
+    let mut x = inner_rect.left();
+    let y_range = inner_rect.top()..=inner_rect.bottom();
+    let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner_rect));
+    child_ui.shrink_clip_rect(inner_rect);
+    for (pos, entry) in visible_indices.iter().enumerate() {
+        if pos > 0 {
+            let sep_rect = egui::Rect::from_x_y_ranges(x..=(x + sep_w), y_range.clone());
+            child_ui.painter().text(
+                sep_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                ">",
+                font_id.clone(),
+                sep_color,
+            );
+            x += sep_w;
+        }
+        match *entry {
+            None => {
+                let ell_rect = egui::Rect::from_x_y_ranges(x..=(x + 22.0), y_range.clone());
+                child_ui.painter().text(
+                    ell_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "...",
+                    font_id.clone(),
+                    sep_color,
+                );
+                x += 22.0;
+            }
+            Some(seg_idx) => {
+                let seg = &segments[seg_idx];
+                let w = seg_widths[seg_idx].min((inner_rect.right() - x).max(16.0));
+                let seg_rect = egui::Rect::from_x_y_ranges(x..=(x + w), y_range.clone());
+                let seg_id = child_ui.make_persistent_id(("breadcrumb_seg", panel_idx, seg_idx));
+                let seg_resp = child_ui.interact(seg_rect, seg_id, egui::Sense::click());
+                seg_resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, child_ui.is_enabled(), &seg.label)
+                });
+                if seg_resp.hovered() {
+                    child_ui.painter().rect_filled(seg_rect, 2.5, hover_fill);
+                    child_ui
+                        .ctx()
+                        .set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                let galley = child_ui.fonts_mut(|f| {
+                    f.layout_no_wrap(seg.label.clone(), font_id.clone(), text_color)
+                });
+                let text_pos = egui::pos2(
+                    seg_rect.left() + 4.0,
+                    seg_rect.center().y - galley.size().y * 0.5,
+                );
+                child_ui
+                    .painter()
+                    .with_clip_rect(seg_rect)
+                    .galley(text_pos, galley, text_color);
+                if seg_resp.clicked() {
+                    segment_clicked = true;
+                    actions.push(Action::NavigateBreadcrumb {
+                        panel: panel_idx,
+                        target: seg.target.clone(),
+                    });
+                }
+                if seg_resp.secondary_clicked() {
+                    segment_right_clicked = true;
+                    actions.push(Action::ActivatePanel(panel_idx));
+                }
+                seg_resp.context_menu(|ui| {
+                    if let Some(act) = render_path_menu(
+                        ui,
+                        icons,
+                        PathMenuContext {
+                            panel: panel_idx,
+                            in_archive: in_archive_path,
+                        },
+                    ) {
+                        menu_actions.push(act);
+                    }
+                });
+                x += w;
+            }
+        }
+    }
+
+    if !segment_clicked && bar_resp.clicked() {
+        actions.push(Action::BeginPathEdit(panel_idx));
+    }
+    if !segment_right_clicked && bar_resp.secondary_clicked() {
+        actions.push(Action::ActivatePanel(panel_idx));
+    }
+    let bar_resp = bar_resp.on_hover_text(tr!("Click empty space to edit path"));
+    bar_resp.context_menu(|ui| {
+        if let Some(act) = render_path_menu(
+            ui,
+            icons,
+            PathMenuContext {
+                panel: panel_idx,
+                in_archive: in_archive_path,
+            },
+        ) {
+            menu_actions.push(act);
+        }
+    });
+}
+
 /// 縮圖卡片尺寸。
 const THUMB_CELL_W: f32 = 108.0;
 const THUMB_CELL_H: f32 = 104.0;
@@ -399,19 +753,21 @@ struct FileListView<'a> {
     tab: &'a Tab,
     bg_ctx: BackgroundMenuContext,
     table_id: &'static str,
+    col_widths_revision: u64,
+    settings_preview_key: Option<u64>,
     table_height: f32,
     pending_scroll: Option<f32>,
     marked_color: Color32,
     normal_color: Color32,
 }
 
-/// 縮圖網格檢視；回傳本幀的垂直捲動位置。
+/// 縮圖網格檢視；回傳 `(本幀垂直捲動位置, 每頁翻頁項目數, 每列網格欄數)`。
 fn render_thumbnail_grid(
     ui: &mut egui::Ui,
     list: &FileListView<'_>,
     thumbnails: &mut ThumbnailCache,
     out: &mut PanelOutput,
-) -> f32 {
+) -> (f32, usize, usize) {
     let FileListView {
         view,
         tab,
@@ -486,7 +842,10 @@ fn render_thumbnail_grid(
             }
         });
     }
-    latest_scroll_y
+    let pitch = THUMB_CELL_H + spacing;
+    let visible_grid_rows = (table_height / pitch).floor().max(1.0) as usize;
+    let page_step = (visible_grid_rows * cols).max(1);
+    (latest_scroll_y, page_step, cols)
 }
 
 /// 縮圖網格中的單張卡片。
@@ -519,8 +878,28 @@ fn render_thumbnail_card(
     let in_search_feed = bg_ctx.in_search_feed;
     let is_cursor = idx == cursor;
     let is_selected = selected.contains(&entry.path);
-    let (card_rect, resp) =
-        ui.allocate_exact_size(Vec2::new(THUMB_CELL_W, THUMB_CELL_H), egui::Sense::click());
+    let (card_rect, resp) = ui.allocate_exact_size(
+        Vec2::new(THUMB_CELL_W, THUMB_CELL_H),
+        egui::Sense::click_and_drag(),
+    );
+    // 檔案拖曳來源（本機一般項目）。
+    if !entry.is_parent()
+        && !in_archive
+        && !tab.is_remote()
+        && resp.drag_started_by(egui::PointerButton::Primary)
+    {
+        let paths = if selected.contains(&entry.path) {
+            tab.target_paths()
+        } else {
+            vec![entry.path.clone()]
+        };
+        if !paths.is_empty() {
+            resp.dnd_set_drag_payload(FileDragPayload {
+                source_panel: panel_idx,
+                paths,
+            });
+        }
+    }
     let painter = ui.painter();
     if is_cursor {
         painter.add(skin::selection_shape(card_rect));
@@ -538,6 +917,29 @@ fn render_thumbnail_card(
             4.0,
             Color32::from_rgba_unmultiplied(128, 128, 128, 32),
         );
+    }
+    // 資料夾卡片作為檔案拖放目標。
+    if entry.is_dir_like()
+        && !entry.is_parent()
+        && !in_archive
+        && !tab.is_remote()
+        && resp.dnd_hover_payload::<FileDragPayload>().is_some()
+    {
+        painter.rect_stroke(
+            card_rect,
+            4.0,
+            Stroke::new(2.0, accent_blue()),
+            egui::StrokeKind::Inside,
+        );
+        if let Some(payload) = resp.dnd_release_payload::<FileDragPayload>() {
+            let is_move = ui.input(|i| i.modifiers.shift);
+            out.actions.push(Action::DropFiles {
+                target_panel: panel_idx,
+                sources: payload.paths.clone(),
+                dest_dir: entry.path.clone(),
+                is_move,
+            });
+        }
     }
     // 縮圖或大圖示區域
     let preview_area = egui::Rect::from_min_size(
@@ -596,9 +998,17 @@ fn render_thumbnail_card(
             .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
     );
     child_ui.add(egui::Label::new(RichText::new(&entry.name).small().color(text_color)).truncate());
-    let toggle_click = resp.ctx.input(|i| i.modifiers.command || i.modifiers.ctrl);
+    let (toggle_click, shift_click) = resp
+        .ctx
+        .input(|i| (i.modifiers.command || i.modifiers.ctrl, i.modifiers.shift));
     if resp.clicked() {
-        if toggle_click {
+        if shift_click {
+            out.actions.push(Action::RowRangeSelected {
+                panel: panel_idx,
+                idx,
+                additive: toggle_click,
+            });
+        } else if toggle_click {
             out.actions.push(Action::RowToggled {
                 panel: panel_idx,
                 idx,
@@ -612,6 +1022,12 @@ fn render_thumbnail_card(
             });
         }
     }
+    if resp.middle_clicked() {
+        out.actions.push(Action::MiddleClickRow {
+            panel: panel_idx,
+            idx,
+        });
+    }
     if resp.secondary_clicked() {
         if entry.is_parent() {
             out.actions.push(Action::ActivatePanel(panel_idx));
@@ -622,7 +1038,7 @@ fn render_thumbnail_card(
             });
         }
     }
-    if resp.double_clicked() && !prefs.single_click_open && !toggle_click {
+    if resp.double_clicked() && !prefs.single_click_open && !toggle_click && !shift_click {
         out.actions.push(Action::RowActivated {
             panel: panel_idx,
             idx,
@@ -663,18 +1079,20 @@ fn render_thumbnail_card(
     }
 }
 
-/// 完整或精簡表格檢視；回傳本幀的垂直捲動位置。
+/// 完整或精簡表格檢視；回傳 `(本幀垂直捲動位置, 每頁可視列數)`。
 fn render_file_table(
     ui: &mut egui::Ui,
     list: &FileListView<'_>,
     inline_rename: &mut Option<InlineRenameState>,
     out: &mut PanelOutput,
-) -> f32 {
+) -> (f32, usize) {
     let FileListView {
         view,
         tab,
         bg_ctx,
         table_id,
+        col_widths_revision,
+        settings_preview_key,
         pending_scroll,
         ..
     } = *list;
@@ -698,20 +1116,22 @@ fn render_file_table(
     } else {
         prefs.visible_columns()
     };
-    let col_widths_key: Vec<(ColumnKind, u32)> = active_cols
-        .iter()
-        .map(|&c| (c, prefs.col_width(c).round() as u32))
-        .collect();
     // 表格畫在不向父層回報尺寸的子 Ui：欄寬加總超過面板時裁切，
     // 避免可調整寬度的左面板被內容撐寬、把右面板擠掉。
     let table_area = ui.available_rect_before_wrap();
     let mut table_ui = ui.new_child(egui::UiBuilder::new().max_rect(table_area));
     table_ui.shrink_clip_rect(table_area);
     let mut builder = TableBuilder::new(&mut table_ui)
-        .id_salt((table_id, view_mode, col_widths_key))
+        .id_salt((
+            table_id,
+            view_mode,
+            active_cols.as_slice(),
+            col_widths_revision,
+            settings_preview_key,
+        ))
         .striped(prefs.striped_rows)
         .resizable(true)
-        .sense(egui::Sense::click())
+        .sense(egui::Sense::click_and_drag())
         .cell_layout(Layout::left_to_right(Align::Center))
         .auto_shrink(egui::Vec2b::new(false, false))
         // Name 欄不可拖曳：egui_extras 每幀會把非 resizable 的 remainder
@@ -744,17 +1164,21 @@ fn render_file_table(
             ),
         )
     };
+    let mut measured_widths: Vec<(ColumnKind, f32)> = Vec::with_capacity(active_cols.len());
     let scroll_out = builder
         .header(20.0, |mut header| {
             let mut sort_header_col = |header: &mut TableRow<'_, '_>,
                                        label: &str,
-                                       col: SortColumn| {
+                                       col: SortColumn|
+             -> f32 {
                 let text = sort_header_label(label, col, sort_col, sort_order);
                 let is_active = col == sort_col;
                 let mut inner_clicked = false;
+                let mut outer_width = 0.0_f32;
                 let (_, cell_resp) = header.col(|ui| {
                     let rect = ui.max_rect();
                     let paint_rect = header_outer_rect(ui, rect);
+                    outer_width = paint_rect.width();
                     // 先只依文字寬度配置無互動佔位，讓表格雙擊分隔線自動調寬時不會被整格寬度撐住。
                     let galley = egui::WidgetText::from(RichText::new(&text).strong()).into_galley(
                         ui,
@@ -804,25 +1228,32 @@ fn render_file_table(
                         column: col,
                     });
                 }
+                outer_width
             };
-            sort_header_col(&mut header, tr!("Name"), SortColumn::Name);
+            let _ = sort_header_col(&mut header, tr!("Name"), SortColumn::Name);
             for &col in &active_cols {
                 match col {
                     ColumnKind::Ext => {
-                        sort_header_col(&mut header, tr!("Ext"), SortColumn::Ext);
+                        let w = sort_header_col(&mut header, tr!("Ext"), SortColumn::Ext);
+                        measured_widths.push((col, w));
                     }
                     ColumnKind::Size => {
-                        sort_header_col(&mut header, tr!("Size"), SortColumn::Size);
+                        let w = sort_header_col(&mut header, tr!("Size"), SortColumn::Size);
+                        measured_widths.push((col, w));
                     }
                     ColumnKind::Date => {
-                        sort_header_col(&mut header, tr!("Date"), SortColumn::Date);
+                        let w = sort_header_col(&mut header, tr!("Date"), SortColumn::Date);
+                        measured_widths.push((col, w));
                     }
                     ColumnKind::Attr => {
+                        let mut attr_w = 0.0_f32;
                         header.col(|ui| {
                             let paint_rect = header_outer_rect(ui, ui.max_rect());
+                            attr_w = paint_rect.width();
                             ui.painter().add(skin::header_shape(paint_rect));
                             ui.add(egui::Label::new(RichText::new(tr!("Attr")).strong()));
                         });
+                        measured_widths.push((col, attr_w));
                     }
                 }
             }
@@ -856,7 +1287,19 @@ fn render_file_table(
             }
         });
     }
-    latest_scroll_y
+    let visible_rows = (body_rect.height() / row_height.max(1.0)).floor().max(1.0) as usize;
+    let pointer_in_header_or_table = ui.input(|i| {
+        i.pointer.primary_down()
+            && i.pointer
+                .press_origin()
+                .is_some_and(|p| table_area.expand(6.0).contains(p))
+    });
+    let width_changed_from_prefs = measured_widths
+        .iter()
+        .any(|&(col, w)| (w - prefs.col_width(col)).abs() > 1.5);
+    out.measured_col_widths = measured_widths;
+    out.header_drag_active = pointer_in_header_or_table && width_changed_from_prefs;
+    (latest_scroll_y, visible_rows)
 }
 
 /// 表格中的單一檔案列：各欄內容、點擊與右鍵選單。
@@ -936,7 +1379,13 @@ fn render_file_row(
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let text = if entry.is_dir() {
-                            "<DIR>".to_string()
+                            if !entry.is_parent()
+                                && let Some(&bytes) = tab.dir_sizes.get(&entry.path)
+                            {
+                                format_size_with(bytes, prefs.size_format)
+                            } else {
+                                "<DIR>".to_string()
+                            }
                         } else {
                             format_size_with(entry.size, prefs.size_format)
                         };
@@ -977,12 +1426,59 @@ fn render_file_row(
 
     let response = row.response();
     if !is_editing_this_row {
-        // Ctrl／Cmd 按住點擊：切換該列選取（非連續多選）。
-        let toggle_click = response
+        // 檔案拖曳起拖（僅限本機非 `..` 項目）。
+        if !entry.is_parent()
+            && !in_archive
+            && !tab.is_remote()
+            && response.drag_started_by(egui::PointerButton::Primary)
+        {
+            let paths = if selected.contains(&entry.path) {
+                tab.target_paths()
+            } else {
+                vec![entry.path.clone()]
+            };
+            if !paths.is_empty() {
+                response.dnd_set_drag_payload(FileDragPayload {
+                    source_panel: panel_idx,
+                    paths,
+                });
+            }
+        }
+        // 子資料夾列作為拖放目標（先於面板層級接收放下）。
+        if entry.is_dir_like()
+            && !entry.is_parent()
+            && !in_archive
+            && !tab.is_remote()
+            && response.dnd_hover_payload::<FileDragPayload>().is_some()
+        {
+            response.ctx.debug_painter().rect_stroke(
+                response.rect,
+                2.0,
+                Stroke::new(2.0, accent_blue()),
+                egui::StrokeKind::Inside,
+            );
+            if let Some(payload) = response.dnd_release_payload::<FileDragPayload>() {
+                let is_move = response.ctx.input(|i| i.modifiers.shift);
+                out.actions.push(Action::DropFiles {
+                    target_panel: panel_idx,
+                    sources: payload.paths.clone(),
+                    dest_dir: entry.path.clone(),
+                    is_move,
+                });
+            }
+        }
+        // Shift 點擊：連續區間選取；Ctrl／Cmd 點擊：切換該列選取（非連續多選）。
+        let (toggle_click, shift_click) = response
             .ctx
-            .input(|i| i.modifiers.command || i.modifiers.ctrl);
+            .input(|i| (i.modifiers.command || i.modifiers.ctrl, i.modifiers.shift));
         if response.clicked() {
-            if toggle_click {
+            if shift_click {
+                out.actions.push(Action::RowRangeSelected {
+                    panel: panel_idx,
+                    idx,
+                    additive: toggle_click,
+                });
+            } else if toggle_click {
                 out.actions.push(Action::RowToggled {
                     panel: panel_idx,
                     idx,
@@ -1000,6 +1496,12 @@ fn render_file_row(
                 });
             }
         }
+        if response.middle_clicked() {
+            out.actions.push(Action::MiddleClickRow {
+                panel: panel_idx,
+                idx,
+            });
+        }
         if response.secondary_clicked() {
             if entry.is_parent() {
                 out.actions.push(Action::ActivatePanel(panel_idx));
@@ -1010,7 +1512,7 @@ fn render_file_row(
                 });
             }
         }
-        if response.double_clicked() && !prefs.single_click_open && !toggle_click {
+        if response.double_clicked() && !prefs.single_click_open && !toggle_click && !shift_click {
             out.actions.push(Action::RowActivated {
                 panel: panel_idx,
                 idx,
@@ -1133,6 +1635,79 @@ fn render_name_cell(
     }
 }
 
+/// 內嵌非阻斷式即時快速篩選列（`Ctrl+S`）：輸入即過濾，`Enter` 回到列表、`Esc` 清空並關閉。
+fn render_quick_filter_bar(
+    ui: &mut egui::Ui,
+    panel_idx: usize,
+    tab: &Tab,
+    focus_filter: bool,
+    out: &mut PanelOutput,
+) {
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.set_min_height(22.0);
+        ui.add(egui::Label::new(
+            RichText::new(tr!("Filter:"))
+                .small()
+                .strong()
+                .color(accent_blue()),
+        ));
+        let mut buf = tab.filter.clone();
+        let edit_id = ui.make_persistent_id(("quick_filter_input", panel_idx));
+        let avail_w = (ui.available_width() - 62.0).max(80.0);
+        let resp = skin::field_sized(
+            ui,
+            [avail_w, 20.0],
+            egui::TextEdit::singleline(&mut buf)
+                .id(edit_id)
+                .font(TextStyle::Monospace)
+                .hint_text(tr!("Type to filter (Esc clears)...")),
+        );
+        if focus_filter {
+            resp.request_focus();
+        }
+        if resp.clicked() || resp.has_focus() {
+            out.actions.push(Action::ActivatePanel(panel_idx));
+        }
+        if buf != tab.filter {
+            out.actions.push(Action::SetQuickFilter {
+                panel: panel_idx,
+                mask: buf,
+            });
+        }
+        if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+            resp.surrender_focus();
+            out.actions.push(Action::CloseQuickFilter {
+                panel: panel_idx,
+                clear: true,
+            });
+        } else if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            resp.surrender_focus();
+            if tab.filter.trim().is_empty() {
+                out.actions.push(Action::CloseQuickFilter {
+                    panel: panel_idx,
+                    clear: false,
+                });
+            }
+        }
+        if !tab.filter.is_empty() && skin::small_button(ui, tr!("Clear")).clicked() {
+            out.actions.push(Action::SetQuickFilter {
+                panel: panel_idx,
+                mask: String::new(),
+            });
+        }
+        if skin::small_button(ui, "x")
+            .on_hover_text(tr!("Close quick filter (Esc)"))
+            .clicked()
+        {
+            out.actions.push(Action::CloseQuickFilter {
+                panel: panel_idx,
+                clear: true,
+            });
+        }
+    });
+}
+
 /// 狀態列：錯誤或項目統計、快速搜尋字串與剩餘空間。
 fn render_status_strip(ui: &mut egui::Ui, tab: &Tab, quick_search: &str) {
     let quick_search_active = !quick_search.is_empty();
@@ -1190,7 +1765,25 @@ impl App {
         let focus_this_path = self.focus_path_input == Some(panel_idx);
         if focus_this_path {
             self.focus_path_input = None;
+            self.editing_path = Some(panel_idx);
         }
+        let editing_this_path = self.editing_path == Some(panel_idx);
+        let quick_filter_open = self.quick_filter_open[panel_idx];
+        let focus_this_filter = self.focus_quick_filter == Some(panel_idx);
+        if focus_this_filter {
+            self.focus_quick_filter = None;
+        }
+        let col_widths_revision = self.col_widths_revision[panel_idx];
+        let settings_preview_key =
+            matches!(self.modal, Some(super::Modal::Settings(_))).then(|| {
+                let mut h = 0u64;
+                for c in ColumnKind::DEFAULT_ORDER {
+                    h = h
+                        .wrapping_mul(131)
+                        .wrapping_add(prefs.col_width(c).round() as u64);
+                }
+                h
+            });
 
         let view_mode = self.effective_view_mode(panel_idx);
         {
@@ -1217,12 +1810,21 @@ impl App {
             // Drive buttons, history and path box
             // 面板太窄時換行，避免整列的最小寬度撐寬左面板或被右側視窗邊緣裁掉。
             let tab = panel.active_tab_mut();
-            render_path_bar(ui, view, tab, &drives, focus_this_path, &mut out);
+            render_path_bar(
+                ui,
+                view,
+                tab,
+                &drives,
+                editing_this_path,
+                focus_this_path,
+                &mut out,
+            );
 
             ui.add_space(1.0);
 
-            // File table. Reserve space for the status strip first.
-            let status_height = 20.0;
+            // File table. Reserve space for the quick filter bar (when open) and status strip first.
+            let filter_height = if quick_filter_open { 28.0 } else { 0.0 };
+            let status_height = 20.0 + filter_height;
             let table_height = (ui.available_height() - status_height).max(80.0);
             let need_scroll = tab.scroll_to_cursor;
             let pending_scroll = tab.pending_scroll_offset_y.take();
@@ -1244,6 +1846,8 @@ impl App {
                 } else {
                     "file_table_right"
                 },
+                col_widths_revision,
+                settings_preview_key,
                 table_height,
                 pending_scroll,
                 marked_color,
@@ -1251,27 +1855,73 @@ impl App {
                 normal_color: ui.visuals().text_color(),
             };
             let mut latest_scroll_y = tab.scroll_offset_y;
+            let mut latest_page_step = 20usize;
+            let mut latest_grid_cols = 1usize;
 
-            ui.allocate_ui_with_layout(
+            let list_resp = ui.allocate_ui_with_layout(
                 Vec2::new(ui.available_width(), table_height),
                 Layout::top_down(Align::Min),
                 |ui| {
                     // 檔名等文字不可選取，點擊才會落到整列（選取檔案）而不是開始選文字。
                     ui.style_mut().interaction.selectable_labels = false;
-                    latest_scroll_y = if view_mode == ViewMode::Thumbnails {
-                        render_thumbnail_grid(ui, &list, thumbnails, &mut out)
+                    if view_mode == ViewMode::Thumbnails {
+                        let (scroll_y, page_step, cols) =
+                            render_thumbnail_grid(ui, &list, thumbnails, &mut out);
+                        latest_scroll_y = scroll_y;
+                        latest_page_step = page_step;
+                        latest_grid_cols = cols;
                     } else {
-                        render_file_table(ui, &list, inline_rename, &mut out)
-                    };
+                        let (scroll_y, visible_rows) =
+                            render_file_table(ui, &list, inline_rename, &mut out);
+                        latest_scroll_y = scroll_y;
+                        latest_page_step = visible_rows;
+                        latest_grid_cols = 1;
+                    }
                 },
             );
+            // 面板區域兜底接收檔案拖放（放開在空白區或非資料夾列時複製／移動至本面板目錄）。
+            let list_rect = list_resp.response.rect;
+            if !tab.is_archive()
+                && !tab.is_remote()
+                && ui.rect_contains_pointer(list_rect)
+                && egui::DragAndDrop::has_payload_of_type::<FileDragPayload>(ui.ctx())
+            {
+                let same_source = egui::DragAndDrop::payload::<FileDragPayload>(ui.ctx())
+                    .is_some_and(|p| p.source_panel == panel_idx);
+                if !same_source {
+                    ui.painter().rect_stroke(
+                        list_rect,
+                        3.0,
+                        Stroke::new(2.0, accent_blue()),
+                        egui::StrokeKind::Inside,
+                    );
+                    if ui.input(|i| i.pointer.any_released())
+                        && let Some(payload) =
+                            egui::DragAndDrop::take_payload::<FileDragPayload>(ui.ctx())
+                    {
+                        let is_move = ui.input(|i| i.modifiers.shift);
+                        out.actions.push(Action::DropFiles {
+                            target_panel: panel_idx,
+                            sources: payload.paths.clone(),
+                            dest_dir: tab.path.clone(),
+                            is_move,
+                        });
+                    }
+                }
+            }
             tab.scroll_offset_y = latest_scroll_y;
             if need_scroll {
                 tab.scroll_to_cursor = false;
             }
 
+            if quick_filter_open {
+                render_quick_filter_bar(ui, panel_idx, tab, focus_this_filter, &mut out);
+            }
+
             // Status strip
             render_status_strip(ui, tab, &quick_search);
+            self.panel_page_step[panel_idx] = latest_page_step.max(1);
+            self.panel_grid_cols[panel_idx] = latest_grid_cols.max(1);
         }
 
         let PanelOutput {
@@ -1279,7 +1929,18 @@ impl App {
             menu_actions,
             mut inline_event,
             inline_drawn,
+            measured_col_widths,
+            header_drag_active,
         } = out;
+        // 偵測表頭欄位分隔線拖曳結束後，將調整後的欄寬持久化並同步到另一面板。
+        if header_drag_active {
+            self.col_drag_active[panel_idx] = true;
+        } else if self.col_drag_active[panel_idx] && !ui.input(|i| i.pointer.primary_down()) {
+            self.col_drag_active[panel_idx] = false;
+            if !measured_col_widths.is_empty() {
+                self.commit_dragged_column_widths(panel_idx, &measured_col_widths);
+            }
+        }
         // 編輯列未被繪製（例如捲出可視範圍）時輸入框收不到 Enter／Esc／失焦，
         // 而鍵盤又被編輯狀態擋下；連續兩幀未繪製即視同失焦提交，避免卡死。
         // （容許一幀是因為剛觸發時列可能尚未完成版面配置。）

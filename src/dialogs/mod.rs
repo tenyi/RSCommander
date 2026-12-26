@@ -1,6 +1,7 @@
 //! 從 `app` 拆出的對話框：每個子模組包含一組對話框的狀態、繪製與背景工作。
 
 pub(crate) mod archive;
+pub(crate) mod attrs;
 pub(crate) mod checksum;
 pub(crate) mod compare;
 pub(crate) mod differences;

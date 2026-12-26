@@ -22,6 +22,7 @@ use crate::core::archive::{
     detect_archive_format, inner_path_from_entry, is_archive_file, list_archive_directory,
     read_archive_entry, set_external_archive_tools,
 };
+use crate::core::attrs::{self, AttrChange};
 use crate::core::checksum::{
     ChecksumAlgo, ChecksumCreateReport, ChecksumError, ChecksumOutput, ChecksumVerifyReport,
     create_checksums_controlled, default_checksum_path, is_checksum_file,
@@ -41,7 +42,7 @@ use crate::core::format::{
     display_path, format_attributes, format_datetime, format_size, format_size_short,
 };
 use crate::core::listing::{SortColumn, SortOrder};
-use crate::core::ops::{self, ConflictPolicy, JobProgress, OpError, OpReport};
+use crate::core::ops::{self, ConflictPolicy, JobProgress, LinkKind, OpError, OpReport};
 use crate::core::platform::{self, DriveInfo, path_key, same_path};
 #[cfg(not(test))]
 use crate::core::platform::{clipboard_clear, clipboard_read_paths, clipboard_write_paths};
@@ -61,11 +62,15 @@ use crate::core::split::{
 use crate::core::sync::{
     SyncAction, SyncProgress, SyncTask, execute_sync_controlled, validate_sync_roots,
 };
+use crate::core::undo::{UndoEntry, UndoStack};
 use crate::core::watch::DirWatcher;
 use crate::core::wincmd;
 use crate::dialogs::archive::{
     ArchivePasswordDialog, ExtractDialog, PackDialog, archive_folder_stem, needs_archive_password,
     render_archive_password_dialog, render_extract_dialog, render_pack_dialog,
+};
+use crate::dialogs::attrs::{
+    ChangeAttrsDialog, CreateLinkDialog, render_change_attrs_dialog, render_create_link_dialog,
 };
 use crate::dialogs::checksum::{
     CreateChecksumDialog, VerifyChecksumDialog, render_create_checksum_dialog,
@@ -86,9 +91,9 @@ use crate::dialogs::remote::{
     render_remote_transfer_dialog,
 };
 use crate::dialogs::simple::{
-    CommandHistoryDialog, DrivesDialog, MessageDialog, QuickFilterDialog, SelectMaskDialog,
+    CommandHistoryDialog, DrivesDialog, MessageDialog, SelectMaskDialog,
     render_command_history_dialog, render_drives_dialog, render_message_dialog,
-    render_quick_filter_dialog, render_select_mask_dialog,
+    render_select_mask_dialog,
 };
 use crate::dialogs::split::{
     CombineDialog, SplitDialog, render_combine_dialog, render_split_dialog,
@@ -685,6 +690,10 @@ pub struct App {
     config_fallback: bool,
     /// 背景中的「計算佔用空間」結果（檔案數、位元組）。
     space_calc: Option<mpsc::Receiver<Result<(u64, u64), String>>>,
+    /// 背景資料夾大小計算頻道（Space / Alt+Shift+Enter），每算完一個資料夾即時寫入 Size 欄。
+    dir_size_rx: Option<mpsc::Receiver<DirSizeEvent>>,
+    /// 背景 Branch View（Ctrl+B）子資料夾掃描頻道。
+    branch_view_rx: Option<mpsc::Receiver<BranchViewResult>>,
     /// 啟動時設定檔存在但無法讀取：關閉時不自動覆寫它。
     config_load_failed: bool,
     drives: Vec<DriveInfo>,
@@ -755,10 +764,32 @@ pub struct App {
     drive_watcher: Option<Receiver<Vec<DriveInfo>>>,
     /// 左／右面板各自的檢視模式（Full / Brief / Thumbnails）。
     panel_view_modes: [ViewMode; 2],
+    /// 左／右面板實際可視一頁的項目數（由 `panel_ui` 每幀回寫，供 PageUp/PageDown 使用）。
+    panel_page_step: [usize; 2],
+    /// 左／右面板縮圖網格每列欄數（表格模式為 1，供方向鍵導覽使用）。
+    panel_grid_cols: [usize; 2],
+    /// 底部命令列 Tab 補全循環狀態。
+    cmdline_completion: Option<CmdlineCompletion>,
+    /// 命令列補全後於下一幀將文字游標移至尾端。
+    cmdline_cursor_end: bool,
     /// 縮圖檢視模式用的非同步圖片縮圖快取。
     thumbnails: ThumbnailCache,
-    /// 右鍵路徑列「編輯路徑」後，於下一幀將游標聚焦至指定面板的路徑輸入框。
+    /// 右鍵路徑列「編輯路徑」或點擊麵包屑空白區後，於下一幀將游標聚焦至指定面板的路徑輸入框。
     focus_path_input: Option<usize>,
+    /// 目前處於路徑文字編輯模式的面板（`None` 時顯示可點擊麵包屑）。
+    editing_path: Option<usize>,
+    /// 左／右面板是否開啟底部非阻斷式即時快速篩選列。
+    quick_filter_open: [bool; 2],
+    /// 於下一幀聚焦指定面板的即時快速篩選輸入框。
+    focus_quick_filter: Option<usize>,
+    /// 表格欄寬修訂版號（僅在設定改寬或對面面板拖完同步時遞增，避免拖曳中重設表格）。
+    col_widths_revision: [u64; 2],
+    /// 追蹤各面板是否正在拖曳表頭欄寬分隔線。
+    col_drag_active: [bool; 2],
+    /// 安全可逆檔案操作的復原堆疊（`Ctrl+Z`）。
+    undo_stack: UndoStack,
+    /// 前景移動作業（無覆寫時）的預備復原紀錄，成功後寫入 `undo_stack`。
+    pending_move_undo: Option<UndoEntry>,
     /// 跳過確認對話框時（例如關閉刪除／複製確認），暫存待下一幀執行的動作。
     pending_outcome: Option<Outcome>,
     /// 等待雙擊視窗結束後觸發就地編輯檔名的預約。
@@ -1005,14 +1036,8 @@ impl App {
 
         let mut app = App {
             panels: [
-                Panel {
-                    tabs: left_tabs,
-                    active: left_active,
-                },
-                Panel {
-                    tabs: right_tabs,
-                    active: right_active,
-                },
+                Panel::from_tabs(left_tabs, left_active),
+                Panel::from_tabs(right_tabs, right_active),
             ],
             active: LEFT,
             cmdline: String::new(),
@@ -1026,6 +1051,8 @@ impl App {
             config_path,
             config_fallback,
             space_calc: None,
+            dir_size_rx: None,
+            branch_view_rx: None,
             config_load_failed,
             drives: platform::drives(),
             icons: IconSet::new_with_theme(ctx, cfg.icon_theme),
@@ -1069,8 +1096,19 @@ impl App {
             dir_watcher: None,
             drive_watcher: None,
             panel_view_modes: [cfg.left_view_mode, cfg.right_view_mode],
+            panel_page_step: [20, 20],
+            panel_grid_cols: [1, 1],
+            cmdline_completion: None,
+            cmdline_cursor_end: false,
             thumbnails: ThumbnailCache::new(),
             focus_path_input: None,
+            editing_path: None,
+            quick_filter_open: [false, false],
+            focus_quick_filter: None,
+            col_widths_revision: [0, 0],
+            col_drag_active: [false, false],
+            undo_stack: UndoStack::new(),
+            pending_move_undo: None,
             pending_outcome: None,
             pending_inline_rename: None,
             inline_rename: None,
@@ -1167,6 +1205,7 @@ impl App {
             single_click_open: self.prefs.single_click_open,
             slow_click_rename: self.prefs.slow_click_rename,
             right_click_select: self.prefs.right_click_select,
+            left_click_clears_selection: self.prefs.left_click_clears_selection,
             external_editor: self.prefs.external_editor.clone(),
             external_terminal: self.prefs.external_terminal.clone(),
             viewer_word_wrap: self.prefs.viewer_word_wrap,
@@ -1473,17 +1512,23 @@ impl App {
         }
         // F2 也會退出 Find Files 的搜尋結果清單檢視，回到搜尋根目錄。
         if self.panels[self.active].active_tab().in_search_feed() {
+            let was_branch = self.panels[self.active].active_tab().in_branch_view();
             let show_hidden = self.show_hidden;
             let dirs_first = self.dirs_first;
             match self.panels[self.active]
                 .active_tab_mut()
                 .clear_search_feed(show_hidden, dirs_first)
             {
-                Ok(()) => self.set_status(tr!("Refreshed (search results closed)")),
+                Ok(()) => self.set_status(if was_branch {
+                    tr!("Branch View closed")
+                } else {
+                    tr!("Refreshed (search results closed)")
+                }),
                 Err(err) => self.fail(tr!("Cannot open folder"), err),
             }
             return;
         }
+        self.panels[self.active].active_tab_mut().clear_dir_sizes();
         self.refresh_panel(self.active);
         self.set_status(tr!("Refreshed"));
     }
@@ -1739,12 +1784,226 @@ impl App {
     }
 
     fn close_tab_panel(&mut self, panel: usize, index: usize) {
+        if self.panels[panel].tabs.get(index).is_some_and(|t| t.locked) {
+            self.set_error(tr!("Cannot close a locked tab. Unlock it first."));
+            return;
+        }
         if self.panels[panel].tabs.len() <= 1 {
             self.set_error(tr!("At least one tab must remain open."));
             return;
         }
-        self.panels[panel].close_tab(index);
-        self.prune_unused_remote_sessions();
+        if self.panels[panel].close_tab(index) {
+            self.prune_unused_remote_sessions();
+        }
+    }
+
+    fn toggle_lock_tab(&mut self, panel: usize, idx: usize) {
+        if let Some(tab) = self.panels[panel].tabs.get_mut(idx) {
+            tab.locked = !tab.locked;
+            if tab.locked {
+                self.set_status(tr!("Tab locked."));
+            } else {
+                self.set_status(tr!("Tab unlocked."));
+            }
+        }
+    }
+
+    fn reopen_closed_tab(&mut self, panel: usize) {
+        let show_hidden = self.show_hidden;
+        let dirs_first = self.dirs_first;
+        if self.panels[panel].reopen_closed_tab(show_hidden, dirs_first) {
+            self.sync_tab_sort_prefs();
+            self.set_status(tr!("Reopened closed tab."));
+        } else {
+            self.set_status(tr!("No closed tab to reopen."));
+        }
+    }
+
+    /// 處理應用程式內拖放或從外部系統拖入的檔案（複製／移動至 `dest_dir`）。
+    fn handle_file_drop(
+        &mut self,
+        target_panel: usize,
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        is_move: bool,
+    ) {
+        if !self.ensure_not_busy() || sources.is_empty() {
+            return;
+        }
+        if self.panels[target_panel].active_tab().is_archive()
+            || self.panels[target_panel].active_tab().is_remote()
+        {
+            self.set_error(tr!("Cannot drop files into an archive or remote folder."));
+            return;
+        }
+        // 檢查是否拖放到相同目錄或資料夾拖進自己／子資料夾內。
+        if sources
+            .iter()
+            .all(|s| s.parent().is_some_and(|p| same_path(p, &dest_dir)))
+        {
+            self.set_error(tr!("Source and destination folders are the same."));
+            return;
+        }
+        for src in &sources {
+            if platform::is_same_or_inside(src, &dest_dir) {
+                self.set_error(tr!("Cannot drop a folder into itself or its subfolder."));
+                return;
+            }
+        }
+        self.active = target_panel;
+        let kind = if is_move {
+            TransferKind::Move
+        } else {
+            TransferKind::Copy
+        };
+        let base_dir = sources[0]
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| dest_dir.clone());
+        if !self.prefs.confirm_transfer {
+            let conflicts = ops::collect_conflicts(&sources, &dest_dir);
+            let auto_policy = match self.prefs.default_conflict_policy {
+                DefaultConflictPolicy::Overwrite => Some(ConflictPolicy::Overwrite),
+                DefaultConflictPolicy::Skip => Some(ConflictPolicy::Skip),
+                DefaultConflictPolicy::Ask => {
+                    conflicts.is_empty().then_some(ConflictPolicy::Overwrite)
+                }
+            };
+            if let Some(policy) = auto_policy {
+                self.pending_outcome = Some(Outcome::Transfer {
+                    kind,
+                    panel: target_panel,
+                    sources,
+                    dest_dir,
+                    policy,
+                    cut_after_success: false,
+                    rename_to: None,
+                    enqueue: false,
+                });
+                return;
+            }
+        }
+        self.modal = Some(Modal::Transfer(TransferDialog {
+            kind,
+            panel: target_panel,
+            sources,
+            base_dir,
+            dest_dir: display_path(&dest_dir),
+            conflicts: None,
+            overwrite_flags: Vec::new(),
+            error: None,
+            cut_after_success: false,
+            rename_to: None,
+            queue_in_background: false,
+        }));
+    }
+
+    /// 繪製檔案拖曳中的跟隨徽章，以及處理外部作業系統拖入檔案事件。
+    fn handle_drag_and_drop_overlay(
+        &mut self,
+        ctx: &egui::Context,
+        left_rect: egui::Rect,
+        right_rect: egui::Rect,
+    ) {
+        // 1. 應用程式內檔案拖曳時的游標跟隨提示徽章。
+        if let Some(payload) = egui::DragAndDrop::payload::<FileDragPayload>(ctx)
+            && let Some(pos) = ctx.pointer_latest_pos()
+        {
+            let is_move = ctx.input(|i| i.modifiers.shift);
+            let text = if is_move {
+                tr!("Move {} item(s)", payload.paths.len())
+            } else {
+                tr!("Copy {} item(s)", payload.paths.len())
+            };
+            egui::Area::new(egui::Id::unique("file_drag_badge"))
+                .order(egui::Order::Tooltip)
+                .interactable(false)
+                .fixed_pos(pos + egui::vec2(14.0, 14.0))
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.label(RichText::new(text).strong());
+                    });
+                });
+        }
+
+        // 2. 外部作業系統拖曳檔案懸停視覺高亮。
+        let hovered_external = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        let pointer = ctx.pointer_latest_pos();
+        let target_panel = match pointer {
+            Some(p) if left_rect.contains(p) => LEFT,
+            Some(p) if right_rect.contains(p) => RIGHT,
+            _ => self.active,
+        };
+        if hovered_external {
+            let target_rect = if target_panel == LEFT {
+                left_rect
+            } else {
+                right_rect
+            };
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::unique("external_drop_overlay"),
+            ));
+            painter.rect_filled(target_rect, 4.0, accent_blue().linear_multiply(0.14));
+            painter.rect_stroke(
+                target_rect,
+                4.0,
+                egui::Stroke::new(2.5, accent_blue()),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                target_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                tr!("Drop files here to copy (hold Shift to move)"),
+                egui::FontId::proportional(15.0),
+                accent_blue(),
+            );
+        }
+
+        // 3. 外部作業系統放開檔案：走與內部拖放一致的複製／移動流程。
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            let is_move = ctx.input(|i| i.modifiers.shift);
+            let dest_dir = self.panels[target_panel].active_tab().path.clone();
+            self.handle_file_drop(target_panel, dropped, dest_dir, is_move);
+        }
+    }
+
+    fn middle_click_row(&mut self, panel: usize, idx: usize) {
+        self.active = panel;
+        let (entry, archive) = {
+            let tab = self.panels[panel].active_tab();
+            (tab.entries.get(idx).cloned(), tab.archive.clone())
+        };
+        let Some(entry) = entry else { return };
+        if entry.is_parent() {
+            return;
+        }
+        if entry.is_dir_like() {
+            if let Some(arch) = archive {
+                if let Some(inner) = inner_path_from_entry(&arch.zip_path, &entry.path) {
+                    let inner_dir = format!("{}/", inner.trim_matches('/'));
+                    self.new_archive_tab_panel(panel, &arch.zip_path, &inner_dir, false);
+                    self.set_status(tr!("Opened in new tab: {}", entry.name));
+                }
+            } else if !self.panels[panel].active_tab().is_remote() {
+                self.new_tab_panel(panel, false, Some(entry.path.clone()));
+                self.set_status(tr!("Opened in new tab: {}", entry.name));
+            }
+        } else if archive.is_none()
+            && !self.panels[panel].active_tab().is_remote()
+            && is_archive_file(&entry.path)
+        {
+            self.new_archive_tab_panel(panel, &entry.path, "", false);
+            self.set_status(tr!("Opened in new tab: {}", entry.name));
+        }
     }
 
     fn swap_dirs(&mut self) {
@@ -1891,12 +2150,194 @@ impl App {
         }
     }
 
-    fn toggle_select_cursor(&mut self) {
+    fn toggle_select_cursor(&mut self, calc_dir_size: bool) {
         let active = self.active;
-        let cursor = self.panels[active].active_tab().cursor;
+        let (cursor, dir_to_calc) = {
+            let tab = self.panels[active].active_tab();
+            let dir_path = if calc_dir_size && !tab.is_archive() && !tab.is_remote() {
+                tab.entries
+                    .get(tab.cursor)
+                    .filter(|e| e.is_dir() && !e.is_parent())
+                    .map(|e| e.path.clone())
+            } else {
+                None
+            };
+            (tab.cursor, dir_path)
+        };
         let changed = self.panels[active].active_tab_mut().toggle_select(cursor);
         if changed.is_some() {
             self.panels[active].active_tab_mut().move_cursor(1);
+        }
+        if let Some(dir_path) = dir_to_calc {
+            self.spawn_dir_size_calc(active, vec![dir_path], false);
+        }
+    }
+
+    /// 計算作用中面板所有本機資料夾大小並即時顯示於 `Size` 欄（`Alt+Shift+Enter`）。
+    fn calculate_all_dir_sizes(&mut self) {
+        let active = self.active;
+        if self.panels[active].active_tab().is_remote()
+            || self.panels[active].active_tab().is_archive()
+        {
+            self.set_error(tr!(
+                "Folder size calculation is not supported on remote connections."
+            ));
+            return;
+        }
+        let dirs: Vec<PathBuf> = self.panels[active]
+            .active_tab()
+            .entries
+            .iter()
+            .filter(|e| e.is_dir() && !e.is_parent())
+            .map(|e| e.path.clone())
+            .collect();
+        if dirs.is_empty() {
+            return;
+        }
+        self.spawn_dir_size_calc(active, dirs, true);
+        self.set_status(tr!("Calculating folder sizes..."));
+    }
+
+    fn spawn_dir_size_calc(&mut self, panel: usize, dirs: Vec<PathBuf>, report_summary: bool) {
+        let (tx, rx) = mpsc::channel();
+        let repaint = self.repaint_ctx.clone();
+        thread::spawn(move || {
+            let mut total_bytes = 0u64;
+            let count = dirs.len();
+            for dir in dirs {
+                let (_, bytes) = ops::directory_stats(&dir);
+                total_bytes = total_bytes.saturating_add(bytes);
+                if tx
+                    .send(DirSizeEvent::Folder {
+                        panel,
+                        path: dir,
+                        bytes,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                if let Some(ctx) = &repaint {
+                    ctx.request_repaint();
+                }
+            }
+            if report_summary {
+                let _ = tx.send(DirSizeEvent::Summary { count, total_bytes });
+                if let Some(ctx) = &repaint {
+                    ctx.request_repaint();
+                }
+            }
+        });
+        self.dir_size_rx = Some(rx);
+    }
+
+    fn poll_dir_sizes(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.dir_size_rx.take() else {
+            return;
+        };
+        let show_hidden = self.show_hidden;
+        let dirs_first = self.dirs_first;
+        let mut keep = true;
+        loop {
+            match rx.try_recv() {
+                Ok(DirSizeEvent::Folder { panel, path, bytes }) => {
+                    self.panels[panel].active_tab_mut().apply_dir_size(
+                        &path,
+                        bytes,
+                        show_hidden,
+                        dirs_first,
+                    );
+                    ctx.request_repaint();
+                }
+                Ok(DirSizeEvent::Summary { count, total_bytes }) => {
+                    self.set_status(tr!(
+                        "Calculated {} folder(s) ({})",
+                        count,
+                        format_size_short(total_bytes)
+                    ));
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(60));
+                    break;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    keep = false;
+                    break;
+                }
+            }
+        }
+        if keep {
+            self.dir_size_rx = Some(rx);
+        }
+    }
+
+    /// 切換 `Ctrl+B` Branch View（分支攤平檢視）：遞迴收集目前目錄及子目錄所有檔案。
+    fn toggle_branch_view(&mut self) {
+        let active = self.active;
+        let show_hidden = self.show_hidden;
+        let dirs_first = self.dirs_first;
+        if self.panels[active].active_tab().in_branch_view() {
+            match self.panels[active]
+                .active_tab_mut()
+                .clear_search_feed(show_hidden, dirs_first)
+            {
+                Ok(()) => self.set_status(tr!("Branch View closed")),
+                Err(err) => self.fail(tr!("Cannot open folder"), err),
+            }
+            return;
+        }
+        if self.panels[active].active_tab().is_archive()
+            || self.panels[active].active_tab().is_remote()
+        {
+            self.set_error(tr!("Branch View is only available for local folders."));
+            return;
+        }
+        let root = self.panels[active].active_tab().path.clone();
+        let (tx, rx) = mpsc::channel();
+        let repaint = self.repaint_ctx.clone();
+        thread::spawn(move || {
+            let (items, truncated) = collect_branch_view_entries(&root, show_hidden);
+            let _ = tx.send(BranchViewResult {
+                panel: active,
+                root,
+                items,
+                truncated,
+            });
+            if let Some(ctx) = &repaint {
+                ctx.request_repaint();
+            }
+        });
+        self.branch_view_rx = Some(rx);
+        self.set_status(tr!("Scanning subfolders for Branch View..."));
+    }
+
+    fn poll_branch_view(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.branch_view_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(res) => {
+                let show_hidden = self.show_hidden;
+                let dirs_first = self.dirs_first;
+                let count = self.panels[res.panel].active_tab_mut().set_branch_view(
+                    res.root,
+                    res.items,
+                    show_hidden,
+                    dirs_first,
+                );
+                if res.truncated {
+                    self.set_status(tr!("Branch View: {} file(s) (limit reached)", count));
+                } else {
+                    self.set_status(tr!("Branch View: {} file(s)", count));
+                }
+                ctx.request_repaint();
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                self.branch_view_rx = Some(rx);
+                ctx.request_repaint_after(Duration::from_millis(60));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {}
         }
     }
 
@@ -1984,6 +2425,135 @@ impl App {
             text.push_str(&tr!("Attributes: {}\n", format_attributes(&entry)));
         }
         self.show_message(tr!("Properties - {}", entry.name), text);
+    }
+
+    /// 開啟「修改屬性／權限／時間」對話框（Change Attributes / chmod）。
+    fn start_change_attributes(&mut self) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        let active = self.active;
+        if self.panels[active].active_tab().is_archive()
+            || self.panels[active].active_tab().is_remote()
+        {
+            self.set_error(tr!(
+                "Changing attributes is only available for local files."
+            ));
+            return;
+        }
+        let targets = self.panels[active].active_tab().targets();
+        if targets.is_empty() {
+            self.set_error(tr!("No file or folder selected."));
+            return;
+        }
+        let has_dirs = targets.iter().any(|e| e.is_dir());
+        let paths: Vec<PathBuf> = targets.into_iter().map(|e| e.path).collect();
+        let snap = attrs::inspect_attrs(&paths[0]).ok();
+        let readonly = snap.as_ref().is_some_and(|s| s.readonly);
+        #[cfg(windows)]
+        let (hidden, archive, system) = snap
+            .as_ref()
+            .map(|s| (s.hidden, s.archive, s.system))
+            .unwrap_or((false, false, false));
+        #[cfg(unix)]
+        let unix_mode_text = snap
+            .as_ref()
+            .and_then(|s| s.unix_mode)
+            .map(|m| format!("{m:04o}"))
+            .unwrap_or_else(|| "0644".to_string());
+        let modified_text = snap
+            .as_ref()
+            .map(|s| s.modified_text.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                format!("{}:00", format_datetime(Some(std::time::SystemTime::now())))
+            });
+
+        self.modal = Some(Modal::ChangeAttributes(ChangeAttrsDialog {
+            panel: active,
+            targets: paths,
+            has_dirs,
+            change_readonly: false,
+            readonly,
+            #[cfg(windows)]
+            change_hidden: false,
+            #[cfg(windows)]
+            hidden,
+            #[cfg(windows)]
+            change_archive: false,
+            #[cfg(windows)]
+            archive,
+            #[cfg(windows)]
+            change_system: false,
+            #[cfg(windows)]
+            system,
+            #[cfg(unix)]
+            change_unix_mode: false,
+            #[cfg(unix)]
+            unix_mode_text,
+            change_modified: false,
+            modified_text,
+            recursive: false,
+            error: None,
+        }));
+    }
+
+    /// 開啟「建立符號連結／硬連結」對話框（Create Link）。
+    fn start_create_link(&mut self) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        let active = self.active;
+        if self.panels[active].active_tab().is_archive()
+            || self.panels[active].active_tab().is_remote()
+        {
+            self.set_error(tr!("Creating links is only available for local files."));
+            return;
+        }
+        let Some(entry) = self.panels[active]
+            .active_tab()
+            .cursor_entry()
+            .filter(|e| e.is_selectable())
+            .cloned()
+        else {
+            self.set_error(tr!("No file or folder selected."));
+            return;
+        };
+        let target_is_dir = entry.is_dir();
+        let other_tab = self.panels[1 - active].active_tab();
+        let dest_dir = if !other_tab.is_archive() && !other_tab.is_remote() {
+            other_tab.path.clone()
+        } else {
+            self.panels[active].active_tab().path.clone()
+        };
+        let default_name = if same_path(&dest_dir, &self.panels[active].active_tab().path) {
+            format!("{} - Link", entry.name)
+        } else {
+            entry.name.clone()
+        };
+        let default_link = dest_dir.join(default_name);
+        self.modal = Some(Modal::CreateLink(CreateLinkDialog {
+            panel: active,
+            target: entry.path,
+            target_is_dir,
+            kind: LinkKind::Symlink,
+            link_path: display_path(&default_link),
+            error: None,
+        }));
+    }
+
+    /// 復原最近一筆安全可逆的檔案操作（`Ctrl+Z`）。
+    fn perform_undo(&mut self) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        match self.undo_stack.undo_last() {
+            Ok(msg) => {
+                self.refresh_both_active_panels();
+                self.set_status(msg);
+            }
+            Err(err) => self.set_error(err),
+        }
     }
 
     fn calculate_space(&mut self) {
@@ -2826,15 +3396,35 @@ impl App {
     }
 
     fn start_quick_filter(&mut self) {
-        if !self.ensure_not_busy() {
-            return;
-        }
         let active = self.active;
-        let mask = self.panels[active].active_tab().filter.clone();
-        self.modal = Some(Modal::QuickFilter(QuickFilterDialog {
-            panel: active,
-            mask,
-        }));
+        self.quick_filter_open[active] = true;
+        self.focus_quick_filter = Some(active);
+    }
+
+    /// 拖曳表頭欄寬結束後寫回偏好設定、持久化至 `rscommander.ini`，並同步對面面板。
+    pub(super) fn commit_dragged_column_widths(
+        &mut self,
+        panel: usize,
+        widths: &[(crate::core::config::ColumnKind, f32)],
+    ) {
+        let mut changed = false;
+        for &(col, w) in widths {
+            let rounded = w
+                .clamp(
+                    crate::core::config::MIN_COL_WIDTH,
+                    crate::core::config::MAX_COL_WIDTH,
+                )
+                .round();
+            if (self.prefs.col_width(col) - rounded).abs() >= 1.0 {
+                self.prefs.set_col_width(col, rounded);
+                changed = true;
+            }
+        }
+        if changed {
+            self.col_widths_revision[1 - panel] =
+                self.col_widths_revision[1 - panel].wrapping_add(1);
+            let _ = self.save_config();
+        }
     }
 
     fn start_drive_picker(&mut self, panel: usize) {
@@ -4283,6 +4873,27 @@ impl App {
             clear_cut_on_success: clear_cut,
             spec: Some(spec.clone()),
         };
+        // 若是無覆寫的本機移動作業，預備復原紀錄，待移動成功時寫入 undo_stack。
+        self.pending_move_undo = match &spec {
+            TransferSpec::MoveSingle {
+                source,
+                target,
+                overwrite: false,
+            } if !target.exists() => Some(UndoEntry::Rename {
+                from: source.clone(),
+                to: target.clone(),
+            }),
+            TransferSpec::MoveToDir {
+                sources, dest_dir, ..
+            } if ops::collect_conflicts(sources, dest_dir).is_empty() => {
+                let pairs: Vec<(PathBuf, PathBuf)> = sources
+                    .iter()
+                    .filter_map(|s| s.file_name().map(|n| (s.clone(), dest_dir.join(n))))
+                    .collect();
+                (!pairs.is_empty()).then_some(UndoEntry::Move { pairs })
+            }
+            _ => None,
+        };
         let repaint_ctx = ctx.clone();
         let running = spawn_transfer_worker(item, spec, move || repaint_ctx.request_repaint());
         self.job = Some(BackgroundJob {
@@ -4743,6 +5354,14 @@ impl App {
         self.refresh_both_active_panels();
         match done {
             JobDone::Standard(Ok(report)) => {
+                if kind == JobKind::Move
+                    && report.skipped == 0
+                    && let Some(entry) = self.pending_move_undo.take()
+                {
+                    self.undo_stack.push(entry);
+                } else {
+                    self.pending_move_undo = None;
+                }
                 if clear_cut {
                     let had_system = self
                         .clipboard
@@ -4757,9 +5376,11 @@ impl App {
                 self.set_status(format_job_success(kind, &report));
             }
             JobDone::Standard(Err(JobFailure::Cancelled(report))) => {
+                self.pending_move_undo = None;
                 self.set_status(format_job_cancelled(kind, &report));
             }
             JobDone::Standard(Err(JobFailure::Message(message))) => {
+                self.pending_move_undo = None;
                 self.fail(tr!("{} failed", kind.title()), message);
             }
             JobDone::ListsCompared(result) => {
@@ -5602,9 +6223,12 @@ impl App {
                     self.set_status(tr!("Quick search cleared"));
                 } else {
                     let active = self.active;
-                    if !self.panels[active].active_tab().filter.is_empty() {
+                    if !self.panels[active].active_tab().filter.is_empty()
+                        || self.quick_filter_open[active]
+                    {
                         let show_hidden = self.show_hidden;
                         let dirs_first = self.dirs_first;
+                        self.quick_filter_open[active] = false;
                         self.panels[active].active_tab_mut().set_filter(
                             String::new(),
                             show_hidden,
@@ -5620,7 +6244,11 @@ impl App {
                 }
             }
             Key::Enter => {
-                self.open_cursor(false, m.shift);
+                if (m.ctrl || m.command) && !m.alt {
+                    self.insert_cursor_to_cmdline(m.shift);
+                } else {
+                    self.open_cursor(false, m.shift);
+                }
             }
             Key::Backspace => {
                 self.go_up_panel(self.active);
@@ -5628,29 +6256,70 @@ impl App {
             Key::Delete => {
                 self.start_delete(m.shift);
             }
-            Key::Insert | Key::Space => {
-                self.toggle_select_cursor();
+            Key::Insert => {
+                self.toggle_select_cursor(false);
             }
-            Key::ArrowDown => {
-                self.panels[self.active].active_tab_mut().move_cursor(1);
+            Key::Space => {
+                self.toggle_select_cursor(true);
             }
-            Key::ArrowUp => {
-                self.panels[self.active].active_tab_mut().move_cursor(-1);
-            }
-            Key::PageDown => {
-                self.panels[self.active].active_tab_mut().move_cursor(20);
-            }
-            Key::PageUp => {
-                self.panels[self.active].active_tab_mut().move_cursor(-20);
-            }
-            Key::Home => {
-                self.panels[self.active].active_tab_mut().set_cursor(0);
-            }
-            Key::End => {
-                let len = self.panels[self.active].active_tab().entries.len();
-                self.panels[self.active]
-                    .active_tab_mut()
-                    .set_cursor(len.saturating_sub(1));
+            Key::ArrowDown
+            | Key::ArrowUp
+            | Key::ArrowLeft
+            | Key::ArrowRight
+            | Key::PageDown
+            | Key::PageUp
+            | Key::Home
+            | Key::End => {
+                if m.ctrl || m.command {
+                    return;
+                }
+                let active = self.active;
+                let view_mode = self.effective_view_mode(active);
+                let cols = if view_mode == ViewMode::Thumbnails {
+                    self.panel_grid_cols[active].max(1) as isize
+                } else {
+                    1
+                };
+                let page_step = self.panel_page_step[active].max(1) as isize;
+                let tab = self.panels[active].active_tab_mut();
+                let len = tab.entries.len();
+                if len == 0 {
+                    return;
+                }
+                let target = match key {
+                    Key::ArrowDown => {
+                        (tab.cursor as isize + cols).clamp(0, len as isize - 1) as usize
+                    }
+                    Key::ArrowUp => {
+                        (tab.cursor as isize - cols).clamp(0, len as isize - 1) as usize
+                    }
+                    Key::ArrowRight => {
+                        if view_mode != ViewMode::Thumbnails {
+                            return;
+                        }
+                        (tab.cursor as isize + 1).clamp(0, len as isize - 1) as usize
+                    }
+                    Key::ArrowLeft => {
+                        if view_mode != ViewMode::Thumbnails {
+                            return;
+                        }
+                        (tab.cursor as isize - 1).clamp(0, len as isize - 1) as usize
+                    }
+                    Key::PageDown => {
+                        (tab.cursor as isize + page_step).clamp(0, len as isize - 1) as usize
+                    }
+                    Key::PageUp => {
+                        (tab.cursor as isize - page_step).clamp(0, len as isize - 1) as usize
+                    }
+                    Key::Home => 0,
+                    Key::End => len - 1,
+                    _ => unreachable!(),
+                };
+                if m.shift {
+                    tab.select_range_to(target, false, false);
+                } else {
+                    tab.set_cursor(target);
+                }
             }
             _ => {}
         }
@@ -5665,8 +6334,12 @@ impl App {
             Command::Back => self.go_back_panel(active),
             Command::Forward => self.go_forward_panel(active),
             Command::GoUp => self.go_up_panel(active),
+            Command::GoToRoot => self.go_to_root_panel(active),
             Command::OpenCursor => self.open_cursor(false, false),
             Command::OpenInNewTab => self.open_cursor(true, false),
+            Command::SyncToLeft => self.sync_panel_to_side(LEFT),
+            Command::SyncToRight => self.sync_panel_to_side(RIGHT),
+            Command::SameFolder => self.sync_other_panel_to_active(),
             Command::SwapDirs => self.swap_dirs(),
             Command::SwapPanels => self.swap_panels(),
             Command::NewTab => self.new_tab_panel(active, true, None),
@@ -5675,11 +6348,17 @@ impl App {
                 let idx = self.panels[active].active;
                 self.close_tab_panel(active, idx);
             }
+            Command::ToggleLockTab => {
+                let idx = self.panels[active].active;
+                self.toggle_lock_tab(active, idx);
+            }
+            Command::ReopenClosedTab => self.reopen_closed_tab(active),
             Command::NextTab => self.panels[active].next_tab(),
             Command::PrevTab => self.panels[active].prev_tab(),
             Command::DirectoryHotlist => self.start_hotlist(active),
             Command::SelectAll => self.panels[active].active_tab_mut().select_all(),
             Command::DeselectAll => self.panels[active].active_tab_mut().deselect_all(),
+            Command::InvertSelection => self.panels[active].active_tab_mut().invert_selection(),
             Command::SelectMask => self.start_select_mask(true),
             Command::DeselectMask => self.start_select_mask(false),
             Command::SelectSameExt => self.panels[active]
@@ -5689,6 +6368,7 @@ impl App {
                 .active_tab_mut()
                 .select_same_extension(false),
             Command::QuickFilter => self.start_quick_filter(),
+            Command::ToggleShowHidden => self.toggle_show_hidden(),
             Command::SortName => self.sort_active(SortColumn::Name),
             Command::SortExt => self.sort_active(SortColumn::Ext),
             Command::SortDate => self.sort_active(SortColumn::Date),
@@ -5705,6 +6385,8 @@ impl App {
                 self.set_status(tr!("Current path copied to command line."));
             }
             Command::CalculateSpace => self.calculate_space(),
+            Command::CalculateAllDirSizes => self.calculate_all_dir_sizes(),
+            Command::BranchView => self.toggle_branch_view(),
             Command::ViewModeBrief => self.set_panel_view_mode(active, ViewMode::Brief),
             Command::ViewModeFull => self.set_panel_view_mode(active, ViewMode::Full),
             Command::ViewModeThumbnails => self.set_panel_view_mode(active, ViewMode::Thumbnails),
@@ -5724,7 +6406,10 @@ impl App {
             Command::CopyFiles => self.copy_selection_to_clipboard(false),
             Command::CutFiles => self.copy_selection_to_clipboard(true),
             Command::PasteFiles => self.paste_clipboard(),
+            Command::Undo => self.perform_undo(),
             Command::Properties => self.show_properties(),
+            Command::ChangeAttributes => self.start_change_attributes(),
+            Command::CreateLink => self.start_create_link(),
             Command::Help => self.show_help(),
             Command::Settings => self.start_settings(),
             Command::FindFiles => self.start_finder(),
@@ -5735,6 +6420,7 @@ impl App {
             Command::SplitFile => self.start_split_file(),
             Command::CombineFiles => self.start_combine_files(),
             Command::CommandHistory => self.show_command_history(),
+            Command::OpenTerminal => self.open_terminal_panel(active),
             Command::TransferManager => self.toggle_transfer_manager(),
             Command::RemoteConnect => self.start_remote_manager(),
             Command::RemoteDisconnect => self.disconnect_remote_panel(self.active),
@@ -5874,6 +6560,10 @@ impl App {
             .is_some_and(|e| e.path == state.path);
         match ops::rename_in_place(&state.path, &new_name) {
             Ok(new_path) => {
+                self.undo_stack.push(UndoEntry::Rename {
+                    from: state.path.clone(),
+                    to: new_path.clone(),
+                });
                 self.refresh_both_active_panels();
                 if cursor_on_renamed
                     && let Some(tab) = self.panels[panel].tabs.get_mut(tab_idx)
@@ -5960,6 +6650,68 @@ impl App {
                 let next = self.panel_view_modes[panel].next();
                 self.set_panel_view_mode(panel, next);
             }
+            Action::BeginPathEdit(panel) => {
+                self.active = panel;
+                self.panels[panel].active_tab_mut().path_input =
+                    self.panels[panel].active_tab().display_path();
+                self.editing_path = Some(panel);
+                self.focus_path_input = Some(panel);
+            }
+            Action::EndPathEdit(panel) => {
+                if self.editing_path == Some(panel) {
+                    self.editing_path = None;
+                }
+            }
+            Action::NavigateBreadcrumb { panel, target } => {
+                self.active = panel;
+                self.editing_path = None;
+                match target {
+                    panel_ui::BreadcrumbTarget::Fs(path) => {
+                        self.navigate_panel(panel, &path);
+                    }
+                    panel_ui::BreadcrumbTarget::Archive {
+                        zip_path,
+                        inner_dir,
+                    } => {
+                        self.open_archive_panel(panel, &zip_path, &inner_dir);
+                    }
+                    panel_ui::BreadcrumbTarget::Remote(dir) => {
+                        if let Some(rem) = self.panels[panel].active_tab().remote.clone()
+                            && rem.remote_dir != dir
+                        {
+                            self.spawn_remote_list_dir(panel, rem, dir, true, None, None, None);
+                        }
+                    }
+                }
+            }
+            Action::SetQuickFilter { panel, mask } => {
+                self.active = panel;
+                let show_hidden = self.show_hidden;
+                let dirs_first = self.dirs_first;
+                self.panels[panel].active_tab_mut().set_filter(
+                    mask.clone(),
+                    show_hidden,
+                    dirs_first,
+                );
+                if mask.trim().is_empty() {
+                    self.set_status(tr!("Filter cleared"));
+                } else {
+                    self.set_status(tr!("Filter: {}", mask.trim()));
+                }
+            }
+            Action::CloseQuickFilter { panel, clear } => {
+                self.quick_filter_open[panel] = false;
+                if clear {
+                    let show_hidden = self.show_hidden;
+                    let dirs_first = self.dirs_first;
+                    self.panels[panel].active_tab_mut().set_filter(
+                        String::new(),
+                        show_hidden,
+                        dirs_first,
+                    );
+                    self.set_status(tr!("Filter cleared"));
+                }
+            }
             Action::NavigateText { panel, text } => {
                 self.active = panel;
                 let trimmed = text.trim();
@@ -6020,6 +6772,16 @@ impl App {
                 self.active = panel;
                 self.sort_active(column);
             }
+            Action::RowRangeSelected {
+                panel,
+                idx,
+                additive,
+            } => {
+                self.active = panel;
+                self.panels[panel]
+                    .active_tab_mut()
+                    .select_range_to(idx, additive, true);
+            }
             Action::RowToggled { panel, idx } => {
                 self.active = panel;
                 let tab = self.panels[panel].active_tab_mut();
@@ -6034,9 +6796,11 @@ impl App {
                 let was_active_cursor =
                     self.active == panel && self.panels[panel].active_tab().cursor == idx;
                 self.active = panel;
-                self.panels[panel]
-                    .active_tab_mut()
-                    .set_cursor_from_click(idx);
+                let tab = self.panels[panel].active_tab_mut();
+                if self.prefs.left_click_clears_selection && !tab.selected.is_empty() {
+                    tab.selected.clear();
+                }
+                tab.set_cursor_from_click(idx);
                 if self.prefs.single_click_open {
                     self.pending_inline_rename = None;
                     self.activate_row(panel, idx);
@@ -6086,6 +6850,17 @@ impl App {
             }
             Action::RowActivated { panel, idx } => {
                 self.activate_row(panel, idx);
+            }
+            Action::MiddleClickRow { panel, idx } => {
+                self.middle_click_row(panel, idx);
+            }
+            Action::DropFiles {
+                target_panel,
+                sources,
+                dest_dir,
+                is_move,
+            } => {
+                self.handle_file_drop(target_panel, sources, dest_dir, is_move);
             }
         }
     }
@@ -6433,6 +7208,14 @@ impl App {
                 self.active = panel;
                 self.close_tab_panel(panel, idx);
             }
+            ContextMenuAction::ToggleLockTab { panel, idx } => {
+                self.active = panel;
+                self.toggle_lock_tab(panel, idx);
+            }
+            ContextMenuAction::ReopenClosedTab { panel } => {
+                self.active = panel;
+                self.reopen_closed_tab(panel);
+            }
             ContextMenuAction::CloseOtherTabs { panel, idx } => {
                 self.active = panel;
                 self.panels[panel].close_other_tabs(idx);
@@ -6486,6 +7269,177 @@ impl App {
         } else if archive.is_none() && is_archive_file(&entry.path) {
             self.open_archive_panel(other, &entry.path, "");
         }
+    }
+
+    /// 切換顯示／隱藏系統隱藏檔，並同步刷新兩側面板。
+    fn toggle_show_hidden(&mut self) {
+        self.show_hidden = !self.show_hidden;
+        self.refresh_both_active_panels();
+        if self.show_hidden {
+            self.set_status(tr!("Hidden files: shown"));
+        } else {
+            self.set_status(tr!("Hidden files: hidden"));
+        }
+    }
+
+    /// 在指定面板目前目錄開啟系統或自訂終端機。
+    fn open_terminal_panel(&mut self, panel: usize) {
+        let dir = self.panels[panel].active_tab().path.clone();
+        match platform::open_terminal_with(&dir, &self.prefs.external_terminal) {
+            Ok(()) => self.set_status(tr!("Opened terminal in {}", display_path(&dir))),
+            Err(err) => self.set_error(tr!("Cannot open terminal: {}", err)),
+        }
+    }
+
+    /// 回到目前磁碟／根目錄（遠端回 `/`；封存檔內先回封存根層，再回磁碟根目錄）。
+    fn go_to_root_panel(&mut self, panel: usize) {
+        if let Some(rem) = self.panels[panel].active_tab().remote.clone() {
+            if rem.remote_dir != "/" {
+                self.spawn_remote_list_dir(panel, rem, "/".to_string(), true, None, None, None);
+            }
+            return;
+        }
+        if let Some(arch) = self.panels[panel].active_tab().archive.clone()
+            && !arch.inner_dir.is_empty()
+        {
+            self.open_archive_panel(panel, &arch.zip_path, "");
+            return;
+        }
+        let current = self.panels[panel].active_tab().path.clone();
+        if let Some(root) = current.ancestors().last().map(Path::to_path_buf)
+            && (root != current
+                || self.panels[panel].active_tab().is_archive()
+                || self.panels[panel].active_tab().in_search_feed())
+        {
+            self.navigate_panel(panel, &root);
+        }
+    }
+
+    /// 同步 `target_panel` 的位置為來源面板 `source_panel` 的目前位置（支援本機／封存／遠端）。
+    fn sync_panel_from(&mut self, source_panel: usize, target_panel: usize) {
+        let (remote, archive, path) = {
+            let tab = self.panels[source_panel].active_tab();
+            (tab.remote.clone(), tab.archive.clone(), tab.path.clone())
+        };
+        if let Some(rem) = remote {
+            let dir = rem.remote_dir.clone();
+            self.spawn_remote_list_dir(target_panel, rem, dir, true, None, None, None);
+        } else if let Some(arch) = archive {
+            self.open_archive_panel(target_panel, &arch.zip_path, &arch.inner_dir);
+        } else {
+            self.navigate_panel(target_panel, &path);
+        }
+    }
+
+    /// `Ctrl+Left` / `Ctrl+Right`：把作用中游標資料夾（或封存檔）開到目標側；
+    /// 若游標不是資料夾或目標側即為作用中面板，則將目標側同步為另一側的目前目錄。
+    fn sync_panel_to_side(&mut self, target_panel: usize) {
+        let active = self.active;
+        if active == target_panel {
+            self.sync_panel_from(1 - target_panel, target_panel);
+            return;
+        }
+        let (entry, archive, remote) = {
+            let tab = self.panels[active].active_tab();
+            (
+                tab.cursor_entry().cloned(),
+                tab.archive.clone(),
+                tab.remote.clone(),
+            )
+        };
+        if let Some(entry) = entry {
+            if entry.is_parent() {
+                // `..` 上按 Ctrl+Left/Right：把目前目錄同步至目標側。
+                self.sync_panel_from(active, target_panel);
+                return;
+            }
+            if entry.is_dir_like() {
+                if let Some(rem) = remote {
+                    let next_dir = join_remote_path(&rem.remote_dir, &entry.name);
+                    self.spawn_remote_list_dir(target_panel, rem, next_dir, true, None, None, None);
+                    return;
+                }
+                if let Some(arch) = archive {
+                    if let Some(inner) = inner_path_from_entry(&arch.zip_path, &entry.path) {
+                        let inner_dir = format!("{}/", inner.trim_matches('/'));
+                        self.open_archive_panel(target_panel, &arch.zip_path, &inner_dir);
+                        return;
+                    }
+                } else {
+                    self.navigate_panel(target_panel, &entry.path);
+                    return;
+                }
+            } else if remote.is_none() && archive.is_none() && is_archive_file(&entry.path) {
+                self.open_archive_panel(target_panel, &entry.path, "");
+                return;
+            }
+        }
+        self.sync_panel_from(active, target_panel);
+    }
+
+    /// 使對面面板切換至與目前作用中面板相同的目錄。
+    fn sync_other_panel_to_active(&mut self) {
+        let active = self.active;
+        self.sync_panel_from(active, 1 - active);
+    }
+
+    /// 將目前游標項目名稱（或完整路徑）插入底部命令列。
+    fn insert_cursor_to_cmdline(&mut self, full_path: bool) {
+        let tab = self.panels[self.active].active_tab();
+        let Some(entry) = tab.cursor_entry().filter(|e| e.is_selectable()) else {
+            return;
+        };
+        let raw = if full_path {
+            if tab.is_remote() {
+                entry.path.to_string_lossy().into_owned()
+            } else {
+                display_path(&entry.path)
+            }
+        } else {
+            entry.name.clone()
+        };
+        let formatted = quote_cmdline_arg(&raw);
+        if !self.cmdline.is_empty() && !self.cmdline.ends_with(char::is_whitespace) {
+            self.cmdline.push(' ');
+        }
+        self.cmdline.push_str(&formatted);
+        self.cmdline.push(' ');
+        self.cmdline_completion = None;
+        self.set_status(tr!("Inserted into command line: {}", raw));
+    }
+
+    /// 底部命令列按 `Tab`／`Shift+Tab` 依目前作用中面板目錄補全路徑或檔名。
+    fn complete_command_line(&mut self, reverse: bool) {
+        if let Some(comp) = self.cmdline_completion.as_mut()
+            && comp.last_result == self.cmdline
+            && !comp.candidates.is_empty()
+        {
+            let len = comp.candidates.len();
+            comp.index = if reverse {
+                (comp.index + len - 1) % len
+            } else {
+                (comp.index + 1) % len
+            };
+            let next = comp.candidates[comp.index].clone();
+            comp.last_result = next.clone();
+            self.cmdline = next;
+            self.cmdline_cursor_end = true;
+            return;
+        }
+        let base_dir = self.panels[self.active].active_tab().path.clone();
+        let candidates = complete_cmdline_candidates(&self.cmdline, &base_dir);
+        if candidates.is_empty() {
+            self.cmdline_completion = None;
+            return;
+        }
+        let first = candidates[0].clone();
+        self.cmdline = first.clone();
+        self.cmdline_completion = Some(CmdlineCompletion {
+            last_result: first,
+            candidates,
+            index: 0,
+        });
+        self.cmdline_cursor_end = true;
     }
 
     fn start_extract_zip_file(&mut self, into_subfolder: bool) {
@@ -6590,6 +7544,7 @@ impl App {
             let state = menubar::MenubarState {
                 keymap: &self.keymap,
                 active_view_mode: self.effective_view_mode(active),
+                show_hidden: self.show_hidden,
                 has_selection: self.panels[active].active_tab().selected_count() > 0,
             };
             menubar::draw(ui, &state)
@@ -7020,18 +7975,46 @@ impl App {
             ui.horizontal(|ui| {
                 ui.add(egui::Label::new(RichText::new(">").monospace().strong()));
                 let width = (ui.available_width() - 180.0).max(100.0);
+                let cmdline_id = ui.make_persistent_id("bottom_cmdline_input");
+                // 在繪製 TextEdit 前攔截 Tab／Shift+Tab，防止 egui 將焦點移離命令列。
+                let mut tab_completed = false;
+                if ui.memory(|m| m.has_focus(cmdline_id)) {
+                    let shift_tab =
+                        ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, Key::Tab));
+                    let plain_tab = !shift_tab
+                        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Tab));
+                    if shift_tab || plain_tab {
+                        self.complete_command_line(shift_tab);
+                        tab_completed = true;
+                    }
+                }
                 let resp = skin::field_sized(
                     ui,
                     [width, 22.0],
                     egui::TextEdit::singleline(&mut self.cmdline)
+                        .id(cmdline_id)
                         .font(TextStyle::Monospace)
                         .hint_text(tr!(
                             "Command line: cd <dir>, md <name>, rd <empty dir>, or a program to run"
                         )),
                 );
+                if tab_completed {
+                    resp.request_focus();
+                }
+                if self.cmdline_cursor_end {
+                    self.cmdline_cursor_end = false;
+                    if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), cmdline_id) {
+                        let end = egui::text::CCursor::new(self.cmdline.chars().count());
+                        state
+                            .cursor
+                            .set_char_range(Some(egui::text::CCursorRange::one(end)));
+                        state.store(ui.ctx(), cmdline_id);
+                    }
+                }
                 let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
                     self.cmdline.clear();
+                    self.cmdline_completion = None;
                     resp.surrender_focus();
                 }
                 if skin::bar_button(
@@ -7260,6 +8243,8 @@ impl App {
                 } else {
                     match ops::create_directory(&parent, &name) {
                         Ok(path) => {
+                            self.undo_stack
+                                .push(UndoEntry::NewFolder { path: path.clone() });
                             self.refresh_both_active_panels();
                             self.set_status(tr!("Created folder: {}", display_path(&path)));
                         }
@@ -7364,37 +8349,20 @@ impl App {
                     self.panels[panel].active_tab().selected_count()
                 ));
             }
-            Outcome::QuickFilter { panel, mask } => {
-                self.active = panel;
-                let show_hidden = self.show_hidden;
-                let dirs_first = self.dirs_first;
-                match mask {
-                    Some(mask) => {
-                        self.panels[panel].active_tab_mut().set_filter(
-                            mask.clone(),
-                            show_hidden,
-                            dirs_first,
-                        );
-                        self.set_status(if mask.is_empty() {
-                            tr!("Filter cleared").to_string()
-                        } else {
-                            tr!("Filter: {}", mask)
-                        });
-                    }
-                    None => {
-                        self.panels[panel].active_tab_mut().set_filter(
-                            String::new(),
-                            show_hidden,
-                            dirs_first,
-                        );
-                        self.set_status(tr!("Filter cleared"));
-                    }
-                }
-            }
             Outcome::MultiRename { panel, plan } => {
                 self.active = panel;
                 match execute_rename_plan(&plan) {
                     Ok(report) => {
+                        if report.moved > 0 {
+                            let pairs: Vec<(PathBuf, PathBuf)> = plan
+                                .iter()
+                                .filter(|item| !item.unchanged)
+                                .map(|item| (item.from.clone(), item.to.clone()))
+                                .collect();
+                            if !pairs.is_empty() {
+                                self.undo_stack.push(UndoEntry::MultiRename { pairs });
+                            }
+                        }
                         self.refresh_both_active_panels();
                         if report.moved == 0 {
                             self.set_status(tr!("No items needed renaming."));
@@ -7403,6 +8371,40 @@ impl App {
                         }
                     }
                     Err(err) => self.fail(tr!("Multi-rename failed"), err),
+                }
+            }
+            Outcome::ChangeAttributes {
+                panel,
+                targets,
+                change,
+            } => {
+                self.active = panel;
+                match attrs::apply_attributes(&targets, &change) {
+                    Ok(count) => {
+                        self.refresh_both_active_panels();
+                        self.set_status(tr!("Updated attributes on {} item(s)", count));
+                    }
+                    Err(err) => self.set_error(tr!("Change attributes failed: {}", err)),
+                }
+            }
+            Outcome::CreateLink {
+                panel,
+                target,
+                link_path,
+                kind,
+            } => {
+                self.active = panel;
+                let base_dir = self.panels[panel].active_tab().path.clone();
+                let resolved = resolve_typed_path(&base_dir, &link_path.to_string_lossy());
+                match ops::create_link(&target, &resolved, kind) {
+                    Ok(created) => {
+                        self.undo_stack.push(UndoEntry::CreateLink {
+                            path: created.clone(),
+                        });
+                        self.refresh_both_active_panels();
+                        self.set_status(tr!("Created link: {}", display_path(&created)));
+                    }
+                    Err(err) => self.fail(tr!("Create link failed"), err),
                 }
             }
             Outcome::SetCommandLine(command) => {
@@ -7563,7 +8565,17 @@ impl App {
                 self.dirs_first = settings.dirs_first;
                 self.panel_view_modes[LEFT] = settings.prefs.left_view_mode;
                 self.panel_view_modes[RIGHT] = settings.prefs.right_view_mode;
+                let col_widths_changed =
+                    (self.prefs.col_width_ext - settings.prefs.col_width_ext).abs() >= 0.5
+                        || (self.prefs.col_width_size - settings.prefs.col_width_size).abs() >= 0.5
+                        || (self.prefs.col_width_date - settings.prefs.col_width_date).abs() >= 0.5
+                        || (self.prefs.col_width_attr - settings.prefs.col_width_attr).abs() >= 0.5;
                 self.prefs = settings.prefs;
+                if col_widths_changed {
+                    self.col_widths_revision[LEFT] = self.col_widths_revision[LEFT].wrapping_add(1);
+                    self.col_widths_revision[RIGHT] =
+                        self.col_widths_revision[RIGHT].wrapping_add(1);
+                }
                 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
                 self.sync_tray_after_settings(tray_icon_changed, tray_language_changed);
                 set_external_archive_tools(ExternalArchiveTools {
@@ -7653,6 +8665,8 @@ impl eframe::App for App {
         self.poll_drive_watcher(ui.ctx());
         self.poll_remote_task(ui.ctx());
         self.poll_space_calc(ui.ctx());
+        self.poll_dir_sizes(ui.ctx());
+        self.poll_branch_view(ui.ctx());
         self.poll_inline_rename(ui.ctx());
         self.thumbnails.poll(ui.ctx());
         self.handle_keyboard(ui.ctx());
@@ -7747,7 +8761,7 @@ impl eframe::App for App {
             self.quick_view.as_ref(),
             Some(qv) if qv.target_panel == RIGHT
         );
-        egui::CentralPanel::default()
+        let right_response = egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(panel_bg(
@@ -7765,6 +8779,12 @@ impl eframe::App for App {
                     self.panel_ui(ui, RIGHT);
                 }
             });
+
+        self.handle_drag_and_drop_overlay(
+            ui.ctx(),
+            left_response.response.rect,
+            right_response.response.rect,
+        );
 
         // 在主視窗所有面板繪製完成後渲染獨立 Lister／Quick View 視窗。
         self.render_lister_windows(ui.ctx());
@@ -8032,6 +9052,13 @@ fn default_copy_name(source: &Path) -> String {
 // Actions, dialogs and modal renderer
 // ----------------------------------------------------------------------
 
+/// 檔案列表／縮圖拖放的 egui payload。
+#[derive(Clone, Debug)]
+pub(super) struct FileDragPayload {
+    pub(super) source_panel: usize,
+    pub(super) paths: Vec<PathBuf>,
+}
+
 /// 拖曳中的分頁（egui drag-and-drop payload）。
 #[derive(Clone, Copy)]
 struct TabDragPayload {
@@ -8075,6 +9102,20 @@ enum Action {
     OpenHotlist(usize),
     DisconnectRemote(usize),
     CycleViewMode(usize),
+    BeginPathEdit(usize),
+    EndPathEdit(usize),
+    NavigateBreadcrumb {
+        panel: usize,
+        target: panel_ui::BreadcrumbTarget,
+    },
+    SetQuickFilter {
+        panel: usize,
+        mask: String,
+    },
+    CloseQuickFilter {
+        panel: usize,
+        clear: bool,
+    },
     NavigateText {
         panel: usize,
         text: String,
@@ -8088,6 +9129,11 @@ enum Action {
         idx: usize,
         on_name_col: bool,
     },
+    RowRangeSelected {
+        panel: usize,
+        idx: usize,
+        additive: bool,
+    },
     RowToggled {
         panel: usize,
         idx: usize,
@@ -8100,6 +9146,200 @@ enum Action {
         panel: usize,
         idx: usize,
     },
+    MiddleClickRow {
+        panel: usize,
+        idx: usize,
+    },
+    DropFiles {
+        target_panel: usize,
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        is_move: bool,
+    },
+}
+
+/// 背景資料夾大小計算事件。
+enum DirSizeEvent {
+    Folder {
+        panel: usize,
+        path: PathBuf,
+        bytes: u64,
+    },
+    Summary {
+        count: usize,
+        total_bytes: u64,
+    },
+}
+
+/// 背景 Branch View（`Ctrl+B`）掃描結果。
+struct BranchViewResult {
+    panel: usize,
+    root: PathBuf,
+    items: Vec<crate::core::entry::FileEntry>,
+    truncated: bool,
+}
+
+/// 遞迴收集 `root` 下所有一般檔案供 Branch View 顯示（不追蹤目錄 symlink 以防迴圈）。
+fn collect_branch_view_entries(
+    root: &Path,
+    show_hidden: bool,
+) -> (Vec<crate::core::entry::FileEntry>, bool) {
+    const MAX_BRANCH_ITEMS: usize = 100_000;
+    let normalized_root = crate::panel::normalize_dir(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut out = Vec::new();
+    let mut stack = vec![normalized_root.clone()];
+    let mut truncated = false;
+
+    while let Some(dir) = stack.pop() {
+        let Ok(read_dir) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for item in read_dir.flatten() {
+            let Ok(ft) = item.file_type() else {
+                continue;
+            };
+            let name = item.file_name().to_string_lossy().into_owned();
+            let path = item.path();
+            let is_symlink = ft.is_symlink();
+            let meta = if is_symlink {
+                std::fs::metadata(&path).ok()
+            } else {
+                item.metadata().ok()
+            };
+            let is_dir = ft.is_dir() || (is_symlink && path.is_dir());
+            let attributes = crate::core::listing::entry_attributes(
+                &name,
+                &path,
+                is_dir,
+                is_symlink,
+                meta.as_ref(),
+            );
+            let hidden = attributes & crate::core::entry::FILE_ATTRIBUTE_HIDDEN != 0;
+            if hidden && !show_hidden {
+                continue;
+            }
+            if is_dir {
+                // 不深入 symlink 目錄避免無限迴圈。
+                if !is_symlink {
+                    stack.push(path);
+                }
+                continue;
+            }
+            let rel_name = path
+                .strip_prefix(&normalized_root)
+                .ok()
+                .map(|rel| rel.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| name.clone());
+            let ext = crate::core::listing::extension_of(&name);
+            out.push(crate::core::entry::FileEntry {
+                name: rel_name,
+                path,
+                kind: if is_symlink {
+                    crate::core::entry::EntryKind::Symlink
+                } else {
+                    crate::core::entry::EntryKind::File
+                },
+                size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
+                modified: meta.as_ref().and_then(|m| m.modified().ok()),
+                attributes,
+                extension: ext,
+            });
+            if out.len() >= MAX_BRANCH_ITEMS {
+                truncated = true;
+                return (out, truncated);
+            }
+        }
+    }
+    (out, truncated)
+}
+
+/// 底部命令列 Tab 補全循環狀態。
+struct CmdlineCompletion {
+    last_result: String,
+    candidates: Vec<String>,
+    index: usize,
+}
+
+/// 視需要為含空白的命令列參數補上雙引號。
+fn quote_cmdline_arg(arg: &str) -> String {
+    if arg.contains(char::is_whitespace) && !arg.starts_with('"') {
+        format!("\"{arg}\"")
+    } else {
+        arg.to_string()
+    }
+}
+
+/// 依 `base_dir` 計算底部命令列最後一個 token 的 Tab 補全候選完整命令字串清單。
+fn complete_cmdline_candidates(cmdline: &str, base_dir: &Path) -> Vec<String> {
+    // 找出最後一個 token 的起點（支援未閉合雙引號）。
+    let mut in_quotes = false;
+    let mut token_start = 0usize;
+    for (idx, ch) in cmdline.char_indices() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if ch.is_whitespace() && !in_quotes {
+            token_start = idx + ch.len_utf8();
+        }
+    }
+    let prefix_cmd = &cmdline[..token_start];
+    let raw_token = &cmdline[token_start..];
+    let quoted = raw_token.starts_with('"');
+    let unquoted = raw_token.trim_start_matches('"').trim_end_matches('"');
+
+    // 拆出 token 內的資料夾前綴與檔名前綴。
+    let (dir_part, name_prefix) = match unquoted.rfind(['/', '\\']) {
+        Some(pos) => (&unquoted[..=pos], &unquoted[pos + 1..]),
+        None => ("", unquoted),
+    };
+    let search_dir = if dir_part.is_empty() {
+        base_dir.to_path_buf()
+    } else {
+        let p = Path::new(dir_part);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            base_dir.join(p)
+        }
+    };
+    let Ok(read_dir) = std::fs::read_dir(&search_dir) else {
+        return Vec::new();
+    };
+    let prefix_lower = name_prefix.to_lowercase();
+    let sep = if dir_part.contains('/') {
+        '/'
+    } else {
+        std::path::MAIN_SEPARATOR
+    };
+    let mut matches: Vec<(bool, String)> = Vec::new();
+    for entry in read_dir.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.to_lowercase().starts_with(&prefix_lower) {
+            continue;
+        }
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        matches.push((is_dir, name));
+    }
+    // 資料夾優先，其次依名稱不分大小寫排序。
+    matches.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+    });
+    matches
+        .into_iter()
+        .map(|(is_dir, name)| {
+            let mut full_token = format!("{dir_part}{name}");
+            if is_dir {
+                full_token.push(sep);
+            }
+            let rendered = if quoted || full_token.contains(char::is_whitespace) {
+                format!("\"{full_token}\"")
+            } else {
+                full_token
+            };
+            format!("{prefix_cmd}{rendered}")
+        })
+        .collect()
 }
 
 /// 封存檔密碼驗證成功後要繼續的動作。
@@ -8127,7 +9367,6 @@ enum Modal {
     NewFile(NewFileDialog),
     Delete(DeleteDialog),
     SelectMask(SelectMaskDialog),
-    QuickFilter(QuickFilterDialog),
     Drives(DrivesDialog),
     Message(MessageDialog),
     MultiRename(MultiRenameDialog),
@@ -8148,6 +9387,8 @@ enum Modal {
     RemoteManager(RemoteManagerDialog),
     RemoteTransfer(RemoteTransferDialog),
     RemoteRename(RemoteRenameDialog),
+    ChangeAttributes(ChangeAttrsDialog),
+    CreateLink(CreateLinkDialog),
 }
 
 pub(crate) enum Outcome {
@@ -8228,13 +9469,20 @@ pub(crate) enum Outcome {
         mask: String,
         select: bool,
     },
-    QuickFilter {
-        panel: usize,
-        mask: Option<String>,
-    },
     MultiRename {
         panel: usize,
         plan: Vec<crate::core::rename::RenamePlanItem>,
+    },
+    ChangeAttributes {
+        panel: usize,
+        targets: Vec<PathBuf>,
+        change: AttrChange,
+    },
+    CreateLink {
+        panel: usize,
+        target: PathBuf,
+        link_path: PathBuf,
+        kind: LinkKind,
     },
     SetCommandLine(String),
     HotlistJump {
@@ -8669,7 +9917,6 @@ fn render_modal(
         Modal::NewFile(dialog) => render_new_file_dialog(ctx, dialog),
         Modal::Delete(dialog) => render_delete_dialog(ctx, dialog),
         Modal::SelectMask(dialog) => render_select_mask_dialog(ctx, dialog),
-        Modal::QuickFilter(dialog) => render_quick_filter_dialog(ctx, dialog),
         Modal::Drives(dialog) => render_drives_dialog(ctx, dialog),
         Modal::Message(dialog) => render_message_dialog(ctx, dialog),
         Modal::MultiRename(dialog) => render_multi_rename_dialog(ctx, dialog),
@@ -8690,6 +9937,8 @@ fn render_modal(
         Modal::RemoteManager(dialog) => render_remote_manager_dialog(ctx, dialog),
         Modal::RemoteTransfer(dialog) => render_remote_transfer_dialog(ctx, dialog),
         Modal::RemoteRename(dialog) => render_remote_rename_dialog(ctx, dialog),
+        Modal::ChangeAttributes(dialog) => render_change_attrs_dialog(ctx, dialog),
+        Modal::CreateLink(dialog) => render_create_link_dialog(ctx, dialog),
     }
 }
 
@@ -9517,11 +10766,12 @@ mod tests {
                 .collect();
             harness.get_by_label(&visible[visible.len() / 3]).click();
             harness.run();
+            let step = harness.state().panel_grid_cols[LEFT];
             harness.key_press(Key::ArrowDown);
             harness.run();
             let tab = harness.state().panels[LEFT].active_tab();
             let name = tab.entries[tab.cursor].name.clone();
-            assert_eq!(name, visible[visible.len() / 3 + 1], "{mode:?}");
+            assert_eq!(name, visible[visible.len() / 3 + step], "{mode:?}");
             assert_eq!(offset(&harness), before, "{mode:?}");
 
             // 持續往下超出可視範圍才捲動，且每次只捲到游標剛好可見。
@@ -12592,17 +13842,15 @@ mod tests {
         harness.step();
         assert!(harness.state().modal.is_none());
 
-        // 左面板路徑列 → Copy current folder path：複製左面板的路徑。
+        // 左面板路徑列（預設麵包屑）→ Copy current folder path：複製左面板的路徑。
         let left_text = display_path(&left);
-        let find_path_bar = |harness: &egui_kittest::Harness<'static, App>| {
-            let node = harness
-                .get_all_by_role(egui::Role::TextInput)
-                .find(|n| n.value().as_deref() == Some(left_text.as_str()))
-                .expect("left path bar");
-            (node.rect().center(), node.is_focused())
-        };
-        let (path_bar, _) = find_path_bar(&harness);
-        right_click(&mut harness, path_bar);
+        let breadcrumb_center = harness
+            .get_all_by_role(egui::Role::GenericContainer)
+            .find(|n| n.accesskit_node().label().as_deref() == Some(left_text.as_str()))
+            .expect("left breadcrumb path bar")
+            .rect()
+            .center();
+        right_click(&mut harness, breadcrumb_center);
         assert_eq!(harness.state().active, LEFT);
         harness
             .get_by_role_and_label(egui::Role::Button, "Copy current folder path")
@@ -12614,15 +13862,19 @@ mod tests {
         assert!(copied, "應複製左面板的路徑");
         harness.step();
 
-        // Edit path：焦點移到左面板的路徑列。
-        right_click(&mut harness, path_bar);
+        // Edit path：切換為文字輸入框並取得焦點。
+        right_click(&mut harness, breadcrumb_center);
         harness
             .get_by_role_and_label(egui::Role::Button, "Edit path")
             .click();
         for _ in 0..3 {
             harness.step();
         }
-        assert!(find_path_bar(&harness).1, "路徑列應取得焦點");
+        let path_input = harness
+            .get_all_by_role(egui::Role::TextInput)
+            .find(|n| n.value().as_deref() == Some(left_text.as_str()))
+            .expect("left path bar text input after Edit path");
+        assert!(path_input.is_focused(), "路徑列應取得焦點");
 
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
@@ -12640,9 +13892,11 @@ mod tests {
         harness.run();
         assert_eq!(harness.state().panels[LEFT].tabs.len(), 1);
 
-        // 在左側分頁按鈕 "left" 上按右鍵 → Duplicate tab。
+        // 在左側分頁按鈕 "left" 上按右鍵 → Duplicate tab（分頁列在麵包屑路徑列上方）。
         harness
-            .get_by_role_and_label(egui::Role::Button, "left")
+            .get_all_by_role_and_label(egui::Role::Button, "left")
+            .min_by(|a, b| a.rect().top().total_cmp(&b.rect().top()))
+            .expect("left tab button")
             .click_secondary();
         harness.run();
         harness
@@ -12654,7 +13908,7 @@ mod tests {
         // 再次右鍵第一個分頁 → Close other tabs。
         harness
             .get_all_by_role_and_label(egui::Role::Button, "left")
-            .next()
+            .min_by(|a, b| a.rect().top().total_cmp(&b.rect().top()))
             .expect("left tab button")
             .click_secondary();
         harness.run();
@@ -14721,7 +15975,11 @@ mod tests {
             harness
                 .query_all_by_label(label)
                 .map(|n| n.rect())
-                .min_by(|a, b| a.left().total_cmp(&b.left()))
+                .min_by(|a, b| {
+                    a.top()
+                        .total_cmp(&b.top())
+                        .then_with(|| a.left().total_cmp(&b.left()))
+                })
                 .unwrap()
         };
         let paths = |harness: &egui_kittest::Harness<'static, App>, panel: usize| -> Vec<PathBuf> {
@@ -15212,7 +16470,7 @@ mod tests {
         );
         assert_eq!(left_files(&harness), vec!["alpha.z", "beta.a", "gamma.m"]);
 
-        // 2. 點 Size 欄右側空白處，應依大小升冪，再點一次變降冪。
+        // 2. 點 Size 欄右側空白處，預設降冪（大檔優先），再點一次切回升冪。
         let size_rect = header_rect(&harness, LEFT, "Size");
         assert!(size_rect.width() >= 70.0, "Size 標題格應覆蓋整欄寬度");
         click(
@@ -15225,18 +16483,18 @@ mod tests {
         );
         assert_eq!(
             harness.state().panels[LEFT].active_tab().sort_order,
-            SortOrder::Ascending
-        );
-        assert_eq!(left_files(&harness), vec!["beta.a", "gamma.m", "alpha.z"]);
-
-        click(&mut harness, size_rect.center());
-        assert_eq!(
-            harness.state().panels[LEFT].active_tab().sort_order,
             SortOrder::Descending
         );
         assert_eq!(left_files(&harness), vec!["alpha.z", "gamma.m", "beta.a"]);
 
-        // 3. 點 Date 欄右側空白處，應依日期升冪，再點一次變降冪。
+        click(&mut harness, size_rect.center());
+        assert_eq!(
+            harness.state().panels[LEFT].active_tab().sort_order,
+            SortOrder::Ascending
+        );
+        assert_eq!(left_files(&harness), vec!["beta.a", "gamma.m", "alpha.z"]);
+
+        // 3. 點 Date 欄右側空白處，預設降冪（最新優先），再點一次切回升冪。
         let date_rect = header_rect(&harness, LEFT, "Date");
         assert!(date_rect.width() >= 100.0, "Date 標題格應覆蓋整欄寬度");
         click(
@@ -15249,16 +16507,16 @@ mod tests {
         );
         assert_eq!(
             harness.state().panels[LEFT].active_tab().sort_order,
-            SortOrder::Ascending
+            SortOrder::Descending
         );
-        assert_eq!(left_files(&harness), vec!["gamma.m", "alpha.z", "beta.a"]);
+        assert_eq!(left_files(&harness), vec!["beta.a", "alpha.z", "gamma.m"]);
 
         click(&mut harness, date_rect.center());
         assert_eq!(
             harness.state().panels[LEFT].active_tab().sort_order,
-            SortOrder::Descending
+            SortOrder::Ascending
         );
-        assert_eq!(left_files(&harness), vec!["beta.a", "alpha.z", "gamma.m"]);
+        assert_eq!(left_files(&harness), vec!["gamma.m", "alpha.z", "beta.a"]);
 
         // 4. 點 Ext 欄中央，應依副檔名升冪。
         let ext_rect = header_rect(&harness, LEFT, "Ext");
@@ -15300,6 +16558,705 @@ mod tests {
             harness.state().panels[LEFT].active_tab().sort_column,
             SortColumn::Ext
         );
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave_a_shift_range_page_step_thumbnail_arrows_and_left_click_clear() {
+        let root = temp_root("wave_a");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        for i in 1..=35 {
+            std::fs::write(left.join(format!("f{i:02}.txt")), b"x").unwrap();
+        }
+        let startup = StartupPaths {
+            left: Some(left.clone()),
+            right: Some(right.clone()),
+        };
+        let cfg = root.join("rscommander.ini");
+
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1000.0, 560.0))
+            .build_eframe(move |cc| {
+                let mut app = App::new_with_config(&cc.egui_ctx, startup, Some(cfg));
+                app.drives = vec![DriveInfo {
+                    root: left.to_string_lossy().into_owned(),
+                    kind: "Fixed",
+                    free_bytes: None,
+                    total_bytes: None,
+                }];
+                app
+            });
+        harness.step();
+        harness.step();
+
+        // 1. PageDown 依實際可視列數移動（560px 視窗高度扣除工具列/標題/底部列，可視列數小於 20）。
+        let page_step = harness.state().panel_page_step[LEFT];
+        assert!(
+            page_step > 0 && page_step < 20,
+            "560px 視窗的可視列數應小於 20，實得 {page_step}"
+        );
+        let start_cursor = harness.state().panels[LEFT].active_tab().cursor;
+        harness.key_press(Key::PageDown);
+        harness.step();
+        assert_eq!(
+            harness.state().panels[LEFT].active_tab().cursor,
+            start_cursor + page_step
+        );
+        harness.key_press(Key::Home);
+        harness.step();
+        assert_eq!(harness.state().panels[LEFT].active_tab().cursor, 0);
+
+        // 2. Shift+ArrowDown 連續區間選取與往回縮減。
+        harness.key_press(Key::ArrowDown); // 移到 f01.txt (idx=1)
+        harness.step();
+        harness.key_press_modifiers(egui::Modifiers::SHIFT, Key::ArrowDown);
+        harness.step();
+        harness.key_press_modifiers(egui::Modifiers::SHIFT, Key::ArrowDown);
+        harness.step();
+        let selected_names = |h: &egui_kittest::Harness<'static, App>| -> Vec<String> {
+            let tab = h.state().panels[LEFT].active_tab();
+            tab.entries
+                .iter()
+                .filter(|e| tab.selected.contains(&e.path))
+                .map(|e| e.name.clone())
+                .collect()
+        };
+        assert_eq!(
+            selected_names(&harness),
+            vec!["f01.txt", "f02.txt", "f03.txt"]
+        );
+        // 往回按 Shift+ArrowUp 應縮減區間。
+        harness.key_press_modifiers(egui::Modifiers::SHIFT, Key::ArrowUp);
+        harness.step();
+        assert_eq!(selected_names(&harness), vec!["f01.txt", "f02.txt"]);
+
+        // 3. 左鍵單擊預設不清除多選（TC 風格），開啟 left_click_clears_selection 後清除。
+        harness.state_mut().apply_action(Action::RowClicked {
+            panel: LEFT,
+            idx: 5,
+            on_name_col: false,
+        });
+        assert_eq!(
+            harness.state().panels[LEFT].active_tab().selected.len(),
+            2,
+            "預設 TC 模式左鍵單擊應保留既有選取"
+        );
+        harness.state_mut().prefs.left_click_clears_selection = true;
+        harness.state_mut().apply_action(Action::RowClicked {
+            panel: LEFT,
+            idx: 6,
+            on_name_col: false,
+        });
+        assert!(
+            harness.state().panels[LEFT]
+                .active_tab()
+                .selected
+                .is_empty(),
+            "開啟 left_click_clears_selection 後左鍵單擊應清除多選"
+        );
+
+        // 4. 切換至縮圖檢視，驗證 Left/Right 移 1 格、Down/Up 移 cols 格與 Shift 區間選取。
+        harness
+            .state_mut()
+            .set_panel_view_mode(LEFT, ViewMode::Thumbnails);
+        harness.step();
+        harness.step();
+        let cols = harness.state().panel_grid_cols[LEFT];
+        assert!(
+            cols >= 2,
+            "1000px 寬視窗半邊應至少容納 2 欄縮圖，實得 {cols}"
+        );
+        harness.key_press(Key::Home);
+        harness.step();
+        assert_eq!(harness.state().panels[LEFT].active_tab().cursor, 0);
+        harness.key_press(Key::ArrowRight);
+        harness.step();
+        assert_eq!(harness.state().panels[LEFT].active_tab().cursor, 1);
+        harness.key_press(Key::ArrowDown);
+        harness.step();
+        assert_eq!(harness.state().panels[LEFT].active_tab().cursor, 1 + cols);
+        harness.key_press(Key::ArrowLeft);
+        harness.step();
+        assert_eq!(harness.state().panels[LEFT].active_tab().cursor, cols);
+        harness.key_press_modifiers(egui::Modifiers::SHIFT, Key::ArrowRight);
+        harness.step();
+        assert_eq!(harness.state().panels[LEFT].active_tab().cursor, cols + 1);
+        assert_eq!(harness.state().panels[LEFT].active_tab().selected.len(), 2);
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave_b_sync_root_hidden_invert_and_cmdline_completion() {
+        let root = temp_root("wave_b");
+        let left = root.join("left");
+        let sub = left.join("sub folder");
+        let right = root.join("right");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("alpha.txt"), b"a").unwrap();
+        std::fs::write(left.join("alpine.txt"), b"b").unwrap();
+        std::fs::write(left.join("beta.txt"), b"c").unwrap();
+        // 隱藏檔（Unix 用點開頭；Windows 另外加上 FILE_ATTRIBUTE_HIDDEN）
+        let hidden = left.join(".secret");
+        std::fs::write(&hidden, b"h").unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            let wide: Vec<u16> = hidden
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            unsafe extern "system" {
+                fn SetFileAttributesW(lpFileName: *const u16, dwFileAttributes: u32) -> i32;
+            }
+            unsafe {
+                SetFileAttributesW(wide.as_ptr(), 0x2);
+            }
+        }
+
+        // 1. 純函式 Tab 路徑補全：資料夾優先且自動加引號，再依序列出符合前綴的檔案。
+        let dir_cands = complete_cmdline_candidates("cd sub", &left);
+        assert_eq!(dir_cands.len(), 1);
+        assert!(dir_cands[0].starts_with("cd \"sub folder"));
+        let file_cands = complete_cmdline_candidates("cat alp", &left);
+        assert_eq!(file_cands, vec!["cat alpha.txt", "cat alpine.txt"]);
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+
+        // 2. ToggleShowHidden（Ctrl+H）切換隱藏檔顯示。
+        let has_secret = |h: &egui_kittest::Harness<'static, App>| {
+            h.state().panels[LEFT]
+                .active_tab()
+                .entries
+                .iter()
+                .any(|e| e.name == ".secret")
+        };
+        assert!(has_secret(&harness), "預設應顯示隱藏檔");
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::H);
+        harness.step();
+        assert!(!harness.state().show_hidden);
+        assert!(!has_secret(&harness));
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::H);
+        harness.step();
+        assert!(harness.state().show_hidden);
+        assert!(has_secret(&harness));
+
+        // 3. InvertSelection（Ctrl+I）反選。
+        let alpha_idx = harness.state().panels[LEFT]
+            .active_tab()
+            .entries
+            .iter()
+            .position(|e| e.name == "alpha.txt")
+            .unwrap();
+        harness.state_mut().panels[LEFT]
+            .active_tab_mut()
+            .toggle_select(alpha_idx);
+        let total_selectable = harness.state().panels[LEFT]
+            .active_tab()
+            .entries
+            .iter()
+            .filter(|e| e.is_selectable())
+            .count();
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::I);
+        harness.step();
+        assert_eq!(
+            harness.state().panels[LEFT].active_tab().selected_count(),
+            total_selectable - 1
+        );
+
+        // 4. Ctrl+Enter 與 Ctrl+Shift+Enter 插入檔名／完整路徑到命令列。
+        harness.state_mut().panels[LEFT]
+            .active_tab_mut()
+            .set_cursor(alpha_idx);
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::Enter);
+        harness.step();
+        assert_eq!(harness.state().cmdline, "alpha.txt ");
+        harness.state_mut().cmdline.clear();
+        let sub_idx = harness.state().panels[LEFT]
+            .active_tab()
+            .entries
+            .iter()
+            .position(|e| e.name == "sub folder")
+            .unwrap();
+        harness.state_mut().panels[LEFT]
+            .active_tab_mut()
+            .set_cursor(sub_idx);
+        harness.key_press_modifiers(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::Enter);
+        harness.step();
+        assert!(harness.state().cmdline.starts_with('"'));
+        assert!(harness.state().cmdline.contains("sub folder"));
+
+        // 5. Ctrl+Right 將游標資料夾開到右面板；Ctrl+E 使對面面板同目錄；Ctrl+\ 回根目錄。
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::ArrowRight);
+        harness.step();
+        assert_eq!(
+            path_key(&harness.state().panels[RIGHT].active_tab().path),
+            path_key(&sub)
+        );
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::E);
+        harness.step();
+        assert_eq!(
+            path_key(&harness.state().panels[RIGHT].active_tab().path),
+            path_key(&left)
+        );
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::Backslash);
+        harness.step();
+        let expected_root = left.ancestors().last().unwrap().to_path_buf();
+        assert_eq!(
+            path_key(&harness.state().panels[LEFT].active_tab().path),
+            path_key(&expected_root)
+        );
+
+        // 6. 命令列循環 Tab 補全。
+        harness.state_mut().navigate_panel(LEFT, &left);
+        harness.state_mut().cmdline = "cat alp".to_string();
+        harness.state_mut().complete_command_line(false);
+        assert_eq!(harness.state().cmdline, "cat alpha.txt");
+        harness.state_mut().complete_command_line(false);
+        assert_eq!(harness.state().cmdline, "cat alpine.txt");
+        harness.state_mut().complete_command_line(true);
+        assert_eq!(harness.state().cmdline, "cat alpha.txt");
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave_c_breadcrumb_column_width_persist_and_live_quick_filter() {
+        use egui_kittest::kittest::NodeT;
+        let root = temp_root("wave_c");
+        let deep = root.join("alpha_dir").join("beta_dir");
+        let right = root.join("right");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(deep.join("report_2026.pdf"), b"r").unwrap();
+        std::fs::write(deep.join("notes.txt"), b"n").unwrap();
+        std::fs::write(deep.join("main.rs"), b"m").unwrap();
+
+        let mut harness = build_harness(&root, &deep, &right);
+        harness.state_mut().drives = vec![DriveInfo {
+            root: root.to_string_lossy().into_owned(),
+            kind: "Fixed",
+            free_bytes: None,
+            total_bytes: None,
+        }];
+        harness.step();
+        harness.step();
+
+        // 1. 麵包屑區段拆解與點擊上層目錄區段直接切換。
+        let segs = panel_ui::breadcrumb_segments(harness.state().panels[LEFT].active_tab());
+        assert!(segs.iter().any(|s| s.label == "alpha_dir"));
+        assert!(segs.iter().any(|s| s.label == "beta_dir"));
+
+        // 2. 即時快速篩選列（Ctrl+S）：非阻斷、不開啟 Modal、即時輸入即過濾、Esc 清除並關閉。
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::S);
+        harness.step();
+        harness.step();
+        assert!(
+            harness.state().modal.is_none(),
+            "Ctrl+S 應開啟非阻斷快速篩選列而非 Modal"
+        );
+        assert!(harness.state().quick_filter_open[LEFT]);
+        harness.event(egui::Event::Text("rep".to_string()));
+        harness.step();
+        harness.step();
+        let visible_files: Vec<String> = harness.state().panels[LEFT]
+            .active_tab()
+            .entries
+            .iter()
+            .filter(|e| !e.is_dir())
+            .map(|e| e.name.clone())
+            .collect();
+        assert_eq!(visible_files, vec!["report_2026.pdf"]);
+        harness.key_press(Key::Escape);
+        harness.step();
+        harness.step();
+        assert!(!harness.state().quick_filter_open[LEFT]);
+        assert!(harness.state().panels[LEFT].active_tab().filter.is_empty());
+        assert_eq!(
+            harness.state().panels[LEFT]
+                .active_tab()
+                .entries
+                .iter()
+                .filter(|e| !e.is_dir())
+                .count(),
+            3
+        );
+
+        // 3. 點擊麵包屑上層區段 `alpha_dir` 應直接切換到該目錄。
+        harness
+            .get_by_role_and_label(egui::Role::Button, "alpha_dir")
+            .click();
+        harness.step();
+        harness.step();
+        assert_eq!(
+            path_key(&harness.state().panels[LEFT].active_tab().path),
+            path_key(&root.join("alpha_dir"))
+        );
+
+        // 4. 拖曳表頭分隔線調整欄寬後持久化至 rscommander.ini。
+        let size_before = harness.state().prefs.col_width_size;
+        let size_header = harness
+            .get_all_by_role(egui::Role::Button)
+            .find(|n| {
+                n.accesskit_node()
+                    .label()
+                    .is_some_and(|l| l == "Size" || l.starts_with("Size "))
+                    && n.rect().center().x < 600.0
+            })
+            .expect("left Size header")
+            .rect();
+        // Size 與 Date 之間的分隔線在 size_header.max.x 附近，向右拖曳加寬 Size 欄。
+        drag_horizontally(
+            &mut harness,
+            egui::pos2(size_header.max.x + 2.0, size_header.center().y),
+            36.0,
+        );
+        harness.step();
+        harness.step();
+        let size_after = harness.state().prefs.col_width_size;
+        assert!(
+            (size_after - size_before).abs() >= 10.0,
+            "拖曳 Size 欄右緣後欄寬應改變：before={size_before}, after={size_after}"
+        );
+        let cfg_text = std::fs::read_to_string(root.join("test.ini")).unwrap();
+        let loaded = Config::parse(&cfg_text);
+        assert_eq!(loaded.col_width_size, size_after);
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave_d_dir_sizes_locked_reopen_middle_click_and_branch_view() {
+        let root = temp_root("wave_d");
+        let left = root.join("left");
+        let dir_small = left.join("dir_small");
+        let dir_big = left.join("dir_big");
+        let nested = dir_big.join("nested");
+        let right = root.join("right");
+        std::fs::create_dir_all(&dir_small).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("root.txt"), b"r").unwrap();
+        std::fs::write(dir_small.join("s.bin"), vec![1u8; 50]).unwrap();
+        std::fs::write(nested.join("b.bin"), vec![2u8; 500]).unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+
+        // 1. Alt+Shift+Enter 背景計算全部資料夾大小並顯示於 Size 欄，且能依大小排序。
+        harness.key_press_modifiers(egui::Modifiers::ALT | egui::Modifiers::SHIFT, Key::Enter);
+        for _ in 0..40 {
+            harness.step();
+            if harness.state().panels[LEFT].active_tab().dir_sizes.len() == 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            harness.state().panels[LEFT]
+                .active_tab()
+                .dir_sizes
+                .get(&dir_small)
+                .copied(),
+            Some(50)
+        );
+        assert_eq!(
+            harness.state().panels[LEFT]
+                .active_tab()
+                .dir_sizes
+                .get(&dir_big)
+                .copied(),
+            Some(500)
+        );
+        // 依 Size 降冪排序，dir_big 應排在 dir_small 前面。
+        harness.state_mut().sort_active(SortColumn::Size);
+        let dir_order: Vec<String> = harness.state().panels[LEFT]
+            .active_tab()
+            .entries
+            .iter()
+            .filter(|e| e.is_dir() && !e.is_parent())
+            .map(|e| e.name.clone())
+            .collect();
+        assert_eq!(dir_order, vec!["dir_big", "dir_small"]);
+
+        // 2. 中鍵點擊資料夾在背景開新分頁；鎖定分頁不可關閉；關閉未鎖定分頁後可還原。
+        let dir_small_idx = harness.state().panels[LEFT]
+            .active_tab()
+            .entries
+            .iter()
+            .position(|e| e.name == "dir_small")
+            .unwrap();
+        harness.state_mut().apply_action(Action::MiddleClickRow {
+            panel: LEFT,
+            idx: dir_small_idx,
+        });
+        assert_eq!(harness.state().panels[LEFT].tabs.len(), 2);
+        assert_eq!(harness.state().panels[LEFT].active, 0, "中鍵應在背景開分頁");
+        assert_eq!(
+            path_key(&harness.state().panels[LEFT].tabs[1].path),
+            path_key(&dir_small)
+        );
+
+        // 鎖定分頁 1，嘗試關閉應被阻擋並顯示錯誤。
+        harness.state_mut().toggle_lock_tab(LEFT, 1);
+        assert!(harness.state().panels[LEFT].tabs[1].locked);
+        harness.state_mut().close_tab_panel(LEFT, 1);
+        assert_eq!(
+            harness.state().panels[LEFT].tabs.len(),
+            2,
+            "鎖定分頁不可關閉"
+        );
+
+        // 解鎖後關閉，再以 ReopenClosedTab 還原。
+        harness.state_mut().toggle_lock_tab(LEFT, 1);
+        harness.state_mut().close_tab_panel(LEFT, 1);
+        assert_eq!(harness.state().panels[LEFT].tabs.len(), 1);
+        assert!(harness.state().panels[LEFT].can_reopen_closed_tab());
+        harness.state_mut().reopen_closed_tab(LEFT);
+        assert_eq!(harness.state().panels[LEFT].tabs.len(), 2);
+        assert_eq!(
+            path_key(&harness.state().panels[LEFT].active_tab().path),
+            path_key(&dir_small)
+        );
+        // 切回原分頁 0。
+        harness.state_mut().panels[LEFT].set_active(0);
+
+        // 3. Ctrl+B Branch View 攤平列出所有子目錄檔案，再按 Ctrl+B 關閉。
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::B);
+        for _ in 0..40 {
+            harness.step();
+            if harness.state().panels[LEFT].active_tab().in_branch_view() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(harness.state().panels[LEFT].active_tab().in_branch_view());
+        let branch_files: Vec<String> = harness.state().panels[LEFT]
+            .active_tab()
+            .entries
+            .iter()
+            .map(|e| e.name.replace('\\', "/"))
+            .collect();
+        assert!(branch_files.contains(&"root.txt".to_string()));
+        assert!(branch_files.contains(&"dir_small/s.bin".to_string()));
+        assert!(branch_files.contains(&"dir_big/nested/b.bin".to_string()));
+
+        // 再按 Ctrl+B 退出 Branch View。
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::B);
+        harness.step();
+        assert!(!harness.state().panels[LEFT].active_tab().in_branch_view());
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave_e_drag_and_drop_internal_and_external() {
+        let root = temp_root("wave_e");
+        let left = root.join("left");
+        let sub = left.join("sub");
+        let right = root.join("right");
+        let ext_dir = root.join("external");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        let src_a = left.join("drag_a.txt");
+        let ext_file = ext_dir.join("from_os.txt");
+        std::fs::write(&src_a, b"hello drag").unwrap();
+        std::fs::write(&ext_file, b"from os").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.state_mut().prefs.confirm_transfer = false;
+        harness.step();
+        harness.step();
+
+        // 1. 應用程式內拖曳：從左面板 `drag_a.txt` 拖到右面板區域，無修飾鍵為複製。
+        let from = harness.get_by_label("drag_a.txt").rect().center();
+        let to = egui::pos2(950.0, 320.0);
+        harness.event(egui::Event::PointerMoved(from));
+        harness.step();
+        harness.event(egui::Event::PointerButton {
+            pos: from,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.step();
+        for k in 1..=8 {
+            let t = k as f32 / 8.0;
+            harness.event(egui::Event::PointerMoved(from.lerp(to, t)));
+            harness.step();
+        }
+        harness.event(egui::Event::PointerButton {
+            pos: to,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        for _ in 0..40 {
+            harness.step();
+            if right.join("drag_a.txt").exists() && harness.state().job.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(right.join("drag_a.txt").exists(), "拖放到右面板應複製檔案");
+        assert!(src_a.exists(), "無 Shift 拖放應保留來源檔");
+
+        // 2. 拖進子資料夾（含 Shift 移動）與防呆：拖進自身子資料夾應拒絕並報錯。
+        harness.state_mut().apply_action(Action::DropFiles {
+            target_panel: LEFT,
+            sources: vec![src_a.clone()],
+            dest_dir: sub.clone(),
+            is_move: true,
+        });
+        for _ in 0..40 {
+            harness.step();
+            if sub.join("drag_a.txt").exists() && harness.state().job.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            sub.join("drag_a.txt").exists(),
+            "Shift 拖放到子資料夾應移動檔案"
+        );
+        assert!(!src_a.exists(), "移動後原檔應不存在");
+
+        // 防呆：資料夾不能拖進自己。
+        harness.state_mut().apply_action(Action::DropFiles {
+            target_panel: LEFT,
+            sources: vec![sub.clone()],
+            dest_dir: sub.clone(),
+            is_move: false,
+        });
+        assert!(harness.state().status_is_error);
+
+        // 3. 外部系統拖入檔案至右面板。
+        harness.state_mut().active = RIGHT;
+        harness
+            .state_mut()
+            .handle_file_drop(RIGHT, vec![ext_file.clone()], right.clone(), false);
+        for _ in 0..40 {
+            harness.step();
+            if right.join("from_os.txt").exists() && harness.state().job.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            right.join("from_os.txt").exists(),
+            "外部拖入檔案應複製至目標面板"
+        );
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave_f_change_attrs_create_link_and_undo() {
+        let root = temp_root("wave_f");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let file = left.join("sample.txt");
+        std::fs::write(&file, b"content").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        let idx = harness.state().panels[LEFT]
+            .active_tab()
+            .entries
+            .iter()
+            .position(|e| e.name == "sample.txt")
+            .unwrap();
+        harness.state_mut().panels[LEFT]
+            .active_tab_mut()
+            .set_cursor(idx);
+
+        // 1. Change Attributes（Alt+Shift+A）：開啟對話框、勾選唯讀並套用。
+        harness.key_press_modifiers(egui::Modifiers::ALT | egui::Modifiers::SHIFT, Key::A);
+        harness.step();
+        harness.step();
+        match &mut harness.state_mut().modal {
+            Some(Modal::ChangeAttributes(dialog)) => {
+                dialog.change_readonly = true;
+                dialog.readonly = true;
+            }
+            _ => panic!("expected ChangeAttributes modal"),
+        }
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Apply")
+            .click();
+        harness.step();
+        harness.step();
+        assert!(harness.state().modal.is_none());
+        assert!(attrs::inspect_attrs(&file).unwrap().readonly);
+        // 還原為可寫。
+        attrs::apply_attributes(
+            std::slice::from_ref(&file),
+            &AttrChange {
+                readonly: Some(false),
+                ..AttrChange::default()
+            },
+        )
+        .unwrap();
+
+        // 2. Create Link（Alt+F6）：建立硬連結至右面板，並以 Ctrl+Z 復原。
+        harness.key_press_modifiers(egui::Modifiers::ALT, Key::F6);
+        harness.step();
+        harness.step();
+        let hard_link_path = right.join("sample_hard.txt");
+        match &mut harness.state_mut().modal {
+            Some(Modal::CreateLink(dialog)) => {
+                dialog.kind = LinkKind::Hardlink;
+                dialog.link_path = display_path(&hard_link_path);
+            }
+            _ => panic!("expected CreateLink modal"),
+        }
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Create")
+            .click();
+        harness.step();
+        harness.step();
+        assert!(hard_link_path.exists(), "硬連結應建立於右面板");
+        assert_eq!(std::fs::read(&hard_link_path).unwrap(), b"content");
+        assert_eq!(harness.state().undo_stack.len(), 1);
+
+        // Ctrl+Z 復原建立連結（移除連結檔，不影響原始檔）。
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::Z);
+        harness.step();
+        assert!(!hard_link_path.exists(), "Undo 應移除剛建立的連結");
+        assert!(file.exists(), "原始檔案應不受影響");
+
+        // 3. 新建資料夾後以 Ctrl+Z 復原移除空資料夾。
+        harness.state_mut().pending_outcome = Some(Outcome::CreateDir {
+            panel: LEFT,
+            parent: left.clone(),
+            name: "temp_created".to_string(),
+            remote: None,
+        });
+        harness.step();
+        harness.step();
+        let created_dir = left.join("temp_created");
+        assert!(created_dir.is_dir());
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::Z);
+        harness.step();
+        assert!(!created_dir.exists(), "Undo 應移除新建的空資料夾");
 
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);

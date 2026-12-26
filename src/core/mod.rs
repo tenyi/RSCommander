@@ -1,5 +1,6 @@
 pub mod archive;
 mod archive_ext;
+pub mod attrs;
 pub mod checksum;
 #[cfg(target_os = "linux")]
 mod clipboard_linux;
@@ -18,6 +19,7 @@ pub mod search;
 pub mod smb_native;
 pub mod split;
 pub mod sync;
+pub mod undo;
 pub mod watch;
 pub mod wildcard;
 pub mod wincmd;

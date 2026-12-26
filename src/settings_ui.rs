@@ -148,6 +148,7 @@ pub(crate) struct AppPrefs {
     pub(crate) single_click_open: bool,
     pub(crate) slow_click_rename: bool,
     pub(crate) right_click_select: bool,
+    pub(crate) left_click_clears_selection: bool,
     // --- Tools & Viewer ---
     pub(crate) external_editor: String,
     pub(crate) external_terminal: String,
@@ -219,6 +220,7 @@ impl AppPrefs {
             single_click_open: cfg.single_click_open,
             slow_click_rename: cfg.slow_click_rename,
             right_click_select: cfg.right_click_select,
+            left_click_clears_selection: cfg.left_click_clears_selection,
             external_editor: cfg.external_editor.clone(),
             external_terminal: cfg.external_terminal.clone(),
             viewer_word_wrap: cfg.viewer_word_wrap,
@@ -255,6 +257,16 @@ impl AppPrefs {
             ColumnKind::Size => self.col_width_size,
             ColumnKind::Date => self.col_width_date,
             ColumnKind::Attr => self.col_width_attr,
+        }
+    }
+
+    pub(crate) fn set_col_width(&mut self, col: ColumnKind, width: f32) {
+        let clamped = width.clamp(MIN_COL_WIDTH, MAX_COL_WIDTH).round();
+        match col {
+            ColumnKind::Ext => self.col_width_ext = clamped,
+            ColumnKind::Size => self.col_width_size = clamped,
+            ColumnKind::Date => self.col_width_date = clamped,
+            ColumnKind::Attr => self.col_width_attr = clamped,
         }
     }
 
@@ -641,6 +653,7 @@ fn restore_tab_defaults(dialog: &mut SettingsDialog) {
             dialog.settings.prefs.single_click_open = def.single_click_open;
             dialog.settings.prefs.slow_click_rename = def.slow_click_rename;
             dialog.settings.prefs.right_click_select = def.right_click_select;
+            dialog.settings.prefs.left_click_clears_selection = def.left_click_clears_selection;
         }
         SettingsTab::Tools => {
             dialog.settings.prefs.external_editor = def.external_editor;
@@ -1670,6 +1683,12 @@ fn render_settings_operation_tab(
             &mut prefs.right_click_select,
             tr!("Right-click marks/unmarks items (Total Commander mouse mode)"),
         );
+        settings_row_separator(ui, palette);
+        settings_checkbox_row(
+            ui,
+            &mut prefs.left_click_clears_selection,
+            tr!("Left-click clears existing selection"),
+        );
     });
 }
 
@@ -2264,6 +2283,7 @@ mod tests {
                 single_click_open: true,
                 slow_click_rename: false,
                 right_click_select: true,
+                left_click_clears_selection: true,
                 external_editor: "editor".to_string(),
                 external_terminal: "terminal".to_string(),
                 viewer_word_wrap: true,

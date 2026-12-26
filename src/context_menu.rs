@@ -83,6 +83,8 @@ pub enum ContextMenuAction {
     DuplicateTab { panel: usize, idx: usize },
     OpenTabInOtherPanel { panel: usize, idx: usize },
     CloseTab { panel: usize, idx: usize },
+    ToggleLockTab { panel: usize, idx: usize },
+    ReopenClosedTab { panel: usize },
     CloseOtherTabs { panel: usize, idx: usize },
     CloseTabsToRight { panel: usize, idx: usize },
     CopyTabPath { panel: usize, idx: usize },
@@ -124,6 +126,8 @@ pub struct TabMenuContext {
     pub panel: usize,
     pub idx: usize,
     pub tab_count: usize,
+    pub is_locked: bool,
+    pub can_reopen_closed: bool,
 }
 
 /// 路徑列右鍵選單所需的情境資訊。
@@ -1058,10 +1062,39 @@ pub fn render_tab_menu(
     if menu_item(
         ui,
         icons,
+        Some(Icon::Settings),
+        if ctx.is_locked {
+            tr!("Unlock tab")
+        } else {
+            tr!("Lock tab")
+        },
+        &keymap.label(Command::ToggleLockTab),
+        true,
+        ctx.is_locked,
+    ) {
+        picked = Some(ContextMenuAction::ToggleLockTab { panel, idx });
+    }
+    if menu_item(
+        ui,
+        icons,
+        Some(Icon::History),
+        tr!("Reopen closed tab"),
+        &keymap.label(Command::ReopenClosedTab),
+        ctx.can_reopen_closed,
+        false,
+    ) {
+        picked = Some(ContextMenuAction::ReopenClosedTab { panel });
+    }
+
+    ui.separator();
+
+    if menu_item(
+        ui,
+        icons,
         Some(Icon::Delete),
         tr!("Close tab"),
         &keymap.label(Command::CloseTab),
-        has_others,
+        has_others && !ctx.is_locked,
         false,
     ) {
         picked = Some(ContextMenuAction::CloseTab { panel, idx });
@@ -1209,6 +1242,8 @@ mod tests {
             panel: PANEL,
             idx,
             tab_count,
+            is_locked: false,
+            can_reopen_closed: false,
         };
         harness(move |ui, icons, keymap| render_tab_menu(ui, icons, keymap, ctx))
     }

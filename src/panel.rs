@@ -16,16 +16,18 @@ use crate::core::platform::{free_space, path_key, strip_extended_prefix};
 use crate::core::remote::{RemoteProtocol, normalize_remote_path, parent_remote_path};
 use crate::core::search::SearchMatch;
 use crate::core::watch::DirState;
-use crate::core::wildcard::matches_mask;
+use crate::core::wildcard::{matches_filter, matches_mask};
 
-/// Find Files「Feed to listbox」所產生的虛擬搜尋結果清單。
+/// Find Files「Feed to listbox」或 Branch View 所產生的虛擬攤平清單。
 #[derive(Clone, Debug)]
 pub struct SearchFeed {
-    /// 搜尋時的根目錄（顯示相對路徑與退出搜尋清單時返回的位置）。
+    /// 搜尋／分支檢視的根目錄（顯示相對路徑與退出時返回的位置）。
     pub root: PathBuf,
-    /// 搜尋條件摘要（例如 `*.rs` 或 `*.rs | TODO`）。
+    /// 搜尋條件摘要（例如 `*.rs` 或 `*.rs | TODO`）；Branch View 時可為空。
     pub query_label: String,
-    /// 搜尋命中的所有項目（真實完整路徑保留在 `FileEntry::path`）。
+    /// `true` 表示這是 `Ctrl+B` Branch View（分支攤平檢視），而非搜尋結果清單。
+    pub is_branch: bool,
+    /// 清單中的所有項目（真實完整路徑保留在 `FileEntry::path`）。
     pub items: Vec<FileEntry>,
 }
 
@@ -84,6 +86,8 @@ pub struct Tab {
     pub entries: Vec<FileEntry>,
     pub selected: HashSet<PathBuf>,
     pub cursor: usize,
+    /// Shift 連續區間選取的起始錨點索引。
+    pub selection_anchor: Option<usize>,
     history: Vec<HistoryLocation>,
     pub hist_index: usize,
     pub sort_column: SortColumn,
@@ -111,6 +115,10 @@ pub struct Tab {
     pub dirs_sort_by_name: bool,
     /// 自然排序（由 App 同步全域設定）。
     pub natural_sort: bool,
+    /// 分頁是否已鎖定（鎖定分頁不可被關閉，直到解除鎖定）。
+    pub locked: bool,
+    /// 已背景計算完成的資料夾大小快取（路徑 → 位元組數），供 `Size` 欄顯示與排序。
+    pub dir_sizes: HashMap<PathBuf, u64>,
 }
 
 impl Tab {
@@ -135,6 +143,7 @@ impl Tab {
             entries: Vec::new(),
             selected: HashSet::new(),
             cursor: 0,
+            selection_anchor: None,
             history: Vec::new(),
             hist_index: 0,
             sort_column,
@@ -153,6 +162,8 @@ impl Tab {
             search_feed: None,
             dirs_sort_by_name: false,
             natural_sort: false,
+            locked: false,
+            dir_sizes: HashMap::new(),
         };
         tab.history.push(HistoryLocation::Fs(tab.path.clone()));
         tab.hist_index = 0;
@@ -198,14 +209,16 @@ impl Tab {
         } else {
             PathBuf::from(&cfg.path)
         };
-        Tab::new(
+        let mut tab = Tab::new(
             &path,
             cfg.sort_column,
             cfg.sort_order,
             cfg.filter.clone(),
             show_hidden,
             dirs_first,
-        )
+        );
+        tab.locked = cfg.locked;
+        tab
     }
 
     pub fn to_config(&self) -> TabConfig {
@@ -214,6 +227,7 @@ impl Tab {
             sort_column: self.sort_column,
             sort_order: self.sort_order,
             filter: self.filter.clone(),
+            locked: self.locked,
         }
     }
 
@@ -231,18 +245,23 @@ impl Tab {
         self.remote.as_ref()
     }
 
-    /// 是否處於 Find Files「Feed to listbox」搜尋結果檢視。
+    /// 是否處於 Find Files「Feed to listbox」或 Branch View 虛擬清單檢視。
     pub fn in_search_feed(&self) -> bool {
         self.search_feed.is_some()
     }
 
+    /// 是否處於 `Ctrl+B` Branch View（分支攤平檢視）。
+    pub fn in_branch_view(&self) -> bool {
+        self.search_feed.as_ref().is_some_and(|f| f.is_branch)
+    }
+
     pub fn display_path(&self) -> String {
         if let Some(feed) = &self.search_feed {
-            return format!(
-                "Search: {} [{}]",
-                feed.query_label,
-                strip_extended_prefix(&feed.root.to_string_lossy())
-            );
+            let root = strip_extended_prefix(&feed.root.to_string_lossy());
+            if feed.is_branch {
+                return format!("Branch: {root}");
+            }
+            return format!("Search: {} [{}]", feed.query_label, root);
         }
         if let Some(remote) = &self.remote {
             return format!("{}{}", remote.endpoint, remote.remote_dir);
@@ -266,6 +285,14 @@ impl Tab {
 
     pub fn tab_title(&self) -> String {
         if let Some(feed) = &self.search_feed {
+            if feed.is_branch {
+                let name = feed
+                    .root
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| strip_extended_prefix(&feed.root.to_string_lossy()));
+                return format!("Branch: {name}");
+            }
             return format!("Search: {}", feed.query_label);
         }
         if let Some(remote) = &self.remote {
@@ -479,9 +506,11 @@ impl Tab {
         self.search_feed = Some(SearchFeed {
             root: normalized_root,
             query_label,
+            is_branch: false,
             items,
         });
         self.cursor = 0;
+        self.selection_anchor = None;
         self.selected.clear();
         self.scroll_offset_y = 0.0;
         self.pending_scroll_offset_y = None;
@@ -490,7 +519,38 @@ impl Tab {
         self.entries.len()
     }
 
-    /// 退出搜尋結果清單並返回搜尋根目錄。
+    /// 進入 Branch View（分支攤平檢視）：將 `root` 下所有子資料夾的一般檔案攤平顯示於面板。
+    pub fn set_branch_view(
+        &mut self,
+        root: PathBuf,
+        items: Vec<FileEntry>,
+        show_hidden: bool,
+        dirs_first: bool,
+    ) -> usize {
+        self.save_current_memory();
+        self.comparison = None;
+        self.archive = None;
+        self.remote = None;
+        self.remote_raw_entries.clear();
+        let normalized_root = normalize_dir(&root).unwrap_or(root);
+        self.path = normalized_root.clone();
+        self.search_feed = Some(SearchFeed {
+            root: normalized_root,
+            query_label: String::new(),
+            is_branch: true,
+            items,
+        });
+        self.cursor = 0;
+        self.selection_anchor = None;
+        self.selected.clear();
+        self.scroll_offset_y = 0.0;
+        self.pending_scroll_offset_y = None;
+        self.scroll_to_cursor = true;
+        let _ = self.reload_with(show_hidden, dirs_first, false);
+        self.entries.len()
+    }
+
+    /// 退出搜尋結果清單或 Branch View 並返回根目錄。
     pub fn clear_search_feed(&mut self, show_hidden: bool, dirs_first: bool) -> io::Result<()> {
         let Some(feed) = self.search_feed.take() else {
             return Ok(());
@@ -541,7 +601,7 @@ impl Tab {
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_else(|| e.name.clone());
-                        matches_mask(&base, filter)
+                        matches_filter(filter, &base)
                     }
                 })
                 .cloned()
@@ -565,7 +625,22 @@ impl Tab {
             self.free_bytes = None;
             self.total_bytes = None;
         } else {
-            let entries = list_directory(&self.path, &opts)?;
+            let mut entries = list_directory(&self.path, &opts)?;
+            if !self.dir_sizes.is_empty() {
+                let mut updated = false;
+                for entry in &mut entries {
+                    if entry.is_dir()
+                        && !entry.is_parent()
+                        && let Some(&bytes) = self.dir_sizes.get(&entry.path)
+                    {
+                        entry.size = bytes;
+                        updated = true;
+                    }
+                }
+                if updated && opts.sort_column == SortColumn::Size {
+                    sort_entries(&mut entries, &opts);
+                }
+            }
             self.install_entries(entries, previous_name);
             self.update_free_space();
         }
@@ -705,7 +780,7 @@ impl Tab {
         let mut entries: Vec<FileEntry> = raw_entries
             .iter()
             .filter(|e| opts.show_hidden || !e.is_hidden())
-            .filter(|e| e.is_dir_like() || filter_all || matches_mask(&e.name, filter))
+            .filter(|e| e.is_dir_like() || filter_all || matches_filter(filter, &e.name))
             .cloned()
             .collect();
         sort_entries(&mut entries, opts);
@@ -835,6 +910,7 @@ impl Tab {
         }
         self.entries = new_entries;
         self.cursor = cursor.min(self.entries.len().saturating_sub(1));
+        self.selection_anchor = None;
         self.selected = selected;
         if let Some(offset_y) = saved_scroll {
             self.scroll_offset_y = offset_y;
@@ -975,9 +1051,11 @@ impl Tab {
     pub fn set_cursor(&mut self, index: usize) {
         if self.entries.is_empty() {
             self.cursor = 0;
+            self.selection_anchor = None;
             return;
         }
         let new_cursor = index.min(self.entries.len() - 1);
+        self.selection_anchor = Some(new_cursor);
         if new_cursor != self.cursor {
             self.cursor = new_cursor;
             self.scroll_to_cursor = true;
@@ -987,20 +1065,60 @@ impl Tab {
 
     /// 滑鼠點擊列時移動游標：被點的列必定可見，不捲動清單，以免列從滑鼠下方移開。
     pub fn set_cursor_from_click(&mut self, index: usize) {
-        self.cursor = index.min(self.entries.len().saturating_sub(1));
+        let clamped = index.min(self.entries.len().saturating_sub(1));
+        self.cursor = clamped;
+        self.selection_anchor = (!self.entries.is_empty()).then_some(clamped);
     }
 
     pub fn move_cursor(&mut self, delta: isize) {
         let len = self.entries.len();
         if len == 0 {
+            self.selection_anchor = None;
             return;
         }
         let current = self.cursor as isize;
         let next = (current + delta).clamp(0, len as isize - 1) as usize;
+        self.selection_anchor = Some(next);
         if next != self.cursor {
             self.cursor = next;
             self.scroll_to_cursor = true;
             self.pending_scroll_offset_y = None;
+        }
+    }
+
+    /// 連續區間選取（`Shift+Click` 或 `Shift+方向鍵`）：從錨點選取至 `target`（含兩端，自動略過 `..`）。
+    ///
+    /// - `additive == false`：取代既有選取（往回縮減時可取消先前區間尾端）。
+    /// - `additive == true`（`Ctrl+Shift+Click`）：保留既有選取並加入新區間。
+    pub fn select_range_to(&mut self, target: usize, additive: bool, from_click: bool) {
+        let len = self.entries.len();
+        if len == 0 {
+            self.cursor = 0;
+            self.selection_anchor = None;
+            return;
+        }
+        let target = target.min(len - 1);
+        let anchor = self.selection_anchor.unwrap_or(self.cursor).min(len - 1);
+        self.selection_anchor = Some(anchor);
+        if !additive {
+            self.selected.clear();
+        }
+        let (lo, hi) = if anchor <= target {
+            (anchor, target)
+        } else {
+            (target, anchor)
+        };
+        for entry in &self.entries[lo..=hi] {
+            if entry.is_selectable() {
+                self.selected.insert(entry.path.clone());
+            }
+        }
+        if target != self.cursor {
+            self.cursor = target;
+            if !from_click {
+                self.scroll_to_cursor = true;
+                self.pending_scroll_offset_y = None;
+            }
         }
     }
 
@@ -1027,6 +1145,7 @@ impl Tab {
         if !entry.is_selectable() {
             return None;
         }
+        self.selection_anchor = Some(index);
         let path = entry.path.clone();
         let now_selected = if self.selected.contains(&path) {
             self.selected.remove(&path);
@@ -1046,11 +1165,51 @@ impl Tab {
         self.selected.len()
     }
 
+    /// 套用背景計算好的資料夾大小，並於目前依大小排序時即時重排（維持游標項目）。
+    pub fn apply_dir_size(
+        &mut self,
+        dir_path: &Path,
+        bytes: u64,
+        show_hidden: bool,
+        dirs_first: bool,
+    ) -> bool {
+        self.dir_sizes.insert(dir_path.to_path_buf(), bytes);
+        let mut matched = false;
+        for entry in &mut self.entries {
+            if entry.is_dir() && !entry.is_parent() && entry.path == dir_path {
+                entry.size = bytes;
+                matched = true;
+            }
+        }
+        if matched && self.sort_column == SortColumn::Size {
+            let previous_name = self.entries.get(self.cursor).map(|e| e.name.clone());
+            let opts = self.options(show_hidden, dirs_first);
+            sort_entries(&mut self.entries, &opts);
+            if let Some(name) = previous_name
+                && let Some(pos) = self.entries.iter().position(|e| e.name == name)
+            {
+                self.cursor = pos;
+            }
+        }
+        matched
+    }
+
+    /// 清除目前面板已快取的資料夾大小（明確重新整理 F2 時呼叫）。
+    pub fn clear_dir_sizes(&mut self) {
+        self.dir_sizes.clear();
+    }
+
     pub fn selected_bytes(&self) -> u64 {
         self.entries
             .iter()
             .filter(|e| self.selected.contains(&e.path))
-            .map(|e| if e.is_dir() { 0 } else { e.size })
+            .map(|e| {
+                if e.is_dir() {
+                    self.dir_sizes.get(&e.path).copied().unwrap_or(0)
+                } else {
+                    e.size
+                }
+            })
             .sum()
     }
 
@@ -1215,7 +1374,7 @@ impl Tab {
             };
         } else {
             self.sort_column = column;
-            self.sort_order = SortOrder::Ascending;
+            self.sort_order = column.default_order();
         }
         let _ = self.reload_with(show_hidden, dirs_first, false);
     }
@@ -1234,11 +1393,15 @@ fn parent_inner_dir(inner: &str) -> String {
     }
 }
 
+const MAX_CLOSED_TABS: usize = 20;
+
 /// A panel holds one or more tabs (folder tabs as in Total Commander).
 #[derive(Clone, Debug)]
 pub struct Panel {
     pub tabs: Vec<Tab>,
     pub active: usize,
+    /// 最近關閉的分頁堆疊（供「還原剛關閉的分頁」使用）。
+    closed_tabs: Vec<Tab>,
 }
 
 impl Panel {
@@ -1246,6 +1409,16 @@ impl Panel {
         Panel {
             tabs: vec![tab],
             active: 0,
+            closed_tabs: Vec::new(),
+        }
+    }
+
+    pub fn from_tabs(tabs: Vec<Tab>, active: usize) -> Panel {
+        let clamped = active.min(tabs.len().saturating_sub(1));
+        Panel {
+            tabs,
+            active: clamped,
+            closed_tabs: Vec::new(),
         }
     }
 
@@ -1273,8 +1446,45 @@ impl Panel {
         }
     }
 
-    pub fn close_tab(&mut self, index: usize) {
-        let _ = self.take_tab(index);
+    fn push_closed_tab(&mut self, mut tab: Tab) {
+        tab.locked = false;
+        self.closed_tabs.push(tab);
+        if self.closed_tabs.len() > MAX_CLOSED_TABS {
+            let drain = self.closed_tabs.len() - MAX_CLOSED_TABS;
+            self.closed_tabs.drain(0..drain);
+        }
+    }
+
+    /// 是否有已關閉的分頁可還原。
+    pub fn can_reopen_closed_tab(&self) -> bool {
+        !self.closed_tabs.is_empty()
+    }
+
+    /// 還原最後關閉的分頁並切換至該分頁。
+    pub fn reopen_closed_tab(&mut self, show_hidden: bool, dirs_first: bool) -> bool {
+        let Some(mut tab) = self.closed_tabs.pop() else {
+            return false;
+        };
+        if !tab.is_remote() {
+            let _ = tab.reload(show_hidden, dirs_first);
+        }
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
+        self.active_tab_mut().restore_scroll_offset();
+        true
+    }
+
+    /// 關閉指定分頁並記入已關閉堆疊；僅剩一個分頁或分頁已鎖定時回傳 `false`。
+    pub fn close_tab(&mut self, index: usize) -> bool {
+        if self.tabs.get(index).is_some_and(|t| t.locked) {
+            return false;
+        }
+        if let Some(tab) = self.take_tab(index) {
+            self.push_closed_tab(tab);
+            true
+        } else {
+            false
+        }
     }
 
     /// 移出指定分頁並回傳；僅剩一個分頁時不動作。
@@ -1324,35 +1534,54 @@ impl Panel {
         }
     }
 
-    /// 複製指定分頁並插入於右側，同時切換至新分頁。
+    /// 複製指定分頁並插入於右側，同時切換至新分頁（新分頁預設未鎖定）。
     pub fn duplicate_tab(&mut self, index: usize) {
-        let Some(source) = self.tabs.get(index).cloned() else {
+        let Some(mut source) = self.tabs.get(index).cloned() else {
             return;
         };
+        source.locked = false;
         let insert_at = index + 1;
         self.tabs.insert(insert_at, source);
         self.active = insert_at;
         self.active_tab_mut().restore_scroll_offset();
     }
 
-    /// 關閉指定分頁以外的所有分頁。
+    /// 關閉指定分頁以外的所有未鎖定分頁。
     pub fn close_other_tabs(&mut self, keep_index: usize) {
         if self.tabs.len() <= 1 || keep_index >= self.tabs.len() {
             return;
         }
-        let kept = self.tabs.swap_remove(keep_index);
-        self.tabs.clear();
-        self.tabs.push(kept);
-        self.active = 0;
+        let old_tabs = std::mem::take(&mut self.tabs);
+        let mut kept = Vec::with_capacity(old_tabs.len());
+        let mut new_active = 0usize;
+        for (i, tab) in old_tabs.into_iter().enumerate() {
+            if i == keep_index {
+                new_active = kept.len();
+                kept.push(tab);
+            } else if tab.locked {
+                kept.push(tab);
+            } else {
+                self.push_closed_tab(tab);
+            }
+        }
+        self.tabs = kept;
+        self.active = new_active.min(self.tabs.len().saturating_sub(1));
         self.active_tab_mut().restore_scroll_offset();
     }
 
-    /// 關閉指定分頁右側的所有分頁。
+    /// 關閉指定分頁右側的所有未鎖定分頁。
     pub fn close_tabs_to_right(&mut self, index: usize) {
         if index + 1 >= self.tabs.len() {
             return;
         }
-        self.tabs.truncate(index + 1);
+        let right = self.tabs.split_off(index + 1);
+        for tab in right {
+            if tab.locked {
+                self.tabs.push(tab);
+            } else {
+                self.push_closed_tab(tab);
+            }
+        }
         if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
         }
@@ -1531,19 +1760,24 @@ mod tests {
         );
         tab.sort_by(SortColumn::Size, true, true);
         assert_eq!(tab.sort_column, SortColumn::Size);
-        assert_eq!(tab.sort_order, SortOrder::Ascending);
+        assert_eq!(tab.sort_order, SortOrder::Descending);
         let files: Vec<&str> = tab
             .entries
             .iter()
             .filter(|e| !e.is_dir())
             .map(|e| e.name.as_str())
             .collect();
-        assert_eq!(files, vec!["data.rs", "small.txt", "large.txt"]);
+        assert_eq!(files, vec!["large.txt", "small.txt", "data.rs"]);
 
         tab.sort_by(SortColumn::Size, true, true);
-        assert_eq!(tab.sort_order, SortOrder::Descending);
-        let first_file = tab.entries.iter().find(|e| !e.is_dir()).unwrap();
-        assert_eq!(first_file.name, "large.txt");
+        assert_eq!(tab.sort_order, SortOrder::Ascending);
+        let files_asc: Vec<&str> = tab
+            .entries
+            .iter()
+            .filter(|e| !e.is_dir())
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(files_asc, vec!["data.rs", "small.txt", "large.txt"]);
 
         tab.set_filter("*.rs".to_string(), true, true);
         let files: Vec<&str> = tab
@@ -1801,6 +2035,63 @@ mod tests {
         // 只剩一個分頁時不能移出。
         let mut single = Panel::new(make(&dirs[0]));
         assert!(single.take_tab(0).is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shift_range_selection_expands_shrinks_and_supports_additive() {
+        let root = temp_dir("shift_range");
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"] {
+            File::create(root.join(name)).unwrap();
+        }
+        let mut tab = Tab::new(
+            &root,
+            SortColumn::Name,
+            SortOrder::Ascending,
+            String::new(),
+            true,
+            true,
+        );
+        let idx = |t: &Tab, name: &str| t.entries.iter().position(|e| e.name == name).unwrap();
+        let selected_names = |t: &Tab| -> Vec<String> {
+            t.entries
+                .iter()
+                .filter(|e| t.selected.contains(&e.path))
+                .map(|e| e.name.clone())
+                .collect()
+        };
+
+        let ia = idx(&tab, "a.txt");
+        let ib = idx(&tab, "b.txt");
+        let ic = idx(&tab, "c.txt");
+        let id = idx(&tab, "d.txt");
+        let ie = idx(&tab, "e.txt");
+
+        // 設定游標於 b.txt 並向下區間選取至 d.txt。
+        tab.set_cursor(ib);
+        tab.select_range_to(id, false, false);
+        assert_eq!(tab.cursor, id);
+        assert_eq!(selected_names(&tab), vec!["b.txt", "c.txt", "d.txt"]);
+
+        // 往回縮減至 c.txt，應移除 d.txt。
+        tab.select_range_to(ic, false, false);
+        assert_eq!(tab.cursor, ic);
+        assert_eq!(selected_names(&tab), vec!["b.txt", "c.txt"]);
+
+        // 跨過錨點向上選至 `..`（索引 0），應略過 `..` 僅選 a.txt 與 b.txt。
+        tab.select_range_to(0, false, false);
+        assert_eq!(selected_names(&tab), vec!["a.txt", "b.txt"]);
+
+        // Ctrl+Shift 累加選取：先單獨切換 e.txt（錨點移到 e），再累加選 d..e 不會清除既有選取。
+        tab.set_cursor(ia);
+        tab.select_range_to(ib, false, false);
+        tab.toggle_select(id);
+        tab.select_range_to(ie, true, true);
+        assert_eq!(
+            selected_names(&tab),
+            vec!["a.txt", "b.txt", "d.txt", "e.txt"]
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

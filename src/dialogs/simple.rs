@@ -16,11 +16,6 @@ pub(crate) struct SelectMaskDialog {
     pub(crate) mask: String,
 }
 
-pub(crate) struct QuickFilterDialog {
-    pub(crate) panel: usize,
-    pub(crate) mask: String,
-}
-
 pub(crate) struct DrivesDialog {
     pub(crate) panel: usize,
     pub(crate) drives: Vec<DriveInfo>,
@@ -70,48 +65,6 @@ pub(crate) fn render_select_mask_dialog(
                         } else {
                             dialog.select
                         },
-                    };
-                }
-                if skin::button(ui, tr!("Cancel")).clicked() {
-                    outcome = Outcome::Close;
-                }
-            });
-        });
-    outcome
-}
-
-pub(crate) fn render_quick_filter_dialog(
-    ctx: &egui::Context,
-    dialog: &mut QuickFilterDialog,
-) -> Outcome {
-    let mut outcome = Outcome::Keep;
-    egui::Window::new(tr!("Quick Filter"))
-        .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .default_width(400.0)
-        .show(ctx, |ui| {
-            ui.label(tr!(
-                "Show only files matching this mask (empty = all files). Folders stay visible."
-            ));
-            skin::field(
-                ui,
-                egui::TextEdit::singleline(&mut dialog.mask)
-                    .desired_width(360.0)
-                    .font(TextStyle::Monospace),
-            );
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if skin::button_tone(ui, tr!("Apply"), Tone::Blue).clicked() {
-                    outcome = Outcome::QuickFilter {
-                        panel: dialog.panel,
-                        mask: Some(dialog.mask.trim().to_string()),
-                    };
-                }
-                if skin::button(ui, tr!("Clear filter")).clicked() {
-                    outcome = Outcome::QuickFilter {
-                        panel: dialog.panel,
-                        mask: None,
                     };
                 }
                 if skin::button(ui, tr!("Cancel")).clicked() {

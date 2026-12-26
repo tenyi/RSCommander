@@ -15,6 +15,8 @@ pub struct MenubarState<'a> {
     pub keymap: &'a Keymap,
     /// 作用中面板的檢視模式（用於打勾記號）。
     pub active_view_mode: ViewMode,
+    /// 是否顯示隱藏檔（用於「顯示隱藏檔」打勾記號）。
+    pub show_hidden: bool,
     /// 作用中面板是否選取了檔案（部分指令需要選取才能執行）。
     pub has_selection: bool,
 }
@@ -56,7 +58,8 @@ pub fn draw(ui: &mut egui::Ui, state: &MenubarState<'_>) -> Option<MenuEntry> {
                         MenuEntry::Command(cmd) => {
                             let shortcut = state.keymap.label(cmd);
                             let enabled = !requires_selection(cmd) || state.has_selection;
-                            let active = is_active(cmd, state.active_view_mode);
+                            let active = is_active(cmd, state.active_view_mode)
+                                || (cmd == Command::ToggleShowHidden && state.show_hidden);
                             let response = item_row(ui, cmd.name(), &shortcut, enabled, active);
                             if response.clicked() && enabled {
                                 picked = Some(MenuEntry::Command(cmd));
@@ -120,6 +123,7 @@ mod tests {
             let state = MenubarState {
                 keymap: &Keymap::default(),
                 active_view_mode: mode,
+                show_hidden: false,
                 has_selection,
             };
             if let Some(entry) = draw(ui, &state) {

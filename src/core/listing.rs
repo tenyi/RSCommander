@@ -3,7 +3,7 @@ use std::io;
 use std::path::Path;
 
 use super::entry::{EntryKind, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FileEntry};
-use super::wildcard::matches_mask;
+use super::wildcard::matches_filter;
 
 /// Column by which a file panel is sorted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -13,6 +13,16 @@ pub enum SortColumn {
     Ext,
     Size,
     Date,
+}
+
+impl SortColumn {
+    /// 初次切換到此排序欄位時的預設方向：大小與日期預設降冪（最大／最新優先），其餘升冪。
+    pub fn default_order(self) -> SortOrder {
+        match self {
+            SortColumn::Name | SortColumn::Ext => SortOrder::Ascending,
+            SortColumn::Size | SortColumn::Date => SortOrder::Descending,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -162,7 +172,7 @@ pub fn list_directory(path: &Path, options: &ListOptions) -> io::Result<Vec<File
         if entry.is_hidden() && !options.show_hidden {
             continue;
         }
-        if !is_dir && !matches_mask(&options.filter, &entry.name) {
+        if !is_dir && !matches_filter(&options.filter, &entry.name) {
             continue;
         }
 

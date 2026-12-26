@@ -1361,6 +1361,76 @@ pub fn create_empty_file(parent: &Path, name: &str) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+/// 連結類型：符號連結（Symbolic link）或硬連結（Hard link）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkKind {
+    Symlink,
+    Hardlink,
+}
+
+/// 跨平台建立符號連結或硬連結（`link_path` 指向 `target`）。
+pub fn create_link(target: &Path, link_path: &Path, kind: LinkKind) -> io::Result<PathBuf> {
+    let target_meta = fs::symlink_metadata(target)
+        .map_err(|_| io::Error::new(io::ErrorKind::NotFound, tr!("Link target does not exist.")))?;
+    let Some(link_name) = link_path.file_name().and_then(|n| n.to_str()) else {
+        return Err(invalid_input(tr!("Invalid link path.")));
+    };
+    validate_item_name(link_name).map_err(|e| invalid_input(&e))?;
+    let Some(parent) = link_path.parent() else {
+        return Err(invalid_input(tr!("Invalid link path.")));
+    };
+    if !parent.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            tr!("Destination folder does not exist."),
+        ));
+    }
+    if path_exists(link_path) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            tr!("An item with this name already exists."),
+        ));
+    }
+    let target_is_dir =
+        target_meta.is_dir() || (target_meta.file_type().is_symlink() && target.is_dir());
+    match kind {
+        LinkKind::Hardlink => {
+            if target_is_dir {
+                return Err(invalid_input(tr!(
+                    "Hard links are only supported for files."
+                )));
+            }
+            fs::hard_link(target, link_path)?;
+        }
+        LinkKind::Symlink => {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(target, link_path)?;
+            }
+            #[cfg(windows)]
+            {
+                let res = if target_is_dir {
+                    std::os::windows::fs::symlink_dir(target, link_path)
+                } else {
+                    std::os::windows::fs::symlink_file(target, link_path)
+                };
+                if let Err(err) = res {
+                    if err.raw_os_error() == Some(1314) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            tr!(
+                                "Symbolic links require Windows Developer Mode or administrator privileges."
+                            ),
+                        ));
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    }
+    Ok(link_path.to_path_buf())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
