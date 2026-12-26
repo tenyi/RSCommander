@@ -666,15 +666,26 @@ pub fn status_bar(ui: &mut Ui, text: &str, color: Color32) -> Response {
 
 /// 欄位標題列的金屬漸層。
 pub fn header_shape(rect: Rect) -> Shape {
+    header_cell_shape(rect, false, false, false)
+}
+
+/// 可互動欄位標題格的金屬漸層（支援目前排序中、滑鼠懸停與按下狀態）。
+pub fn header_cell_shape(rect: Rect, hovered: bool, pressed: bool, active: bool) -> Shape {
+    let (top, bottom) = if pressed {
+        (pick(0xC5D2E0, 0x2A2F37), pick(0xE2E9F1, 0x3A404A))
+    } else if hovered {
+        if active {
+            (pick(0xF0F7FF, 0x4A5768), pick(0xC7DCF4, 0x35404F))
+        } else {
+            (pick(0xFFFFFF, 0x52565E), pick(0xE2E8F0, 0x3C4047))
+        }
+    } else if active {
+        (pick(0xEAF2FC, 0x3F4B5A), pick(0xC8D8EC, 0x2F3845))
+    } else {
+        (pick(0xFBFCFD, 0x46494F), pick(0xD5DBE3, 0x33363B))
+    };
     Shape::Vec(vec![
-        gradient_shape(
-            rect,
-            0.0,
-            &[
-                (0.0, pick(0xFBFCFD, 0x46494F)),
-                (1.0, pick(0xD5DBE3, 0x33363B)),
-            ],
-        ),
+        gradient_shape(rect, 0.0, &[(0.0, top), (1.0, bottom)]),
         Shape::line_segment(
             [rect.left_bottom(), rect.right_bottom()],
             Stroke::new(1.0, pick(0x9AA3AE, 0x1C1F23)),

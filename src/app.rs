@@ -15117,4 +15117,191 @@ mod tests {
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn click_column_headers_sorts_and_toggles_order() {
+        let root = temp_root("header_sort_click");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+
+        let now = std::time::SystemTime::now();
+        let older = now - std::time::Duration::from_secs(3600);
+        let middle = now - std::time::Duration::from_secs(1800);
+
+        let write_timed = |path: &Path, content: &str, mtime: std::time::SystemTime| {
+            std::fs::write(path, content).unwrap();
+            let f = std::fs::File::options().write(true).open(path).unwrap();
+            f.set_modified(mtime).unwrap();
+        };
+        // 名稱：alpha.z < beta.a < gamma.m
+        // 大小：beta.a (1) < gamma.m (3) < alpha.z (6)
+        // 日期：gamma.m (older) < alpha.z (middle) < beta.a (now)
+        // 副檔名：beta.a (a) < gamma.m (m) < alpha.z (z)
+        write_timed(&left.join("alpha.z"), "123456", middle);
+        write_timed(&left.join("beta.a"), "1", now);
+        write_timed(&left.join("gamma.m"), "123", older);
+
+        let mut harness = build_harness(&root, &left, &right);
+        for _ in 0..4 {
+            harness.step();
+        }
+        let header_rect = |h: &egui_kittest::Harness<'static, App>, panel: usize, label: &str| {
+            let rects = h.query_all_by_label_contains(label).map(|n| n.rect());
+            if panel == LEFT {
+                rects.min_by(|a, b| a.min.x.total_cmp(&b.min.x)).unwrap()
+            } else {
+                rects.max_by(|a, b| a.min.x.total_cmp(&b.min.x)).unwrap()
+            }
+        };
+        let click = |h: &mut egui_kittest::Harness<'static, App>, pos: egui::Pos2| {
+            h.event(egui::Event::PointerMoved(pos));
+            h.step();
+            h.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            });
+            h.step();
+            h.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            });
+            h.step();
+            h.step();
+        };
+        let left_files = |h: &egui_kittest::Harness<'static, App>| -> Vec<String> {
+            h.state().panels[LEFT]
+                .active_tab()
+                .entries
+                .iter()
+                .filter(|e| !e.is_parent())
+                .map(|e| e.name.clone())
+                .collect()
+        };
+
+        // 預設依名稱升冪排序。
+        assert_eq!(left_files(&harness), vec!["alpha.z", "beta.a", "gamma.m"]);
+
+        // 1. 點 Name 欄右側空白處（整格可點），應切換為名稱降冪。
+        let name_rect = header_rect(&harness, LEFT, "Name");
+        assert!(name_rect.width() > 100.0, "Name 標題格應覆蓋整欄寬度");
+        click(
+            &mut harness,
+            egui::pos2(name_rect.max.x - 12.0, name_rect.center().y),
+        );
+        assert_eq!(
+            harness.state().panels[LEFT].active_tab().sort_column,
+            SortColumn::Name
+        );
+        assert_eq!(
+            harness.state().panels[LEFT].active_tab().sort_order,
+            SortOrder::Descending
+        );
+        assert_eq!(left_files(&harness), vec!["gamma.m", "beta.a", "alpha.z"]);
+
+        // 再點 Name 欄中央，切回升冪。
+        click(&mut harness, name_rect.center());
+        assert_eq!(
+            harness.state().panels[LEFT].active_tab().sort_order,
+            SortOrder::Ascending
+        );
+        assert_eq!(left_files(&harness), vec!["alpha.z", "beta.a", "gamma.m"]);
+
+        // 2. 點 Size 欄右側空白處，應依大小升冪，再點一次變降冪。
+        let size_rect = header_rect(&harness, LEFT, "Size");
+        assert!(size_rect.width() >= 70.0, "Size 標題格應覆蓋整欄寬度");
+        click(
+            &mut harness,
+            egui::pos2(size_rect.max.x - 10.0, size_rect.center().y),
+        );
+        assert_eq!(
+            harness.state().panels[LEFT].active_tab().sort_column,
+            SortColumn::Size
+        );
+        assert_eq!(
+            harness.state().panels[LEFT].active_tab().sort_order,
+            SortOrder::Ascending
+        );
+        assert_eq!(left_files(&harness), vec!["beta.a", "gamma.m", "alpha.z"]);
+
+        click(&mut harness, size_rect.center());
+        assert_eq!(
+            harness.state().panels[LEFT].active_tab().sort_order,
+            SortOrder::Descending
+        );
+        assert_eq!(left_files(&harness), vec!["alpha.z", "gamma.m", "beta.a"]);
+
+        // 3. 點 Date 欄右側空白處，應依日期升冪，再點一次變降冪。
+        let date_rect = header_rect(&harness, LEFT, "Date");
+        assert!(date_rect.width() >= 100.0, "Date 標題格應覆蓋整欄寬度");
+        click(
+            &mut harness,
+            egui::pos2(date_rect.max.x - 12.0, date_rect.center().y),
+        );
+        assert_eq!(
+            harness.state().panels[LEFT].active_tab().sort_column,
+            SortColumn::Date
+        );
+        assert_eq!(
+            harness.state().panels[LEFT].active_tab().sort_order,
+            SortOrder::Ascending
+        );
+        assert_eq!(left_files(&harness), vec!["gamma.m", "alpha.z", "beta.a"]);
+
+        click(&mut harness, date_rect.center());
+        assert_eq!(
+            harness.state().panels[LEFT].active_tab().sort_order,
+            SortOrder::Descending
+        );
+        assert_eq!(left_files(&harness), vec!["beta.a", "alpha.z", "gamma.m"]);
+
+        // 4. 點 Ext 欄中央，應依副檔名升冪。
+        let ext_rect = header_rect(&harness, LEFT, "Ext");
+        click(&mut harness, ext_rect.center());
+        assert_eq!(
+            harness.state().panels[LEFT].active_tab().sort_column,
+            SortColumn::Ext
+        );
+        assert_eq!(
+            harness.state().panels[LEFT].active_tab().sort_order,
+            SortOrder::Ascending
+        );
+        assert_eq!(left_files(&harness), vec!["beta.a", "gamma.m", "alpha.z"]);
+
+        // 5. 空目錄（右面板）點 Date 表頭下緣仍能排序，不會被空白區遮擋，且不影響左面板。
+        let right_date_rect = header_rect(&harness, RIGHT, "Date");
+        click(
+            &mut harness,
+            egui::pos2(right_date_rect.center().x, right_date_rect.max.y - 1.0),
+        );
+        assert_eq!(harness.state().active, RIGHT);
+        assert_eq!(
+            harness.state().panels[RIGHT].active_tab().sort_column,
+            SortColumn::Date
+        );
+        assert_eq!(
+            harness.state().panels[LEFT].active_tab().sort_column,
+            SortColumn::Ext
+        );
+
+        // 6. 拖曳左面板欄位分隔線調整寬度，不應誤觸發排序。
+        let size_before_drag = header_rect(&harness, LEFT, "Size");
+        drag_horizontally(
+            &mut harness,
+            egui::pos2(size_before_drag.min.x - 3.0, size_before_drag.center().y),
+            40.0,
+        );
+        assert_eq!(
+            harness.state().panels[LEFT].active_tab().sort_column,
+            SortColumn::Ext
+        );
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
