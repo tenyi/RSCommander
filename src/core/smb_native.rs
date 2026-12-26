@@ -511,6 +511,23 @@ pub(crate) fn join_subpath(mount_root: &Path, subpath: &str) -> PathBuf {
     path
 }
 
+/// 依 Windows 原生 UNC 規則組裝 `\\host\share[\subpath]`。
+/// 僅在標準 445 埠、已指定分享且未指定帳號／網域時回傳 `Some`，
+/// 其餘情境退回內建純 Rust `smb2` 以免沿用目前 Windows 工作階段憑證。
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn build_windows_unc_path(url: &SmbUrl) -> Option<PathBuf> {
+    if url.port != DEFAULT_SMB_PORT || url.username.is_some() || url.domain.is_some() {
+        return None;
+    }
+    let share = url.share.as_deref()?;
+    let mut unc = format!(r"\\{}\{}", url.host, share);
+    for seg in url.subpath.split('/').filter(|s| !s.is_empty()) {
+        unc.push('\\');
+        unc.push_str(seg);
+    }
+    Some(PathBuf::from(unc))
+}
+
 // ── 平台原生掛載實作 ────────────────────────────────────────────────────────
 
 #[cfg(target_os = "linux")]
@@ -815,9 +832,7 @@ mod platform_native {
 
 #[cfg(windows)]
 mod platform_native {
-    use std::path::PathBuf;
-
-    use super::{DEFAULT_SMB_PORT, NativeSmbResult, SmbUrl};
+    use super::{NativeSmbResult, SmbUrl, build_windows_unc_path};
     use crate::core::remote::RemoteCredentials;
 
     pub fn try_connect_native(
@@ -827,23 +842,14 @@ mod platform_native {
         if cfg!(test) {
             return NativeSmbResult::Unavailable;
         }
-        // Windows 原生 UNC 僅支援標準 445 埠，且帶入自訂密碼時改交給內建 `smb2`，
-        // 避免改動整個 Windows 工作階段的全域網路憑證快取。
-        if url.port != DEFAULT_SMB_PORT {
-            return NativeSmbResult::Unavailable;
-        }
+        // Windows 原生 UNC 僅支援標準 445 埠，且帶入自訂帳號／網域或密碼時改交給內建 `smb2`，
+        // 避免忽略使用者指定帳號或改動整個 Windows 工作階段的全域網路憑證快取。
         if credentials.is_some_and(|c| !c.password.is_empty()) {
             return NativeSmbResult::Unavailable;
         }
-        let Some(share) = url.share.as_deref() else {
+        let Some(path) = build_windows_unc_path(url) else {
             return NativeSmbResult::Unavailable;
         };
-        let mut unc = format!(r"\\{}\{}", url.host, share);
-        for seg in url.subpath.split('/').filter(|s| !s.is_empty()) {
-            unc.push('\\');
-            unc.push_str(seg);
-        }
-        let path = PathBuf::from(unc);
         if path.is_dir() {
             NativeSmbResult::Mounted(path)
         } else {
@@ -1031,5 +1037,54 @@ mod tests {
             (String::new(), "charlie".to_string())
         );
         assert_eq!(split_smb_user_domain("  "), (String::new(), String::new()));
+    }
+
+    #[test]
+    fn percent_encode_segment_encodes_spaces_and_unicode() {
+        assert_eq!(percent_encode_segment("My Share"), "My%20Share");
+        assert_eq!(percent_encode_segment("a-b_c.d~1"), "a-b_c.d~1");
+        assert_eq!(percent_encode_segment("檔案"), "%E6%AA%94%E6%A1%88");
+        assert_eq!(
+            percent_decode(&percent_encode_segment("a/b %?#")),
+            "a/b %?#"
+        );
+    }
+
+    #[test]
+    fn join_subpath_appends_non_empty_segments() {
+        let root = Path::new("/mnt/share");
+        assert_eq!(join_subpath(root, ""), PathBuf::from("/mnt/share"));
+        assert_eq!(
+            join_subpath(root, "projects//2026/"),
+            Path::new("/mnt/share").join("projects").join("2026")
+        );
+    }
+
+    #[test]
+    fn windows_unc_path_builds_for_default_port_and_skips_custom_credentials() {
+        let basic = SmbUrl::parse("smb://192.168.1.10/My%20Share/a%20b/c").unwrap();
+        assert_eq!(
+            build_windows_unc_path(&basic),
+            Some(PathBuf::from(r"\\192.168.1.10\My Share\a b\c"))
+        );
+
+        let share_only = SmbUrl::parse("smb://nas.local/docs").unwrap();
+        assert_eq!(
+            build_windows_unc_path(&share_only),
+            Some(PathBuf::from(r"\\nas.local\docs"))
+        );
+
+        // 非標準埠、無分享名稱、或指定帳號／網域時一律退回純 Rust smb2。
+        let custom_port = SmbUrl::parse("smb://192.168.1.10:1445/docs").unwrap();
+        assert_eq!(build_windows_unc_path(&custom_port), None);
+
+        let no_share = SmbUrl::parse("smb://192.168.1.10").unwrap();
+        assert_eq!(build_windows_unc_path(&no_share), None);
+
+        let with_user = SmbUrl::parse("smb://alice@192.168.1.10/docs").unwrap();
+        assert_eq!(build_windows_unc_path(&with_user), None);
+
+        let with_domain = SmbUrl::parse("smb://WORKGROUP;alice@192.168.1.10/docs").unwrap();
+        assert_eq!(build_windows_unc_path(&with_domain), None);
     }
 }
