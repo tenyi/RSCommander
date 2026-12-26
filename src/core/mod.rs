@@ -15,6 +15,7 @@ mod rar_builtin;
 pub mod remote;
 pub mod rename;
 pub mod search;
+pub mod smb_native;
 pub mod split;
 pub mod sync;
 pub mod watch;

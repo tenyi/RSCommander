@@ -46,11 +46,13 @@ use crate::core::platform::{self, DriveInfo, path_key, same_path};
 #[cfg(not(test))]
 use crate::core::platform::{clipboard_clear, clipboard_read_paths, clipboard_write_paths};
 use crate::core::remote::{
-    self, RemoteConnectionSpec, RemoteItem, RemoteProfile, RemoteSession, format_remote_url,
-    join_remote_path, normalize_remote_path, parent_remote_path, validate_remote_segment,
+    self, RemoteConnectionSpec, RemoteCredentials, RemoteItem, RemoteProfile, RemoteProtocol,
+    RemoteSession, format_remote_url, join_remote_path, normalize_remote_path, parent_remote_path,
+    validate_remote_segment,
 };
 use crate::core::rename::{RenameRules, build_rename_plan, execute_rename_plan};
 use crate::core::search::{SearchMatch, SearchProgress};
+use crate::core::smb_native::{self, NativeSmbResult, SmbUrl};
 use crate::core::split::{
     CombinePlan, CombineReport, CombineVerification, SizeUnit as SplitSizeUnit, SplitError,
     SplitMode, SplitReport, combine_files_controlled, inspect_combine_target, is_combinable_file,
@@ -357,6 +359,18 @@ enum RemoteTaskEvent {
         session: RemoteSession,
         remote_dir: String,
         entries: Vec<FileEntry>,
+    },
+    /// SMB 分享已由系統原生掛載（GVFS / CIFS / UNC / smbfs），直接以本機目錄開啟。
+    NativeSmbMounted {
+        panel: usize,
+        local_path: PathBuf,
+        display_url: String,
+    },
+    /// SMB 網址連線需要使用者輸入帳密，預填遠端連線管理員對話框。
+    SmbAuthRequired {
+        panel: usize,
+        profile: RemoteProfile,
+        message: String,
     },
     ConnectFailed(String),
     /// SFTP 主機金鑰尚未受信任，需使用者確認指紋。
@@ -3673,32 +3687,131 @@ impl App {
     }
 
     /// 在背景建立遠端連線並讀取初始目錄清單。
+    /// 若為 SMB 且指定了分享名稱，優先嘗試系統原生掛載，不可用時自動退回純 Rust `smb2`。
     fn spawn_remote_connect(&mut self, panel: usize, spec: RemoteConnectionSpec) {
         let (tx, rx) = mpsc::channel();
         let repaint = self.repaint_ctx.clone();
         self.remote_tasks.push(PendingRemoteTask { receiver: rx });
         self.set_status(tr!("Connecting to {}...", spec.profile.endpoint_label()));
         thread::spawn(move || {
-            let event = match RemoteSession::connect(spec.clone()) {
-                Ok((session, initial_dir)) => match session.list_dir(&initial_dir) {
-                    Ok(entries) => RemoteTaskEvent::Connected {
-                        panel,
-                        session,
-                        remote_dir: initial_dir,
-                        entries,
-                    },
-                    Err(err) => {
-                        session.disconnect();
-                        RemoteTaskEvent::ConnectFailed(err.to_string())
+            let native_event = if spec.profile.protocol == RemoteProtocol::Smb
+                && let Some(smb_url) = SmbUrl::from_profile(&spec.profile)
+                && smb_url.share.is_some()
+            {
+                match smb_native::try_connect_native(&smb_url, Some(&spec.credentials)) {
+                    NativeSmbResult::Mounted(local_path) => {
+                        Some(RemoteTaskEvent::NativeSmbMounted {
+                            panel,
+                            local_path,
+                            display_url: smb_url.display_url(),
+                        })
                     }
+                    NativeSmbResult::AuthFailed(err) | NativeSmbResult::AuthRequired(err) => {
+                        Some(RemoteTaskEvent::ConnectFailed(err))
+                    }
+                    NativeSmbResult::Unavailable => None,
+                }
+            } else {
+                None
+            };
+            let event = match native_event {
+                Some(ev) => ev,
+                None => match RemoteSession::connect(spec.clone()) {
+                    Ok((session, initial_dir)) => match session.list_dir(&initial_dir) {
+                        Ok(entries) => RemoteTaskEvent::Connected {
+                            panel,
+                            session,
+                            remote_dir: initial_dir,
+                            entries,
+                        },
+                        Err(err) => {
+                            session.disconnect();
+                            RemoteTaskEvent::ConnectFailed(err.to_string())
+                        }
+                    },
+                    Err(err) => match remote::unknown_host_key(&err) {
+                        Some(key) => RemoteTaskEvent::UnknownHostKey(Box::new(PendingHostKey {
+                            key: key.clone(),
+                            spec,
+                        })),
+                        None => RemoteTaskEvent::ConnectFailed(err.to_string()),
+                    },
                 },
-                Err(err) => match remote::unknown_host_key(&err) {
-                    Some(key) => RemoteTaskEvent::UnknownHostKey(Box::new(PendingHostKey {
-                        key: key.clone(),
-                        spec,
-                    })),
-                    None => RemoteTaskEvent::ConnectFailed(err.to_string()),
+            };
+            let _ = tx.send(event);
+            if let Some(ctx) = repaint {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// 由路徑列或命令列輸入 `smb://...` 觸發的連線：
+    /// 有原生掛載（GVFS / CIFS / UNC / smbfs）優先使用，無原生時退回內建純 Rust `smb2`。
+    fn spawn_smb_url_connect(&mut self, panel: usize, smb_url: SmbUrl) {
+        let (tx, rx) = mpsc::channel();
+        let repaint = self.repaint_ctx.clone();
+        self.remote_tasks.push(PendingRemoteTask { receiver: rx });
+        let display_url = smb_url.display_url();
+        self.set_status(tr!("Connecting to {}...", display_url));
+        thread::spawn(move || {
+            let profile = smb_url.to_remote_profile();
+            let event = match smb_native::try_connect_native(&smb_url, None) {
+                NativeSmbResult::Mounted(local_path) => RemoteTaskEvent::NativeSmbMounted {
+                    panel,
+                    local_path,
+                    display_url,
                 },
+                NativeSmbResult::AuthRequired(message) | NativeSmbResult::AuthFailed(message) => {
+                    RemoteTaskEvent::SmbAuthRequired {
+                        panel,
+                        profile,
+                        message,
+                    }
+                }
+                NativeSmbResult::Unavailable => {
+                    if smb_url.username.is_some() {
+                        RemoteTaskEvent::SmbAuthRequired {
+                            panel,
+                            profile,
+                            message: tr!("Enter credentials to connect to {}", display_url),
+                        }
+                    } else {
+                        let spec = RemoteConnectionSpec {
+                            profile: profile.clone(),
+                            credentials: RemoteCredentials::default(),
+                        };
+                        match RemoteSession::connect(spec) {
+                            Ok((session, initial_dir)) => match session.list_dir(&initial_dir) {
+                                Ok(entries) => RemoteTaskEvent::Connected {
+                                    panel,
+                                    session,
+                                    remote_dir: initial_dir,
+                                    entries,
+                                },
+                                Err(err) => {
+                                    session.disconnect();
+                                    if err.kind() == std::io::ErrorKind::PermissionDenied {
+                                        RemoteTaskEvent::SmbAuthRequired {
+                                            panel,
+                                            profile,
+                                            message: err.to_string(),
+                                        }
+                                    } else {
+                                        RemoteTaskEvent::ConnectFailed(err.to_string())
+                                    }
+                                }
+                            },
+                            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                                RemoteTaskEvent::SmbAuthRequired {
+                                    panel,
+                                    profile,
+                                    message: err.to_string(),
+                                }
+                            }
+                            Err(err) => RemoteTaskEvent::ConnectFailed(err.to_string()),
+                        }
+                    }
+                }
             };
             let _ = tx.send(event);
             if let Some(ctx) = repaint {
@@ -3988,6 +4101,59 @@ impl App {
                         "Connected to {}",
                         format_remote_url(&profile, &remote_dir)
                     ));
+                }
+                RemoteTaskEvent::NativeSmbMounted {
+                    panel,
+                    local_path,
+                    display_url,
+                } => {
+                    if matches!(self.modal, Some(Modal::RemoteManager(_))) {
+                        self.modal = None;
+                    }
+                    self.drives = platform::drives();
+                    if self.panels[panel].active_tab().is_remote() {
+                        let show_hidden = self.show_hidden;
+                        let dirs_first = self.dirs_first;
+                        let _ = self.panels[panel]
+                            .active_tab_mut()
+                            .leave_remote(show_hidden, dirs_first);
+                        self.prune_unused_remote_sessions();
+                    }
+                    self.active = panel;
+                    self.navigate_panel(panel, &local_path);
+                    self.set_status(tr!("Connected to {} (native)", display_url));
+                }
+                RemoteTaskEvent::SmbAuthRequired {
+                    panel,
+                    profile,
+                    message,
+                } => {
+                    let matched = self.remote_profiles.iter().position(|p| {
+                        p.protocol == RemoteProtocol::Smb
+                            && p.host.eq_ignore_ascii_case(&profile.host)
+                            && p.port == profile.port
+                            && p.remote_dir.eq_ignore_ascii_case(&profile.remote_dir)
+                    });
+                    let mut draft = profile;
+                    if let Some(idx) = matched
+                        && draft.username.is_empty()
+                    {
+                        draft.username = self.remote_profiles[idx].username.clone();
+                    }
+                    let port_input = draft.port.to_string();
+                    self.modal = Some(Modal::RemoteManager(RemoteManagerDialog {
+                        panel,
+                        profiles: self.remote_profiles.clone(),
+                        selected: matched,
+                        draft,
+                        port_input,
+                        password: String::new(),
+                        connecting: false,
+                        host_key: None,
+                        error: Some(message.clone()),
+                        needs_save: false,
+                    }));
+                    self.set_status(message);
                 }
                 RemoteTaskEvent::UnknownHostKey(pending) => {
                     if let Some(Modal::RemoteManager(dialog)) = &mut self.modal {
@@ -5254,6 +5420,10 @@ impl App {
         let lower = command.to_lowercase();
         if lower == "cd" || lower.starts_with("cd ") {
             let arg = command[2..].trim().trim_matches('"');
+            if let Some(smb_url) = SmbUrl::parse(arg) {
+                self.spawn_smb_url_connect(self.active, smb_url);
+                return;
+            }
             let base = self.active_path();
             let target = if arg.is_empty() {
                 std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
@@ -5792,8 +5962,29 @@ impl App {
             }
             Action::NavigateText { panel, text } => {
                 self.active = panel;
+                let trimmed = text.trim();
+                if let Some(smb_url) = SmbUrl::parse(trimmed) {
+                    // 若已在同一個 SMB 遠端連線中，直接切換目錄避免重連。
+                    if let Some(rem) = self.panels[panel].active_tab().remote_location().cloned()
+                        && rem.protocol == RemoteProtocol::Smb
+                        && let Some(rest) = trimmed.strip_prefix(&rem.endpoint)
+                    {
+                        let next_dir = normalize_remote_path(rest);
+                        self.panels[panel].active_tab_mut().path_input =
+                            self.panels[panel].active_tab().display_path();
+                        if next_dir != rem.remote_dir {
+                            self.spawn_remote_list_dir(
+                                panel, rem, next_dir, true, None, None, None,
+                            );
+                        }
+                        return;
+                    }
+                    self.panels[panel].active_tab_mut().path_input =
+                        self.panels[panel].active_tab().display_path();
+                    self.spawn_smb_url_connect(panel, smb_url);
+                    return;
+                }
                 if let Some(rem) = self.panels[panel].active_tab().remote_location().cloned() {
-                    let trimmed = text.trim();
                     let next_dir = if let Some(rest) = trimmed.strip_prefix(&rem.endpoint) {
                         normalize_remote_path(rest)
                     } else if trimmed.starts_with('/') {
@@ -14796,6 +14987,132 @@ mod tests {
             .click();
         harness.step();
         assert!(cancel.load(Ordering::Relaxed));
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn typing_smb_url_with_user_opens_prefilled_smb_remote_dialog() {
+        let root = temp_root("smb_url_prompt");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+
+        harness.state_mut().apply_action(Action::NavigateText {
+            panel: LEFT,
+            text: "smb://WORKGROUP;alice@192.168.1.10/docs/projects".to_string(),
+        });
+        for _ in 0..40 {
+            harness.step();
+            if matches!(harness.state().modal, Some(Modal::RemoteManager(_))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        match &harness.state().modal {
+            Some(Modal::RemoteManager(dialog)) => {
+                assert_eq!(dialog.panel, LEFT);
+                assert_eq!(dialog.draft.protocol, RemoteProtocol::Smb);
+                assert_eq!(dialog.draft.host, "192.168.1.10");
+                assert_eq!(dialog.draft.port, 445);
+                assert_eq!(dialog.port_input, "445");
+                assert_eq!(dialog.draft.username, r"WORKGROUP\alice");
+                assert_eq!(dialog.draft.remote_dir, "/docs/projects");
+                assert!(dialog.error.is_some());
+            }
+            _ => panic!("expected RemoteManager dialog pre-filled for SMB credentials"),
+        }
+
+        // 確認對話框標題與 SMB 按鈕可正常繪製（不缺字、不 panic）。
+        harness.step();
+        harness.get_by_role_and_label(egui::Role::Button, "Connect");
+        harness.get_by_role_and_label(egui::Role::Button, "Save");
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn native_smb_mount_event_navigates_panel_and_closes_dialog() {
+        let root = temp_root("smb_native_mounted");
+        let left = root.join("left");
+        let right = root.join("right");
+        let mounted = root.join("gvfs_share");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::create_dir_all(&mounted).unwrap();
+        std::fs::write(mounted.join("share_note.txt"), b"from smb").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::F);
+        harness.step();
+        assert!(matches!(
+            harness.state().modal,
+            Some(Modal::RemoteManager(_))
+        ));
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(RemoteTaskEvent::NativeSmbMounted {
+            panel: LEFT,
+            local_path: mounted.clone(),
+            display_url: "smb://192.168.1.10/docs".to_string(),
+        })
+        .unwrap();
+        harness
+            .state_mut()
+            .remote_tasks
+            .push(PendingRemoteTask { receiver: rx });
+        harness.step();
+        harness.step();
+
+        assert!(harness.state().modal.is_none());
+        assert_eq!(
+            path_key(&harness.state().panels[LEFT].active_tab().path),
+            path_key(&mounted)
+        );
+        assert!(harness.state().status.contains("(native)"));
+        assert!(
+            harness.state().panels[LEFT]
+                .active_tab()
+                .entries
+                .iter()
+                .any(|e| e.name == "share_note.txt")
+        );
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn drive_bar_formats_gvfs_smb_mount_with_short_server_share_label() {
+        let root = temp_root("gvfs_drive_label");
+        let mut harness = build_harness(&root, &root, &root);
+        harness.step();
+        let (tx, rx) = mpsc::channel();
+        harness.state_mut().drive_watcher = Some(rx);
+        tx.send(vec![
+            DriveInfo {
+                root: "/".to_string(),
+                kind: "Fixed",
+                free_bytes: None,
+                total_bytes: None,
+            },
+            DriveInfo {
+                root: "/run/user/1000/gvfs/smb-share:server=192.168.1.10,share=docs/".to_string(),
+                kind: "Network",
+                free_bytes: None,
+                total_bytes: None,
+            },
+        ])
+        .unwrap();
+        harness.step();
+        assert_eq!(harness.query_all_by_label("192.168.1.10/docs").count(), 2);
 
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);

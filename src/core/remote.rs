@@ -1,7 +1,8 @@
-//! 遠端連線核心（FTP / FTPS / SFTP）。
+//! 遠端連線核心（FTP / FTPS / SFTP / SMB）。
 //!
-//! 封裝 `suppaftp`（FTP 與 Explicit FTPS，使用 `rustls` + `aws-lc-rs`）與
-//! `russh` + `russh-sftp`（SSH SFTP，支援密碼與私鑰認證），對上層面板與
+//! 封裝 `suppaftp`（FTP 與 Explicit FTPS，使用 `rustls` + `aws-lc-rs`）、
+//! `russh` + `russh-sftp`（SSH SFTP，支援密碼與私鑰認證）與純 Rust `smb2`
+//! （SMB2/SMB3 檔案分享，支援 NTLM、訪客／匿名登入與分享列舉），對上層面板與
 //! 背景作業佇列提供一致的目錄瀏覽、建立資料夾、改名、遞迴刪除、檔案前綴
 //! 檢視與串流上傳／下載介面。
 //!
@@ -63,14 +64,16 @@ pub enum RemoteProtocol {
     Sftp,
     Ftps,
     Ftp,
+    Smb,
 }
 
 impl RemoteProtocol {
     /// 所有支援的協定清單（依 UI 下拉選單順序）。
-    pub const ALL: [RemoteProtocol; 3] = [
+    pub const ALL: [RemoteProtocol; 4] = [
         RemoteProtocol::Sftp,
         RemoteProtocol::Ftps,
         RemoteProtocol::Ftp,
+        RemoteProtocol::Smb,
     ];
 
     /// 供 `rscommander.ini` 儲存的穩定代碼。
@@ -79,6 +82,7 @@ impl RemoteProtocol {
             RemoteProtocol::Sftp => "sftp",
             RemoteProtocol::Ftps => "ftps",
             RemoteProtocol::Ftp => "ftp",
+            RemoteProtocol::Smb => "smb",
         }
     }
 
@@ -87,6 +91,7 @@ impl RemoteProtocol {
         match code.trim().to_ascii_lowercase().as_str() {
             "ftp" => RemoteProtocol::Ftp,
             "ftps" => RemoteProtocol::Ftps,
+            "smb" => RemoteProtocol::Smb,
             _ => RemoteProtocol::Sftp,
         }
     }
@@ -97,6 +102,7 @@ impl RemoteProtocol {
             RemoteProtocol::Sftp => "SFTP",
             RemoteProtocol::Ftps => "FTPS",
             RemoteProtocol::Ftp => "FTP",
+            RemoteProtocol::Smb => "SMB",
         }
     }
 
@@ -110,6 +116,7 @@ impl RemoteProtocol {
         match self {
             RemoteProtocol::Sftp => 22,
             RemoteProtocol::Ftps | RemoteProtocol::Ftp => 21,
+            RemoteProtocol::Smb => 445,
         }
     }
 }
@@ -1373,10 +1380,410 @@ impl SftpBackend {
     }
 }
 
+/// 將 `smb2::Error` 轉換為具語意的 `io::ErrorKind`，讓上層能分辨驗證失敗與網路異常。
+fn map_smb_err(err: smb2::Error) -> io::Error {
+    let kind = match err.kind() {
+        smb2::ErrorKind::AuthRequired
+        | smb2::ErrorKind::AccessDenied
+        | smb2::ErrorKind::GuestSessionRefused
+        | smb2::ErrorKind::SigningRequired => io::ErrorKind::PermissionDenied,
+        smb2::ErrorKind::NotFound => io::ErrorKind::NotFound,
+        smb2::ErrorKind::AlreadyExists => io::ErrorKind::AlreadyExists,
+        smb2::ErrorKind::TimedOut => io::ErrorKind::TimedOut,
+        smb2::ErrorKind::ConnectionLost | smb2::ErrorKind::SessionExpired => {
+            io::ErrorKind::ConnectionReset
+        }
+        smb2::ErrorKind::InvalidData => io::ErrorKind::InvalidData,
+        smb2::ErrorKind::Cancelled => io::ErrorKind::Interrupted,
+        smb2::ErrorKind::Unsupported => io::ErrorKind::Unsupported,
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(kind, err.to_string())
+}
+
+fn smb_auth_retry_candidate(err: &smb2::Error) -> bool {
+    matches!(
+        err.kind(),
+        smb2::ErrorKind::AuthRequired
+            | smb2::ErrorKind::AccessDenied
+            | smb2::ErrorKind::GuestSessionRefused
+            | smb2::ErrorKind::SigningRequired
+    )
+}
+
+fn require_smb_share_path(remote_path: &str) -> io::Result<(String, String)> {
+    let norm = normalize_remote_path(remote_path);
+    match super::smb_native::split_smb_remote_dir(&norm) {
+        Some((share, sub)) if !sub.is_empty() => Ok((share, sub)),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            tr!("Select a share first."),
+        )),
+    }
+}
+
+/// 純 Rust SMB2/SMB3 後端（封裝 `smb2::SmbClient` 與分享樹狀連線快取）。
+struct SmbBackend {
+    runtime: tokio::runtime::Runtime,
+    client: smb2::SmbClient,
+    /// 小寫分享名稱 -> 已連線的 `Tree`。
+    trees: HashMap<String, smb2::Tree>,
+}
+
+impl SmbBackend {
+    fn connect(spec: &RemoteConnectionSpec) -> io::Result<(Self, String)> {
+        let profile = &spec.profile;
+        profile.validate()?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+
+        let host = profile.host.trim();
+        let addr = if host.contains(':') && !host.starts_with('[') {
+            format!("[{}]:{}", host, profile.port)
+        } else {
+            format!("{}:{}", host, profile.port)
+        };
+        let (domain, username) = super::smb_native::split_smb_user_domain(&profile.username);
+        let password = spec.credentials.password.clone();
+
+        let make_cfg = |user: String| smb2::ClientConfig {
+            addr: addr.clone(),
+            timeout: CONNECT_TIMEOUT,
+            username: user,
+            password: password.clone(),
+            domain: domain.clone(),
+            auto_reconnect: false,
+            response_timeout: Some(IO_TIMEOUT),
+            ..Default::default()
+        };
+
+        let client = runtime.block_on(async {
+            match smb2::SmbClient::connect(make_cfg(username.clone())).await {
+                Ok(client) => Ok(client),
+                Err(err)
+                    if username.is_empty()
+                        && password.is_empty()
+                        && smb_auth_retry_candidate(&err) =>
+                {
+                    // 部分 Samba 伺服器拒絕匿名 null session，但允許具名 `Guest` 登入。
+                    smb2::SmbClient::connect(make_cfg("Guest".to_string()))
+                        .await
+                        .map_err(map_smb_err)
+                }
+                Err(err) => Err(map_smb_err(err)),
+            }
+        })?;
+
+        let initial_dir = if profile.remote_dir.trim().is_empty() {
+            "/".to_string()
+        } else {
+            normalize_remote_path(profile.remote_dir.trim())
+        };
+
+        let mut backend = Self {
+            runtime,
+            client,
+            trees: HashMap::new(),
+        };
+        if let Some((share, _)) = super::smb_native::split_smb_remote_dir(&initial_dir) {
+            Self::ensure_tree(
+                &backend.runtime,
+                &mut backend.client,
+                &mut backend.trees,
+                &share,
+            )?;
+        }
+        Ok((backend, initial_dir))
+    }
+
+    fn ensure_tree<'a>(
+        runtime: &tokio::runtime::Runtime,
+        client: &mut smb2::SmbClient,
+        trees: &'a mut HashMap<String, smb2::Tree>,
+        share: &str,
+    ) -> io::Result<&'a mut smb2::Tree> {
+        let key = share.to_ascii_lowercase();
+        if !trees.contains_key(&key) {
+            let tree = runtime
+                .block_on(client.connect_share(share))
+                .map_err(map_smb_err)?;
+            trees.insert(key.clone(), tree);
+        }
+        Ok(trees.get_mut(&key).expect("SMB share tree inserted"))
+    }
+
+    fn list_dir(&mut self, remote_dir: &str) -> io::Result<Vec<FileEntry>> {
+        let dir = normalize_remote_path(remote_dir);
+        let Some((share, sub)) = super::smb_native::split_smb_remote_dir(&dir) else {
+            let shares = self
+                .runtime
+                .block_on(self.client.list_shares())
+                .map_err(map_smb_err)?;
+            let mut out = Vec::with_capacity(shares.len());
+            for share in shares {
+                if let Some(entry) =
+                    build_remote_entry("/", share.name, EntryKind::Directory, 0, None, false, false)
+                {
+                    out.push(entry);
+                }
+            }
+            return Ok(out);
+        };
+
+        let tree = Self::ensure_tree(&self.runtime, &mut self.client, &mut self.trees, &share)?;
+        let entries = self
+            .runtime
+            .block_on(self.client.list_directory(tree, &sub))
+            .map_err(map_smb_err)?;
+        let mut out = Vec::with_capacity(entries.len());
+        for item in entries {
+            let is_link = item.is_link();
+            let kind = if is_link {
+                EntryKind::Symlink
+            } else if item.is_directory {
+                EntryKind::Directory
+            } else {
+                EntryKind::File
+            };
+            let symlink_is_dir = is_link && item.is_directory;
+            let modified = item.modified.to_system_time();
+            let readonly = item.attributes.is_readonly();
+            if let Some(mut entry) = build_remote_entry(
+                &dir,
+                item.name,
+                kind,
+                item.size,
+                modified,
+                readonly,
+                symlink_is_dir,
+            ) {
+                if item.attributes.is_hidden() {
+                    entry.attributes |= FILE_ATTRIBUTE_HIDDEN;
+                }
+                out.push(entry);
+            }
+        }
+        Ok(out)
+    }
+
+    fn mkdir(&mut self, remote_dir: &str) -> io::Result<()> {
+        let (share, sub) = require_smb_share_path(remote_dir)?;
+        let tree = Self::ensure_tree(&self.runtime, &mut self.client, &mut self.trees, &share)?;
+        self.runtime
+            .block_on(self.client.create_directory(tree, &sub))
+            .map_err(map_smb_err)
+    }
+
+    fn rename(&mut self, from: &str, to: &str) -> io::Result<()> {
+        let (share_from, sub_from) = require_smb_share_path(from)?;
+        let (share_to, sub_to) = require_smb_share_path(to)?;
+        if !share_from.eq_ignore_ascii_case(&share_to) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                tr!("Cannot rename across different SMB shares."),
+            ));
+        }
+        let tree = Self::ensure_tree(
+            &self.runtime,
+            &mut self.client,
+            &mut self.trees,
+            &share_from,
+        )?;
+        self.runtime
+            .block_on(self.client.rename_with(
+                tree,
+                &sub_from,
+                &sub_to,
+                smb2::RenameOptions::new().replace_if_exists(true),
+            ))
+            .map_err(map_smb_err)
+    }
+
+    fn remove_file(&mut self, remote_path: &str) -> io::Result<()> {
+        let (share, sub) = require_smb_share_path(remote_path)?;
+        let tree = Self::ensure_tree(&self.runtime, &mut self.client, &mut self.trees, &share)?;
+        self.runtime.block_on(async {
+            match self.client.delete_file(tree, &sub).await {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == smb2::ErrorKind::IsADirectory => self
+                    .client
+                    .delete_link(tree, &sub)
+                    .await
+                    .map_err(map_smb_err),
+                Err(err) => Err(map_smb_err(err)),
+            }
+        })
+    }
+
+    fn remove_dir(&mut self, remote_path: &str) -> io::Result<()> {
+        let (share, sub) = require_smb_share_path(remote_path)?;
+        let tree = Self::ensure_tree(&self.runtime, &mut self.client, &mut self.trees, &share)?;
+        self.runtime
+            .block_on(self.client.delete_directory(tree, &sub))
+            .map_err(map_smb_err)
+    }
+
+    fn read_file_prefix(&mut self, remote_path: &str, max_bytes: usize) -> io::Result<Vec<u8>> {
+        let (share, sub) = require_smb_share_path(remote_path)?;
+        let tree = Self::ensure_tree(&self.runtime, &mut self.client, &mut self.trees, &share)?;
+        self.runtime.block_on(async {
+            let reader = self
+                .client
+                .open_file_reader(tree, &sub)
+                .await
+                .map_err(map_smb_err)?;
+            let want = (max_bytes as u64).min(reader.size());
+            let data = if want == 0 {
+                Vec::new()
+            } else {
+                reader.read_at(0, want).await.map_err(map_smb_err)?
+            };
+            let _ = reader.close().await;
+            Ok(data)
+        })
+    }
+
+    fn download_file(
+        &mut self,
+        remote_path: &str,
+        out: &mut File,
+        offset: u64,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<(), OpError> {
+        let (share, sub) = require_smb_share_path(remote_path).map_err(OpError::Io)?;
+        let tree = Self::ensure_tree(&self.runtime, &mut self.client, &mut self.trees, &share)
+            .map_err(OpError::Io)?;
+        self.runtime.block_on(async {
+            if offset == 0 {
+                let mut dl = self
+                    .client
+                    .download(tree, &sub)
+                    .await
+                    .map_err(|e| OpError::Io(map_smb_err(e)))?;
+                while let Some(chunk) = dl.next_chunk().await {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(OpError::Cancelled(OpReport::default()));
+                    }
+                    let bytes = chunk.map_err(|e| OpError::Io(map_smb_err(e)))?;
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    out.write_all(&bytes).map_err(OpError::Io)?;
+                    progress(bytes.len() as u64);
+                }
+                return Ok(());
+            }
+
+            let reader = self
+                .client
+                .open_file_reader(tree, &sub)
+                .await
+                .map_err(|e| OpError::Io(map_smb_err(e)))?;
+            let total = reader.size();
+            progress(offset);
+            let mut pos = offset;
+            let result = loop {
+                if cancel.load(Ordering::Relaxed) {
+                    break Err(OpError::Cancelled(OpReport::default()));
+                }
+                if pos >= total {
+                    break Ok(());
+                }
+                let want = (total - pos).min(STREAM_BUF_SIZE as u64);
+                let chunk = match reader.read_at(pos, want).await {
+                    Ok(c) if c.is_empty() => break Ok(()),
+                    Ok(c) => c,
+                    Err(err) => break Err(OpError::Io(map_smb_err(err))),
+                };
+                if let Err(err) = out.write_all(&chunk) {
+                    break Err(OpError::Io(err));
+                }
+                pos = pos.saturating_add(chunk.len() as u64);
+                progress(chunk.len() as u64);
+            };
+            let _ = reader.close().await;
+            result
+        })
+    }
+
+    fn file_size(&mut self, remote_path: &str) -> io::Result<u64> {
+        let (share, sub) = require_smb_share_path(remote_path)?;
+        let tree = Self::ensure_tree(&self.runtime, &mut self.client, &mut self.trees, &share)?;
+        let info = self
+            .runtime
+            .block_on(self.client.stat(tree, &sub))
+            .map_err(map_smb_err)?;
+        Ok(info.size)
+    }
+
+    fn upload_file(
+        &mut self,
+        input: &mut File,
+        remote_dest: &str,
+        offset: u64,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<(), UploadError> {
+        let (share, sub) = require_smb_share_path(remote_dest).map_err(UploadError::from_open)?;
+        input.seek(SeekFrom::Start(offset))?;
+        let tree = Self::ensure_tree(&self.runtime, &mut self.client, &mut self.trees, &share)
+            .map_err(UploadError::from_open)?;
+        self.runtime.block_on(async {
+            let mut writer = if offset > 0 {
+                self.client
+                    .create_file_writer_at(tree, &sub, offset)
+                    .await
+                    .map_err(|e| UploadError::from_open(map_smb_err(e)))?
+            } else {
+                self.client
+                    .create_file_writer(tree, &sub)
+                    .await
+                    .map_err(|e| UploadError::from_open(map_smb_err(e)))?
+            };
+            progress(offset);
+            let mut buf = vec![0u8; STREAM_BUF_SIZE];
+            let failure = loop {
+                if cancel.load(Ordering::Relaxed) {
+                    break OpError::Cancelled(OpReport::default());
+                }
+                let n = match input.read(&mut buf) {
+                    Ok(0) => {
+                        writer
+                            .finish()
+                            .await
+                            .map_err(|e| OpError::Io(map_smb_err(e)))?;
+                        return Ok(());
+                    }
+                    Ok(n) => n,
+                    Err(err) => break OpError::Io(err),
+                };
+                if let Err(err) = writer.write_chunk(&buf[..n]).await {
+                    break OpError::Io(map_smb_err(err));
+                }
+                progress(n as u64);
+            };
+            let _ = writer.abort().await;
+            Err(failure.into())
+        })
+    }
+
+    fn disconnect(&mut self) {
+        let trees: Vec<smb2::Tree> = self.trees.drain().map(|(_, t)| t).collect();
+        self.runtime.block_on(async {
+            for tree in trees {
+                let _ = self.client.disconnect_share(&tree).await;
+            }
+        });
+    }
+}
+
 /// 統一協定後端列舉。
 enum RemoteBackend {
     Ftp(FtpBackend),
     Sftp(SftpBackend),
+    Smb(Box<SmbBackend>),
 }
 
 impl RemoteBackend {
@@ -1390,6 +1797,10 @@ impl RemoteBackend {
                 let (b, dir) = SftpBackend::connect(spec)?;
                 Ok((RemoteBackend::Sftp(b), dir))
             }
+            RemoteProtocol::Smb => {
+                let (b, dir) = SmbBackend::connect(spec)?;
+                Ok((RemoteBackend::Smb(Box::new(b)), dir))
+            }
         }
     }
 
@@ -1397,6 +1808,7 @@ impl RemoteBackend {
         match self {
             RemoteBackend::Ftp(b) => b.list_dir(remote_dir),
             RemoteBackend::Sftp(b) => b.list_dir(remote_dir),
+            RemoteBackend::Smb(b) => b.list_dir(remote_dir),
         }
     }
 
@@ -1404,6 +1816,7 @@ impl RemoteBackend {
         match self {
             RemoteBackend::Ftp(b) => b.mkdir(remote_dir),
             RemoteBackend::Sftp(b) => b.mkdir(remote_dir),
+            RemoteBackend::Smb(b) => b.mkdir(remote_dir),
         }
     }
 
@@ -1411,6 +1824,7 @@ impl RemoteBackend {
         match self {
             RemoteBackend::Ftp(b) => b.rename(from, to),
             RemoteBackend::Sftp(b) => b.rename(from, to),
+            RemoteBackend::Smb(b) => b.rename(from, to),
         }
     }
 
@@ -1418,6 +1832,7 @@ impl RemoteBackend {
         match self {
             RemoteBackend::Ftp(b) => b.remove_file(remote_path),
             RemoteBackend::Sftp(b) => b.remove_file(remote_path),
+            RemoteBackend::Smb(b) => b.remove_file(remote_path),
         }
     }
 
@@ -1425,6 +1840,7 @@ impl RemoteBackend {
         match self {
             RemoteBackend::Ftp(b) => b.remove_dir(remote_path),
             RemoteBackend::Sftp(b) => b.remove_dir(remote_path),
+            RemoteBackend::Smb(b) => b.remove_dir(remote_path),
         }
     }
 
@@ -1436,6 +1852,9 @@ impl RemoteBackend {
         match self {
             RemoteBackend::Ftp(b) => b.read_file_prefix(remote_path, max_bytes),
             RemoteBackend::Sftp(b) => b
+                .read_file_prefix(remote_path, max_bytes)
+                .map(|v| (v, false)),
+            RemoteBackend::Smb(b) => b
                 .read_file_prefix(remote_path, max_bytes)
                 .map(|v| (v, false)),
         }
@@ -1453,6 +1872,7 @@ impl RemoteBackend {
         match self {
             RemoteBackend::Ftp(b) => b.download_file(remote_path, out, offset, cancel, progress),
             RemoteBackend::Sftp(b) => b.download_file(remote_path, out, offset, cancel, progress),
+            RemoteBackend::Smb(b) => b.download_file(remote_path, out, offset, cancel, progress),
         }
     }
 
@@ -1460,6 +1880,7 @@ impl RemoteBackend {
         match self {
             RemoteBackend::Ftp(b) => b.file_size(remote_path),
             RemoteBackend::Sftp(b) => b.file_size(remote_path),
+            RemoteBackend::Smb(b) => b.file_size(remote_path),
         }
     }
 
@@ -1467,6 +1888,7 @@ impl RemoteBackend {
         match self {
             RemoteBackend::Ftp(b) => b.attributes(remote_path),
             RemoteBackend::Sftp(b) => b.attributes(remote_path),
+            RemoteBackend::Smb(_) => None,
         }
     }
 
@@ -1475,6 +1897,7 @@ impl RemoteBackend {
         match self {
             RemoteBackend::Ftp(b) => b.set_attributes(remote_path, attributes),
             RemoteBackend::Sftp(b) => b.set_attributes(remote_path, attributes),
+            RemoteBackend::Smb(_) => {}
         }
     }
 
@@ -1493,6 +1916,7 @@ impl RemoteBackend {
             RemoteBackend::Sftp(b) => {
                 b.upload_file(input, remote_dest, offset, mode, cancel, progress)
             }
+            RemoteBackend::Smb(b) => b.upload_file(input, remote_dest, offset, cancel, progress),
         }
     }
 
@@ -1500,6 +1924,7 @@ impl RemoteBackend {
         match self {
             RemoteBackend::Ftp(b) => b.disconnect(),
             RemoteBackend::Sftp(b) => b.disconnect(),
+            RemoteBackend::Smb(b) => b.disconnect(),
         }
     }
 }
@@ -3443,5 +3868,40 @@ mod tests {
         session.disconnect();
         let _ = fs::remove_dir_all(&remote_root);
         let _ = fs::remove_dir_all(&local_root);
+    }
+
+    #[test]
+    fn smb_protocol_metadata_validation_and_share_path_guards() {
+        assert_eq!(RemoteProtocol::Smb.code(), "smb");
+        assert_eq!(RemoteProtocol::from_code("SMB"), RemoteProtocol::Smb);
+        assert_eq!(RemoteProtocol::Smb.label(), "SMB");
+        assert_eq!(RemoteProtocol::Smb.default_port(), 445);
+
+        let guest = RemoteProfile {
+            name: "NAS".to_string(),
+            protocol: RemoteProtocol::Smb,
+            host: "192.168.1.10".to_string(),
+            port: 445,
+            username: String::new(),
+            remote_dir: "/docs".to_string(),
+            key_path: String::new(),
+            accept_invalid_certs: false,
+        };
+        assert!(guest.validate().is_ok());
+        assert_eq!(guest.endpoint_label(), "smb://192.168.1.10");
+
+        let custom = RemoteProfile {
+            port: 1445,
+            username: "alice".to_string(),
+            ..guest
+        };
+        assert_eq!(custom.endpoint_label(), "smb://alice@192.168.1.10:1445");
+
+        assert!(require_smb_share_path("/").is_err());
+        assert!(require_smb_share_path("/docs").is_err());
+        assert_eq!(
+            require_smb_share_path("/docs/sub/file.txt").unwrap(),
+            ("docs".to_string(), "sub/file.txt".to_string())
+        );
     }
 }
