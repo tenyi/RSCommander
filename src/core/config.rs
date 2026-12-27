@@ -641,6 +641,12 @@ pub struct Config {
     pub default_right_path: String,
     /// 結束時是否自動儲存視窗大小與分頁狀態。
     pub save_on_exit: bool,
+    /// 啟動時是否自動檢查線上更新（關閉 `update-check` feature 時保留欄位以免遺失設定）。
+    pub auto_check_updates: bool,
+    /// 上次成功檢查更新的 Unix 時間戳（秒）；0 代表尚未檢查。
+    pub last_update_check: u64,
+    /// 使用者選擇略過的版本標籤（例如 `v0.15.0`）。
+    pub skipped_update: String,
     /// 是否顯示上方工具列。
     pub show_toolbar: bool,
     /// 是否顯示視窗內選單列（macOS 由原生選單列取代，不受此設定影響）。
@@ -807,6 +813,9 @@ impl Default for Config {
             default_left_path: String::new(),
             default_right_path: String::new(),
             save_on_exit: true,
+            auto_check_updates: true,
+            last_update_check: 0,
+            skipped_update: String::new(),
             show_toolbar: true,
             show_menubar: true,
             show_tray_icon: true,
@@ -1046,6 +1055,13 @@ impl Config {
                 "default_left_path" => cfg.default_left_path = value.trim().to_string(),
                 "default_right_path" => cfg.default_right_path = value.trim().to_string(),
                 "save_on_exit" => cfg.save_on_exit = flag,
+                "auto_check_updates" => cfg.auto_check_updates = flag,
+                "last_update_check" => {
+                    if let Ok(ts) = value.trim().parse::<u64>() {
+                        cfg.last_update_check = ts;
+                    }
+                }
+                "skipped_update" => cfg.skipped_update = value.trim().to_string(),
                 "command_history_limit" => {
                     if let Some(v) = index {
                         cfg.command_history_limit = v.clamp(MIN_HISTORY_LIMIT, MAX_HISTORY_LIMIT);
@@ -1352,6 +1368,14 @@ impl Config {
             encode_value(self.default_right_path.trim())
         ));
         bool_line(&mut out, "save_on_exit", self.save_on_exit);
+        bool_line(&mut out, "auto_check_updates", self.auto_check_updates);
+        out.push_str(&format!("last_update_check={}\n", self.last_update_check));
+        if !self.skipped_update.trim().is_empty() {
+            out.push_str(&format!(
+                "skipped_update={}\n",
+                encode_value(self.skipped_update.trim())
+            ));
+        }
         out.push_str(&format!(
             "command_history_limit={}\n",
             self.command_history_limit
@@ -1944,5 +1968,23 @@ mod tests {
         assert_eq!(parsed.remote_profiles[0], cfg.remote_profiles[0]);
         assert_eq!(parsed.remote_profiles[1], cfg.remote_profiles[1]);
         assert_eq!(parsed.remote_profiles[2], cfg.remote_profiles[2]);
+    }
+
+    #[test]
+    fn round_trips_update_check_settings() {
+        let mut cfg = Config::default();
+        assert!(cfg.auto_check_updates);
+        assert_eq!(cfg.last_update_check, 0);
+        assert!(cfg.skipped_update.is_empty());
+
+        cfg.auto_check_updates = false;
+        cfg.last_update_check = 1_700_000_123;
+        cfg.skipped_update = "v0.15.0".to_string();
+
+        let text = cfg.serialize();
+        let parsed = Config::parse(&text);
+        assert!(!parsed.auto_check_updates);
+        assert_eq!(parsed.last_update_check, 1_700_000_123);
+        assert_eq!(parsed.skipped_update, "v0.15.0");
     }
 }

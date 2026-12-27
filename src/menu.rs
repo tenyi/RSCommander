@@ -13,6 +13,9 @@ use crate::keymap::Command;
 pub enum AppAction {
     /// 顯示／喚回主視窗（系統匣圖示點擊、macOS 選單列的「顯示視窗」）。
     ShowWindow,
+    /// 手動檢查是否有新版本（關閉 `update-check` feature 時隱藏）。
+    #[cfg(feature = "update-check")]
+    CheckForUpdates,
     /// 結束應用程式。
     Quit,
 }
@@ -22,6 +25,8 @@ impl AppAction {
     pub fn label(self) -> &'static str {
         match self {
             AppAction::ShowWindow => tr!("Show Window"),
+            #[cfg(feature = "update-check")]
+            AppAction::CheckForUpdates => tr!("Check for Updates"),
             AppAction::Quit => tr!("Quit"),
         }
     }
@@ -184,6 +189,8 @@ pub const TOP_MENUS: &[TopMenu] = &[
         entries: &[
             MenuEntry::Command(Command::Settings),
             MenuEntry::Command(Command::Help),
+            #[cfg(feature = "update-check")]
+            MenuEntry::Action(AppAction::CheckForUpdates),
             MenuEntry::Separator,
             MenuEntry::Command(Command::DirectoryHotlist),
             MenuEntry::Command(Command::DrivesLeft),

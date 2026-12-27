@@ -17,8 +17,8 @@
 
 ## 2. 目前狀態
 
-- 版本：`Cargo.toml` = **0.15.0**（edition 2024）；UI 狀態列顯示 `RSCommander 0.15`。
-- 測試：目前版本在 Windows 為 **414** passed（2026-12-27，已含表頭排序點擊修正與 18 項基本檔案管理功能補強）；Linux **438** passed（2026-12-26，早於表頭點擊與 18 項補強，尚未重跑）；macOS **425** passed（2026-12-27，`0.15.0`）。`cargo fmt --check` 與 `cargo clippy --all-targets` 零警告。
+- 版本：`Cargo.toml` = **0.15.1**（edition 2024）；UI 狀態列顯示 `RSCommander 0.15.1`。
+- 測試：目前版本在 Windows 為 **425** passed（2026-12-27，已含線上檢查更新與 App 內下載 SHA-256 驗證、雙擊分隔線還原標題、18 項基本檔案管理功能補強）；macOS **425** passed（2026-12-27，`0.15.0`）；Linux **438** passed（2026-12-26，`0.14.0`，尚未重跑）。`cargo fmt --check` 與 `cargo clippy --all-targets`（含 `--no-default-features`）零警告。
 - 沒有 CI：GitHub Actions 常分配不到 macOS 執行機，已移除 `.github/workflows/ci.yml`（可從 git 歷史取回）。改動平台相關程式碼後，要自行在三個平台各跑一次第 6 節的檢查。
 - 打包：`./scripts/package_macos.sh` 與 `./scripts/install_macos.sh` 可建置並安裝 `RSCommander.app`；Linux 提供 `./scripts/install_linux.sh`，並已於本機建置打包 `v0.14.0` Linux `x86_64` Release。
 - Git：工作都在 `main` 上，且已全部 push 到 `origin/main`（含 `v0.15.0` tag 與 GitHub Release）。先前已合併 SMB 連線、`fix/safe-overwrite`、`chore/update-deps`、`feat/remote-ftp-sftp`、`feat/background-transfer-manager` 等分支。
@@ -650,6 +650,6 @@ if (-not $p.HasExited) { $p.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2
 ## 10. 建議給下一個 session 的開場
 
 > 請接手 `/Users/tenyi/Projects/RSCommander`（Rust 乾淨室重製 Total Commander 風格檔案管理器，git repo，macOS；回覆、思考與文件一律用繁體中文，UI 字串只用 ASCII）。
-> 目前版本 0.15.0（edition 2024）、`cargo test --lib` 通過數 macOS 425 / Windows 414 / Linux 438（Linux 為 0.14.0）；新工作請先開分支。先讀 `Handoff.md`（第 4 節待辦、第 7 節 egui_kittest 注意事項）與 `src/icons.rs`。
+> 目前版本 0.15.1（edition 2024）、`cargo test --lib` 通過數 Windows 425 / macOS 425（0.15.0） / Linux 438（0.14.0）；新工作請先開分支。先讀 `Handoff.md`（第 4 節待辦、第 7 節 egui_kittest 注意事項）與 `src/icons.rs`。
 > 使用者偏好 3D 寫實 / iOS 5 擬物化風格；背景作業佇列（Background Transfer Manager）、多格式封存（ZIP/7z/tar.zst/zst/RAR）、目錄熱清單、自訂欄位與檢視模式、獨立 Lister 視窗與七大分頁設定均已完成。
 > 完成後更新 README、`Handoff.md` 與版本號；驗證 `cargo fmt --check`、`cargo test --offline`、`cargo clippy --all-targets --offline -- -D warnings`、`cargo build --release --offline`。

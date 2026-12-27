@@ -123,6 +123,8 @@ use crate::transfer_queue::{
     FinishedStatus, PauseGate, QueuedTransfer, RunningTransfer, TransferFailure, TransferJobKind,
     TransferQueue, TransferSpec, TransferWorkerEvent, spawn_transfer_worker,
 };
+#[cfg(feature = "update-check")]
+use crate::updates::{DownloadEvent, RELEASES_URL, UpdatePoll, UpdateState, now_unix_secs};
 use crate::viewer::{ViewerContent, content_from_bytes, load_viewer_with_limit};
 
 #[cfg(test)]
@@ -824,6 +826,13 @@ pub struct App {
     /// KDE Wayland 掛在視窗上的全域選單位址。
     #[cfg(target_os = "linux")]
     wayland_menu: Option<crate::menu_wayland::AppMenu>,
+    /// 上次成功檢查更新的 Unix 時間戳（秒）；保留於設定檔中不受 feature 切換影響。
+    last_update_check: u64,
+    /// 使用者選擇略過的版本標籤；保留於設定檔中不受 feature 切換影響。
+    skipped_update: String,
+    /// 線上檢查更新狀態。
+    #[cfg(feature = "update-check")]
+    updates: UpdateState,
 }
 
 impl App {
@@ -1045,7 +1054,7 @@ impl App {
             show_hidden,
             dirs_first,
             modal: None,
-            status: tr!("RSCommander 0.15 - F1 Help | Tab switch panel | Insert/Space select")
+            status: tr!("RSCommander 0.15.1 - F1 Help | Tab switch panel | Insert/Space select")
                 .to_string(),
             status_is_error: font_error.is_some(),
             config_path,
@@ -1129,6 +1138,10 @@ impl App {
             dbus_menu,
             #[cfg(target_os = "linux")]
             wayland_menu: None,
+            last_update_check: cfg.last_update_check,
+            skipped_update: cfg.skipped_update.clone(),
+            #[cfg(feature = "update-check")]
+            updates: UpdateState::new(),
         };
         // 字型套用失敗（例如字型已被移除）時在狀態列說明，並沿用內建字型。
         if let Some(err) = font_error {
@@ -1157,6 +1170,9 @@ impl App {
             default_left_path: self.prefs.default_left_path.clone(),
             default_right_path: self.prefs.default_right_path.clone(),
             save_on_exit: self.prefs.save_on_exit,
+            auto_check_updates: self.prefs.auto_check_updates,
+            last_update_check: self.last_update_check,
+            skipped_update: self.skipped_update.clone(),
             show_toolbar: self.prefs.show_toolbar,
             show_menubar: self.prefs.show_menubar,
             show_tray_icon: self.prefs.show_tray_icon,
@@ -7680,10 +7696,179 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
+            #[cfg(feature = "update-check")]
+            MenuEntry::Action(AppAction::CheckForUpdates) => {
+                reveal_main_window(ctx);
+                self.start_update_check(ctx, true);
+            }
             MenuEntry::Action(AppAction::Quit) => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             MenuEntry::Separator => {}
+        }
+    }
+
+    /// 啟動線上更新檢查（背景執行緒透過 `/releases/latest` 轉址查詢）。
+    #[cfg(feature = "update-check")]
+    fn start_update_check(&mut self, ctx: &egui::Context, manual: bool) {
+        if self.updates.busy() {
+            return;
+        }
+        if manual {
+            self.set_status(tr!("Checking for updates..."));
+        }
+        self.updates.start_network(ctx, manual);
+    }
+
+    /// 輪詢自動與手動更新檢查、下載進度，並在成功時記錄檢查時間或開啟已下載檔案。
+    #[cfg(feature = "update-check")]
+    fn poll_updates(&mut self, ctx: &egui::Context) {
+        if self
+            .updates
+            .should_auto_check(self.prefs.auto_check_updates, self.last_update_check)
+        {
+            self.start_update_check(ctx, false);
+        }
+        if let Some(outcome) = self.updates.poll() {
+            match outcome {
+                UpdatePoll::Available { tag, manual } => {
+                    self.last_update_check = now_unix_secs();
+                    if !self.config_load_failed {
+                        let _ = self.save_config();
+                    }
+                    if manual || tag != self.skipped_update {
+                        self.updates.available = Some(tag);
+                    }
+                }
+                UpdatePoll::UpToDate { manual } => {
+                    self.last_update_check = now_unix_secs();
+                    if !self.config_load_failed {
+                        let _ = self.save_config();
+                    }
+                    if manual {
+                        self.set_status(tr!("Already up to date."));
+                    }
+                }
+                UpdatePoll::Failed { error, manual } => {
+                    // 失敗時不更新 `last_update_check`，下次啟動可重新嘗試。
+                    if manual {
+                        self.set_error(format!("{}: {error}", tr!("Failed to check for updates")));
+                    }
+                }
+            }
+        }
+        if let Some(event) = self.updates.poll_download() {
+            match event {
+                DownloadEvent::Done { path, filename } => {
+                    self.updates.available = None;
+                    self.open_downloaded_update_in_panel(&path, &filename);
+                }
+                DownloadEvent::Cancelled => {
+                    self.set_status(tr!("Update download cancelled."));
+                }
+                DownloadEvent::Failed(error) => {
+                    self.set_error(format!("{}: {error}", tr!("Update download failed")));
+                }
+                DownloadEvent::Progress { .. } => {}
+            }
+        }
+    }
+
+    /// 將通過 SHA-256 驗證的更新檔在作用中面板開啟目錄並將游標定位至該檔案。
+    #[cfg(feature = "update-check")]
+    fn open_downloaded_update_in_panel(&mut self, path: &Path, filename: &str) {
+        if let Some(parent) = path.parent() {
+            let panel = self.active;
+            self.navigate_panel(panel, parent);
+            let tab = self.panels[panel].active_tab_mut();
+            if let Some(idx) = tab.entries.iter().position(|e| e.name == filename) {
+                tab.set_cursor(idx);
+            }
+        }
+        self.set_status(tr!("Downloaded {} (SHA-256 verified)", filename));
+    }
+
+    /// 偵測到較新版本或下載進行中時，顯示於工具列下方的非侵入式提示橫幅。
+    #[cfg(feature = "update-check")]
+    fn update_banner_ui(&mut self, ui: &mut egui::Ui) {
+        if self.updates.download.is_some() {
+            let mut cancel_clicked = false;
+            egui::Panel::top("rscommander_update_banner")
+                .resizable(false)
+                .frame(egui::Frame::new().inner_margin(egui::Margin::same(4)))
+                .show(ui, |ui| {
+                    skin::with_toolbar_background(ui, 4.0, false, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if let Some(dl) = &self.updates.download {
+                                let progress_text = match dl.total {
+                                    Some(total) => format!(
+                                        "{} {} ({} / {})",
+                                        tr!("Downloading update"),
+                                        dl.tag,
+                                        format_size_short(dl.downloaded),
+                                        format_size_short(total),
+                                    ),
+                                    None => format!(
+                                        "{} {} ({})",
+                                        tr!("Downloading update"),
+                                        dl.tag,
+                                        format_size_short(dl.downloaded),
+                                    ),
+                                };
+                                ui.label(RichText::new(progress_text).strong());
+                                if let Some(frac) = dl.fraction() {
+                                    ui.add(
+                                        egui::ProgressBar::new(frac)
+                                            .desired_width(140.0)
+                                            .show_percentage(),
+                                    );
+                                }
+                                if skin::button(ui, tr!("Cancel")).clicked() {
+                                    cancel_clicked = true;
+                                }
+                            }
+                        });
+                    });
+                });
+            if cancel_clicked && let Some(dl) = &self.updates.download {
+                dl.request_cancel();
+            }
+            return;
+        }
+
+        let Some(tag) = self.updates.available.clone() else {
+            return;
+        };
+        let mut start_download = false;
+        egui::Panel::top("rscommander_update_banner")
+            .resizable(false)
+            .frame(egui::Frame::new().inner_margin(egui::Margin::same(4)))
+            .show(ui, |ui| {
+                skin::with_toolbar_background(ui, 4.0, false, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!("{} {tag}", tr!("New version available:")))
+                                .strong(),
+                        );
+                        if skin::button(ui, tr!("Download update")).clicked() {
+                            start_download = true;
+                        }
+                        ui.hyperlink_to(tr!("Open Releases"), RELEASES_URL);
+                        if skin::button(ui, tr!("Skip this version")).clicked() {
+                            self.skipped_update = tag.clone();
+                            if !self.config_load_failed {
+                                let _ = self.save_config();
+                            }
+                            self.updates.available = None;
+                        }
+                        if skin::button(ui, tr!("Remind me later")).clicked() {
+                            self.updates.available = None;
+                        }
+                    });
+                });
+            });
+        if start_download {
+            self.updates.start_download(ui.ctx(), tag);
         }
     }
 
@@ -8668,6 +8853,8 @@ impl eframe::App for App {
         self.poll_dir_sizes(ui.ctx());
         self.poll_branch_view(ui.ctx());
         self.poll_inline_rename(ui.ctx());
+        #[cfg(feature = "update-check")]
+        self.poll_updates(ui.ctx());
         self.thumbnails.poll(ui.ctx());
         self.handle_keyboard(ui.ctx());
         if self.job.is_none() {
@@ -8704,6 +8891,9 @@ impl eframe::App for App {
                 .frame(egui::Frame::new().inner_margin(egui::Margin::same(4)))
                 .show(ui, |ui| self.top_summary_ui(ui));
         }
+
+        #[cfg(feature = "update-check")]
+        self.update_banner_ui(ui);
 
         let left_active = self.active == LEFT;
         let left_quick_view = matches!(
@@ -17330,6 +17520,194 @@ mod tests {
             restored >= title_width,
             "雙擊後應顯示完整標題：{restored} / {title_width}"
         );
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "update-check")]
+    #[test]
+    fn update_banner_skip_later_and_manual_status_kittest() {
+        let root =
+            std::env::temp_dir().join(format!("rscommander_update_banner_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+
+        // 1. 手動檢查失敗：顯示錯誤狀態且不更新 last_update_check。
+        assert_eq!(harness.state().last_update_check, 0);
+        let (tx, rx) = mpsc::channel();
+        tx.send(Err("offline".to_string())).unwrap();
+        harness.state_mut().updates.start_with_receiver(true, rx);
+        harness.step();
+        assert!(harness.state().status_is_error);
+        assert!(harness.state().status.contains("offline"));
+        assert_eq!(harness.state().last_update_check, 0);
+
+        // 2. 手動檢查已是最新：顯示最新狀態並記錄檢查時間。
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(None)).unwrap();
+        harness.state_mut().updates.start_with_receiver(true, rx);
+        harness.step();
+        assert!(!harness.state().status_is_error);
+        assert_eq!(harness.state().status, "Already up to date.");
+        assert!(harness.state().last_update_check > 0);
+
+        // 3. 偵測到新版本：顯示橫幅，按「稍後提醒」關閉但不記入 skipped_update。
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(Some("v9.9.9".to_string()))).unwrap();
+        harness.state_mut().updates.start_with_receiver(false, rx);
+        harness.step();
+        harness.step();
+        assert_eq!(harness.state().updates.available.as_deref(), Some("v9.9.9"));
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Remind me later")
+            .click();
+        harness.step();
+        assert!(harness.state().updates.available.is_none());
+        assert!(harness.state().skipped_update.is_empty());
+
+        // 4. 再次偵測到新版本，按「略過此版本」：寫入 skipped_update 並關閉橫幅。
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(Some("v9.9.9".to_string()))).unwrap();
+        harness.state_mut().updates.start_with_receiver(false, rx);
+        harness.step();
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Skip this version")
+            .click();
+        harness.step();
+        assert!(harness.state().updates.available.is_none());
+        assert_eq!(harness.state().skipped_update, "v9.9.9");
+
+        // 5. 自動檢查遇到已略過版本不再彈出橫幅，但手動檢查仍會顯示。
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(Some("v9.9.9".to_string()))).unwrap();
+        harness.state_mut().updates.start_with_receiver(false, rx);
+        harness.step();
+        assert!(harness.state().updates.available.is_none());
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(Some("v9.9.9".to_string()))).unwrap();
+        harness.state_mut().updates.start_with_receiver(true, rx);
+        harness.step();
+        assert_eq!(harness.state().updates.available.as_deref(), Some("v9.9.9"));
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "update-check")]
+    #[test]
+    fn update_download_progress_cancel_and_open_in_panel_kittest() {
+        let root = std::env::temp_dir().join(format!(
+            "rscommander_update_download_ui_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let left = root.join("left");
+        let right = root.join("right");
+        let downloads = root.join("downloads");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::create_dir_all(&downloads).unwrap();
+        let pkg_name = "rscommander-0.15.2-windows-x86_64.zip";
+        let pkg_path = downloads.join(pkg_name);
+        std::fs::write(&pkg_path, b"fake verified zip").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+
+        // 1. 顯示下載進度與 Cancel 按鈕，點擊 Cancel 應設定取消旗標。
+        harness.state_mut().updates.available = Some("v0.15.2".to_string());
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        harness.state_mut().updates.start_download_with_receiver(
+            "v0.15.2".to_string(),
+            rx,
+            Arc::clone(&cancel),
+        );
+        tx.send(DownloadEvent::Progress {
+            downloaded: 512,
+            total: Some(1024),
+        })
+        .unwrap();
+        harness.step();
+        harness.step();
+        assert_eq!(
+            harness
+                .state()
+                .updates
+                .download
+                .as_ref()
+                .unwrap()
+                .downloaded,
+            512
+        );
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Cancel")
+            .click();
+        harness.step();
+        assert!(cancel.load(Ordering::Relaxed));
+
+        tx.send(DownloadEvent::Cancelled).unwrap();
+        harness.step();
+        assert!(!harness.state().updates.downloading());
+        assert_eq!(harness.state().status, "Update download cancelled.");
+        assert_eq!(
+            harness.state().updates.available.as_deref(),
+            Some("v0.15.2")
+        );
+
+        // 2. 下載失敗時保留橫幅並回報錯誤狀態。
+        let (tx, rx) = mpsc::channel();
+        harness.state_mut().updates.start_download_with_receiver(
+            "v0.15.2".to_string(),
+            rx,
+            Arc::new(AtomicBool::new(false)),
+        );
+        tx.send(DownloadEvent::Failed("SHA-256 mismatch".to_string()))
+            .unwrap();
+        harness.step();
+        assert!(harness.state().status_is_error);
+        assert!(harness.state().status.contains("SHA-256 mismatch"));
+        assert_eq!(
+            harness.state().updates.available.as_deref(),
+            Some("v0.15.2")
+        );
+
+        // 3. 下載完成：關閉橫幅、作用中面板切到下載目錄並將游標定位至封存檔。
+        let (tx, rx) = mpsc::channel();
+        harness.state_mut().updates.start_download_with_receiver(
+            "v0.15.2".to_string(),
+            rx,
+            Arc::new(AtomicBool::new(false)),
+        );
+        tx.send(DownloadEvent::Done {
+            path: pkg_path.clone(),
+            filename: pkg_name.to_string(),
+        })
+        .unwrap();
+        harness.step();
+        assert!(!harness.state().updates.downloading());
+        assert!(harness.state().updates.available.is_none());
+        assert!(same_path(
+            &harness.state().panels[LEFT].active_tab().path,
+            &downloads
+        ));
+        assert_eq!(
+            harness.state().panels[LEFT]
+                .active_tab()
+                .cursor_entry()
+                .map(|e| e.name.as_str()),
+            Some(pkg_name)
+        );
+        assert!(!harness.state().status_is_error);
+        assert!(harness.state().status.contains("SHA-256 verified"));
 
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);

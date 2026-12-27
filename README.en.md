@@ -4,7 +4,7 @@
 
 A **Rust** re-creation of a Total Commander-style dual-pane file manager (clean-room implementation; supports Windows, macOS and Linux). This repository contains only original source code and documentation. It does **not** contain any Total Commander binaries, icons, language files or help content.
 
-## Status: 0.15.0 (builds and runs on Windows / macOS / Linux; tests for this version pass on Windows and macOS, Linux not yet re-run)
+## Status: 0.15.1 (builds and runs on Windows / macOS / Linux; tests for this version pass on Windows, macOS and Linux not yet re-run)
 
 ### Core browsing and view modes
 - **Dual panes**: left / right panes, draggable divider, adjustable split ratio in Settings (20%–80%), highlighted active pane, `Tab` to switch.

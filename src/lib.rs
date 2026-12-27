@@ -34,4 +34,6 @@ pub mod skin;
 pub mod transfer_queue;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub mod tray;
+#[cfg(feature = "update-check")]
+pub mod updates;
 pub mod viewer;
