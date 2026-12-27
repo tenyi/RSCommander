@@ -17261,4 +17261,77 @@ mod tests {
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn double_click_separator_restores_truncated_header() {
+        let root = temp_root("header_auto_size");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        // 副檔名內容比標題窄，自動調寬的結果只取決於標題寬度。
+        std::fs::write(left.join("alpha.a"), "1").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        for _ in 0..4 {
+            harness.step();
+        }
+        let header_rect = |h: &egui_kittest::Harness<'static, App>, label: &str| {
+            h.query_all_by_label_contains(label)
+                .map(|n| n.rect())
+                .min_by(|a, b| a.min.x.total_cmp(&b.min.x))
+                .unwrap()
+        };
+        let separator = |h: &egui_kittest::Harness<'static, App>| {
+            let size = header_rect(h, "Size");
+            egui::pos2(size.min.x - 3.0, size.center().y)
+        };
+        let font = egui::TextStyle::Button.resolve(&harness.ctx.global_style());
+        let title_width = harness.ctx.fonts_mut(|f| {
+            f.layout_no_wrap("Ext".to_owned(), font, egui::Color32::WHITE)
+                .size()
+                .x
+        });
+
+        // 把 Ext 欄拖窄到標題顯示不全。
+        let pos = separator(&harness);
+        drag_horizontally(&mut harness, pos, -200.0);
+        for _ in 0..30 {
+            harness.step();
+        }
+        let narrow = header_rect(&harness, "Ext").width();
+        assert!(
+            narrow < title_width,
+            "Ext 欄應窄於標題：{narrow} / {title_width}"
+        );
+
+        // 雙擊分隔線，欄寬應還原到能顯示完整標題。
+        // kittest 每個事件推進 0.25 秒，需放寬雙擊時限。
+        harness
+            .ctx
+            .options_mut(|o| o.input_options.max_double_click_delay = 1.0);
+        let pos = separator(&harness);
+        harness.event(egui::Event::PointerMoved(pos));
+        harness.step();
+        for pressed in [true, false, true, false] {
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            });
+            harness.step();
+        }
+        for _ in 0..4 {
+            harness.step();
+        }
+        let restored = header_rect(&harness, "Ext").width();
+        assert!(
+            restored >= title_width,
+            "雙擊後應顯示完整標題：{restored} / {title_width}"
+        );
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

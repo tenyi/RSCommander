@@ -1180,9 +1180,10 @@ fn render_file_table(
                     let paint_rect = header_outer_rect(ui, rect);
                     outer_width = paint_rect.width();
                     // 先只依文字寬度配置無互動佔位，讓表格雙擊分隔線自動調寬時不會被整格寬度撐住。
+                    // 換行模式沿用 ui：平時截斷，自動調寬量測時展開，才量得到完整標題。
                     let galley = egui::WidgetText::from(RichText::new(&text).strong()).into_galley(
                         ui,
-                        Some(egui::TextWrapMode::Truncate),
+                        Some(ui.wrap_mode()),
                         rect.width().max(1.0),
                         TextStyle::Button,
                     );
