@@ -4,7 +4,7 @@
 
 以 **Rust** 重制 Total Commander 风格的双面板文件管理器（clean-room 实现，支持 Windows、macOS 与 Linux）。本仓库只包含自行编写的源代码与文档，**不包含** Total Commander 的二进制文件、图标、语言文件或帮助文件内容。
 
-## 当前状态：0.15.0（Windows / macOS / Linux 可编译、可启动；本版测试在 Windows 与 macOS 通过，Linux 尚未重跑）
+## 当前状态：0.15.1（Windows / macOS / Linux 可编译、可启动；本版测试在 Windows 通过，macOS 与 Linux 尚未重跑）
 
 ### 核心浏览与查看模式
 - **双面板**：左 / 右面板、可拖动分隔线、可在设置中调整分割比例（20%–80%）、活动面板高亮、`Tab` 切换。

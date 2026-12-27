@@ -110,6 +110,7 @@ pub(crate) struct AppPrefs {
     pub(crate) default_left_path: String,
     pub(crate) default_right_path: String,
     pub(crate) save_on_exit: bool,
+    pub(crate) auto_check_updates: bool,
     pub(crate) command_history_limit: usize,
     pub(crate) show_toolbar: bool,
     pub(crate) show_menubar: bool,
@@ -181,6 +182,7 @@ impl AppPrefs {
             default_left_path: cfg.default_left_path.clone(),
             default_right_path: cfg.default_right_path.clone(),
             save_on_exit: cfg.save_on_exit,
+            auto_check_updates: cfg.auto_check_updates,
             command_history_limit: cfg
                 .command_history_limit
                 .clamp(MIN_HISTORY_LIMIT, MAX_HISTORY_LIMIT),
@@ -600,6 +602,7 @@ fn restore_tab_defaults(dialog: &mut SettingsDialog) {
             dialog.settings.prefs.default_left_path = def.default_left_path;
             dialog.settings.prefs.default_right_path = def.default_right_path;
             dialog.settings.prefs.save_on_exit = def.save_on_exit;
+            dialog.settings.prefs.auto_check_updates = def.auto_check_updates;
             dialog.settings.prefs.command_history_limit = def.command_history_limit;
             dialog.settings.prefs.show_toolbar = def.show_toolbar;
             dialog.settings.prefs.show_menubar = def.show_menubar;
@@ -1006,6 +1009,15 @@ fn render_settings_general_tab(
             &mut prefs.save_on_exit,
             tr!("Save window size and tabs on exit"),
         );
+        #[cfg(feature = "update-check")]
+        {
+            settings_row_separator(ui, palette);
+            settings_checkbox_row(
+                ui,
+                &mut prefs.auto_check_updates,
+                tr!("Automatically check for updates"),
+            );
+        }
         settings_row_separator(ui, palette);
         settings_row(ui, tr!("Command history limit:"), |ui| {
             let clear_label = if dialog.clear_history {
@@ -2243,6 +2255,7 @@ mod tests {
                 default_left_path: "left".to_string(),
                 default_right_path: "right".to_string(),
                 save_on_exit: false,
+                auto_check_updates: false,
                 command_history_limit: 99,
                 show_toolbar: false,
                 show_menubar: false,

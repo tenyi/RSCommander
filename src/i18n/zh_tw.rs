@@ -29,8 +29,8 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("Create ZIP", "建立 ZIP"),
     ("Synchronize", "同步"),
     (
-        "RSCommander 0.15 - F1 Help | Tab switch panel | Insert/Space select",
-        "RSCommander 0.15 - F1 說明 | Tab 切換面板 | Insert/空白鍵 選取",
+        "RSCommander 0.15.1 - F1 Help | Tab switch panel | Insert/Space select",
+        "RSCommander 0.15.1 - F1 說明 | Tab 切換面板 | Insert/空白鍵 選取",
     ),
     ("Folder: {}", "資料夾：{}"),
     ("Cannot open folder: {}", "無法開啟資料夾：{}"),
@@ -2229,6 +2229,24 @@ pub const ENTRIES: &[(&str, &str)] = &[
         "Cannot undo: folder {} is not empty.",
         "無法復原：資料夾 {} 不是空的。",
     ),
+    // 線上檢查更新
+    ("Check for Updates", "檢查更新"),
+    ("Automatically check for updates", "啟動時自動檢查更新"),
+    ("Checking for updates...", "正在檢查更新…"),
+    ("Already up to date.", "目前已是最新版本。"),
+    ("Failed to check for updates", "無法檢查更新"),
+    ("New version available:", "有新版本可用："),
+    ("Download update", "下載更新"),
+    ("Open Releases", "前往發行頁面"),
+    ("Downloading update", "正在下載更新"),
+    ("Update download cancelled.", "已取消下載更新。"),
+    ("Update download failed", "下載更新失敗"),
+    (
+        "Downloaded {} (SHA-256 verified)",
+        "已下載 {}（SHA-256 驗證通過）",
+    ),
+    ("Skip this version", "略過此版本"),
+    ("Remind me later", "稍後提醒"),
 ];
 
 const FIXED_KEYS_HELP: &str = "\
