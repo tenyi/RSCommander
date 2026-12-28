@@ -10983,6 +10983,145 @@ mod tests {
     }
 
     #[test]
+    fn entering_scrolls_to_top_and_going_up_keeps_position() {
+        let root = temp_root("nav_scroll");
+        let left = root.join("left");
+        let right = root.join("right");
+        let sub = left.join("d100");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        for i in 0..200 {
+            std::fs::create_dir_all(left.join(format!("d{i:03}"))).unwrap();
+            std::fs::write(left.join(format!("f{i:03}.txt")), b"x").unwrap();
+            std::fs::write(sub.join(format!("s{i:03}.txt")), b"x").unwrap();
+        }
+        let zip = left.join("f100.zip");
+        crate::core::archive::create_zip(&zip, std::slice::from_ref(&sub), true).unwrap();
+
+        let offset = |h: &egui_kittest::Harness<'static, App>| {
+            h.state().panels[LEFT].active_tab().scroll_offset_y
+        };
+        for mode in [ViewMode::Full, ViewMode::Thumbnails] {
+            let mut harness = build_harness(&root, &left, &right);
+            harness.state_mut().set_panel_view_mode(LEFT, mode);
+            harness.run();
+            let scroll_to = |h: &mut egui_kittest::Harness<'static, App>, name: &str| {
+                let tab = h.state_mut().panels[LEFT].active_tab_mut();
+                let pos = tab.entries.iter().position(|e| e.name == name);
+                tab.set_cursor(pos.unwrap());
+                h.run();
+                // 再多捲一點，讓該項目不在可視範圍邊緣。
+                let tab = h.state_mut().panels[LEFT].active_tab_mut();
+                tab.scroll_offset_y += 100.0;
+                tab.restore_scroll_offset();
+                h.run();
+                offset(h)
+            };
+
+            for name in ["d100", "f100.zip"] {
+                let before = scroll_to(&mut harness, name);
+                assert!(before > 0.0);
+                // 進入後從頂端開始。
+                if name == "d100" {
+                    harness.state_mut().navigate_panel(LEFT, &sub);
+                } else {
+                    let tab = harness.state_mut().panels[LEFT].active_tab_mut();
+                    tab.open_archive(&zip, "", true, true).unwrap();
+                }
+                harness.run();
+                assert_eq!(offset(&harness), 0.0, "{mode:?} {name}");
+                // 在裡面捲動過也不影響回上一層的位置。
+                let tab = harness.state_mut().panels[LEFT].active_tab_mut();
+                tab.set_cursor(150);
+                harness.run();
+                harness.state_mut().go_up_panel(LEFT);
+                harness.run();
+                assert_eq!(offset(&harness), before, "{mode:?} {name}");
+                let tab = harness.state().panels[LEFT].active_tab();
+                assert_eq!(tab.entries[tab.cursor].name, name);
+            }
+
+            // 直接從子目錄開始、首次回上一層：剛離開的資料夾必須可見。
+            let mut harness = build_harness(&root, &sub, &right);
+            harness.state_mut().set_panel_view_mode(LEFT, mode);
+            harness.run();
+            harness.state_mut().go_up_panel(LEFT);
+            harness.run();
+            let tab = harness.state().panels[LEFT].active_tab();
+            assert_eq!(tab.entries[tab.cursor].name, "d100");
+            assert!(
+                harness.query_by_label_contains("d100").is_some(),
+                "{mode:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn going_up_shows_left_folder_at_once_with_scroll_animation() {
+        let root = temp_root("nav_anim");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&right).unwrap();
+        for i in 0..200 {
+            std::fs::create_dir_all(left.join(format!("d{i:03}"))).unwrap();
+        }
+        let sub = left.join("d110");
+        // 子目錄從空的、略長於一頁到很長：捲動範圍都與上一層不同。
+        for count in [0, 30, 150] {
+            for i in 0..count {
+                std::fs::write(sub.join(format!("s{i:03}.txt")), b"x").unwrap();
+            }
+            for mode in [ViewMode::Full, ViewMode::Thumbnails] {
+                let startup = StartupPaths {
+                    left: Some(sub.clone()),
+                    right: Some(right.clone()),
+                };
+                let config = root.join("test.ini");
+                // 以 60 fps 逐幀執行並開啟捲動動畫，與實際 App 相同（測試預設會關閉動畫）。
+                let mut harness = egui_kittest::Harness::builder()
+                    .with_size(egui::Vec2::new(1200.0, 760.0))
+                    .with_step_dt(1.0 / 60.0)
+                    .build_eframe(move |cc| {
+                        App::new_with_config(&cc.egui_ctx, startup, Some(config))
+                    });
+                harness.state_mut().set_panel_view_mode(LEFT, mode);
+                harness.run_steps(10);
+                harness.ctx.all_styles_mut(|s| {
+                    s.scroll_animation = egui::style::ScrollAnimation::default()
+                });
+
+                // 第一輪上一層沒有舊位置可還原，之後則還原進入前的位置。
+                let mut last = None;
+                for round in 0..3 {
+                    let case = format!("{mode:?} count={count} round={round}");
+                    harness.state_mut().go_up_panel(LEFT);
+                    harness.run_steps(2);
+                    let offset = |h: &egui_kittest::Harness<'static, App>| {
+                        h.state().panels[LEFT].active_tab().scroll_offset_y
+                    };
+                    let landed = offset(&harness);
+                    assert!(landed > 0.0, "{case}");
+                    assert_eq!(landed, *last.get_or_insert(landed), "{case}");
+                    let row = |h: &egui_kittest::Harness<'static, App>| {
+                        h.query_all_by_label("d110")
+                            .map(|n| n.rect())
+                            .find(|r| r.top() > 160.0 && r.bottom() < 700.0)
+                    };
+                    assert!(row(&harness).is_some(), "{case}");
+                    harness.run_steps(60);
+                    assert_eq!(offset(&harness), landed, "{case} 之後不應再捲動");
+                    assert!(row(&harness).is_some(), "{case}");
+                    harness.state_mut().navigate_panel(LEFT, &sub);
+                    harness.run_steps(2);
+                    assert_eq!(offset(&harness), 0.0, "{case}");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn arrow_keys_scroll_only_when_cursor_leaves_view() {
         let root = temp_root("arrow_min_scroll");
         let left = root.join("left");
