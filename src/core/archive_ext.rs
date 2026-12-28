@@ -1338,6 +1338,17 @@ pub(super) fn list_rar_entries(path: &Path) -> io::Result<Vec<RawArchiveEntry>> 
     list_rar_entries_with(&external_rar_extractor(&tools)?, path)
 }
 
+/// Windows：本程式沒有主控台時，避免執行主控台工具跳出黑色視窗。
+#[cfg_attr(not(windows), allow(unused_variables))]
+fn hide_console(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+}
+
 /// 準備執行外部 `unrar`/`rar`。
 fn rar_command(bin: &Path) -> Command {
     let mut cmd = Command::new(bin);
@@ -1350,6 +1361,7 @@ fn rar_command(bin: &Path) -> Command {
         cmd.env_remove("LC_ALL").env("LC_CTYPE", "C.UTF-8");
     }
     cmd.stdin(Stdio::null());
+    hide_console(&mut cmd);
     cmd
 }
 
@@ -1824,6 +1836,7 @@ pub(super) fn pack_rar_controlled(
 
     emit(progress, state, tr!("Running external rar..."));
     let mut cmd = Command::new(&rar_bin);
+    hide_console(&mut cmd);
     // 不加 -r：RAR 對資料夾參數會自動遞迴，加 -r 反而在單檔時誤搜子目錄同名檔。
     cmd.args(["a", "-ep1", "-y"]);
     if !compress {
