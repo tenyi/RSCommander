@@ -17647,11 +17647,7 @@ mod tests {
     #[cfg(feature = "update-check")]
     #[test]
     fn update_download_progress_cancel_and_open_in_panel_kittest() {
-        let root = std::env::temp_dir().join(format!(
-            "rscommander_update_download_ui_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = temp_root("update_download");
         let left = root.join("left");
         let right = root.join("right");
         let downloads = root.join("downloads");
