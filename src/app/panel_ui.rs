@@ -798,15 +798,16 @@ fn render_thumbnail_grid(
     let mut scroll = egui::ScrollArea::vertical()
         .id_salt((table_id, "thumbnails"))
         .auto_shrink([false, false]);
-    if let Some(offset_y) = pending_scroll {
-        scroll = scroll.vertical_scroll_offset(offset_y);
-    } else if need_scroll && !entries.is_empty() {
+    if need_scroll && !entries.is_empty() {
         let cursor_row = cursor / cols;
         let pitch = THUMB_CELL_H + ui.spacing().item_spacing.y;
         let row_top = cursor_row as f32 * pitch;
         // 游標列已可見時不捲動，超出範圍才捲到剛好可見。
         let lowest = (row_top + THUMB_CELL_H - table_height).clamp(0.0, row_top);
-        scroll = scroll.vertical_scroll_offset(tab.scroll_offset_y.clamp(lowest, row_top));
+        let offset_y = pending_scroll.unwrap_or(tab.scroll_offset_y);
+        scroll = scroll.vertical_scroll_offset(offset_y.clamp(lowest, row_top));
+    } else if let Some(offset_y) = pending_scroll {
+        scroll = scroll.vertical_scroll_offset(offset_y);
     }
     let scroll_out = scroll.show_rows(ui, THUMB_CELL_H, num_rows, |ui, row_range| {
         for grid_row in row_range {
@@ -1143,8 +1144,12 @@ fn render_file_table(
         builder = builder.column(column);
     }
     if let Some(offset_y) = pending_scroll {
-        builder = builder.vertical_scroll_offset(offset_y);
-    } else if need_scroll {
+        // 清單已換成另一個位置，直接定位而不從舊位置播放捲動動畫。
+        builder = builder
+            .vertical_scroll_offset(offset_y)
+            .animate_scrolling(false);
+    }
+    if need_scroll {
         // 不指定對齊：游標列已可見時不捲動，超出範圍才捲到剛好可見。
         builder = builder.scroll_to_row(cursor, None);
     }
@@ -1949,6 +1954,11 @@ impl App {
                 |ui| {
                     // 檔名等文字不可選取，點擊才會落到整列（選取檔案）而不是開始選文字。
                     ui.style_mut().interaction.selectable_labels = false;
+                    // egui 這一幀仍以前一個清單的長度判斷是否捲過頭；新位置超出該長度時
+                    // 會觸發回彈而一路往上捲，因此指定位置的這一幀關閉回彈。
+                    if pending_scroll.is_some() {
+                        ui.spacing_mut().scroll.kinetic.rubber_band = false;
+                    }
                     if view_mode == ViewMode::Thumbnails {
                         let (scroll_y, page_step, cols) =
                             render_thumbnail_grid(ui, &list, thumbnails, &mut out);
