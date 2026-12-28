@@ -1,4 +1,4 @@
-# 用 Rust 重新打造類似 Total Commander 的 跨平臺 檔案管理器
+# 用 Rust 打造跨平臺雙面板檔案管理器
 
 ## 目標
 
@@ -33,6 +33,6 @@
 
 ## 專案慣例
 
- - Clean-room 重製：不得複製 Total Commander 的二進位、圖示、語言檔或說明內容。
- - 未經使用者要求，不要執行原版 `TOTALCMD64.EXE`。
+ - Clean-room 重製：不得複製其他軟體的二進位、圖示、語言檔或說明內容。
+ - 未經使用者要求，不要執行其他檔案管理器的執行檔。
  - Commit 訊息用 Conventional Commits，內容寫繁體中文。
