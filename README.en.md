@@ -2,7 +2,7 @@
 
 [繁體中文](README.md) | **English** | [简体中文](README.zh-CN.md)
 
-A **Rust** re-creation of a Total Commander-style dual-pane file manager (clean-room implementation; supports Windows, macOS and Linux). This repository contains only original source code and documentation. It does **not** contain any Total Commander binaries, icons, language files or help content.
+A **Rust** dual-pane file manager (clean-room implementation; supports Windows, macOS and Linux).
 
 ## Status: 0.15.1 (builds and runs on Windows / macOS / Linux; tests for this version pass on Windows, macOS and Linux not yet re-run)
 
@@ -54,7 +54,7 @@ A **Rust** re-creation of a Total Commander-style dual-pane file manager (clean-
 
 ### Search, compare, synchronize and tools
 - **Find Files (`Alt+F7`)**: name masks, content search, advanced conditions (date range / not older than / file size limits / attribute filters), background cancel, **Feed to listbox** to send results to a panel list, and viewing results directly in a standalone Lister window.
-- **Compare by content (`Alt+C`)**: full support for Total Commander's four selection pairing rules, side-by-side line diff with difference navigation, line-ending / encoding difference notices, and the offset of the first binary difference. Whitespace can be ignored, and files inside archives can be compared.
+- **Compare by content (`Alt+C`)**: full support for four selection pairing rules, side-by-side line diff with difference navigation, line-ending / encoding difference notices, and the offset of the first binary difference. Whitespace can be ignored, and files inside archives can be compared.
 - **Synchronize directories (`Alt+S`)**: background scan and execution (subfolders and content comparison supported), action cycling and mtime preservation. One-sided empty folders can be created or deleted, and deletions go to the Recycle Bin / Trash by default.
 - **Compare file lists (`Shift+F2`)**, **with subfolders (`Alt+Shift+F2`, scans in the background and marks folders that differ)** and **Mark newer, hide same (`Ctrl+Shift+F2`)**.
 - **SHA-256 / MD5 checksum files (`Ctrl+Shift+H` / `Alt+Shift+H`)**: create a single file or one per file (recursive folders); verify GNU / BSD checksum files with an error-filtered report.
@@ -109,7 +109,7 @@ Windows (requires Rust 1.98+, edition 2024, MSVC Build Tools):
 cargo test --offline
 cargo build --release --offline
 .\target\release\rscommander.exe
-# Specify start paths or Total Commander-style arguments:
+# Specify start paths or arguments:
 .\target\release\rscommander.exe /L=D:\Work /R=D:\Data
 ```
 
