@@ -174,10 +174,11 @@ pub enum ToolbarButton {
     Split,
     Queue,
     Remote,
+    Terminal,
 }
 
 impl ToolbarButton {
-    pub const ALL: [ToolbarButton; 16] = [
+    pub const ALL: [ToolbarButton; 17] = [
         ToolbarButton::Help,
         ToolbarButton::Settings,
         ToolbarButton::Filter,
@@ -194,6 +195,7 @@ impl ToolbarButton {
         ToolbarButton::Split,
         ToolbarButton::Queue,
         ToolbarButton::Remote,
+        ToolbarButton::Terminal,
     ];
 
     pub fn code(self) -> &'static str {
@@ -214,6 +216,7 @@ impl ToolbarButton {
             Self::Split => "split",
             Self::Queue => "queue",
             Self::Remote => "remote",
+            Self::Terminal => "terminal",
         }
     }
 

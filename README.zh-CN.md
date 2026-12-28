@@ -78,7 +78,7 @@
   2. **Display**：界面语言（English / 繁体中文）、字体族／大小／**粗体／斜体**、排序规则、大小／日期格式、行高密度、**自定义列（显示／顺序／宽度）**、**各面板查看模式与分割比例**。
   3. **Appearance**：深浅色模式、各自独立配色、斑马纹、图标风格与 App Icon。
   4. **Operation**：删除与冲突默认策略、确认开关、单击打开、慢速双击就地重命名、右键选择模式。
-  5. **Tools & Viewer**：自定义外部编辑器／终端、查看器与 Quick View 偏好。
+  5. **Tools & Viewer**：自定义外部编辑器、**默认终端（列出已安装的终端，或自定义命令行；工具栏「终端」按钮与 `Alt+T` 使用）**、查看器与 Quick View 偏好。
   6. **Archives**：打开压缩包行为、默认打包格式、默认压缩、解压创建子文件夹、外部 `rar` / `unrar` 路径与实时检测状态。
   7. **Shortcuts**：Total Commander / macOS 双快捷键方案与可搜索的自定义编辑器。
 - **打包与安装**：macOS 提供 `scripts/package_macos.sh` 与 `scripts/install_macos.sh`（`.app`）；Linux 提供 `scripts/install_linux.sh`。

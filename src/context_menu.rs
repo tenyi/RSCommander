@@ -324,7 +324,7 @@ pub fn render_entry_menu(
     if menu_item(
         ui,
         icons,
-        Some(Icon::Run),
+        Some(Icon::Terminal),
         tr!("Open terminal here"),
         "",
         writable,
@@ -986,7 +986,7 @@ pub fn render_background_menu(
     if menu_item(
         ui,
         icons,
-        Some(Icon::Run),
+        Some(Icon::Terminal),
         tr!("Open terminal here"),
         "",
         !ctx.in_archive,
@@ -1174,7 +1174,7 @@ pub fn render_path_menu(
     if menu_item(
         ui,
         icons,
-        Some(Icon::Run),
+        Some(Icon::Terminal),
         tr!("Open terminal here"),
         "",
         !ctx.in_archive,

@@ -7300,6 +7300,10 @@ impl App {
 
     /// 在指定面板目前目錄開啟系統或自訂終端機。
     fn open_terminal_panel(&mut self, panel: usize) {
+        if self.panels[panel].active_tab().is_remote() {
+            self.set_error(tr!("Cannot open a terminal in a remote folder."));
+            return;
+        }
         let dir = self.panels[panel].active_tab().path.clone();
         match platform::open_terminal_with(&dir, &self.prefs.external_terminal) {
             Ok(()) => self.set_status(tr!("Opened terminal in {}", display_path(&dir))),
@@ -8002,6 +8006,13 @@ impl App {
                         keymap.hint(Command::RemoteConnect),
                         2,
                     ),
+                    (
+                        ToolbarButton::Terminal,
+                        Icon::Terminal,
+                        tr!("Terminal"),
+                        keymap.hint(Command::OpenTerminal),
+                        2,
+                    ),
                 ];
                 let mut prev_group: Option<u8> = None;
                 for (btn, icon, label, tip, group) in items {
@@ -8054,6 +8065,7 @@ impl App {
             Some(Icon::Split) => self.start_split_or_combine_smart(),
             Some(Icon::Queue) => self.toggle_transfer_manager(),
             Some(Icon::Remote) => self.start_remote_manager(),
+            Some(Icon::Terminal) => self.open_terminal_panel(self.active),
             _ => {}
         }
     }
@@ -10586,6 +10598,37 @@ mod tests {
             (right_panel_x(&harness) - dragged).abs() <= 2.0,
             "視窗縮小再放大後應回到原比例"
         );
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn toolbar_terminal_button_runs_configured_terminal() {
+        let root = temp_root("toolbar_terminal");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let mut harness = build_harness(&root, &left, &right);
+        // 以 touch 代替終端機：在面板目錄留下檔案，證明按鈕用了設定的命令與目錄。
+        harness.state_mut().prefs.external_terminal = r#"touch "%d/opened""#.to_string();
+        for _ in 0..4 {
+            harness.step();
+        }
+        let hint = harness.state().keymap.hint(Command::OpenTerminal);
+        harness
+            .get_by_role_and_label(egui::Role::Button, &hint)
+            .click();
+        harness.step();
+        let opened = left.join("opened");
+        for _ in 0..100 {
+            if opened.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(opened.exists());
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
     }

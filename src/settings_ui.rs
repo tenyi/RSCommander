@@ -22,6 +22,7 @@ use crate::core::config::{
     RowDensity, SizeFormat, ThemeMode, ToolbarButton, ViewMode,
 };
 use crate::core::fonts::{self, FontEntry};
+use crate::core::platform;
 use crate::i18n::Language;
 use crate::icons::IconSet;
 use crate::keymap::{Category, Command, Keymap, KeymapPreset, Shortcut};
@@ -1117,6 +1118,7 @@ fn toolbar_button_label(btn: ToolbarButton) -> &'static str {
         ToolbarButton::Split => tr!("Split"),
         ToolbarButton::Queue => tr!("Queue"),
         ToolbarButton::Remote => tr!("Remote"),
+        ToolbarButton::Terminal => tr!("Terminal"),
     }
 }
 
@@ -1726,7 +1728,25 @@ fn render_settings_tools_tab(
             );
         });
         settings_row_separator(ui, palette);
-        settings_row(ui, tr!("External terminal:"), |ui| {
+        settings_row(ui, tr!("Default terminal:"), |ui| {
+            let command = &mut prefs.external_terminal;
+            let selected = if command.trim().is_empty() {
+                tr!("(system default)")
+            } else {
+                platform::terminal_name(command).unwrap_or(tr!("(custom command)"))
+            };
+            egui::ComboBox::from_id_salt("settings_terminal")
+                .width(240.0)
+                .selected_text(selected)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(command, String::new(), tr!("(system default)"));
+                    for (name, preset) in platform::installed_terminals() {
+                        ui.selectable_value(command, preset.to_string(), name);
+                    }
+                });
+        });
+        settings_row_separator(ui, palette);
+        settings_row(ui, tr!("Terminal command:"), |ui| {
             skin::field(
                 ui,
                 egui::TextEdit::singleline(&mut prefs.external_terminal)
@@ -2742,6 +2762,32 @@ mod tests {
             prefs(&harness).default_conflict_policy,
             DefaultConflictPolicy::Skip
         );
+    }
+
+    #[test]
+    fn tools_tab_selects_default_terminal() {
+        let mut harness = open(SettingsTab::Tools);
+        // 依本機已安裝的終端機測試；macOS 一定有 Terminal.app。
+        if let Some((name, command)) = platform::installed_terminals().pop() {
+            harness.get_by_value("(system default)").click();
+            settle(&mut harness);
+            click(&mut harness, Role::Button, name);
+            assert_eq!(prefs(&harness).external_terminal, command);
+
+            harness
+                .query_all_by_value(name)
+                .next()
+                .expect("下拉選單應顯示選取的終端機")
+                .click();
+            settle(&mut harness);
+            click(&mut harness, Role::Button, "(system default)");
+            assert_eq!(prefs(&harness).external_terminal, "");
+        }
+
+        harness.state_mut().dialog.settings.prefs.external_terminal =
+            "my-terminal --here".to_string();
+        settle(&mut harness);
+        assert!(harness.query_by_value("(custom command)").is_some());
     }
 
     #[test]
