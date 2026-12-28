@@ -2,7 +2,7 @@
 name = "rscommander"
 version = "0.15.1"
 edition = "2024"
-description = "A clean-room Rust reimplementation of a dual-pane orthodox file manager in the spirit of Total Commander"
+description = "A clean-room Rust dual-pane file manager"
 license = "MIT"
 
 [lib]
