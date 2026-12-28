@@ -13,7 +13,9 @@ use crate::core::config::TabConfig;
 use crate::core::entry::{EntryKind, FILE_ATTRIBUTE_DIRECTORY, FileEntry};
 use crate::core::listing::{ListOptions, SortColumn, SortOrder, list_directory, sort_entries};
 use crate::core::platform::{free_space, path_key, strip_extended_prefix};
-use crate::core::remote::{RemoteProtocol, normalize_remote_path, parent_remote_path};
+use crate::core::remote::{
+    RemoteProtocol, normalize_remote_path, parent_remote_path, remote_file_name,
+};
 use crate::core::search::SearchMatch;
 use crate::core::watch::DirState;
 use crate::core::wildcard::{matches_filter, matches_mask};
@@ -100,7 +102,7 @@ pub struct Tab {
     pub disk_state: Option<DirState>,
     /// 目前檔案清單的垂直捲動偏移量（由 UI 每幀回寫，供離開目錄或切換分頁時記憶）。
     pub scroll_offset_y: f32,
-    /// 下一幀要套用的精確垂直捲動偏移量（回到曾造訪的目錄或切換分頁時使用）。
+    /// 下一幀要套用的精確垂直捲動偏移量（切換目錄或分頁時使用）。
     pub pending_scroll_offset_y: Option<f32>,
     /// Path text box contents (kept in sync with `display_path` by the UI).
     pub path_input: String,
@@ -371,7 +373,8 @@ impl Tab {
             DirMemory {
                 cursor_name,
                 selected,
-                scroll_offset_y: Some(self.scroll_offset_y),
+                // 搜尋結果清單的捲動位置不適用於資料夾本身的清單。
+                scroll_offset_y: self.search_feed.is_none().then_some(self.scroll_offset_y),
             },
         );
     }
@@ -404,6 +407,12 @@ impl Tab {
     pub fn restore_scroll_offset(&mut self) {
         self.pending_scroll_offset_y = Some(self.scroll_offset_y);
         self.scroll_to_cursor = false;
+    }
+
+    /// 離開虛擬或遠端清單前歸零位置，避免被當成底層資料夾的位置還原。
+    fn reset_position(&mut self) {
+        self.cursor = 0;
+        self.scroll_offset_y = 0.0;
     }
 
     fn install_entries(&mut self, entries: Vec<FileEntry>, previous_cursor_name: Option<String>) {
@@ -555,6 +564,7 @@ impl Tab {
         let Some(feed) = self.search_feed.take() else {
             return Ok(());
         };
+        self.reset_position();
         self.navigate_internal(&feed.root, show_hidden, dirs_first, false)
     }
 
@@ -848,6 +858,7 @@ impl Tab {
         }
         self.remote = None;
         self.remote_raw_entries.clear();
+        self.reset_position();
         let target = self.path.clone();
         self.navigate_internal(&target, show_hidden, dirs_first, false)
     }
@@ -883,6 +894,34 @@ impl Tab {
         }
     }
 
+    /// 目的地是目前位置的上一層時，回傳剛離開的項目在上一層清單中的名稱。
+    fn left_child_name(
+        &self,
+        new_path: &Path,
+        new_archive: &Option<ArchiveLocation>,
+        new_remote: &Option<RemoteLocation>,
+    ) -> Option<String> {
+        let file_name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
+        match (&self.remote, new_remote) {
+            (Some(old), Some(new)) => {
+                return (old.session_id == new.session_id
+                    && parent_remote_path(&old.remote_dir).as_ref() == Some(&new.remote_dir))
+                .then(|| remote_file_name(&old.remote_dir).to_string());
+            }
+            (None, None) => {}
+            _ => return None,
+        }
+        match (&self.archive, new_archive) {
+            (Some(old), Some(new)) => (old.zip_path == new.zip_path
+                && !old.inner_dir.is_empty()
+                && parent_inner_dir(&old.inner_dir) == new.inner_dir)
+                .then(|| remote_file_name(&old.inner_dir).to_string()),
+            (Some(old), None) if self.path == new_path => file_name(&old.zip_path),
+            (None, None) if self.path.parent() == Some(new_path) => file_name(&self.path),
+            _ => None,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn apply_location(
         &mut self,
@@ -900,8 +939,24 @@ impl Tab {
         self.comparison = None;
         self.search_feed = None;
         let new_key = Self::location_key_for(&new_archive, &new_remote, &new_path);
-        let (cursor, selected, saved_scroll) =
+        // 留在原位置，或回到上一層（含離開壓縮檔）時才還原游標與捲動位置；
+        // 其他導覽（例如進入子目錄）一律從清單頂端開始。
+        let same_location = new_key == self.location_key();
+        let left_pos = self
+            .left_child_name(&new_path, &new_archive, &new_remote)
+            .and_then(|name| new_entries.iter().position(|e| e.name == name));
+        let (mut cursor, selected, mut saved_scroll) =
             Self::memory_for(&self.dir_memory, &new_key, &new_entries);
+        if let Some(pos) = left_pos {
+            // 先前游標不在剛離開的項目上時，記憶的捲動位置不適用，改為捲到該項目。
+            if pos != cursor {
+                cursor = pos;
+                saved_scroll = None;
+            }
+        } else if !same_location {
+            cursor = 0;
+            saved_scroll = Some(0.0);
+        }
         self.path = new_path;
         self.archive = new_archive;
         self.remote = new_remote;
@@ -912,15 +967,10 @@ impl Tab {
         self.cursor = cursor.min(self.entries.len().saturating_sub(1));
         self.selection_anchor = None;
         self.selected = selected;
-        if let Some(offset_y) = saved_scroll {
-            self.scroll_offset_y = offset_y;
-            self.pending_scroll_offset_y = Some(offset_y);
-            self.scroll_to_cursor = false;
-        } else {
-            self.scroll_offset_y = 0.0;
-            self.pending_scroll_offset_y = None;
-            self.scroll_to_cursor = true;
-        }
+        self.scroll_offset_y = saved_scroll.unwrap_or(0.0);
+        self.pending_scroll_offset_y = Some(self.scroll_offset_y);
+        // 回到上一層時，剛離開的項目一定要可見（例如沒有舊位置，或視窗已縮小）。
+        self.scroll_to_cursor = left_pos.is_some();
         self.error = None;
         if self.archive.is_some() || self.remote.is_some() {
             self.free_bytes = None;
@@ -968,18 +1018,7 @@ impl Tab {
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_else(fallback_dir);
-            self.navigate_internal(&zip_parent, show_hidden, dirs_first, true)?;
-            let zip_name = arch
-                .zip_path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            if let Some(pos) = self.entries.iter().position(|e| e.name == zip_name) {
-                self.cursor = pos;
-                self.scroll_to_cursor = true;
-                self.pending_scroll_offset_y = None;
-            }
-            return Ok(());
+            return self.navigate_internal(&zip_parent, show_hidden, dirs_first, true);
         }
         match self.path.parent() {
             Some(parent) if parent != self.path => {
@@ -1710,7 +1749,7 @@ mod tests {
     }
 
     #[test]
-    fn remembers_cursor_and_selection_per_directory() {
+    fn remembers_selection_and_puts_cursor_on_left_folder() {
         let root = temp_dir("memory");
         let sub = root.join("sub");
         fs::create_dir(&sub).unwrap();
@@ -1736,7 +1775,7 @@ mod tests {
         assert_eq!(tab.cursor, 0);
 
         tab.go_back(true, true).unwrap();
-        assert_eq!(tab.cursor_entry().unwrap().name, "b.txt");
+        assert_eq!(tab.cursor_entry().unwrap().name, "sub");
         assert_eq!(tab.selected_count(), 1);
         assert!(tab.selected.iter().any(|p| p.ends_with("b.txt")));
 
@@ -1829,13 +1868,13 @@ mod tests {
         assert_eq!(tab.targets()[0].size, 5);
 
         // Up inside archive -> archive root, then back restores the folder
-        // cursor and selection, then forward goes to archive root again.
+        // selection (cursor starts at the top), then forward goes to archive root again.
         tab.go_up(true, true).unwrap();
         assert_eq!(tab.archive.as_ref().unwrap().inner_dir, "");
         tab.go_back(true, true).unwrap();
         assert!(tab.is_archive());
         assert_eq!(tab.archive.as_ref().unwrap().inner_dir, "folder/");
-        assert_eq!(tab.cursor_entry().unwrap().name, "a.txt");
+        assert_eq!(tab.cursor, 0);
         assert_eq!(tab.selected_count(), 1);
         tab.go_forward(true, true).unwrap();
         assert_eq!(tab.archive.as_ref().unwrap().inner_dir, "");
@@ -1887,7 +1926,7 @@ mod tests {
     }
 
     #[test]
-    fn remembers_scroll_offset_per_directory_and_tab() {
+    fn directory_change_starts_at_top_and_tabs_keep_scroll() {
         let root = temp_dir("scroll_mem");
         let dir_a = root.join("a");
         let dir_b = root.join("b");
@@ -1908,13 +1947,39 @@ mod tests {
         tab.scroll_offset_y = 240.0;
         tab.navigate(&dir_b, true, true).unwrap();
         assert_eq!(tab.scroll_offset_y, 0.0);
-        assert_eq!(tab.pending_scroll_offset_y, None);
-        assert!(tab.scroll_to_cursor);
+        assert_eq!(tab.pending_scroll_offset_y, Some(0.0));
 
-        // 回到目錄 A，應排程還原精確的 240 px 偏移量而非以游標置中覆寫。
+        // 回到目錄 A 不還原先前位置，從頂端開始。
+        tab.cursor = 1;
+        tab.scroll_offset_y = 80.0;
         tab.go_back(true, true).unwrap();
+        assert_eq!(tab.cursor, 0);
+        assert_eq!(tab.pending_scroll_offset_y, Some(0.0));
+
+        // 首次回到上一層：游標停在剛離開的資料夾並捲到可見。
+        tab.go_up(true, true).unwrap();
+        assert_eq!(tab.cursor_entry().unwrap().name, "a");
+        assert!(tab.scroll_to_cursor);
+        assert_eq!(tab.pending_scroll_offset_y, Some(0.0));
+
+        // 由上一層進入再返回：還原進入前的精確捲動位置。
+        tab.scroll_offset_y = 120.0;
+        tab.navigate(&dir_a, true, true).unwrap();
+        tab.go_up(true, true).unwrap();
+        assert_eq!(tab.cursor_entry().unwrap().name, "a");
+        assert_eq!(tab.pending_scroll_offset_y, Some(120.0));
+
+        // 再次進入子目錄仍從頂端開始。
+        tab.navigate(&dir_a, true, true).unwrap();
+        assert_eq!(tab.cursor, 0);
+        assert_eq!(tab.pending_scroll_offset_y, Some(0.0));
+
+        // 重新導覽到同一目錄時留在原位。
+        tab.cursor = 1;
+        tab.scroll_offset_y = 240.0;
+        tab.navigate(&dir_a, true, true).unwrap();
+        assert_eq!(tab.cursor, 1);
         assert_eq!(tab.pending_scroll_offset_y, Some(240.0));
-        assert!(!tab.scroll_to_cursor);
 
         // 切換分頁也應保留各自捲動偏移量。
         let mut tab2 = Tab::new(
@@ -1931,6 +1996,82 @@ mod tests {
         assert_eq!(panel.active_tab().pending_scroll_offset_y, Some(95.5));
         panel.set_active(0);
         assert_eq!(panel.active_tab().pending_scroll_offset_y, Some(240.0));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn going_up_in_and_out_of_archive_keeps_position() {
+        let root = temp_dir("scroll_zip");
+        let src = root.join("src");
+        fs::create_dir_all(src.join("inner")).unwrap();
+        fs::write(src.join("inner").join("f.txt"), b"f").unwrap();
+        fs::write(root.join("a.txt"), b"a").unwrap();
+        let zip = root.join("m.zip");
+        create_zip(&zip, &[src], true).unwrap();
+
+        let mut tab = Tab::new(
+            &root,
+            SortColumn::Name,
+            SortOrder::Ascending,
+            String::new(),
+            true,
+            true,
+        );
+        let zip_pos = tab.entries.iter().position(|e| e.name == "m.zip").unwrap();
+        for deep in [false, true] {
+            tab.cursor = zip_pos;
+            tab.scroll_offset_y = 240.0;
+            tab.open_archive(&zip, "", true, true).unwrap();
+            assert_eq!(tab.pending_scroll_offset_y, Some(0.0));
+            if deep {
+                tab.cursor = tab.entries.iter().position(|e| e.name == "src").unwrap();
+                tab.scroll_offset_y = 50.0;
+                tab.open_archive(&zip, "src", true, true).unwrap();
+                assert_eq!(tab.pending_scroll_offset_y, Some(0.0));
+                tab.go_up(true, true).unwrap();
+                assert_eq!(tab.cursor_entry().unwrap().name, "src");
+                assert_eq!(tab.pending_scroll_offset_y, Some(50.0));
+            }
+            tab.go_up(true, true).unwrap();
+            assert_eq!(tab.cursor, zip_pos);
+            assert_eq!(tab.pending_scroll_offset_y, Some(240.0));
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn going_up_in_remote_puts_cursor_on_left_folder() {
+        let root = temp_dir("remote_up");
+        let mut tab = Tab::new(
+            &root,
+            SortColumn::Name,
+            SortOrder::Ascending,
+            String::new(),
+            true,
+            true,
+        );
+        let location = |dir: &str| RemoteLocation {
+            session_id: 1,
+            protocol: RemoteProtocol::Sftp,
+            profile_name: "p".to_string(),
+            endpoint: "sftp://h".to_string(),
+            remote_dir: dir.to_string(),
+        };
+        let folder = |path: &str| FileEntry {
+            name: remote_file_name(path).to_string(),
+            path: PathBuf::from(path),
+            kind: EntryKind::Directory,
+            size: 0,
+            modified: None,
+            attributes: FILE_ATTRIBUTE_DIRECTORY,
+            extension: String::new(),
+        };
+        let listing = vec![folder("/srv/a"), folder("/srv/b")];
+        tab.set_remote_listing(location("/srv/b"), vec![], true, true, true);
+        tab.set_remote_listing(location("/srv"), listing, true, true, true);
+        assert_eq!(tab.cursor_entry().unwrap().name, "b");
 
         let _ = fs::remove_dir_all(&root);
     }
