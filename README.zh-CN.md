@@ -2,7 +2,7 @@
 
 [繁體中文](README.md) | [English](README.en.md) | **简体中文**
 
-以 **Rust** 重制 Total Commander 风格的双面板文件管理器（clean-room 实现，支持 Windows、macOS 与 Linux）。本仓库只包含自行编写的源代码与文档，**不包含** Total Commander 的二进制文件、图标、语言文件或帮助文件内容。
+以 **Rust** 制作双面板文件管理器（clean-room 实现，支持 Windows、macOS 与 Linux）。
 
 ## 当前状态：0.15.1（Windows / macOS / Linux 可编译、可启动；本版测试在 Windows 通过，macOS 与 Linux 尚未重跑）
 
@@ -54,7 +54,7 @@
 
 ### 搜索、比较、同步与工具
 - **Find Files（`Alt+F7`）**：名称掩码、内容搜索、高级条件（日期区间 / 不早于 / 文件大小上下限 / 属性筛选）、后台取消、**Feed to listbox** 送至面板列表，并支持在搜索结果中直接用独立 Lister 窗口查看。
-- **Compare by content（`Alt+C`）**：完整支持 Total Commander 四条选择配对规则、并排逐行文本 diff 与差异跳转、换行／编码差异提示与二进制首个差异 offset；可忽略空白，也可比较压缩包内的文件。
+- **Compare by content（`Alt+C`）**：完整支持四条选择配对规则、并排逐行文本 diff 与差异跳转、换行／编码差异提示与二进制首个差异 offset；可忽略空白，也可比较压缩包内的文件。
 - **Synchronize directories（`Alt+S`）**：后台扫描与执行（支持子文件夹与内容比较），动作循环切换并保留 mtime；可创建／删除单侧空文件夹，删除默认移至回收站／废纸篓。
 - **Compare file lists（`Shift+F2`）**、**含子文件夹（`Alt+Shift+F2`，后台扫描并标记有差异的文件夹）** 与 **Mark newer, hide same（`Ctrl+Shift+F2`）**。
 - **SHA-256 / MD5 校验文件（`Ctrl+Shift+H` / `Alt+Shift+H`）**：单个或每个文件独立创建（递归文件夹）、兼容 GNU / BSD 校验文件验证与错误筛选报告。
@@ -109,7 +109,7 @@ Windows（需 Rust 1.98+、edition 2024、MSVC Build Tools）：
 cargo test --offline
 cargo build --release --offline
 .\target\release\rscommander.exe
-# 指定起始路径或 TC 风格参数：
+# 指定起始路径或参数：
 .\target\release\rscommander.exe /L=D:\Work /R=D:\Data
 ```
 
