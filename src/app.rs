@@ -10602,7 +10602,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn toolbar_terminal_button_runs_configured_terminal() {
         let root = temp_root("toolbar_terminal");
@@ -10611,8 +10610,19 @@ mod tests {
         std::fs::create_dir_all(&left).unwrap();
         std::fs::create_dir_all(&right).unwrap();
         let mut harness = build_harness(&root, &left, &right);
-        // 以 touch 代替終端機：在面板目錄留下檔案，證明按鈕用了設定的命令與目錄。
-        harness.state_mut().prefs.external_terminal = r#"touch "%d/opened""#.to_string();
+        // 以會在面板目錄留下檔案的命令代替終端機，證明按鈕用了設定的命令與目錄。
+        #[cfg(not(windows))]
+        let command = r#"touch "%d/opened""#;
+        // Windows 另外確認終端機有自己的主控台：同一主控台只有它一個行程，
+        // 且標準輸出沒有被導向本程式時，才留下檔案。
+        #[cfg(windows)]
+        let command = concat!(
+            r#"powershell -NoProfile -Command "$q = [string][char]34; "#,
+            r#"$k = Add-Type -PassThru -Name K -MemberDefinition ('[DllImport(' + $q + 'kernel32' + $q + ')] "#,
+            r#"public static extern uint GetConsoleProcessList(uint[] p, uint n);'); "#,
+            r#"if ($k::GetConsoleProcessList((New-Object uint32[] 8), 8) -eq 1 -and -not [Console]::IsOutputRedirected) { New-Item opened }""#,
+        );
+        harness.state_mut().prefs.external_terminal = command.to_string();
         for _ in 0..4 {
             harness.step();
         }
@@ -10622,7 +10632,7 @@ mod tests {
             .click();
         harness.step();
         let opened = left.join("opened");
-        for _ in 0..100 {
+        for _ in 0..1000 {
             if opened.exists() {
                 break;
             }

@@ -598,6 +598,61 @@ mod windows_impl {
         }
     }
 
+    /// 在 `dir` 啟動程式；主控台程式會有自己的新視窗。
+    ///
+    /// 不用 `std::process::Command`：它會讓主控台程式（如 `pwsh`）沿用本程式的主控台，
+    /// 即使指定新主控台，也會把本程式的標準輸出入傳過去。
+    pub(super) fn shell_execute(prog: &str, args: &[String], dir: &Path) -> io::Result<()> {
+        let file = wide(prog);
+        let params = args
+            .iter()
+            .map(|arg| quote_arg(arg))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let params = wide(&params);
+        let dir = wide(&dir.to_string_lossy());
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                file.as_ptr(),
+                params.as_ptr(),
+                dir.as_ptr(),
+                1, // SW_SHOWNORMAL
+            )
+        };
+        let code = result as isize;
+        if code <= 32 {
+            Err(io::Error::from_raw_os_error(code as i32))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// 依 `CommandLineToArgvW` 的規則為參數加上引號。
+    pub(super) fn quote_arg(arg: &str) -> String {
+        if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+            return arg.to_string();
+        }
+        let mut out = String::from("\"");
+        let mut backslashes = 0;
+        for ch in arg.chars() {
+            if ch == '\\' {
+                backslashes += 1;
+            } else {
+                if ch == '"' {
+                    // 引號前的反斜線要加倍，引號本身再補一個。
+                    out.push_str(&"\\".repeat(backslashes + 1));
+                }
+                backslashes = 0;
+            }
+            out.push(ch);
+        }
+        out.push_str(&"\\".repeat(backslashes));
+        out.push('"');
+        out
+    }
+
     /// 資源回收筒單次進度回報（由 `IFileOperationProgressSink` 產生）。
     #[derive(Clone, Debug, PartialEq)]
     pub struct RecycleUpdate {
@@ -1280,6 +1335,9 @@ pub fn open_terminal_with(dir: &Path, custom_cmd: &str) -> std::io::Result<()> {
     };
     let dir_str = target.to_string_lossy();
     let args: Vec<String> = rest.iter().map(|a| a.replace("%d", &dir_str)).collect();
+    #[cfg(windows)]
+    return windows_impl::shell_execute(prog, &args, target);
+    #[cfg(not(windows))]
     spawn_detached(
         std::process::Command::new(prog)
             .current_dir(target)
@@ -2441,6 +2499,26 @@ mod tests {
                 .iter()
                 .any(|(name, _)| *name == "Terminal")
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn quote_arg_follows_windows_rules() {
+        for (arg, quoted) in [
+            ("-d", "-d"),
+            ("", r#""""#),
+            (r"C:\a b\", r#""C:\a b\\""#),
+            (r#"a\"b"#, r#""a\\\"b""#),
+        ] {
+            assert_eq!(windows_impl::quote_arg(arg), quoted);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn missing_terminal_reports_an_error() {
+        let dir = std::env::temp_dir();
+        assert!(open_terminal_with(&dir, "no-such-terminal-xyz").is_err());
     }
 
     #[cfg(not(windows))]
