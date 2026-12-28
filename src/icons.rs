@@ -59,10 +59,11 @@ pub enum Icon {
     Bookmark,
     Queue,
     Remote,
+    Terminal,
 }
 
 impl Icon {
-    pub const ALL: [Icon; 47] = [
+    pub const ALL: [Icon; 48] = [
         Icon::Parent,
         Icon::Folder,
         Icon::File,
@@ -110,6 +111,7 @@ impl Icon {
         Icon::Bookmark,
         Icon::Queue,
         Icon::Remote,
+        Icon::Terminal,
     ];
 }
 
@@ -662,7 +664,8 @@ pub fn render_icon(icon: Icon, size: usize) -> Canvas {
         | Icon::Combine
         | Icon::Bookmark
         | Icon::Queue
-        | Icon::Remote => draw_tool_icon(&mut c, icon),
+        | Icon::Remote
+        | Icon::Terminal => draw_tool_icon(&mut c, icon),
         _ => {
             draw_page(&mut c);
             draw_page_decoration(&mut c, icon);
@@ -1884,6 +1887,27 @@ fn draw_tool_icon(c: &mut Canvas, icon: Icon) {
                 vgrad(y, 49.5, 58.0, hex(0x5EE87C), hex(0x16803C))
             });
             c.stroke(node, 1.1, alpha(hex(0x0B4F24), 0.92));
+        }
+        Icon::Terminal => {
+            // 金屬外框＋深色玻璃螢幕，裡面是綠色提示符號與游標底線。
+            let frame = |x: f32, y: f32| rbox(x, y, 5.0, 9.0, 59.0, 55.0, 7.0);
+            let screen = |x: f32, y: f32| rbox(x, y, 9.0, 13.0, 55.0, 51.0, 4.0);
+            c.fill_soft(|x, y| frame(x, y - 2.2), |_, _| alpha(BLACK, 0.42), 2.4);
+            c.fill(frame, |_, y| {
+                vgrad(y, 9.0, 55.0, hex(0xF1F4F8), hex(0x8490A0))
+            });
+            c.stroke(frame, 1.2, alpha(hex(0x3B4552), 0.92));
+            c.fill(screen, |_, y| {
+                vgrad(y, 13.0, 51.0, hex(0x3A4656), hex(0x0B1017))
+            });
+            c.stroke(screen, 1.0, alpha(BLACK, 0.8));
+            let prompt = |x: f32, y: f32| {
+                segment(x, y, (17.0, 23.0), (26.0, 31.0), 2.2)
+                    .min(segment(x, y, (26.0, 31.0), (17.0, 39.0), 2.2))
+                    .min(segment(x, y, (31.0, 40.0), (43.0, 40.0), 2.0))
+            };
+            c.fill(prompt, |_, _| hex(0x7CF29A));
+            gloss(c, screen, 13.0, 30.0, 0.3);
         }
         _ => {}
     }

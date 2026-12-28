@@ -7300,6 +7300,10 @@ impl App {
 
     /// 在指定面板目前目錄開啟系統或自訂終端機。
     fn open_terminal_panel(&mut self, panel: usize) {
+        if self.panels[panel].active_tab().is_remote() {
+            self.set_error(tr!("Cannot open a terminal in a remote folder."));
+            return;
+        }
         let dir = self.panels[panel].active_tab().path.clone();
         match platform::open_terminal_with(&dir, &self.prefs.external_terminal) {
             Ok(()) => self.set_status(tr!("Opened terminal in {}", display_path(&dir))),
@@ -8002,6 +8006,13 @@ impl App {
                         keymap.hint(Command::RemoteConnect),
                         2,
                     ),
+                    (
+                        ToolbarButton::Terminal,
+                        Icon::Terminal,
+                        tr!("Terminal"),
+                        keymap.hint(Command::OpenTerminal),
+                        2,
+                    ),
                 ];
                 let mut prev_group: Option<u8> = None;
                 for (btn, icon, label, tip, group) in items {
@@ -8054,6 +8065,7 @@ impl App {
             Some(Icon::Split) => self.start_split_or_combine_smart(),
             Some(Icon::Queue) => self.toggle_transfer_manager(),
             Some(Icon::Remote) => self.start_remote_manager(),
+            Some(Icon::Terminal) => self.open_terminal_panel(self.active),
             _ => {}
         }
     }
@@ -10586,6 +10598,47 @@ mod tests {
             (right_panel_x(&harness) - dragged).abs() <= 2.0,
             "視窗縮小再放大後應回到原比例"
         );
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn toolbar_terminal_button_runs_configured_terminal() {
+        let root = temp_root("toolbar_terminal");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let mut harness = build_harness(&root, &left, &right);
+        // 以會在面板目錄留下檔案的命令代替終端機，證明按鈕用了設定的命令與目錄。
+        #[cfg(not(windows))]
+        let command = r#"touch "%d/opened""#;
+        // Windows 另外確認終端機有自己的主控台：同一主控台只有它一個行程，
+        // 且標準輸出沒有被導向本程式時，才留下檔案。
+        #[cfg(windows)]
+        let command = concat!(
+            r#"powershell -NoProfile -Command "$q = [string][char]34; "#,
+            r#"$k = Add-Type -PassThru -Name K -MemberDefinition ('[DllImport(' + $q + 'kernel32' + $q + ')] "#,
+            r#"public static extern uint GetConsoleProcessList(uint[] p, uint n);'); "#,
+            r#"if ($k::GetConsoleProcessList((New-Object uint32[] 8), 8) -eq 1 -and -not [Console]::IsOutputRedirected) { New-Item opened }""#,
+        );
+        harness.state_mut().prefs.external_terminal = command.to_string();
+        for _ in 0..4 {
+            harness.step();
+        }
+        let hint = harness.state().keymap.hint(Command::OpenTerminal);
+        harness
+            .get_by_role_and_label(egui::Role::Button, &hint)
+            .click();
+        harness.step();
+        let opened = left.join("opened");
+        for _ in 0..1000 {
+            if opened.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(opened.exists());
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -17604,11 +17657,7 @@ mod tests {
     #[cfg(feature = "update-check")]
     #[test]
     fn update_download_progress_cancel_and_open_in_panel_kittest() {
-        let root = std::env::temp_dir().join(format!(
-            "rscommander_update_download_ui_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = temp_root("update_download");
         let left = root.join("left");
         let right = root.join("right");
         let downloads = root.join("downloads");
