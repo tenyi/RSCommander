@@ -784,10 +784,6 @@ pub struct App {
     quick_filter_open: [bool; 2],
     /// 於下一幀聚焦指定面板的即時快速篩選輸入框。
     focus_quick_filter: Option<usize>,
-    /// 表格欄寬修訂版號（僅在設定改寬或對面面板拖完同步時遞增，避免拖曳中重設表格）。
-    col_widths_revision: [u64; 2],
-    /// 追蹤各面板是否正在拖曳表頭欄寬分隔線。
-    col_drag_active: [bool; 2],
     /// 安全可逆檔案操作的復原堆疊（`Ctrl+Z`）。
     undo_stack: UndoStack,
     /// 前景移動作業（無覆寫時）的預備復原紀錄，成功後寫入 `undo_stack`。
@@ -1114,8 +1110,6 @@ impl App {
             editing_path: None,
             quick_filter_open: [false, false],
             focus_quick_filter: None,
-            col_widths_revision: [0, 0],
-            col_drag_active: [false, false],
             undo_stack: UndoStack::new(),
             pending_move_undo: None,
             pending_outcome: None,
@@ -3415,32 +3409,6 @@ impl App {
         let active = self.active;
         self.quick_filter_open[active] = true;
         self.focus_quick_filter = Some(active);
-    }
-
-    /// 拖曳表頭欄寬結束後寫回偏好設定、持久化至 `rscommander.ini`，並同步對面面板。
-    pub(super) fn commit_dragged_column_widths(
-        &mut self,
-        panel: usize,
-        widths: &[(crate::core::config::ColumnKind, f32)],
-    ) {
-        let mut changed = false;
-        for &(col, w) in widths {
-            let rounded = w
-                .clamp(
-                    crate::core::config::MIN_COL_WIDTH,
-                    crate::core::config::MAX_COL_WIDTH,
-                )
-                .round();
-            if (self.prefs.col_width(col) - rounded).abs() >= 1.0 {
-                self.prefs.set_col_width(col, rounded);
-                changed = true;
-            }
-        }
-        if changed {
-            self.col_widths_revision[1 - panel] =
-                self.col_widths_revision[1 - panel].wrapping_add(1);
-            let _ = self.save_config();
-        }
     }
 
     fn start_drive_picker(&mut self, panel: usize) {
@@ -8762,17 +8730,7 @@ impl App {
                 self.dirs_first = settings.dirs_first;
                 self.panel_view_modes[LEFT] = settings.prefs.left_view_mode;
                 self.panel_view_modes[RIGHT] = settings.prefs.right_view_mode;
-                let col_widths_changed =
-                    (self.prefs.col_width_ext - settings.prefs.col_width_ext).abs() >= 0.5
-                        || (self.prefs.col_width_size - settings.prefs.col_width_size).abs() >= 0.5
-                        || (self.prefs.col_width_date - settings.prefs.col_width_date).abs() >= 0.5
-                        || (self.prefs.col_width_attr - settings.prefs.col_width_attr).abs() >= 0.5;
                 self.prefs = settings.prefs;
-                if col_widths_changed {
-                    self.col_widths_revision[LEFT] = self.col_widths_revision[LEFT].wrapping_add(1);
-                    self.col_widths_revision[RIGHT] =
-                        self.col_widths_revision[RIGHT].wrapping_add(1);
-                }
                 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
                 self.sync_tray_after_settings(tray_icon_changed, tray_language_changed);
                 set_external_archive_tools(ExternalArchiveTools {
@@ -10568,6 +10526,52 @@ mod tests {
             400.0,
         );
         assert_eq!(right_panel_x(&harness), before, "欄寬不應撐寬左面板");
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn column_separators_follow_pointer() {
+        let root = temp_root("column_separator_follow");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let mut harness = build_harness(&root, &left, &right);
+        for _ in 0..4 {
+            harness.step();
+        }
+        let header = |h: &egui_kittest::Harness<'static, App>, label: &str| {
+            h.query_all_by_label_contains(label)
+                .map(|n| n.rect())
+                .min_by(|a, b| a.min.x.total_cmp(&b.min.x))
+                .unwrap()
+        };
+        // (分隔線左欄, 右欄, 位移)；Name 與 Ext 之間往左拖即縮小 Name。
+        for (a, b, dx) in [
+            ("Name", "Ext", -60.0),
+            ("Name", "Ext", 30.0),
+            ("Ext", "Size", 20.0),
+            ("Size", "Date", -25.0),
+        ] {
+            let (a0, b0) = (header(&harness, a), header(&harness, b));
+            let sep = egui::pos2((a0.max.x + b0.min.x) * 0.5, a0.center().y);
+            drag_horizontally(&mut harness, sep, dx);
+            let (a1, b1) = (header(&harness, a), header(&harness, b));
+            assert!(
+                (a1.width() - a0.width() - dx).abs() <= 1.5,
+                "{a}|{b} 拖曳 {dx}：左欄寬 {} 變為 {}",
+                a0.width(),
+                a1.width()
+            );
+            assert!((b1.width() - b0.width() + dx).abs() <= 1.5);
+            assert!((b1.max.x - b0.max.x).abs() <= 1.0, "右側欄位不應移動");
+        }
+        // 放開後寫入設定檔，另一面板同步。
+        let prefs = harness.state().prefs.clone();
+        let saved = Config::parse(&std::fs::read_to_string(root.join("test.ini")).unwrap());
+        assert_eq!(saved.col_width_ext, prefs.col_width_ext);
+        assert_eq!(saved.col_width_size, prefs.col_width_size);
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -17512,10 +17516,17 @@ mod tests {
         let right = root.join("right");
         std::fs::create_dir_all(&left).unwrap();
         std::fs::create_dir_all(&right).unwrap();
-        // 副檔名內容比標題窄，自動調寬的結果只取決於標題寬度。
         std::fs::write(left.join("alpha.a"), "1").unwrap();
 
         let mut harness = build_harness(&root, &left, &right);
+        // 放大表頭字級，讓標題寬於欄寬下限。
+        harness.ctx.all_styles_mut(|style| {
+            style
+                .text_styles
+                .get_mut(&egui::TextStyle::Button)
+                .unwrap()
+                .size = 24.0;
+        });
         for _ in 0..4 {
             harness.step();
         }
@@ -17526,26 +17537,26 @@ mod tests {
                 .unwrap()
         };
         let separator = |h: &egui_kittest::Harness<'static, App>| {
-            let size = header_rect(h, "Size");
-            egui::pos2(size.min.x - 3.0, size.center().y)
+            let date = header_rect(h, "Date");
+            egui::pos2(date.min.x - 3.0, date.center().y)
         };
         let font = egui::TextStyle::Button.resolve(&harness.ctx.global_style());
         let title_width = harness.ctx.fonts_mut(|f| {
-            f.layout_no_wrap("Ext".to_owned(), font, egui::Color32::WHITE)
+            f.layout_no_wrap("Size".to_owned(), font, egui::Color32::WHITE)
                 .size()
                 .x
         });
 
-        // 把 Ext 欄拖窄到標題顯示不全。
+        // 把 Size 欄拖窄到標題顯示不全。
         let pos = separator(&harness);
         drag_horizontally(&mut harness, pos, -200.0);
         for _ in 0..30 {
             harness.step();
         }
-        let narrow = header_rect(&harness, "Ext").width();
+        let narrow = header_rect(&harness, "Size").width();
         assert!(
             narrow < title_width,
-            "Ext 欄應窄於標題：{narrow} / {title_width}"
+            "Size 欄應窄於標題：{narrow} / {title_width}"
         );
 
         // 雙擊分隔線，欄寬應還原到能顯示完整標題。
@@ -17568,7 +17579,7 @@ mod tests {
         for _ in 0..4 {
             harness.step();
         }
-        let restored = header_rect(&harness, "Ext").width();
+        let restored = header_rect(&harness, "Size").width();
         assert!(
             restored >= title_width,
             "雙擊後應顯示完整標題：{restored} / {title_width}"
