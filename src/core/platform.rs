@@ -1287,6 +1287,86 @@ pub fn open_terminal_with(dir: &Path, custom_cmd: &str) -> std::io::Result<()> {
     )
 }
 
+/// 設定畫面可選的常見終端機：（名稱, 偵測用的 App 或執行檔名稱, `open_terminal_with` 的命令列）。
+#[cfg(target_os = "macos")]
+const KNOWN_TERMINALS: &[(&str, &str, &str)] = &[
+    ("Terminal", "Terminal", r#"open -a Terminal "%d""#),
+    ("iTerm", "iTerm", r#"open -a iTerm "%d""#),
+    ("Ghostty", "Ghostty", r#"open -a Ghostty "%d""#),
+    ("Warp", "Warp", r#"open -a Warp "%d""#),
+    (
+        "WezTerm",
+        "WezTerm",
+        r#"open -na WezTerm --args start --cwd "%d""#,
+    ),
+    (
+        "kitty",
+        "kitty",
+        r#"open -na kitty --args --directory "%d""#,
+    ),
+    (
+        "Alacritty",
+        "Alacritty",
+        r#"open -na Alacritty --args --working-directory "%d""#,
+    ),
+];
+#[cfg(windows)]
+const KNOWN_TERMINALS: &[(&str, &str, &str)] = &[
+    // 用 `.`（目前目錄）而不是 `%d`：`wt` 會把路徑裡的 `;` 當成指令分隔。
+    ("Windows Terminal", "wt", "wt -d ."),
+    ("PowerShell 7", "pwsh", "pwsh"),
+    ("Windows PowerShell", "powershell", "powershell"),
+];
+#[cfg(not(any(windows, target_os = "macos")))]
+const KNOWN_TERMINALS: &[(&str, &str, &str)] = &[
+    ("GNOME Terminal", "gnome-terminal", "gnome-terminal"),
+    ("Konsole", "konsole", "konsole"),
+    ("Xfce Terminal", "xfce4-terminal", "xfce4-terminal"),
+    ("Ghostty", "ghostty", r#"ghostty --working-directory="%d""#),
+    ("WezTerm", "wezterm", r#"wezterm start --cwd "%d""#),
+    ("kitty", "kitty", "kitty"),
+    ("Alacritty", "alacritty", "alacritty"),
+    ("foot", "foot", "foot"),
+    ("xterm", "xterm", "xterm"),
+];
+
+/// 這台電腦已安裝的常見終端機：（名稱, 命令列）。
+pub fn installed_terminals() -> Vec<(&'static str, &'static str)> {
+    KNOWN_TERMINALS
+        .iter()
+        .filter(|(_, program, _)| terminal_installed(program))
+        .map(|&(name, _, command)| (name, command))
+        .collect()
+}
+
+/// 命令列對應的常見終端機名稱；自訂命令回傳 `None`。
+pub fn terminal_name(command: &str) -> Option<&'static str> {
+    KNOWN_TERMINALS
+        .iter()
+        .find(|(_, _, known)| *known == command.trim())
+        .map(|&(name, _, _)| name)
+}
+
+#[cfg(target_os = "macos")]
+fn terminal_installed(app: &str) -> bool {
+    let bundle = format!("{app}.app");
+    let home_apps = std::env::home_dir().map(|home| home.join("Applications"));
+    [
+        "/Applications",
+        "/Applications/Utilities",
+        "/System/Applications/Utilities",
+    ]
+    .into_iter()
+    .map(std::path::PathBuf::from)
+    .chain(home_apps)
+    .any(|dir| dir.join(&bundle).is_dir())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn terminal_installed(program: &str) -> bool {
+    super::archive_ext::resolve_executable(program).is_some()
+}
+
 #[cfg(not(windows))]
 mod unix_impl {
     use super::{DriveInfo, spawn_detached};
@@ -2346,6 +2426,21 @@ mod tests {
         assert!(shared.join(format!("{uid}/files/c.txt")).exists());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn known_terminals_parse_and_resolve_to_their_name() {
+        for (name, _, command) in KNOWN_TERMINALS {
+            assert_eq!(terminal_name(command), Some(*name));
+            assert!(!split_command_tokens(command).is_empty());
+        }
+        assert_eq!(terminal_name("my-terminal --here"), None);
+        #[cfg(target_os = "macos")]
+        assert!(
+            installed_terminals()
+                .iter()
+                .any(|(name, _)| *name == "Terminal")
+        );
     }
 
     #[cfg(not(windows))]

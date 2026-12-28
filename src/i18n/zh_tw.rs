@@ -1096,6 +1096,10 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("Cannot reveal {}: {}", "無法顯示 {}：{}"),
     ("Opened terminal in {}", "已在 {} 開啟終端機"),
     ("Cannot open terminal: {}", "無法開啟終端機：{}"),
+    (
+        "Cannot open a terminal in a remote folder.",
+        "無法在遠端資料夾開啟終端機。",
+    ),
     ("Copied name: {}", "已複製名稱：{}"),
     ("Copied path: {}", "已複製路徑：{}"),
     ("Copied folder path: {}", "已複製目錄路徑：{}"),
@@ -1226,7 +1230,10 @@ pub const ENTRIES: &[(&str, &str)] = &[
         "Empty = system default, e.g. code -g \"%1\"",
         "留空＝系統預設，例如 code -g \"%1\"",
     ),
-    ("External terminal:", "外部終端機："),
+    ("Default terminal:", "預設終端機："),
+    ("Terminal command:", "終端機命令列："),
+    ("(system default)", "（系統預設）"),
+    ("(custom command)", "（自訂命令）"),
     (
         "Empty = system default, %d = folder",
         "留空＝系統預設，%d 代表資料夾",
@@ -1775,6 +1782,7 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("Queue: {}", "佇列：{} 筆"),
     // 遠端連線（FTP / FTPS / SFTP / SMB）
     ("Remote", "遠端"),
+    ("Terminal", "終端機"),
     (
         "Remote Connections (FTP / SFTP / SMB)",
         "遠端連線（FTP / SFTP / SMB）",

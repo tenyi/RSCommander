@@ -1157,7 +1157,7 @@ pub(super) fn write_zst_single(
 // =========================================================================
 
 /// 檢查指定命令或路徑是否指向實際存在的可執行檔案。
-fn resolve_executable(spec: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_executable(spec: &str) -> Option<PathBuf> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
         return None;

@@ -78,7 +78,7 @@ A **Rust** dual-pane file manager (clean-room implementation; supports Windows, 
   2. **Display**: UI language (English / Traditional Chinese), font family / size / **bold / italic**, sort rules, size / date formats, row density, **custom columns (visibility / order / width)**, **per-pane view mode and split ratio**.
   3. **Appearance**: light / dark mode, separate color schemes for each, zebra stripes, icon style and App Icon.
   4. **Operation**: default delete and conflict policies, confirmation toggles, single-click open, slow double-click in-place rename, right-click selection mode.
-  5. **Tools & Viewer**: custom external editor / terminal, viewer and Quick View preferences.
+  5. **Tools & Viewer**: custom external editor, **default terminal (pick an installed one or enter a command line; used by the toolbar Terminal button and `Alt+T`)**, viewer and Quick View preferences.
   6. **Archives**: archive opening behavior, default pack format, default compression, create a subfolder on extraction, external `rar` / `unrar` paths and live detection status.
   7. **Shortcuts**: Total Commander / macOS dual shortcut schemes and a searchable custom editor.
 - **Packaging and installation**: on macOS, `scripts/package_macos.sh` and `scripts/install_macos.sh` (`.app`); on Linux, `scripts/install_linux.sh`.
