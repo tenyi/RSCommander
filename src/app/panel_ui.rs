@@ -17,7 +17,7 @@ use crate::context_menu::{
 };
 use crate::core::archive::is_archive_file;
 use crate::core::checksum::is_checksum_file;
-use crate::core::config::{ColumnKind, ViewMode};
+use crate::core::config::{ColumnKind, MAX_COL_WIDTH, MIN_COL_WIDTH, ViewMode};
 use crate::core::entry::{EntryKind, FileEntry};
 use crate::core::format::{
     format_attributes, format_datetime_with, format_size, format_size_short, format_size_with,
@@ -34,6 +34,9 @@ use crate::skin::{self, Tone};
 
 /// 檔案列表的圖示大小（列高改由 `RowDensity::row_height` 控制）。
 const ROW_ICON_SIZE: f32 = 20.0;
+
+/// Name 欄的最小寬度。
+const MIN_NAME_WIDTH: f32 = 120.0;
 
 fn sort_header_label(
     label: &str,
@@ -193,8 +196,10 @@ struct PanelOutput {
     menu_actions: Vec<ContextMenuAction>,
     inline_event: Option<InlineRenameEvent>,
     inline_drawn: bool,
-    measured_col_widths: Vec<(ColumnKind, f32)>,
-    header_drag_active: bool,
+    /// 本幀拖曳或雙擊分隔線得到的新欄寬。
+    col_resizes: Vec<(ColumnKind, f32)>,
+    /// 欄寬調整已結束，應寫入設定檔。
+    col_resize_done: bool,
 }
 
 /// 分頁列：切換、關閉、新增與拖放分頁。
@@ -753,8 +758,6 @@ struct FileListView<'a> {
     tab: &'a Tab,
     bg_ctx: BackgroundMenuContext,
     table_id: &'static str,
-    col_widths_revision: u64,
-    settings_preview_key: Option<u64>,
     table_height: f32,
     pending_scroll: Option<f32>,
     marked_color: Color32,
@@ -1091,8 +1094,6 @@ fn render_file_table(
         tab,
         bg_ctx,
         table_id,
-        col_widths_revision,
-        settings_preview_key,
         pending_scroll,
         ..
     } = *list;
@@ -1122,28 +1123,24 @@ fn render_file_table(
     let mut table_ui = ui.new_child(egui::UiBuilder::new().max_rect(table_area));
     table_ui.shrink_clip_rect(table_area);
     let mut builder = TableBuilder::new(&mut table_ui)
-        .id_salt((
-            table_id,
-            view_mode,
-            active_cols.as_slice(),
-            col_widths_revision,
-            settings_preview_key,
-        ))
+        .id_salt((table_id, view_mode, active_cols.as_slice()))
         .striped(prefs.striped_rows)
-        .resizable(true)
         .sense(egui::Sense::click_and_drag())
         .cell_layout(Layout::left_to_right(Align::Center))
         .auto_shrink(egui::Vec2b::new(false, false))
-        // Name 欄不可拖曳：egui_extras 每幀會把非 resizable 的 remainder
-        // 欄重算為剩餘寬度，面板變窄時由 Name 欄吸收，其他欄不會被擠出面板。
-        .column(
-            Column::remainder()
-                .at_least(120.0)
-                .clip(true)
-                .resizable(false),
-        );
+        // Name 欄填滿剩餘寬度：面板變窄時由 Name 欄吸收，其他欄不會被擠出面板。
+        // egui_extras 的分隔線只調整左欄，與會自動填滿的 Name 欄並用時，分隔線不會
+        // 跟著指標移動而使欄寬逐幀暴增，因此改由 `column_separators` 處理拖曳。
+        .column(Column::remainder().at_least(MIN_NAME_WIDTH).clip(true));
+    // 雙擊分隔線後第一幀由 egui_extras 量測內容，第二幀從表頭讀回寬度。
+    let auto_fit_id = ui.make_persistent_id((table_id, "auto_fit_column"));
+    let auto_fit: Option<(ColumnKind, bool)> = ui.data(|d| d.get_temp(auto_fit_id));
     for &col in &active_cols {
-        builder = builder.column(Column::initial(prefs.col_width(col)).clip(true));
+        let mut column = Column::initial(prefs.col_width(col)).clip(true);
+        if let Some((_, measured)) = auto_fit.filter(|&(c, _)| c == col) {
+            column = column.resizable(true).auto_size_this_frame(!measured);
+        }
+        builder = builder.column(column);
     }
     if let Some(offset_y) = pending_scroll {
         builder = builder.vertical_scroll_offset(offset_y);
@@ -1164,21 +1161,22 @@ fn render_file_table(
             ),
         )
     };
-    let mut measured_widths: Vec<(ColumnKind, f32)> = Vec::with_capacity(active_cols.len());
+    // 各欄表頭內容區（不含儲存格邊距），第一個是 Name。
+    let mut header_rects: Vec<egui::Rect> = Vec::with_capacity(active_cols.len() + 1);
     let scroll_out = builder
         .header(20.0, |mut header| {
             let mut sort_header_col = |header: &mut TableRow<'_, '_>,
                                        label: &str,
                                        col: SortColumn|
-             -> f32 {
+             -> egui::Rect {
                 let text = sort_header_label(label, col, sort_col, sort_order);
                 let is_active = col == sort_col;
                 let mut inner_clicked = false;
-                let mut outer_width = 0.0_f32;
+                let mut header_rect = egui::Rect::NOTHING;
                 let (_, cell_resp) = header.col(|ui| {
                     let rect = ui.max_rect();
                     let paint_rect = header_outer_rect(ui, rect);
-                    outer_width = paint_rect.width();
+                    header_rect = rect;
                     // 先只依文字寬度配置無互動佔位，讓表格雙擊分隔線自動調寬時不會被整格寬度撐住。
                     // 換行模式沿用 ui：平時截斷，自動調寬量測時展開，才量得到完整標題。
                     let galley = egui::WidgetText::from(RichText::new(&text).strong()).into_galley(
@@ -1229,32 +1227,39 @@ fn render_file_table(
                         column: col,
                     });
                 }
-                outer_width
+                header_rect
             };
-            let _ = sort_header_col(&mut header, tr!("Name"), SortColumn::Name);
+            header_rects.push(sort_header_col(&mut header, tr!("Name"), SortColumn::Name));
             for &col in &active_cols {
                 match col {
                     ColumnKind::Ext => {
-                        let w = sort_header_col(&mut header, tr!("Ext"), SortColumn::Ext);
-                        measured_widths.push((col, w));
+                        header_rects.push(sort_header_col(
+                            &mut header,
+                            tr!("Ext"),
+                            SortColumn::Ext,
+                        ));
                     }
                     ColumnKind::Size => {
-                        let w = sort_header_col(&mut header, tr!("Size"), SortColumn::Size);
-                        measured_widths.push((col, w));
+                        header_rects.push(sort_header_col(
+                            &mut header,
+                            tr!("Size"),
+                            SortColumn::Size,
+                        ));
                     }
                     ColumnKind::Date => {
-                        let w = sort_header_col(&mut header, tr!("Date"), SortColumn::Date);
-                        measured_widths.push((col, w));
+                        header_rects.push(sort_header_col(
+                            &mut header,
+                            tr!("Date"),
+                            SortColumn::Date,
+                        ));
                     }
                     ColumnKind::Attr => {
-                        let mut attr_w = 0.0_f32;
                         header.col(|ui| {
                             let paint_rect = header_outer_rect(ui, ui.max_rect());
-                            attr_w = paint_rect.width();
+                            header_rects.push(ui.max_rect());
                             ui.painter().add(skin::header_shape(paint_rect));
                             ui.add(egui::Label::new(RichText::new(tr!("Attr")).strong()));
                         });
-                        measured_widths.push((col, attr_w));
                     }
                 }
             }
@@ -1265,6 +1270,35 @@ fn render_file_table(
             });
         });
     ui.advance_cursor_after_rect(table_area);
+    match auto_fit {
+        Some((col, false)) => {
+            ui.data_mut(|d| d.insert_temp(auto_fit_id, (col, true)));
+            ui.ctx().request_repaint();
+        }
+        Some((col, true)) => {
+            ui.data_mut(|d| d.remove::<(ColumnKind, bool)>(auto_fit_id));
+            if let Some(i) = active_cols.iter().position(|&c| c == col) {
+                out.col_resizes
+                    .push((col, header_rects[i + 1].width().ceil()));
+                out.col_resize_done = true;
+                ui.ctx().request_repaint();
+            }
+        }
+        None => {
+            let bottom = scroll_out.inner_rect.bottom();
+            if let Some(col) = column_separators(
+                &table_ui,
+                table_id,
+                &active_cols,
+                &header_rects,
+                bottom,
+                out,
+            ) {
+                ui.data_mut(|d| d.insert_temp(auto_fit_id, (col, false)));
+                ui.ctx().request_repaint();
+            }
+        }
+    }
     let latest_scroll_y = scroll_out.state.clamped_offset().y;
     // 列表資料列下方的空白區域支援右鍵背景選單；以捲動區實際範圍計算，不遮擋表頭與檔案列。
     let body_rect = scroll_out.inner_rect;
@@ -1289,18 +1323,81 @@ fn render_file_table(
         });
     }
     let visible_rows = (body_rect.height() / row_height.max(1.0)).floor().max(1.0) as usize;
-    let pointer_in_header_or_table = ui.input(|i| {
-        i.pointer.primary_down()
-            && i.pointer
-                .press_origin()
-                .is_some_and(|p| table_area.expand(6.0).contains(p))
-    });
-    let width_changed_from_prefs = measured_widths
-        .iter()
-        .any(|&(col, w)| (w - prefs.col_width(col)).abs() > 1.5);
-    out.measured_col_widths = measured_widths;
-    out.header_drag_active = pointer_in_header_or_table && width_changed_from_prefs;
     (latest_scroll_y, visible_rows)
+}
+
+/// 處理表頭分隔線：拖曳時在左右兩欄之間調配寬度，其餘欄位不動；
+/// 雙擊時回傳要依內容自動調寬的左欄（Name 欄固定填滿剩餘空間，不適用）。
+fn column_separators(
+    ui: &egui::Ui,
+    table_id: &str,
+    cols: &[ColumnKind],
+    header_rects: &[egui::Rect],
+    bottom: f32,
+    out: &mut PanelOutput,
+) -> Option<ColumnKind> {
+    let mut auto_fit = None;
+    let grab = ui.style().interaction.resize_grab_radius_side;
+    let margin_right = f32::from(ui.visuals().table.cell_margin.right);
+    for (i, rect) in header_rects.iter().enumerate() {
+        let left_col = i.checked_sub(1).map(|k| cols[k]);
+        let next = header_rects.get(i + 1).map(|r| (cols[i], *r));
+        // 最後一欄右緣即表格邊界，只支援雙擊；只有 Name 欄時沒有可調整的對象。
+        if next.is_none() && left_col.is_none() {
+            break;
+        }
+        let x = next.map_or(rect.right() + margin_right, |(_, r)| {
+            (rect.right() + r.left()) * 0.5
+        });
+        let line = egui::Rect::from_x_y_ranges(x..=x, rect.top()..=bottom);
+        let sense = if next.is_some() {
+            egui::Sense::click_and_drag()
+        } else {
+            egui::Sense::click()
+        };
+        let resp = ui.interact(
+            line.expand2(egui::vec2(grab, 0.0)),
+            ui.make_persistent_id((table_id, "column_separator", i)),
+            sense,
+        );
+        if resp.double_clicked() {
+            auto_fit = left_col;
+        }
+        let Some((right_col, right_rect)) = next else {
+            continue;
+        };
+        if resp.dragged()
+            && let Some(pointer) = resp.interact_pointer_pos()
+        {
+            let (left_min, left_max) = match left_col {
+                Some(_) => (MIN_COL_WIDTH, MAX_COL_WIDTH),
+                None => (MIN_NAME_WIDTH, f32::INFINITY),
+            };
+            let (left_w, right_w) = (rect.width(), right_rect.width());
+            let min_dx = (left_min - left_w).max(right_w - MAX_COL_WIDTH).min(0.0);
+            let max_dx = (left_max - left_w).min(right_w - MIN_COL_WIDTH).max(0.0);
+            let dx = (pointer.x - x).clamp(min_dx, max_dx).round();
+            if dx != 0.0 {
+                if let Some(col) = left_col {
+                    out.col_resizes.push((col, left_w + dx));
+                }
+                out.col_resizes.push((right_col, right_w - dx));
+                ui.ctx().request_repaint();
+            }
+        }
+        out.col_resize_done |= resp.drag_stopped();
+        let active = resp.is_pointer_button_down_on();
+        if resp.hovered() || active {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
+        }
+        let stroke = ui.resize_line_stroke(
+            resp.id,
+            egui::HighlightState::new(resp.hovered(), active),
+            ui.visuals().table_resize_stroke(),
+        );
+        ui.painter().vline(x, line.y_range(), stroke);
+    }
+    auto_fit
 }
 
 /// 表格中的單一檔案列：各欄內容、點擊與右鍵選單。
@@ -1774,17 +1871,6 @@ impl App {
         if focus_this_filter {
             self.focus_quick_filter = None;
         }
-        let col_widths_revision = self.col_widths_revision[panel_idx];
-        let settings_preview_key =
-            matches!(self.modal, Some(super::Modal::Settings(_))).then(|| {
-                let mut h = 0u64;
-                for c in ColumnKind::DEFAULT_ORDER {
-                    h = h
-                        .wrapping_mul(131)
-                        .wrapping_add(prefs.col_width(c).round() as u64);
-                }
-                h
-            });
 
         let view_mode = self.effective_view_mode(panel_idx);
         {
@@ -1847,8 +1933,6 @@ impl App {
                 } else {
                     "file_table_right"
                 },
-                col_widths_revision,
-                settings_preview_key,
                 table_height,
                 pending_scroll,
                 marked_color,
@@ -1930,17 +2014,15 @@ impl App {
             menu_actions,
             mut inline_event,
             inline_drawn,
-            measured_col_widths,
-            header_drag_active,
+            col_resizes,
+            col_resize_done,
         } = out;
-        // 偵測表頭欄位分隔線拖曳結束後，將調整後的欄寬持久化並同步到另一面板。
-        if header_drag_active {
-            self.col_drag_active[panel_idx] = true;
-        } else if self.col_drag_active[panel_idx] && !ui.input(|i| i.pointer.primary_down()) {
-            self.col_drag_active[panel_idx] = false;
-            if !measured_col_widths.is_empty() {
-                self.commit_dragged_column_widths(panel_idx, &measured_col_widths);
-            }
+        // 欄寬由兩個面板共用；拖曳中即時套用，放開後才寫入設定檔。
+        for (col, width) in col_resizes {
+            self.prefs.set_col_width(col, width);
+        }
+        if col_resize_done {
+            let _ = self.save_config();
         }
         // 編輯列未被繪製（例如捲出可視範圍）時輸入框收不到 Enter／Esc／失焦，
         // 而鍵盤又被編輯狀態擋下；連續兩幀未繪製即視同失焦提交，避免卡死。
