@@ -1,3 +1,6 @@
+// Windows 發行版以 GUI 子系統執行，不附帶主控台視窗；除錯版保留主控台以便查看輸出。
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use eframe::egui;
 use rscommander::app::{App, StartupPaths};
 use rscommander::core::config::Config;
