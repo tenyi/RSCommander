@@ -595,7 +595,7 @@ mod tests {
         assert_eq!(parse_file_uri("file:///100%"), Some("/100%".into()));
     }
 
-    /// 會改動真正的剪貼簿，只在隔離的工作階段手動執行（見 Handoff.md 第 7 節）。
+    /// 會改動真正的剪貼簿，只在隔離的工作階段手動執行。
     #[test]
     #[ignore = "uses the real clipboard"]
     fn real_clipboard_round_trip() {
