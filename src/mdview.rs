@@ -9,6 +9,7 @@ use eframe::egui::{self, Color32, RichText};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use encoding_rs::Encoding;
 
+use crate::core::platform;
 use crate::htmlview::{html_to_markdown, is_html_extension, page_encoding};
 
 /// Body text size in the preview, in points.
@@ -147,6 +148,10 @@ pub struct MarkdownView {
     heights: Vec<Option<f32>>,
     layout_width: f32,
     cache: CommonMarkCache,
+    /// Opens a clicked link; tests replace it.
+    open_url: fn(&str) -> std::io::Result<()>,
+    /// Why the last clicked link was not opened.
+    notice: Option<String>,
 }
 
 impl MarkdownView {
@@ -192,6 +197,8 @@ impl MarkdownView {
             blocks,
             layout_width: 0.0,
             cache: CommonMarkCache::default(),
+            open_url: platform::open_url,
+            notice: None,
         }
     }
 
@@ -204,6 +211,12 @@ impl MarkdownView {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, max_height: f32) {
+        let top = ui.cursor().top();
+        if let Some(notice) = &self.notice {
+            ui.colored_label(Color32::from_rgb(0xd0, 0x30, 0x30), notice);
+        }
+        let max_height = max_height - (ui.cursor().top() - top);
+        let earlier_commands = ui.output(|output| output.commands.len());
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .max_height(max_height)
@@ -216,10 +229,38 @@ impl MarkdownView {
                     font.size = (font.size + offset).max(6.0);
                 }
                 style.spacing.item_spacing.y = 8.0;
+                // The link text can differ from its target, so show the target.
+                style.url_in_tooltip = true;
                 egui::Frame::new()
                     .inner_margin(egui::Margin::symmetric(10, 8))
                     .show(ui, |ui| self.blocks_ui(ui));
             });
+        self.open_clicked_links(ui, earlier_commands);
+    }
+
+    /// Opens the links clicked in this view. egui only queues them, and eframe is
+    /// built without the feature that would open them (it also accepts `file:`).
+    fn open_clicked_links(&mut self, ui: &egui::Ui, earlier_commands: usize) {
+        let mut urls = Vec::new();
+        ui.output_mut(|output| {
+            let mut index = 0;
+            output.commands.retain(|command| {
+                index += 1;
+                match command {
+                    egui::OutputCommand::OpenUrl(link) if index > earlier_commands => {
+                        urls.push(link.url.clone());
+                        false
+                    }
+                    _ => true,
+                }
+            });
+        });
+        for url in urls {
+            self.notice = (self.open_url)(&url)
+                .err()
+                .map(|err| tr!("Cannot open: {}", err));
+            ui.ctx().request_repaint();
+        }
     }
 
     fn blocks_ui(&mut self, ui: &mut egui::Ui) {
@@ -376,6 +417,44 @@ mod tests {
         let view = view.borrow();
         assert_eq!(view.heights[..last], heights[..last]);
         assert_eq!(view.heights[last], Some(1.0));
+    }
+
+    #[test]
+    fn clicked_links_are_opened_and_failures_are_shown() {
+        use egui_kittest::kittest::Queryable as _;
+        use std::cell::RefCell;
+
+        thread_local!(static OPENED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) });
+        let pages = [
+            (
+                Markup::Markdown,
+                "[web](https://a.test/?a=1&b=2) [bad](file:///x)",
+            ),
+            (
+                Markup::Html,
+                "<a href='https://a.test/?a=1&amp;b=2'>web</a>",
+            ),
+        ];
+        for (markup, page) in pages {
+            let mut view = markup.view(&egui::Context::default(), page);
+            view.open_url = |url| {
+                if url.starts_with("file:") {
+                    return Err(std::io::Error::other("blocked"));
+                }
+                OPENED.with_borrow_mut(|opened| opened.push(url.to_string()));
+                Ok(())
+            };
+            let mut harness = egui_kittest::Harness::new_ui(|ui| view.ui(ui, 400.0));
+            if markup == Markup::Markdown {
+                harness.get_by_label("bad").click();
+                harness.run();
+                harness.get_by_label_contains("blocked");
+            }
+            harness.get_by_label("web").click();
+            harness.run();
+            assert!(harness.query_by_label_contains("blocked").is_none());
+            assert_eq!(OPENED.take(), ["https://a.test/?a=1&b=2"]);
+        }
     }
 
     #[test]

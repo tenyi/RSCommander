@@ -240,7 +240,7 @@ src/
 - A compressed tar has no index: viewing (F3) a file inside a large one decodes from the start. This runs in the background and the viewer shows a loading message until it finishes.
 - When verifying after a copy, the operating system may return cached data, so not every disk write error can be detected.
 - Compare by content: text line diff is capped at 4 MiB; comparisons involving an archive entry are limited to 64 MiB per file. Compare file lists checks only size and modification time and skips symlinks; with subfolders it marks whole folders, so review the conflict list when copying. Synchronize directories skips symlinks, and deletion is permanent with no undo when the Recycle Bin / Trash option is off.
-- The HTML view is for reading only: it does not reproduce the page design, run scripts or load images and other external resources, and links cannot be clicked. For the full page, use "Open in browser" in the F3 viewer.
+- The HTML view is for reading only: it does not reproduce the page design, run scripts or load images and other external resources, and only web and mail links open, in the default browser or mail program (the same applies to the Markdown view); relative paths, in-page anchors and `file:` links are not supported. For the full page, use "Open in browser" in the F3 viewer.
 - The built-in editor has no Save As or word wrap, searches cannot span lines, and files are limited to 100 MB. Lines over 2 KB are not highlighted. It has been tried by hand on macOS only so far.
 - Not yet implemented: importing other `wincmd.ini` settings (only the directory hotlist is supported, via Directory Hotlist > Manage). WLX / WCX / WFX / WDX plugins and native shell icons are not supported.
 

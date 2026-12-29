@@ -8159,7 +8159,11 @@ impl App {
                         if skin::button(ui, tr!("Download update")).clicked() {
                             start_download = true;
                         }
-                        ui.hyperlink_to(tr!("Open Releases"), RELEASES_URL);
+                        if ui.link(tr!("Open Releases")).clicked()
+                            && let Err(err) = platform::open_url(RELEASES_URL)
+                        {
+                            self.status = tr!("Cannot open: {}", err);
+                        }
                         if skin::button(ui, tr!("Skip this version")).clicked() {
                             self.skipped_update = tag.clone();
                             if !self.config_load_failed {

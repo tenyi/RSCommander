@@ -1390,6 +1390,31 @@ fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result<()> {
     Ok(())
 }
 
+/// 可以交給系統開啟的網址；只接受網頁與郵件連結，避免文件內的連結啟動本機檔案或程式。
+fn web_url(url: &str) -> Option<String> {
+    let url = url.trim();
+    let scheme = url.split_once(':')?.0.to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https" | "mailto") || url.contains(char::is_control) {
+        return None;
+    }
+    // 引號與空白可能讓處理網址的程式多收到參數。
+    Some(url.replace('"', "%22").replace(' ', "%20"))
+}
+
+/// 用系統預設的瀏覽器或郵件程式開啟網址。
+pub fn open_url(url: &str) -> std::io::Result<()> {
+    let url = web_url(url).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            tr!("Only web and mail links can be opened"),
+        )
+    })?;
+    #[cfg(windows)]
+    return windows_impl::shell_execute(&url, &[], Path::new(""));
+    #[cfg(not(windows))]
+    open_file(Path::new(&url))
+}
+
 /// 用內建編輯器開啟檔案：以另一個行程執行本程式，關閉後記憶體全部歸還系統。
 pub fn edit_file_builtin(path: &Path) -> std::io::Result<()> {
     let exe = std::env::current_exe()?;
@@ -2320,6 +2345,35 @@ pub use windows_impl::{
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn only_web_and_mail_urls_can_be_opened() {
+        for url in [
+            "http://a.test",
+            "HTTPS://a.test/x?a=1&b=2",
+            "mailto:a@b.test",
+        ] {
+            assert_eq!(super::web_url(url).as_deref(), Some(url));
+        }
+        assert_eq!(
+            super::web_url(" https://a.test/x \"y ").as_deref(),
+            Some("https://a.test/x%20%22y")
+        );
+        for url in [
+            "",
+            "#top",
+            "../b.html",
+            "/bin/sh",
+            "C:\\a.exe",
+            "\\\\host\\a.exe",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "-a",
+            "https://a.test/\nx",
+        ] {
+            assert_eq!(super::web_url(url), None, "{url}");
+        }
+    }
 
     #[test]
     fn path_key_normalises_trailing_separator_and_nesting() {
