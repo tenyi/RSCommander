@@ -23,6 +23,13 @@ const COPY_BUFFER_BYTES: usize = 64 * 1024;
 #[cfg(not(windows))]
 const RECYCLE_BATCH_SIZE: usize = 1;
 
+/// 複製後是否重新讀取目標並比對內容（由 `App` 套用設定時更新）。
+static VERIFY_COPIES: AtomicBool = AtomicBool::new(false);
+
+pub fn set_verify_copies(on: bool) {
+    VERIFY_COPIES.store(on, Ordering::Relaxed);
+}
+
 /// How to resolve existing destination paths during copy / move.
 #[derive(Clone, Debug)]
 pub enum ConflictPolicy {
@@ -689,6 +696,8 @@ fn copy_file_contents(
         .create_new(true)
         .open(&target)?;
     let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
+    let mut hasher = VERIFY_COPIES.load(Ordering::Relaxed).then(flate2::Crc::new);
+    let mut copied = 0u64;
     let result = (|| -> Result<(), OpError> {
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -697,6 +706,10 @@ fn copy_file_contents(
             let read = reader.read(&mut buffer)?;
             if read == 0 {
                 return Ok(());
+            }
+            copied += read as u64;
+            if let Some(hasher) = &mut hasher {
+                hasher.update(&buffer[..read]);
             }
             writer.write_all(&buffer[..read])?;
             state.bytes_done += read as u64;
@@ -709,8 +722,26 @@ fn copy_file_contents(
     {
         let _ = writer.set_times(FileTimes::new().set_modified(modified));
     }
+    let verify = hasher.map(|hasher| (hasher.sum(), copied));
+    let result = result.and_then(|()| {
+        // 先寫入磁碟，延遲回報的寫入錯誤才會在這裡出現。
+        if verify.is_some() {
+            writer.sync_all()?;
+        }
+        Ok(())
+    });
     drop(writer);
     let result = result.and_then(|()| {
+        if let Some(expected) = verify {
+            let phase = std::mem::replace(&mut state.phase, tr!("Verifying").to_string());
+            let checked = verify_file(&target, expected, cancel, &mut || {
+                emit(progress, state, name);
+            });
+            state.phase = phase;
+            if !checked? {
+                return Err(OpError::Cancelled(report.clone()));
+            }
+        }
         let _ = fs::set_permissions(&target, meta.permissions());
         if replacing {
             replace_with_temp(&target, dest)?;
@@ -722,6 +753,38 @@ fn copy_file_contents(
         let _ = remove_path(&target);
     }
     result
+}
+
+/// 重新讀取 `path`，內容須與複製時讀到的 CRC-32 與長度相同；已取消時傳回 `false`。
+fn verify_file(
+    path: &Path,
+    expected: (u32, u64),
+    cancel: &AtomicBool,
+    tick: &mut dyn FnMut(),
+) -> io::Result<bool> {
+    let mut file = File::open(path)?;
+    let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
+    let mut hasher = flate2::Crc::new();
+    let mut size = 0u64;
+    loop {
+        tick();
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        size += read as u64;
+    }
+    if (hasher.sum(), size) == expected {
+        return Ok(true);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        tr!("Verification failed: the copy differs from the source."),
+    ))
 }
 
 /// 以完整的暫存檔取代 `dest`。
@@ -2268,5 +2331,36 @@ mod tests {
         assert_eq!(p.items_ratio(), 0.0);
         p.work_ratio = None;
         assert_eq!(p.items_ratio(), 0.0);
+    }
+
+    #[test]
+    fn verified_copy_keeps_contents_and_detects_differences() {
+        let root = temp_dir("verify");
+        let (src, dest) = (root.join("a.bin"), root.join("b.bin"));
+        let data: Vec<u8> = (0..200_000u32).map(|i| i as u8).collect();
+        fs::write(&src, &data).unwrap();
+        fs::write(&dest, "old").unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut phases = HashSet::new();
+        set_verify_copies(true);
+        let result =
+            execute_copy_to_controlled(&src, &dest, ConflictPolicy::Overwrite, &cancel, &mut |p| {
+                phases.insert(p.phase.clone());
+            });
+        set_verify_copies(false);
+        assert_eq!(result.unwrap().copied_files, 1);
+        assert_eq!(fs::read(&dest).unwrap(), data);
+        assert!(phases.contains(tr!("Verifying")));
+
+        let mut crc = flate2::Crc::new();
+        crc.update(&data);
+        let good = (crc.sum(), data.len() as u64);
+        let check =
+            |expected, cancel| verify_file(&dest, expected, &AtomicBool::new(cancel), &mut || {});
+        assert!(check(good, false).unwrap());
+        assert!(!check(good, true).unwrap());
+        assert!(check((good.0 ^ 1, good.1), false).is_err());
+        assert!(check((good.0, good.1 + 1), false).is_err());
+        let _ = fs::remove_dir_all(&root);
     }
 }

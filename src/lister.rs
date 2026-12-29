@@ -18,6 +18,7 @@ use eframe::egui::{
     self, Align, Color32, Key, Layout, RichText, Stroke, Vec2, ViewportBuilder, ViewportClass,
     ViewportCommand, ViewportId,
 };
+use encoding_rs::Encoding;
 
 use crate::core::archive::{
     archive_listing_is_slow, archive_tag, detect_archive_format, inner_path_from_entry,
@@ -27,17 +28,20 @@ use crate::core::entry::FileEntry;
 use crate::core::format::{display_path, format_size};
 use crate::core::platform::same_path;
 use crate::docview::{DocView, is_document_extension, loading_ui};
-use crate::mdview::{MarkdownView, is_markdown_extension};
+use crate::mdview::{MarkdownView, is_markdown_extension, render_svg};
 use crate::panel::Tab;
 use crate::settings_ui::AppPrefs;
 use crate::skin::{self, Tone};
 use crate::viewer::{
-    MAX_HEX_BYTES, decode_text_bytes, find_matching_lines, hex_dump, is_binary_bytes, line_ranges,
-    load_file_prefix,
+    MAX_HEX_BYTES, TEXT_ENCODINGS, decode_text_as, decode_text_bytes, find_matching_lines,
+    hex_dump, is_binary_bytes, line_ranges, load_file_prefix,
 };
 
 /// 同時允許開啟的獨立 Lister 視窗上限，避免誤連按 F3 耗盡 GPU／系統視窗資源。
 pub(crate) const MAX_LISTER_WINDOWS: usize = 16;
+
+/// SVG 繪製的最大單邊像素數。
+const MAX_SVG_SIDE: f32 = 4096.0;
 
 /// 圖片預覽可讀取的最大檔案大小（位元組）。
 pub(crate) const MAX_IMAGE_BYTES: u64 = 24 * 1024 * 1024;
@@ -105,12 +109,40 @@ pub(crate) fn is_image_extension(name: &str) -> bool {
         .unwrap_or_default();
     matches!(
         ext.as_str(),
-        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp"
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "tif" | "tiff" | "ico" | "svg"
     )
+}
+
+/// 檔案開頭是否像 SVG（XML 宣告與註解之後出現 `<svg`）。
+fn looks_like_svg(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(MAX_HEX_BYTES)];
+    let text = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(head);
+    text.trim_ascii_start().starts_with(b"<") && text.windows(4).any(|w| w == b"<svg")
+}
+
+/// 以宣告的尺寸繪製 SVG；不載入外部檔案。
+fn decode_svg(bytes: &[u8]) -> image::ImageResult<image::DynamicImage> {
+    let (pixmap, _) = render_svg(bytes, 1.0, MAX_SVG_SIDE).map_err(|err| {
+        image::ImageError::Decoding(image::error::DecodingError::new(
+            image::error::ImageFormatHint::Name("SVG".to_string()),
+            err,
+        ))
+    })?;
+    let (width, height) = (pixmap.width(), pixmap.height());
+    image::RgbaImage::from_raw(width, height, pixmap.take_demultiplied())
+        .map(image::DynamicImage::ImageRgba8)
+        .ok_or_else(|| {
+            image::ImageError::Limits(image::error::LimitError::from_kind(
+                image::error::LimitErrorKind::DimensionError,
+            ))
+        })
 }
 
 /// 先讀標頭檢查尺寸，再在記憶體上限內解碼，避免小檔案宣告巨大尺寸（解壓縮炸彈）。
 pub(crate) fn decode_preview_image(bytes: &[u8]) -> image::ImageResult<image::DynamicImage> {
+    if image::guess_format(bytes).is_err() && looks_like_svg(bytes) {
+        return decode_svg(bytes);
+    }
     let reader = || image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format();
     let (width, height) = reader()?.into_dimensions()?;
     if width == 0 || height == 0 || width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE {
@@ -559,6 +591,8 @@ pub(crate) struct ListerWindow {
     pub(crate) mode: ListerMode,
     pub(crate) word_wrap: bool,
     pub(crate) image_fit: bool,
+    /// 使用者指定的文字編碼；`None` 為自動判斷。
+    encoding: Option<&'static Encoding>,
     pub(crate) doc: ListerDoc,
     /// Follow 模式下用於比對是否需要重建預覽的識別鍵。
     identity: String,
@@ -593,6 +627,7 @@ impl ListerWindow {
             mode: ListerMode::Text,
             word_wrap,
             image_fit: true,
+            encoding: None,
             doc: ListerDoc::Empty(tr!("Loading preview...").to_string()),
             identity: String::new(),
             needs_load: true,
@@ -662,6 +697,26 @@ impl ListerWindow {
     }
 
     /// 確保目前顯示模式所需的快取（文字／Hex／Markdown）已就緒，並同步深淺色主題。
+    /// 丟棄以其他編碼解出的文字，下次 [`Self::ensure_mode_cache`] 會重新解碼。
+    fn discard_decoded_text(&mut self) {
+        if let ListerDoc::Loaded(loaded) = &mut self.doc
+            && loaded.document.is_none()
+        {
+            loaded.text = None;
+            loaded.markdown = None;
+        }
+    }
+
+    fn set_encoding(&mut self, ctx: &egui::Context, encoding: Option<&'static Encoding>) {
+        self.encoding = encoding;
+        self.discard_decoded_text();
+        self.ensure_mode_cache(ctx);
+        self.reset_search_results();
+        if self.find_open && !self.find_query.is_empty() {
+            self.sync_search(false);
+        }
+    }
+
     fn ensure_mode_cache(&mut self, ctx: &egui::Context) {
         let dark_mode = ctx.global_style().visuals.dark_mode;
         let ListerDoc::Loaded(loaded) = &mut self.doc else {
@@ -697,7 +752,11 @@ impl ListerWindow {
         match self.mode {
             ListerMode::Text => {
                 if loaded.text.is_none() {
-                    loaded.text = Some(build_text_cache(&loaded.bytes, loaded.file_size));
+                    loaded.text = Some(build_text_cache(
+                        &loaded.bytes,
+                        loaded.file_size,
+                        self.encoding,
+                    ));
                 }
             }
             ListerMode::Hex => {
@@ -708,7 +767,11 @@ impl ListerWindow {
             ListerMode::Preview => {
                 if loaded.is_markdown {
                     if loaded.text.is_none() {
-                        loaded.text = Some(build_text_cache(&loaded.bytes, loaded.file_size));
+                        loaded.text = Some(build_text_cache(
+                            &loaded.bytes,
+                            loaded.file_size,
+                            self.encoding,
+                        ));
                     }
                     let needs_rebuild = loaded
                         .markdown
@@ -752,6 +815,9 @@ impl ListerWindow {
             self.source = source;
             self.title = format_lister_title(&self.source, true);
             self.doc = doc;
+            if self.encoding.is_some() {
+                self.discard_decoded_text();
+            }
             self.mode = default_mode;
             self.reset_search_results();
             self.ensure_mode_cache(ctx);
@@ -771,6 +837,9 @@ impl ListerWindow {
             let (doc, default_mode) = load_from_source(ctx, &self.source, cfg);
             self.title = format_lister_title(&self.source, false);
             self.doc = doc;
+            if self.encoding.is_some() {
+                self.discard_decoded_text();
+            }
             self.mode = default_mode;
             self.reset_search_results();
             self.ensure_mode_cache(ctx);
@@ -990,6 +1059,29 @@ impl ListerWindow {
                                 };
                                 if skin::button_tone(ui, tr!("Wrap"), wrap_tone).clicked() {
                                     self.word_wrap = !self.word_wrap;
+                                }
+                                let decoded_from_bytes = matches!(
+                                    &self.doc,
+                                    ListerDoc::Loaded(loaded) if loaded.document.is_none()
+                                );
+                                if decoded_from_bytes {
+                                    let mut picked = self.encoding;
+                                    let auto = tr!("Encoding: auto");
+                                    egui::ComboBox::from_id_salt(("lister_encoding", self.id))
+                                        .selected_text(picked.map_or(auto, Encoding::name))
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut picked, None, auto);
+                                            for encoding in TEXT_ENCODINGS {
+                                                ui.selectable_value(
+                                                    &mut picked,
+                                                    Some(encoding),
+                                                    encoding.name(),
+                                                );
+                                            }
+                                        });
+                                    if picked != self.encoding {
+                                        self.set_encoding(ui.ctx(), picked);
+                                    }
                                 }
                                 let find_tone = if self.find_open {
                                     Tone::Blue
@@ -1370,8 +1462,16 @@ fn format_lister_title(source: &ListerSource, follow_cursor: bool) -> String {
     }
 }
 
-fn build_text_cache(bytes: &[u8], file_size: u64) -> TextCache {
-    let decoded = decode_text_bytes(bytes, file_size);
+/// `encoding` 為 `None` 時自動判斷。
+fn build_text_cache(
+    bytes: &[u8],
+    file_size: u64,
+    encoding: Option<&'static Encoding>,
+) -> TextCache {
+    let decoded = match encoding {
+        Some(encoding) => decode_text_as(bytes, file_size, encoding),
+        None => decode_text_bytes(bytes, file_size),
+    };
     let lines = line_ranges(&decoded.text);
     TextCache {
         text: decoded.text,
@@ -1748,7 +1848,7 @@ fn build_bytes_doc(
             ListerMode::Hex,
         );
     }
-    let text_cache = build_text_cache(&bytes, file_size);
+    let text_cache = build_text_cache(&bytes, file_size, None);
     let is_md = is_markdown_extension(name);
     let (markdown, mode) = if is_md && cfg.render_markdown {
         let dark_mode = ctx.global_style().visuals.dark_mode;
@@ -2253,5 +2353,110 @@ mod tests {
         };
         assert!(format_lister_title(&source, false).ends_with("a.txt [rar]"));
         assert!(format_lister_title(&source, true).ends_with("a.txt [rar]"));
+    }
+
+    fn bytes_window(name: &str, bytes: Vec<u8>) -> (egui::Context, ListerWindow) {
+        let source = ListerSource::RemoteBuffer {
+            display_name: name.to_string(),
+            remote_url: String::new(),
+            total_size: bytes.len() as u64,
+            bytes,
+        };
+        let ctx = egui::Context::default();
+        let mut window = ListerWindow::new(1, source, false, false);
+        window.sync_locked_content(&ctx, ListerRenderConfig::from_prefs(&AppPrefs::default()));
+        (ctx, window)
+    }
+
+    #[test]
+    fn svg_tiff_and_ico_are_previewed() {
+        let img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            32,
+            16,
+            image::Rgba([10, 200, 30, 255]),
+        ));
+        let encode = |format| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut out, format).unwrap();
+            out.into_inner()
+        };
+        let svg = "\u{feff}<?xml version=\"1.0\"?>\n<!-- c -->\n<svg xmlns=\"http://www.w3.org/2000/svg\" \
+            width=\"32\" height=\"16\"><rect width=\"32\" height=\"16\" fill=\"#0ac81e\"/></svg>";
+        for (name, bytes) in [
+            ("a.svg", svg.as_bytes().to_vec()),
+            ("a.TIFF", encode(image::ImageFormat::Tiff)),
+            ("a.ico", encode(image::ImageFormat::Ico)),
+        ] {
+            let decoded = decode_preview_image(&bytes).unwrap().to_rgba8();
+            assert_eq!(decoded.dimensions(), (32, 16), "{name}");
+            assert_eq!(decoded.get_pixel(5, 5).0, [10, 200, 30, 255], "{name}");
+            let (_, window) = bytes_window(name, bytes);
+            assert_eq!(window.mode, ListerMode::Preview, "{name}");
+        }
+        // 宣告巨大尺寸時縮到上限內。
+        let huge = br#"<svg xmlns="http://www.w3.org/2000/svg" width="900000" height="450000"/>"#;
+        let decoded = decode_preview_image(huge).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (4096, 2048));
+        assert!(decode_preview_image(b"<svg broken").is_err());
+    }
+
+    /// SVG 不可藉由連結讀取其他檔案；內嵌的圖片照常顯示。
+    #[test]
+    fn svg_ignores_links_to_other_files() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("rscmd_svg_{}.png", std::process::id()));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let png = png.into_inner();
+        std::fs::File::create(&path)
+            .unwrap()
+            .write_all(&png)
+            .unwrap();
+        let hex: String = png.iter().map(|b| format!("%{b:02X}")).collect();
+        let alpha = |href: &str| {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><image href="{href}" width="8" height="8"/></svg>"#
+            );
+            decode_preview_image(svg.as_bytes()).unwrap().to_rgba8()[(4, 4)].0[3]
+        };
+        let linked = alpha(&path.to_string_lossy());
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(linked, 0, "外部檔案不可載入");
+        assert_eq!(alpha(&format!("data:image/png,{hex}")), 255);
+    }
+
+    #[test]
+    fn text_encoding_can_be_chosen_and_survives_reload() {
+        let (big5, _, _) = encoding_rs::BIG5.encode("第一行\n繁體中文\n");
+        let (ctx, mut window) = bytes_window("a.txt", big5.into_owned());
+        let text = |window: &ListerWindow| {
+            let ListerDoc::Loaded(loaded) = &window.doc else {
+                panic!("expected a loaded document");
+            };
+            let text = loaded.text.as_ref().unwrap();
+            (text.text.clone(), text.encoding)
+        };
+        assert!(!text(&window).0.contains("繁體"));
+        window.find_open = true;
+        window.find_query = "繁體".to_string();
+        window.set_encoding(&ctx, Some(encoding_rs::BIG5));
+        assert_eq!(text(&window), ("第一行\n繁體中文\n".to_string(), "Big5"));
+        assert_eq!(window.find_matches, [1]);
+
+        window.needs_load = true;
+        window.sync_locked_content(&ctx, ListerRenderConfig::from_prefs(&AppPrefs::default()));
+        assert_eq!(text(&window).1, "Big5");
+        window.set_encoding(&ctx, None);
+        assert!(!text(&window).0.contains("繁體"));
+
+        // 沒有 BOM 的 UTF-16 會被當成二進位檔，仍可手動改以文字檢視。
+        let utf16 = "abc".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let (ctx, mut window) = bytes_window("b.txt", utf16);
+        assert_eq!(window.mode, ListerMode::Hex);
+        window.mode = ListerMode::Text;
+        window.set_encoding(&ctx, Some(encoding_rs::UTF_16LE));
+        assert_eq!(text(&window).0, "abc");
     }
 }

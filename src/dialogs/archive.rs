@@ -118,6 +118,7 @@ pub(crate) fn render_archive_password_dialog(
                 } else if go {
                     let selections = match &dialog.next {
                         AfterPassword::View { inner_path, .. } => std::slice::from_ref(inner_path),
+                        AfterPassword::Test { selections } => selections,
                         _ => &[],
                     };
                     match accept_archive_password(&dialog.zip_path, selections, &dialog.password) {

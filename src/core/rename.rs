@@ -26,7 +26,7 @@ pub enum CaseMode {
     Upper,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenameRules {
     pub pattern: String,
     pub search: String,
@@ -52,6 +52,65 @@ impl Default for RenameRules {
             suffix: String::new(),
             counter_start: 1,
             counter_digits: 2,
+        }
+    }
+}
+
+/// 使用者命名儲存的一組規則。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RenamePreset {
+    pub name: String,
+    pub rules: RenameRules,
+}
+
+impl RenameRules {
+    /// 設定檔使用的欄位與值。
+    pub fn to_fields(&self) -> [(&'static str, String); 9] {
+        let case = match self.case_mode {
+            CaseMode::Keep => "keep",
+            CaseMode::Lower => "lower",
+            CaseMode::Upper => "upper",
+        };
+        [
+            ("pattern", self.pattern.clone()),
+            ("search", self.search.clone()),
+            ("replace", self.replace.clone()),
+            ("regex", u8::from(self.regex).to_string()),
+            ("case", case.to_string()),
+            ("prefix", self.prefix.clone()),
+            ("suffix", self.suffix.clone()),
+            ("counter_start", self.counter_start.to_string()),
+            ("counter_digits", self.counter_digits.to_string()),
+        ]
+    }
+
+    /// 套用 [`Self::to_fields`] 的一個欄位；無法辨識的內容不變更。
+    pub fn set_field(&mut self, key: &str, value: &str) {
+        match key {
+            "pattern" => self.pattern = value.to_string(),
+            "search" => self.search = value.to_string(),
+            "replace" => self.replace = value.to_string(),
+            "regex" => self.regex = value.trim() == "1",
+            "case" => {
+                self.case_mode = match value.trim() {
+                    "lower" => CaseMode::Lower,
+                    "upper" => CaseMode::Upper,
+                    _ => CaseMode::Keep,
+                }
+            }
+            "prefix" => self.prefix = value.to_string(),
+            "suffix" => self.suffix = value.to_string(),
+            "counter_start" => {
+                if let Ok(start) = value.trim().parse() {
+                    self.counter_start = start;
+                }
+            }
+            "counter_digits" => {
+                if let Ok(digits) = value.trim().parse::<usize>() {
+                    self.counter_digits = digits.clamp(1, 12);
+                }
+            }
+            _ => {}
         }
     }
 }

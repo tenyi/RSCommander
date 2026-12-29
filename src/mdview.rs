@@ -219,25 +219,26 @@ fn svg_fonts() -> &'static resvg::usvg::FontdbResolver {
     })
 }
 
-fn rasterize(
-    ctx: &egui::Context,
-    svg: &str,
-    index: usize,
-) -> Result<(egui::TextureHandle, egui::Vec2), String> {
+/// Render an SVG at `scale`, reduced so that neither side exceeds `max_side`.
+/// Returns the pixels and the size declared by the SVG. Links to other files
+/// are ignored: only images embedded as `data:` URLs are drawn.
+pub(crate) fn render_svg(
+    svg: &[u8],
+    scale: f32,
+    max_side: f32,
+) -> Result<(resvg::tiny_skia::Pixmap, egui::Vec2), String> {
     let resolvers = resvg::usvg::Resolvers {
+        image_href: resvg::usvg::ImageHrefResolver {
+            resolve_data: resvg::usvg::ImageHrefResolver::default_data_resolver(),
+            resolve_string: Box::new(|_, _, _| None),
+        },
         font: svg_fonts(),
-        ..Default::default()
     };
-    let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default(), &resolvers)
+    let tree = resvg::usvg::Tree::from_data(svg, &resvg::usvg::Options::default(), &resolvers)
         .map_err(|e| e.to_string())?;
     let size = tree.size();
     let (w, h) = (size.width(), size.height());
-    if w <= 0.0 || h <= 0.0 {
-        return Err(tr!("empty diagram").to_string());
-    }
-    // Draw at the screen's pixel density, kept within a safe texture size.
-    let max_side = 4096.0;
-    let scale = ctx.pixels_per_point().min(max_side / w).min(max_side / h);
+    let scale = scale.min(max_side / w).min(max_side / h);
     let (pw, ph) = ((w * scale).ceil() as u32, (h * scale).ceil() as u32);
     let mut pixmap =
         resvg::tiny_skia::Pixmap::new(pw.max(1), ph.max(1)).ok_or("pixmap allocation failed")?;
@@ -246,6 +247,19 @@ fn rasterize(
         resvg::tiny_skia::Transform::from_scale(scale, scale),
         &mut pixmap.as_mut(),
     );
+    Ok((pixmap, egui::vec2(w, h)))
+}
+
+fn rasterize(
+    ctx: &egui::Context,
+    svg: &str,
+    index: usize,
+) -> Result<(egui::TextureHandle, egui::Vec2), String> {
+    // Draw at the screen's pixel density, kept within a safe texture size.
+    let (pixmap, size) = render_svg(svg.as_bytes(), ctx.pixels_per_point(), 4096.0)?;
+    if size.x <= 0.0 || size.y <= 0.0 {
+        return Err(tr!("empty diagram").to_string());
+    }
     let image = egui::ColorImage::from_rgba_premultiplied(
         [pixmap.width() as usize, pixmap.height() as usize],
         pixmap.data(),
@@ -255,7 +269,7 @@ fn rasterize(
         image,
         egui::TextureOptions::LINEAR,
     );
-    Ok((texture, egui::vec2(w, h)))
+    Ok((texture, size))
 }
 
 #[cfg(test)]
