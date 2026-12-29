@@ -6,6 +6,8 @@
 
 ## 目前狀態：0.15.1（Windows / macOS / Linux 可編譯、可啟動；本版測試於 Windows 通過，macOS 與 Linux 尚未重跑）
 
+> 0.15.1 之後新增的功能（tar 系列封存、正則表達式、自訂工具列按鈕、找重複檔、封存檔測試等）目前只在 macOS 測試過。
+
 ### 核心瀏覽與檢視模式
 - **雙面板**：左 / 右面板、可拖曳分隔線、可於設定調整分割比例（20%–80%）、作用中面板高亮、`Tab` 切換。
 - **目錄瀏覽與目錄熱清單**：磁碟按鈕、路徑輸入（`Enter` 前往、`Esc` 還原）、上層 / 上一頁 / 下一頁歷史、`..` 項目、重新整理（`F2` / `Ctrl+R`）、其他程式改動檔案時自動更新、**目錄熱清單（`Ctrl+D` / macOS `Cmd+B`、工具列書籤鈕或路徑列 `*`）** 支援即時過濾、鍵盤跳轉、單／雙面板一鍵加入、編輯、排序與持久化；「管理」中可匯入 Total Commander `wincmd.ini` 的目錄熱清單。
@@ -14,14 +16,16 @@
   - **Brief（精簡，`Ctrl+F1`）**：僅顯示圖示與檔名，最大化清單寬度。
   - **Thumbnails（縮圖網格，`Ctrl+Shift+F1`）**：虛擬化卡片網格，圖片背景非同步解碼縮圖（96×96 LRU 快取，主執行緒零阻塞），非圖片顯示 3D 大圖示，支援單擊、多選、雙擊開啟與右鍵選單。
 - **目錄記憶**：離開資料夾或切換分頁時記住游標項目、選取集合與精確捲動位置，返回時自動還原。
+- **儲存／還原選取（`Alt+Shift+M` / `Alt+Shift+R`）**：記住選取的檔名，可在同一個或另一個資料夾還原；結束程式後不保留。
 - **選取與就地改名**：`Insert` / `Space`、`Ctrl/Cmd` 點擊非連續多選、`Ctrl+A`、`+` / `-` 依遮罩、`Alt+Plus` / `Alt+Minus` 同副檔名、右鍵選單與 Total Commander 右鍵選取模式；支援**慢點兩下檔名就地編輯更名**（檔案預選主檔名，可於設定開關）。
 - **快速搜尋 / 快速篩選 / 分頁**：直接打字前綴跳轉、`Ctrl+S` 遮罩篩選；`Ctrl+T` / `Ctrl+Shift+T` / `Ctrl+W` / `Ctrl+Tab` / `Ctrl+Up` 多分頁管理與分頁右鍵選單；分頁關閉鈕內嵌於分頁，並支援中鍵關閉。
 
 ### 背景檔案操作
 - **背景執行緒 + 進度視窗 + 取消 + 離開確認**：複製、移動、刪除（含回收筒／垃圾桶逐項進度與取消）、封存解壓／壓縮、校驗檔建立／驗證、分割／合併皆在背景執行；視窗關閉時若仍有作業進行會先顯示確認提示。
 - **F5 複製 / 解壓**與 **Shift+F5 同目錄複製改名**：衝突清單支援逐項核取 / Overwrite all / Skip all / Cancel。
+- **複製後驗證（設定 > 操作，預設關閉）**：寫入後重新讀取目標並比對 CRC-32，不同時回報錯誤並保留原有檔案。
 - **F6 移動 / 改名**、**Shift+F6 同目錄改名**、**F7 / Shift+F7 新資料夾**、**Shift+F4 新文字檔**、**F8 / Delete 移至垃圾桶／回收筒**、**Shift+F8 永久刪除**。
-- **多重改名工具（Ctrl+M）**：`[N]` / `[E]` / `[C]` 規則、搜尋取代、前後綴、大小寫轉換、即時預覽與兩階段交換改名。
+- **多重改名工具（Ctrl+M）**：`[N]` / `[E]` / `[C]` 與修改時間 `[YYYY]` `[MM]` `[DD]` `[hh]` `[nn]` `[ss]` 規則、搜尋取代（可用正則表達式與 `$1` 群組）、前後綴、大小寫轉換、即時預覽、兩階段交換改名，規則可存成預設組。
 - **檔案剪貼簿（Ctrl+C / Ctrl+X / Ctrl+V）**：Windows `CF_HDROP`、macOS JXA / `NSPasteboard`、Linux Wayland data-control / X11 `CLIPBOARD`（含 GNOME 與 KDE 的複製／剪下標記）與系統檔案管理員互通。
 
 ### 背景作業佇列（Background Transfer Manager，`Ctrl+Shift+B` / macOS `Cmd+Shift+B`）
@@ -37,23 +41,26 @@
 - **上傳與下載**：整合背景作業佇列，串流傳輸並可暫停、取消。上傳先寫入遠端暫存檔（`rscmd-part-*`），完成後才取代原檔；中斷後再次上傳同一個檔案即可續傳。之後上傳到同一個資料夾並完成時，會自動刪除其中超過 7 天未更新的暫存檔。
 - **安全**：密碼與私鑰口令僅存於記憶體，絕不寫入 `rscommander.ini`，也不會出現在 `Debug` 日誌；所有遠端檔名在組成路徑前都會驗證不含 `/`、`\`、`\0`、`..` 與換行字元，防止路徑穿越與 FTP 指令注入。
 
-### 多格式封存（ZIP / 7z / tar.zst / zst / RAR）
+### 多格式封存（ZIP / 7z / tar / gz / bz2 / xz / zst / RAR）
 - **純 Rust 內建開放格式**：
   - **ZIP（`.zip`）**：`zip` crate（Stored / Deflate），支援跨平台檔名編碼偵測（UTF-8 / `chardetng` Big5/GBK/Shift-JIS / CP437）、Unicode NFC 正規化與 `__MACOSX` 過濾；可瀏覽、檢視與解壓加密 ZIP（AES / ZipCrypto，密碼只存於記憶體），也可建立 AES-256 加密 ZIP（只加密內容，檔名仍可見）。
   - **7z（`.7z`）**：`sevenz-rust2` 純 Rust 支援瀏覽、單檔讀取、解壓與壓縮（LZMA2 / COPY，支援選填 AES-256 密碼加密）；可開啟與解壓加密 7z，包含檔名清單也加密的檔案（密碼只存於記憶體）。
-  - **tar.zst / zst（`.tar.zst` / `.tzst` / `.zst`）**：`zstd` + `tar` 純 Rust 支援封存瀏覽、單檔讀取、解壓與壓縮。
+  - **tar 系列（`.tar`、`.tar.gz` / `.tgz`、`.tar.bz2`、`.tar.xz`、`.tar.zst`）與單檔壓縮（`.gz` / `.bz2` / `.xz` / `.zst`）**：瀏覽、單檔讀取與解壓；可建立 tar、tar.gz、tar.xz、tar.zst 與 zst，bz2 只能讀取。大型壓縮 tar 在背景讀取清單。
 - **RAR（`.rar`）**：
   - **壓縮與加密**：透過外部 `rar` 程式執行（支援 `-hp` 檔頭與資料加密，可於「設定 > 壓縮與封存」指定路徑或自動偵測）。
   - **瀏覽與解壓**：預設使用內建的 `unrar-rs`（支援 RAR4 / RAR5、加密、固實與分割檔），也可在「設定 > 壓縮與封存」改用外部 `unrar` / `rar`（不支援加密的 RAR）。
+- **測試封存檔（`Alt+Shift+F9`）**：解開全部內容並核對校驗碼，不寫入磁碟，並列出損壞的項目。
 - **安全防護**：所有封存解壓均強制執行 zip-slip 路徑正規化檢查、禁止穿越既有 symlink 父目錄與宣告大小上限檢查；寫入封存先寫暫存檔再原子替換，取消或失敗不破壞既有檔案。
 
 ### 獨立 Lister 視窗與 Quick View（F3 / Ctrl+Y）
-- **獨立 Lister 視窗（F3）**：以原生多視窗開啟非阻斷式檢視器（最多 16 個，同檔案聚焦重載），支援 **Preview**（圖片／Markdown＋Mermaid 圖表，深淺色同步）／**Text**（虛擬化換行、即時搜尋 `Find` / `Aa` / `Prev` / `Next`）／**Hex**（前 64 KiB）即時切換、Reload 與「跟隨游標（Follow cursor）」。
+- **獨立 Lister 視窗（F3）**：以原生多視窗開啟非阻斷式檢視器（最多 16 個，同檔案聚焦重載），支援 **Preview**（圖片（含 SVG、TIFF、ICO）／Markdown＋Mermaid 圖表，深淺色同步）／**Text**（虛擬化換行、即時搜尋 `Find` / `Aa` / `Prev` / `Next`、手動選擇編碼）／**Hex**（前 64 KiB）即時切換、Reload 與「跟隨游標（Follow cursor）」。
 - **內嵌 Quick View（Ctrl+Y）**：在另一面板即時預覽文字、圖片、Markdown＋Mermaid、資料夾與封存檔摘要，頂部提供 `Pop out` 一鍵彈出為獨立跟隨視窗。
 - **文件預覽（Quick View 與 Lister 共用）**：PDF（逐頁繪製、縮放）、Excel／ODS（`xlsx`/`xlsm`/`xlsb`/`xls`/`ods`，工作表分頁與格線）、Word（`docx`）與 PowerPoint（`pptx`，只列出文字、表格與圖片）。背景載入，不需要安裝 Office 或其他程式；Lister 的 Text 模式可搜尋擷取出的文字。
 
 ### 搜尋、比較、同步與工具
-- **Find Files（Alt+F7）**：名稱遮罩、內容搜尋、進階條件（日期區間 / 不早於 / 檔案大小上下限 / 屬性篩選）、背景取消、**Feed to listbox** 送至面板清單，並支援在搜尋結果直接以獨立 Lister 視窗檢視。
+- **Find Files（Alt+F7）**：名稱遮罩、內容搜尋（兩者皆可用正則表達式）、進階條件（日期區間 / 不早於 / 檔案大小上下限 / 屬性篩選）、背景取消、**Feed to listbox** 送至面板清單，並支援在搜尋結果直接以獨立 Lister 視窗檢視。
+- **找重複檔**：在 Find Files 勾選「找重複檔」，依大小與 SHA-256 內容比對並分組列出，可送至面板清單後自行處理；空檔案與硬連結不列入，不會自動刪除。
+- **自訂工具列按鈕**：在「設定 > 工具與檢視」新增外部命令，可用 `%1`（游標檔案）、`%s`（選取項目）、`%d`（目前資料夾）、`%t`（另一面板資料夾）；直接執行程式，不經過 shell。
 - **Compare by content（Alt+C）**：完整支援四條選取配對規則、並排逐行文字 diff 與差異跳轉、換行／編碼差異提示與二進位首個差異 offset；可忽略空白，也可比對封存檔內的檔案。
 - **Synchronize directories（Alt+S）**：背景掃描與執行（支援子資料夾與內容比對），動作循環切換與保留 mtime；可建立／刪除單側空資料夾，刪除預設移至資源回收筒／垃圾桶。
 - **Compare file lists（Shift+F2）**、**含子資料夾（Alt+Shift+F2，背景掃描並標記有差異的資料夾）** 與 **Mark newer, hide same（Ctrl+Shift+F2）**；**列出差異（Alt+Shift+C）** 另開清單顯示每項差異的原因，可篩選並讓兩側游標跳到該項目。
@@ -63,7 +70,7 @@
 ### 選單列與系統匣（跨平台原生選單）
 
 - **統一選單樹（`src/menu.rs`）**：檔案 / 編輯 / 檢視 / 選取 / 工具 / 選項 六個頂層選單，
-  涵蓋全部 68 個指令，與工具列、快速鍵共用同一套 `Command` 與 i18n 文案。
+  涵蓋全部 85 個指令，與工具列、快速鍵共用同一套 `Command` 與 i18n 文案。
 - **視窗內選單列（Linux / Windows）**：以 egui `MenuBar` 繪製，顯示快捷鍵提示、
   依面板狀態自動停用需要選取的指令，並為目前的檢視模式打勾。
 - **macOS 原生選單列**：`muda` 建立 `NSMenu` 掛到 `NSApp`，螢幕最上方即出現系統選單列
@@ -87,9 +94,9 @@
 - **七大分頁 macOS 風格設定畫面**：
   1. **General**：啟動還原、預設路徑、指令歷史上限、介面元件開關與**工具列按鈕自訂**。
   2. **Display**：介面語言（English / 繁體中文）、字型家族／大小／**粗體／斜體**、排序規則、大小／日期格式、列高密度、**自訂欄位（顯示／順序／寬度）**、**各面板檢視模式與分割比例**。
-  3. **Appearance**：深淺色模式、各自獨立配色、斑馬紋、圖示風格與 App Icon。
-  4. **Operation**：刪除與衝突預設策略、確認開關、單擊開啟、慢點兩下就地改名、右鍵選取模式。
-  5. **Tools & Viewer**：自訂外部編輯器、**預設終端機（列出已安裝的終端機，或自訂命令列；工具列「終端機」鈕與 `Alt+T` 使用）**、檢視器與 Quick View 偏好。
+  3. **Appearance**：深淺色模式、各自獨立配色、斑馬紋、圖示風格、App Icon 與**依檔名遮罩設定的檔名顏色**。
+  4. **Operation**：刪除與衝突預設策略、確認開關、單擊開啟、慢點兩下就地改名、右鍵選取模式、複製後驗證。
+  5. **Tools & Viewer**：自訂外部編輯器、**自訂工具列按鈕**、**預設終端機（列出已安裝的終端機，或自訂命令列；工具列「終端機」鈕與 `Alt+T` 使用）**、檢視器與 Quick View 偏好。
   6. **Archives**：開啟封存行為、預設打包格式、預設壓縮、解壓建子資料夾、外部 `rar`/`unrar` 路徑與即時偵測狀態。
   7. **Shortcuts**：Total Commander / macOS 雙快速鍵配置方案與可搜尋自訂編輯器。
 - **打包與安裝**：macOS 提供 `scripts/package_macos.sh` 與 `scripts/install_macos.sh`（`.app`）；Linux 提供 `scripts/install_linux.sh`。
@@ -124,7 +131,7 @@ cargo build --release --offline
 .\target\release\rscommander.exe /L=D:\Work /R=D:\Data
 ```
 
-> 圖形後端使用 `wgpu`。主要第三方套件：`eframe` / `egui_extras`、`egui_commonmark`、`fermaid` / `resvg`、`zip`、`flate2`、`sevenz-rust2`、`zstd`、`tar`、`suppaftp`、`russh` / `russh-sftp`、`webpki-roots`、`image`、`encoding_rs`、`chardetng`、`unicode-normalization`、`sha2`、`md-5`；測試使用 `egui_kittest`。
+> 圖形後端使用 `wgpu`。主要第三方套件：`eframe` / `egui_extras`、`egui_commonmark`、`fermaid` / `resvg`、`zip`、`flate2`、`sevenz-rust2`、`zstd`、`tar`、`bzip2`、`lzma-rust2`、`regex`、`suppaftp`、`russh` / `russh-sftp`、`webpki-roots`、`image`、`encoding_rs`、`chardetng`、`unicode-normalization`、`sha2`、`md-5`；測試使用 `egui_kittest`。
 
 ## 常用快捷鍵（Total Commander 方案；macOS 預設另附 `Cmd` 鍵，可於設定切換）
 
@@ -161,6 +168,8 @@ cargo build --release --offline
 | `Alt+Shift+C` | 列出差異（差異清單） |
 | `Ctrl+Shift+H` / `Alt+Shift+H` | 建立 / 驗證 SHA-256 或 MD5 校驗檔 |
 | `Ctrl+Shift+S` / `Alt+Shift+S` | 分割檔案 / 合併分片（`.001`/`.crc`） |
+| `Alt+Shift+F9` | 測試封存檔 |
+| `Alt+Shift+M` / `Alt+Shift+R` | 儲存 / 還原選取 |
 | `Alt+O`（macOS：`Cmd+,`） | 開啟設定畫面 |
 | `Alt+Enter` / `Ctrl+L` / `Alt+F8` / `F1` | 屬性 / 計算大小 / 命令歷史 / 說明 |
 
@@ -172,7 +181,7 @@ cargo test --offline
 cargo clippy --all-targets --offline -- -D warnings
 ```
 
-測試在 Linux、Windows 與 macOS 上**全數通過**，涵蓋核心演算法（列舉、排序、檔案操作、背景作業佇列、遠端連線、多重改名、ZIP/7z/tar.zst/zst/RAR 封存、雜湊校驗、分割合併、搜尋、比較、同步、字型解析、設定檔 round-trip、繁中 i18n 完整度、快速鍵方案、圖示與擬物化元件）與無頭 `egui_kittest` UI 端對端流程測試。
+測試在 Linux、Windows 與 macOS 上**全數通過**，涵蓋核心演算法（列舉、排序、檔案操作、背景作業佇列、遠端連線、多重改名、ZIP/7z/tar 系列/RAR 封存、雜湊校驗、分割合併、搜尋、比較、同步、字型解析、設定檔 round-trip、繁中 i18n 完整度、快速鍵方案、圖示與擬物化元件）與無頭 `egui_kittest` UI 端對端流程測試。
 
 ## 專案結構
 
@@ -190,7 +199,7 @@ src/
   settings_ui.rs    macOS 風格七大分頁設定介面與 AppPrefs
   context_menu.rs   檔案列、路徑列、分頁列與空白區域右鍵選單
   keymap.rs         Command 列舉、Total Commander / macOS 快速鍵配置方案與覆寫
-  menu.rs           統一選單樹（六個頂層選單、涵蓋全部 68 個指令）與系統匣精簡選單
+  menu.rs           統一選單樹（六個頂層選單、涵蓋全部 85 個指令）與系統匣精簡選單
   menubar.rs        視窗內選單列（egui MenuBar；Linux / Windows）
   menu_macos.rs     macOS 原生選單列（muda NSMenu，含 ⌘Q 結束與 ⌘, 設定）
   menu_dbus.rs      Linux 全域選單匯出（dbusmenu + org.gtk.Menus / org.gtk.Actions）與 AppMenu 註冊
@@ -209,11 +218,12 @@ src/
     ops.rs          背景複製、移動、刪除、回收筒、建目錄／檔案（受控進度／取消）
     rename.rs       多重改名規則與兩階段執行
     archive.rs      統一封存入口與 ZIP 實作（編碼偵測、NFC 正規化、zip-slip 防護）
-    archive_ext.rs  7z（sevenz-rust2）、tar.zst / zst（zstd + tar）與外部 RAR 後端
+    archive_ext.rs  7z（sevenz-rust2）、tar 系列與單檔壓縮、外部 RAR 後端
     rar_builtin.rs  內建 RAR 讀取後端（unrar-rs）
     checksum.rs     SHA-256 / MD5 建立與驗證
     split.rs        檔案分割與合併（.001/.crc + CRC-32）
     search.rs       遞迴檔名／內容／進階條件搜尋
+    duplicates.rs   找出內容相同的檔案
     clipboard_linux.rs  Linux 檔案剪貼簿（Wayland / X11）
     compare.rs      Compare by content 與 Compare file lists
     sync.rs         目錄同步掃描與執行
@@ -229,8 +239,10 @@ src/
 - 遠端連線：SFTP 以 `~/.ssh/known_hosts` 核對主機金鑰，首次連線須確認指紋，金鑰變更時拒絕連線（不支援主機憑證與萬用字元項目）；純 FTP 不加密傳輸。
 - 移到回收筒／垃圾桶：Windows 透過 `IFileOperation` 支援單一大型資料夾內細部進度、暫停與即時取消；macOS / Linux 以頂層項目為單位取消，其他磁碟區的項目會移到該磁碟區自己的垃圾桶，磁碟區不支援時回報錯誤。macOS 的檔案剪貼簿透過 `osascript` 運作。Linux 的剪貼簿內容由本程式即時提供，結束程式後就無法再貼上（除非桌面有剪貼簿管理員）。
 - 封存內瀏覽為唯讀（不支援直接刪除／改名／新增，須先解壓）；RAR 壓縮與加密依賴外部 `rar` 程式。
-- Quick View / Lister 圖片支援 PNG / JPEG / GIF（首幀）/ BMP / WebP，不支援影片／音訊。文件預覽可輸入密碼開啟加密檔（密碼只存於記憶體），不支援舊版 `doc`/`ppt`，單檔上限 128 MiB（遠端 32 MiB）；Word 不重現分頁、頁首頁尾，試算表不顯示數字格式、合併儲存格與圖表。
-- Find Files 不搜尋封存內部、不跟隨 symlink、不支援正則表達式。
+- Quick View / Lister 圖片支援 PNG / JPEG / GIF（首幀）/ BMP / WebP / TIFF（首頁）/ ICO / SVG（不載入連結的外部檔案），不支援影片／音訊。文件預覽可輸入密碼開啟加密檔（密碼只存於記憶體），不支援舊版 `doc`/`ppt`，單檔上限 128 MiB（遠端 32 MiB）；Word 不重現分頁、頁首頁尾，試算表不顯示數字格式、合併儲存格與圖表。
+- Find Files 不搜尋封存內部、不跟隨 symlink；內容的正則表達式逐行比對，無法跨行。
+- 大型壓縮 tar 沒有索引，檢視（F3）其中的檔案時須從頭解碼，期間視窗會暫停回應。
+- 複製後驗證時作業系統可能從快取讀回資料，無法保證偵測到所有磁碟寫入錯誤。
 - Compare by content 文字逐行 diff 上限 4 MiB，與封存檔內項目比對時單檔上限 64 MiB；Compare file lists 只看檔案大小與修改時間並略過 symlink，含子資料夾時標記整個資料夾，複製時請留意衝突清單；Synchronize directories 略過 symlink 並顯示略過數量，取消「移至資源回收筒／垃圾桶」選項時為永久刪除無 undo。
 - 尚未實作：`wincmd.ini` 其他設定匯入（目前只支援目錄熱清單）。不支援 WLX / WCX / WFX / WDX 外掛與原生 Shell 圖示。
 
