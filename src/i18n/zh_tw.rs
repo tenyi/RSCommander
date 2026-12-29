@@ -1541,6 +1541,10 @@ pub const ENTRIES: &[(&str, &str)] = &[
         "以預設程式開啟。瀏覽器會執行腳本並載入外部內容。",
     ),
     ("Cannot open: {}", "無法開啟：{}"),
+    (
+        "Only web and mail links can be opened",
+        "只能開啟網頁與郵件連結",
+    ),
     ("Markdown | {} | {} line(s)", "Markdown | {} | 共 {} 行"),
     ("{} line(s)", "共 {} 行"),
     ("Hex | {}", "十六進位 | {}"),
