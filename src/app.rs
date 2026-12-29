@@ -6782,7 +6782,7 @@ impl App {
                 self.active = panel;
                 let tab = self.panels[panel].active_tab_mut();
                 if self.prefs.left_click_clears_selection && !tab.selected.is_empty() {
-                    tab.selected.clear();
+                    tab.deselect_all();
                 }
                 tab.set_cursor_from_click(idx);
                 if self.prefs.single_click_open {
@@ -6827,7 +6827,7 @@ impl App {
                     let keep_selection =
                         entry.is_selectable() && tab.selected.contains(&entry.path);
                     if !keep_selection {
-                        tab.selected.clear();
+                        tab.deselect_all();
                     }
                     tab.set_cursor_from_click(idx);
                 }
