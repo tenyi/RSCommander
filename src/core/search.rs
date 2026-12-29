@@ -2,10 +2,12 @@
 //! text content search with progress and cancellation.
 
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
+
+use regex::{Regex, RegexBuilder};
 
 use super::entry::{
     FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
@@ -289,6 +291,10 @@ pub struct SearchQuery {
     pub mask: String,
     /// When non-empty, only files whose content contains this text match.
     pub contains: String,
+    /// `mask` 是比對完整檔名的正則表達式，而不是萬用字元遮罩。
+    pub mask_regex: bool,
+    /// `contains` 是逐行比對的正則表達式。
+    pub contains_regex: bool,
     pub case_sensitive: bool,
     pub include_subdirs: bool,
     pub max_results: usize,
@@ -310,6 +316,8 @@ impl Default for SearchQuery {
             root: PathBuf::new(),
             mask: "*.*".to_string(),
             contains: String::new(),
+            mask_regex: false,
+            contains_regex: false,
             case_sensitive: false,
             include_subdirs: true,
             max_results: 5000,
@@ -395,6 +403,84 @@ pub struct SearchResult {
     pub files_scanned: u64,
 }
 
+/// 正則內容搜尋的單行長度上限；更長的行（多半是二進位檔）分段比對。
+const REGEX_LINE_BYTES: u64 = 1024 * 1024;
+
+/// 編譯搜尋用的正則表達式；錯誤訊息可直接顯示給使用者。
+pub fn compile_regex(pattern: &str, case_sensitive: bool) -> Result<Regex, String> {
+    RegexBuilder::new(pattern)
+        .case_insensitive(!case_sensitive)
+        .build()
+        .map_err(|err| tr!("Invalid regular expression: {}", err))
+}
+
+/// 遮罩是否代表所有檔案（切換成正則時，預設遮罩仍應可用）。
+pub fn is_match_all_mask(mask: &str) -> bool {
+    matches!(mask.trim(), "" | "*" | "*.*")
+}
+
+/// 檔名比對方式。
+enum NameMatcher<'a> {
+    Mask(&'a str),
+    Regex(Regex),
+}
+
+impl NameMatcher<'_> {
+    fn matches(&self, name: &str) -> bool {
+        match self {
+            Self::Mask(mask) => matches_mask(mask, name),
+            Self::Regex(regex) => regex.is_match(name),
+        }
+    }
+}
+
+/// 內容比對方式。
+enum ContentMatcher<'a> {
+    Text(&'a str),
+    Regex(Regex),
+}
+
+/// 整理一行內容供結果清單預覽。
+fn line_preview(line: &str) -> String {
+    let line = line.trim();
+    let mut preview: String = line.chars().take(200).collect();
+    if preview.len() < line.len() {
+        preview.push_str("...");
+    }
+    preview
+}
+
+fn search_content_regex(
+    path: &Path,
+    regex: &Regex,
+    cancel: &AtomicBool,
+) -> io::Result<Option<(u64, String)>> {
+    let mut reader = BufReader::new(File::open(path)?);
+    let mut line = Vec::new();
+    let mut number = 1u64;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        line.clear();
+        if (&mut reader)
+            .take(REGEX_LINE_BYTES)
+            .read_until(b'\n', &mut line)?
+            == 0
+        {
+            return Ok(None);
+        }
+        let ended = line.last() == Some(&b'\n');
+        let text = String::from_utf8_lossy(&line);
+        // 去掉換行，`$` 才會對應到行尾。
+        let text = text.trim_end_matches(['\r', '\n']);
+        if regex.is_match(text) {
+            return Ok(Some((number, line_preview(text))));
+        }
+        number += u64::from(ended);
+    }
+}
+
 fn search_content(
     path: &Path,
     needle: &str,
@@ -438,12 +524,8 @@ fn search_content(
                 .lines()
                 .nth(line_in_window)
                 .or_else(|| haystack.lines().nth(line_in_window))
-                .unwrap_or("")
-                .trim();
-            let mut preview: String = line_text.chars().take(200).collect();
-            if preview.chars().count() < line_text.chars().count() {
-                preview.push_str("...");
-            }
+                .unwrap_or("");
+            let preview = line_preview(line_text);
             return Ok(Some((lines_before + line_in_window as u64 + 1, preview)));
         }
         if window.len() > overlap {
@@ -477,7 +559,20 @@ pub fn search_files(
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut stats = SearchProgress::default();
     let content_needle = query.contains.trim().to_string();
-    let content_search = !content_needle.is_empty();
+    let invalid = |err| io::Error::new(io::ErrorKind::InvalidInput, err);
+    let names = if query.mask_regex && !is_match_all_mask(&query.mask) {
+        let regex = compile_regex(&query.mask, query.case_sensitive).map_err(invalid)?;
+        NameMatcher::Regex(regex)
+    } else {
+        NameMatcher::Mask(&query.mask)
+    };
+    let content = if query.contains_regex && !query.contains.is_empty() {
+        // 正則內的前後空白有意義，不修剪。
+        let regex = compile_regex(&query.contains, query.case_sensitive).map_err(invalid)?;
+        Some(ContentMatcher::Regex(regex))
+    } else {
+        (!content_needle.is_empty()).then_some(ContentMatcher::Text(&content_needle))
+    };
     let max_results = if query.max_results == 0 {
         5000
     } else {
@@ -488,8 +583,8 @@ pub fn search_files(
     fn walk(
         dir: &Path,
         query: &SearchQuery,
-        content_search: bool,
-        content_needle: &str,
+        names: &NameMatcher,
+        content: Option<&ContentMatcher>,
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(&SearchProgress),
         result: &mut SearchResult,
@@ -527,9 +622,9 @@ pub fn search_files(
             }
             if file_type.is_dir() {
                 // 設定了內容搜尋或檔案大小條件時，目錄不列入結果（仍會依 include_subdirs 繼續遞迴）。
-                if !content_search
+                if content.is_none()
                     && !query.has_size_filter()
-                    && matches_mask(&query.mask, &name)
+                    && names.matches(&name)
                     && !name.is_empty()
                 {
                     let meta = entry.metadata().ok();
@@ -556,8 +651,8 @@ pub fn search_files(
                     walk(
                         &path,
                         query,
-                        content_search,
-                        content_needle,
+                        names,
+                        content,
                         cancel,
                         progress,
                         result,
@@ -578,7 +673,7 @@ pub fn search_files(
             if stats.files_scanned.is_multiple_of(32) {
                 progress(stats);
             }
-            if !matches_mask(&query.mask, &name) {
+            if !names.matches(&name) {
                 continue;
             }
             let meta = entry.metadata().ok();
@@ -598,8 +693,14 @@ pub fn search_files(
                     continue;
                 }
             }
-            if content_search {
-                match search_content(&path, content_needle, query.case_sensitive, cancel) {
+            if let Some(content) = content {
+                let found = match content {
+                    ContentMatcher::Text(needle) => {
+                        search_content(&path, needle, query.case_sensitive, cancel)
+                    }
+                    ContentMatcher::Regex(regex) => search_content_regex(&path, regex, cancel),
+                };
+                match found {
                     Ok(Some((line_number, line_preview))) => {
                         let key = path_key(&path);
                         if seen.insert(key) {
@@ -641,8 +742,8 @@ pub fn search_files(
     walk(
         &query.root,
         query,
-        content_search,
-        &content_needle,
+        &names,
+        content.as_ref(),
         cancel,
         progress,
         &mut result,
@@ -786,6 +887,63 @@ mod tests {
         let result = search_files(&all, &cancel, &mut noop).unwrap();
         assert_eq!(names(&result), vec!["code.rs", "note.txt"]);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn regex_matches_names_and_content_by_line() {
+        let root = temp_dir("regex");
+        fs::write(root.join("log1.txt"), "ok\r\nerror 42\r\nerror 7\r\n").unwrap();
+        fs::write(root.join("LOG22.txt"), "error x\n").unwrap();
+        fs::write(root.join("notes.md"), "ERROR 5").unwrap();
+        fs::write(
+            root.join("bin.dat"),
+            [&[0xFF, 0xFE, 0x00][..], b"error 9"].concat(),
+        )
+        .unwrap();
+        let cancel = AtomicBool::new(false);
+        let search = |mask: &str, contains: &str, case_sensitive: bool| {
+            let query = SearchQuery {
+                root: root.clone(),
+                mask: mask.to_string(),
+                contains: contains.to_string(),
+                mask_regex: true,
+                contains_regex: true,
+                case_sensitive,
+                ..Default::default()
+            };
+            search_files(&query, &cancel, &mut |_| {})
+        };
+        assert_eq!(
+            names(&search(r"^log\d+\.txt$", "", false).unwrap()),
+            ["LOG22.txt", "log1.txt"]
+        );
+        assert_eq!(names(&search(r"^log\d", "", true).unwrap()), ["log1.txt"]);
+        // 預設遮罩 `*.*` 不是合法的正則，仍代表所有檔案。
+        let result = search("*.*", r"^error \d+$", false).unwrap();
+        assert_eq!(names(&result), ["log1.txt", "notes.md"]);
+        assert_eq!(result.matches[0].line_number, Some(2));
+        assert_eq!(result.matches[0].line_preview.as_deref(), Some("error 42"));
+        assert_eq!(names(&search("", r"error \d", true).unwrap()).len(), 2);
+
+        for (mask, contains) in [("(", ""), ("", "[a")] {
+            let err = search(mask, contains, false).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 超過上限的單行分段比對時，行號不可因此增加。
+    #[test]
+    fn regex_line_numbers_survive_very_long_lines() {
+        let root = temp_dir("regex_long");
+        let mut data = vec![b'x'; REGEX_LINE_BYTES as usize * 2 + 10];
+        data.extend_from_slice(b"\nneedle\n");
+        let path = root.join("long.txt");
+        fs::write(&path, data).unwrap();
+        let regex = compile_regex("^needle$", true).unwrap();
+        let found = search_content_regex(&path, &regex, &AtomicBool::new(false)).unwrap();
+        assert_eq!(found, Some((2, "needle".to_string())));
         let _ = fs::remove_dir_all(&root);
     }
 

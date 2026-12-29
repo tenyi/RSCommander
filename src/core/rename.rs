@@ -5,6 +5,7 @@
 //! - `[N]` original name without extension (directories: full name)
 //! - `[E]` original extension without dot (directories: empty)
 //! - `[C]` counter, zero padded to `counter_digits`
+//! - `[YYYY]` `[MM]` `[DD]` `[hh]` `[nn]` `[ss]` local modification time
 //! - any other text is copied literally; unknown `[X]` tokens are kept.
 
 use std::collections::HashMap;
@@ -12,8 +13,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use super::config::DateFormat;
 use super::ops::{OpReport, validate_item_name};
-use super::platform::path_key;
+use super::platform::{format_local_datetime_with, path_key};
+use super::search::compile_regex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum CaseMode {
@@ -28,6 +31,8 @@ pub struct RenameRules {
     pub pattern: String,
     pub search: String,
     pub replace: String,
+    /// `search` 是正則表達式，`replace` 可用 `$1` 代表群組。
+    pub regex: bool,
     pub case_mode: CaseMode,
     pub prefix: String,
     pub suffix: String,
@@ -41,6 +46,7 @@ impl Default for RenameRules {
             pattern: "[N]".to_string(),
             search: String::new(),
             replace: String::new(),
+            regex: false,
             case_mode: CaseMode::Keep,
             prefix: String::new(),
             suffix: String::new(),
@@ -80,12 +86,62 @@ fn split_name(path: &Path) -> (String, String, bool) {
     }
 }
 
+/// 日期欄位與其在 `YYYY-MM-DD HH:MM:SS` 中的位置；分鐘用 `[nn]`，與月份 `[MM]` 區分。
+const DATE_TOKENS: [(&str, std::ops::Range<usize>); 6] = [
+    ("YYYY", 0..4),
+    ("MM", 5..7),
+    ("DD", 8..10),
+    ("HH", 11..13),
+    ("NN", 14..16),
+    ("SS", 17..19),
+];
+
+fn uses_date_tokens(pattern: &str) -> bool {
+    let upper = pattern.to_uppercase();
+    DATE_TOKENS
+        .iter()
+        .any(|(token, _)| upper.contains(&format!("[{token}]")))
+}
+
+/// 檔案的本地修改時間，格式為 `YYYY-MM-DD HH:MM:SS`。
+fn modified_text(path: &Path) -> Option<String> {
+    let modified = fs::symlink_metadata(path).ok()?.modified().ok()?;
+    let text = format_local_datetime_with(modified, DateFormat::WithSeconds);
+    (text.len() == 19).then_some(text)
+}
+
+/// 把 `$1` 改寫成 `${1}`；否則 `$1_x` 會被當成名為 `1_x` 的群組而變成空字串。
+fn brace_group_numbers(replace: &str) -> String {
+    let mut out = String::new();
+    let mut chars = replace.chars().peekable();
+    while let Some(ch) = chars.next() {
+        out.push(ch);
+        if ch != '$' {
+            continue;
+        }
+        if chars.peek() == Some(&'$') {
+            out.push('$');
+            chars.next();
+            continue;
+        }
+        let mut digits = String::new();
+        while let Some(digit) = chars.next_if(char::is_ascii_digit) {
+            digits.push(digit);
+        }
+        if !digits.is_empty() {
+            out.push_str(&format!("{{{digits}}}"));
+        }
+    }
+    out
+}
+
 fn expand_pattern(
     pattern: &str,
     original_base: &str,
     extension: &str,
     counter: u64,
     digits: usize,
+    modified: &str,
 ) -> String {
     let chars: Vec<char> = pattern.chars().collect();
     let mut out = String::new();
@@ -103,10 +159,15 @@ fn expand_pattern(
                     let width = digits.max(1);
                     out.push_str(&format!("{:0width$}", counter, width = width));
                 }
-                _ => {
-                    out.push('[');
-                    out.push_str(&token);
-                    out.push(']');
+                upper => {
+                    let date = DATE_TOKENS
+                        .iter()
+                        .find(|(name, _)| *name == upper)
+                        .and_then(|(_, range)| modified.get(range.clone()));
+                    match date {
+                        Some(part) => out.push_str(part),
+                        None => out.push_str(&format!("[{token}]")),
+                    }
                 }
             }
             i = close + 1;
@@ -138,6 +199,13 @@ pub fn build_rename_plan(
     let mut errors: Vec<String> = Vec::new();
     let mut plan: Vec<RenamePlanItem> = Vec::new();
     let mut seen: HashMap<String, String> = HashMap::new();
+    let regex = if rules.regex && !rules.search.is_empty() {
+        Some(compile_regex(&rules.search, true).map_err(|err| vec![err])?)
+    } else {
+        None
+    };
+    let regex_replace = brace_group_numbers(&rules.replace);
+    let needs_date = uses_date_tokens(&rules.pattern);
 
     for (index, source) in sources.iter().enumerate() {
         let (base, ext, _) = split_name(source);
@@ -146,8 +214,28 @@ pub fn build_rename_plan(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let counter = rules.counter_start.saturating_add(index as u64);
-        let expanded = expand_pattern(&rules.pattern, &base, &ext, counter, rules.counter_digits);
-        let replaced = if rules.search.is_empty() {
+        let modified = if needs_date {
+            let Some(text) = modified_text(source) else {
+                errors.push(tr!("{}: cannot read the modification time", old_name));
+                continue;
+            };
+            text
+        } else {
+            String::new()
+        };
+        let expanded = expand_pattern(
+            &rules.pattern,
+            &base,
+            &ext,
+            counter,
+            rules.counter_digits,
+            &modified,
+        );
+        let replaced = if let Some(regex) = &regex {
+            regex
+                .replace_all(&expanded, regex_replace.as_str())
+                .into_owned()
+        } else if rules.search.is_empty() {
             expanded
         } else {
             expanded.replace(&rules.search, &rules.replace)
@@ -390,6 +478,60 @@ mod tests {
         };
         let plan = build_rename_plan(&[file], &rules).unwrap();
         assert_eq!(plan[0].new_name, "pre-report_final-v1.TXT");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn regex_replace_supports_groups_and_reports_errors() {
+        let rules = |search: &str, replace: &str| RenameRules {
+            search: search.to_string(),
+            replace: replace.to_string(),
+            regex: true,
+            ..RenameRules::default()
+        };
+        let source = [PathBuf::from("/tmp/IMG_2026_07.jpg")];
+        for (search, replace, expected) in [
+            (r"IMG_(\d+)_(\d+)", "$2-$1", "07-2026.jpg"),
+            (r"IMG_(\d+)_(\d+)", "$1_x", "2026_x.jpg"),
+            (r"_(\d+)", "$$", "IMG$$.jpg"),
+            (r"img", "x", "IMG_2026_07.jpg"),
+            (r"(?i)img", "x", "x_2026_07.jpg"),
+        ] {
+            let plan = build_rename_plan(&source, &rules(search, replace)).unwrap();
+            assert_eq!(plan[0].new_name, expected, "{search} {replace}");
+        }
+        assert_eq!(
+            build_rename_plan(&source, &rules("(", ""))
+                .unwrap_err()
+                .len(),
+            1
+        );
+
+        let both = [PathBuf::from("/tmp/a1.txt"), PathBuf::from("/tmp/a2.txt")];
+        let errs = build_rename_plan(&both, &rules(r"\d", "")).unwrap_err();
+        assert!(errs[0].contains("collides"));
+    }
+
+    #[test]
+    fn date_tokens_use_local_modification_time() {
+        let root = temp_dir("date");
+        let file = root.join("a.txt");
+        fs::write(&file, "x").unwrap();
+        let time = crate::core::platform::local_datetime_to_system_time(2024, 7, 5, 13, 4, 9);
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(time.unwrap())
+            .unwrap();
+        let rules = RenameRules {
+            pattern: "[YYYY][MM][DD]_[hh][nn][ss]_[N][X]".to_string(),
+            ..RenameRules::default()
+        };
+        let plan = build_rename_plan(std::slice::from_ref(&file), &rules).unwrap();
+        assert_eq!(plan[0].new_name, "20240705_130409_a[X].txt");
+        fs::remove_file(&file).unwrap();
+        assert!(build_rename_plan(&[file], &rules).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 

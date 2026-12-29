@@ -13,7 +13,7 @@ use crate::app::{Outcome, error_red, resolve_typed_path, text_gray};
 use crate::core::format::{display_path, format_size};
 use crate::core::search::{
     AgeUnit, AttrFilter, AttrState, SearchMatch, SearchProgress, SearchQuery, SearchResult,
-    SizeUnit, parse_date_range, search_files,
+    SizeUnit, compile_regex, is_match_all_mask, parse_date_range, search_files,
 };
 use crate::skin::{self, Tone};
 
@@ -80,6 +80,8 @@ pub(crate) struct FinderDialog {
     pub(crate) root: String,
     pub(crate) mask: String,
     pub(crate) contains: String,
+    pub(crate) mask_regex: bool,
+    pub(crate) contains_regex: bool,
     pub(crate) case_sensitive: bool,
     pub(crate) include_subdirs: bool,
     pub(crate) advanced: FinderAdvanced,
@@ -116,6 +118,19 @@ fn parse_size_bound(text: &str, unit: SizeUnit, field_label: &str) -> Result<Opt
         .to_bytes(value)
         .ok_or_else(|| tr!("{} value is too large.", field_label))?;
     Ok(Some(bytes))
+}
+
+/// 已啟用的正則欄位若有語法錯誤，傳回錯誤訊息。
+fn regex_error(dialog: &FinderDialog) -> Option<String> {
+    let mask = dialog.mask.trim();
+    let check_mask = dialog.mask_regex && !is_match_all_mask(mask);
+    [
+        (check_mask, mask),
+        (dialog.contains_regex, dialog.contains.as_str()),
+    ]
+    .into_iter()
+    .filter(|(enabled, _)| *enabled)
+    .find_map(|(_, pattern)| compile_regex(pattern, dialog.case_sensitive).err())
 }
 
 /// 依 `FinderDialog` 欄位建構並驗證 `SearchQuery`。
@@ -185,14 +200,24 @@ fn build_finder_query(dialog: &FinderDialog) -> Result<SearchQuery, String> {
         AttrFilter::default()
     };
 
+    if let Some(err) = regex_error(dialog) {
+        return Err(err);
+    }
+
     Ok(SearchQuery {
         root,
+        mask_regex: dialog.mask_regex,
+        contains_regex: dialog.contains_regex,
         mask: if dialog.mask.trim().is_empty() {
             "*.*".to_string()
         } else {
             dialog.mask.trim().to_string()
         },
-        contains: dialog.contains.trim().to_string(),
+        contains: if dialog.contains_regex {
+            dialog.contains.clone()
+        } else {
+            dialog.contains.trim().to_string()
+        },
         case_sensitive: dialog.case_sensitive,
         include_subdirs: dialog.include_subdirs,
         max_results: 5000,
@@ -373,20 +398,30 @@ pub(crate) fn render_finder_dialog(ctx: &egui::Context, dialog: &mut FinderDialo
                             );
                             ui.end_row();
                             ui.label(tr!("File mask"));
-                            skin::field(
-                                ui,
-                                egui::TextEdit::singleline(&mut dialog.mask)
-                                    .desired_width(300.0)
-                                    .font(TextStyle::Monospace),
-                            );
+                            ui.horizontal(|ui| {
+                                skin::field(
+                                    ui,
+                                    egui::TextEdit::singleline(&mut dialog.mask)
+                                        .desired_width(300.0)
+                                        .font(TextStyle::Monospace),
+                                );
+                                ui.push_id("mask_regex", |ui| {
+                                    skin::checkbox(ui, &mut dialog.mask_regex, tr!("Regex"));
+                                });
+                            });
                             ui.end_row();
                             ui.label(tr!("Containing text"));
-                            skin::field(
-                                ui,
-                                egui::TextEdit::singleline(&mut dialog.contains)
-                                    .desired_width(420.0)
-                                    .font(TextStyle::Monospace),
-                            );
+                            ui.horizontal(|ui| {
+                                skin::field(
+                                    ui,
+                                    egui::TextEdit::singleline(&mut dialog.contains)
+                                        .desired_width(420.0)
+                                        .font(TextStyle::Monospace),
+                                );
+                                ui.push_id("contains_regex", |ui| {
+                                    skin::checkbox(ui, &mut dialog.contains_regex, tr!("Regex"));
+                                });
+                            });
                             ui.end_row();
                             ui.label(tr!("Options"));
                             ui.horizontal(|ui| {
@@ -403,6 +438,9 @@ pub(crate) fn render_finder_dialog(ctx: &egui::Context, dialog: &mut FinderDialo
                             });
                             ui.end_row();
                         });
+                    if let Some(err) = regex_error(dialog) {
+                        ui.label(RichText::new(err).monospace().small().color(error_red()));
+                    }
                 }
                 FinderTab::Advanced => {
                     let adv = &mut dialog.advanced;
