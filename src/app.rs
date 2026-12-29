@@ -3974,6 +3974,8 @@ impl App {
             contains: String::new(),
             mask_regex: false,
             contains_regex: false,
+            duplicates: false,
+            unreadable: 0,
             case_sensitive: false,
             include_subdirs: true,
             advanced: FinderAdvanced::default(),
@@ -4014,6 +4016,12 @@ impl App {
         self.active = panel;
         let show_hidden = self.show_hidden;
         let dirs_first = self.dirs_first;
+        if results.iter().any(|item| item.group.is_some()) {
+            // 面板會重新排序；依大小排列才能讓同一組重複檔相鄰。
+            let tab = self.panels[panel].active_tab_mut();
+            tab.sort_column = SortColumn::Size;
+            tab.sort_order = SortOrder::Descending;
+        }
         let count = self.panels[panel].active_tab_mut().set_search_feed(
             root,
             query_label,
@@ -12862,6 +12870,63 @@ mod tests {
             }
             _ => panic!("expected loaded zip image"),
         }
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finder_groups_duplicates_and_feeds_them_to_panel() {
+        let root = temp_root("duplicates_ui");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(left.join("sub")).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        for (name, data) in [
+            ("a.txt", "small"),
+            ("b.txt", "larger content"),
+            ("c.txt", "unique"),
+            ("sub/a2.txt", "small"),
+            ("sub/b2.txt", "larger content"),
+        ] {
+            std::fs::write(left.join(name), data).unwrap();
+        }
+        let mut harness = build_harness(&root, &left, &right);
+        harness.run_steps(2);
+        harness.state_mut().start_finder();
+        harness.run_steps(3);
+        harness
+            .get_by_label("Find duplicate files (same content)")
+            .click();
+        harness.run_steps(2);
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Search")
+            .click();
+        for _ in 0..200 {
+            harness.step();
+            if let Some(Modal::Finder(FinderDialog { finished: true, .. })) = harness.state().modal
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        harness.run_steps(2);
+        harness.get_by_label_contains("Found 2 duplicate group(s), 4 file(s)");
+        assert_eq!(harness.query_all_by_label_contains("#1  ").count(), 2);
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Feed to listbox")
+            .click();
+        harness.run_steps(3);
+        let names: Vec<String> = harness.state().panels[LEFT]
+            .active_tab()
+            .entries
+            .iter()
+            .filter(|e| e.is_selectable())
+            .map(|e| e.name.replace('\\', "/"))
+            .collect();
+        assert_eq!(names.len(), 4);
+        // 同一組相鄰：內容較大的一組在前。
+        assert!(names[..2].iter().all(|n| n.contains('b')), "{names:?}");
 
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
