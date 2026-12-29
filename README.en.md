@@ -4,9 +4,9 @@
 
 A **Rust** dual-pane file manager (clean-room implementation; supports Windows, macOS and Linux).
 
-## Status: 0.15.1 (builds and runs on Windows / macOS / Linux; tests for this version pass on Windows, macOS and Linux not yet re-run)
+## Status: 0.16.0 (built and tested automatically on Windows, macOS and Linux)
 
-> Features added after 0.15.1 (tar family archives, regular expressions, custom toolbar buttons, duplicate search, archive testing and others) have been tested on macOS only so far.
+> Most new features in 0.16.0 have been tried by hand on macOS only; Windows and Linux have automated test coverage only.
 
 ### Core browsing and view modes
 - **Dual panes**: left / right panes, draggable divider, adjustable split ratio in Settings (20%–80%), highlighted active pane, `Tab` to switch.
@@ -239,7 +239,7 @@ src/
 - A compressed tar has no index: viewing (F3) a file inside a large one decodes from the start, and the window does not respond meanwhile.
 - When verifying after a copy, the operating system may return cached data, so not every disk write error can be detected.
 - Compare by content: text line diff is capped at 4 MiB; comparisons involving an archive entry are limited to 64 MiB per file. Compare file lists checks only size and modification time and skips symlinks; with subfolders it marks whole folders, so review the conflict list when copying. Synchronize directories skips symlinks, and deletion is permanent with no undo when the Recycle Bin / Trash option is off.
-- The built-in editor has no Save As or word wrap, searches cannot span lines, and files are limited to 100 MB. Lines over 2 KB are not highlighted. It has only been tested on macOS so far.
+- The built-in editor has no Save As or word wrap, searches cannot span lines, and files are limited to 100 MB. Lines over 2 KB are not highlighted. It has been tried by hand on macOS only so far.
 - Not yet implemented: importing other `wincmd.ini` settings (only the directory hotlist is supported, via Directory Hotlist > Manage). WLX / WCX / WFX / WDX plugins and native shell icons are not supported.
 
 ## License and contributing
