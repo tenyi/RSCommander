@@ -1,47 +1,65 @@
-# Handoff：大量檔案效能，實體機測試
+# Handoff：大量檔案效能，Windows 實體機測試
 
-分支：`perf/panel-large-dirs`（尚未合併回 `main`）
+分支：`perf/background-listing`（已包含 `perf/panel-large-dirs`；兩者都尚未合併回 `main`）
 
 ## 目前狀態
 
-已完成（在 Windows VM 與實體 Mac 上驗證）：
+已完成：
 
-- `src/panel.rs`：快取選取大小（`selected_bytes()`），選取、清單或資料夾大小改變時才重算。
-- `src/panel.rs`：切換排序只重排現有清單，不再重新讀取資料夾；磁碟上的新變動由背景監看更新。
-- `src/app.rs`：清空選取改用 `deselect_all()`，讓快取一併清除。
-- `examples/perf.rs`：效能量測工具。
+- `perf/panel-large-dirs`（在 Windows VM 與實體 Mac 上驗證）
+  - 快取選取大小（`selected_bytes()`），選取、清單或資料夾大小改變時才重算。
+  - 切換排序只重排現有清單，不再重新讀取資料夾。
+  - `examples/perf.rs`：效能量測工具。
+- `perf/background-listing`（只在實體 Mac 上驗證）
+  - 重新整理與開啟資料夾改為背景讀取。UI 最多先等 30 ms（`LISTING_GRACE`），讀完前保留原清單。
+  - 切換資料夾途中的按鍵，先等新清單載入才作用。
 
-`cargo fmt --check`、`cargo clippy --all-targets`、`cargo test`（436 項）皆通過。
+macOS 上 `cargo fmt --check`、`cargo clippy --all-targets`、`cargo test`（445 項）皆通過。
 
-尚未驗證：
-
-- 有實體 GPU 的 Windows 與 Linux 電腦。
-- `examples/perf.rs` 在 Linux 的編譯（macOS 已可編譯與執行）。
-- 下方的手動確認清單。
-
-## 在實體機測試
+## 待辦：在 Windows 實體機測試
 
 ```powershell
 git fetch
-git switch perf/panel-large-dirs
-cargo run --release --example perf -- target/perf-physical.txt
+git switch perf/background-listing
+git pull
+cargo clippy --all-targets
+cargo test
+cargo run --release --example perf -- target/perf-windows.txt
 ```
 
-- 首次編譯需要數分鐘；量測本身約 1.5 分鐘。
+自動檢查：
+
+- [ ] `cargo clippy --all-targets` 零警告。
+- [ ] `cargo test` 全部通過。
+- [ ] 量測結果的 `adapter` 是實體顯示卡，不是 `Basic Render Driver`。
+- [ ] 10 萬檔 `refresh (F2)` 最慢一幀接近 30 ms（改為背景讀取前，VM 約 295 ms）。
+- [ ] 量測跑兩次，數字接近；結果補到本文件。
+
+手動確認（`cargo run --release`，開啟 `%TEMP%\rscommander_perf\files_100000`）：
+
+- [ ] 按 F2 時畫面不卡，游標與選取不變。
+- [ ] 開啟資料夾時先保留原清單，狀態列顯示「正在讀取資料夾」，讀完才切換。
+- [ ] 上一層、上一頁、下一頁的位置正確；回上一層時游標停在剛離開的資料夾。
+- [ ] 開啟途中立刻按方向鍵或 Enter，按鍵作用在新清單上。
+- [ ] 在檔案總管新增或刪除檔案後，清單會自動更新。
+- [ ] 全選後捲動順暢，狀態列的選取大小正確。
+- [ ] 勾選、取消、反選後，選取大小立即更新。
+- [ ] 切換各欄排序，游標停在同一個檔案、選取不變。
+- [ ] 就地改名後，游標停在新名稱上。
+- [ ] 壓縮檔、遠端與搜尋結果清單的排序正確。
+
+通過後的合併順序：先 `perf/panel-large-dirs`，再 `perf/background-listing`。
+
+其他尚未驗證：Linux 的編譯與測試。
+
+量測注意事項：
+
+- 首次編譯需要數分鐘；量測本身約 1 至 1.5 分鐘。
 - 期間會自動開啟多個視窗，請勿操作或最小化，並先關閉其他吃 CPU 的程式。
 - 螢幕必須全程開啟且未鎖定，否則繪圖數字無效（`vsync` 間隔約 1 ms，或出現很長的間隔）。
   macOS 請在執行檔前加上 `caffeinate -d -u -t 300`。
-- 建議跑兩次，數字接近才採信。
-- 不讀寫使用者的設定。測試檔案（約 430 MB）在系統暫存目錄的 `rscommander_perf`，測完可整個刪除。
+- 不讀寫使用者的設定。測試檔案在系統暫存目錄的 `rscommander_perf`（Windows 約 430 MB），測完可整個刪除。
 - 只測 10 萬檔：在結果檔後面加上 `100000`。
-
-請另外手動確認：
-
-- [ ] 10 萬檔資料夾全選後捲動順暢，狀態列的選取大小正確。
-- [ ] 勾選、取消、反選後，選取大小立即更新。
-- [ ] 切換各欄排序，游標停在同一個檔案、選取不變。
-- [ ] 壓縮檔、遠端與搜尋結果清單的排序正確。
-- [ ] 在外部新增檔案後，清單會自動更新。
 
 ## VM 基準
 
@@ -72,6 +90,7 @@ Defender 即時保護關閉。
 
 10 執行緒、16 GB、macOS、Metal（`Apple M1 Pro`，IntegratedGpu），2026-12-29，commit `a3e32d2`。
 只有修正後的數字；沒有在這台電腦量修正前的版本。
+以下是改為背景讀取之前的數字；之後的重新整理數字見「後續可做」第 1 項。
 
 10 萬檔（兩次有效量測，`novsync`）：
 
