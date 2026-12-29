@@ -1939,7 +1939,7 @@ fn render_settings_tools_tab(
         settings_checkbox_row(
             ui,
             &mut prefs.quick_view_markdown,
-            tr!("Render Markdown & Mermaid diagrams in Quick View"),
+            tr!("Show Markdown, Mermaid and HTML files as formatted pages"),
         );
         settings_row_separator(ui, palette);
         settings_row(ui, tr!("Max preview size:"), |ui| {

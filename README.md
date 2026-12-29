@@ -53,8 +53,8 @@
 - **安全防護**：所有封存解壓均強制執行 zip-slip 路徑正規化檢查、禁止穿越既有 symlink 父目錄與宣告大小上限檢查；寫入封存先寫暫存檔再原子替換，取消或失敗不破壞既有檔案。
 
 ### 獨立 Lister 視窗與 Quick View（F3 / Ctrl+Y）
-- **獨立 Lister 視窗（F3）**：以原生多視窗開啟非阻斷式檢視器（最多 16 個，同檔案聚焦重載），支援 **Preview**（圖片（含 SVG、TIFF、ICO）／Markdown＋Mermaid 圖表，深淺色同步）／**Text**（虛擬化換行、即時搜尋 `Find` / `Aa` / `Prev` / `Next`、手動選擇編碼）／**Hex**（前 64 KiB）即時切換、Reload 與「跟隨游標（Follow cursor）」。
-- **內嵌 Quick View（Ctrl+Y）**：在另一面板即時預覽文字、圖片、Markdown＋Mermaid、資料夾與封存檔摘要，頂部提供 `Pop out` 一鍵彈出為獨立跟隨視窗。
+- **獨立 Lister 視窗（F3）**：以原生多視窗開啟非阻斷式檢視器（最多 16 個，同檔案聚焦重載），支援 **Preview**（圖片（含 SVG、TIFF、ICO）／Markdown＋Mermaid 圖表／HTML 閱讀內容，深淺色同步）／**Text**（虛擬化換行、即時搜尋 `Find` / `Aa` / `Prev` / `Next`、手動選擇編碼）／**Hex**（前 64 KiB）即時切換、Reload 與「跟隨游標（Follow cursor）」。
+- **內嵌 Quick View（Ctrl+Y）**：在另一面板即時預覽文字、圖片、Markdown＋Mermaid、HTML、資料夾與封存檔摘要，頂部提供 `Pop out` 一鍵彈出為獨立跟隨視窗。
 - **文件預覽（Quick View 與 Lister 共用）**：PDF（逐頁繪製、縮放）、Excel／ODS（`xlsx`/`xlsm`/`xlsb`/`xls`/`ods`，工作表分頁與格線）、Word（`docx`）與 PowerPoint（`pptx`，只列出文字、表格與圖片）。背景載入，不需要安裝 Office 或其他程式；Lister 的 Text 模式可搜尋擷取出的文字。
 
 ### 內建編輯器（F4）
@@ -138,7 +138,7 @@ cargo build --release --offline
 .\target\release\rscommander.exe /L=D:\Work /R=D:\Data
 ```
 
-> 圖形後端使用 `wgpu`。主要第三方套件：`eframe` / `egui_extras`、`egui_commonmark`、`fermaid` / `resvg`、`zip`、`flate2`、`sevenz-rust2`、`zstd`、`tar`、`bzip2`、`lzma-rust2`、`regex`、`syntect`、`suppaftp`、`russh` / `russh-sftp`、`webpki-roots`、`image`、`encoding_rs`、`chardetng`、`unicode-normalization`、`sha2`、`md-5`；測試使用 `egui_kittest`。
+> 圖形後端使用 `wgpu`。主要第三方套件：`eframe` / `egui_extras`、`egui_commonmark`、`html5ever`、`fermaid` / `resvg`、`zip`、`flate2`、`sevenz-rust2`、`zstd`、`tar`、`bzip2`、`lzma-rust2`、`regex`、`syntect`、`suppaftp`、`russh` / `russh-sftp`、`webpki-roots`、`image`、`encoding_rs`、`chardetng`、`unicode-normalization`、`sha2`、`md-5`；測試使用 `egui_kittest`。
 
 ## 常用快捷鍵（Total Commander 方案；macOS 預設另附 `Cmd` 鍵，可於設定切換）
 
@@ -203,6 +203,7 @@ src/
   docview/          PDF、試算表、Word／PowerPoint 文件預覽（背景載入）
   transfer_queue.rs 背景作業佇列（FIFO、暫停／恢復、調序、取消、重試、歷史紀錄）
   viewer.rs         檔案安全讀取、行索引、Unicode 安全搜尋與 Hex 載入
+  htmlview.rs       HTML 轉成 Markdown 供閱讀檢視
   mdview.rs         Markdown 渲染與 Mermaid 圖表點陣化
   settings_ui.rs    macOS 風格七大分頁設定介面與 AppPrefs
   context_menu.rs   檔案列、路徑列、分頁列與空白區域右鍵選單
@@ -252,6 +253,7 @@ src/
 - 大型壓縮 tar 沒有索引，檢視（F3）其中的檔案時須從頭解碼；解碼在背景進行，完成前顯示「正在載入預覽」。
 - 複製後驗證時作業系統可能從快取讀回資料，無法保證偵測到所有磁碟寫入錯誤。
 - Compare by content 文字逐行 diff 上限 4 MiB，與封存檔內項目比對時單檔上限 64 MiB；Compare file lists 只看檔案大小與修改時間並略過 symlink，含子資料夾時標記整個資料夾，複製時請留意衝突清單；Synchronize directories 略過 symlink 並顯示略過數量，取消「移至資源回收筒／垃圾桶」選項時為永久刪除無 undo。
+- HTML 檢視只供閱讀內容：不還原網頁外觀，不執行腳本，也不載入圖片等外部資源；連結只顯示、不能點擊。需要完整畫面時，在 F3 檢視器按「用瀏覽器開啟」。
 - 內建編輯器沒有另存新檔與自動換行，搜尋無法跨行，檔案上限 100 MB；超過 2 KB 的長行不上色。目前只在 macOS 實際操作過。
 - 尚未實作：`wincmd.ini` 其他設定匯入（目前只支援目錄熱清單）。不支援 WLX / WCX / WFX / WDX 外掛與原生 Shell 圖示。
 

@@ -114,6 +114,7 @@ use crate::lister::{
     MAX_LISTER_WINDOWS, ViewerRenderOpts, is_image_extension, load_image_texture,
     quick_view_identity, read_image_file_bytes,
 };
+use crate::mdview::Markup;
 use crate::menu::{AppAction, MenuEntry};
 use crate::menubar;
 use crate::panel::{ArchiveLocation, ListingContext, Panel, RemoteLocation, Tab, fallback_dir};
@@ -128,7 +129,7 @@ use crate::transfer_queue::{
 };
 #[cfg(feature = "update-check")]
 use crate::updates::{DownloadEvent, RELEASES_URL, UpdatePoll, UpdateState, now_unix_secs};
-use crate::viewer::{ViewerContent, content_from_bytes, load_viewer_with_limit};
+use crate::viewer::{ViewerContent, content_from_bytes, load_file_prefix};
 
 #[cfg(test)]
 use fake_clipboard::{clipboard_clear, clipboard_read_paths, clipboard_write_paths};
@@ -10346,29 +10347,33 @@ fn build_quick_preview(
         };
     }
 
-    let content = if let Some(arch) = &tab.archive {
+    let read = if let Some(arch) = &tab.archive {
         match inner_path_from_entry(&arch.zip_path, &entry.path) {
-            Some(inner) => match read_archive_entry(
+            Some(inner) => read_archive_entry(
                 &arch.zip_path,
                 &inner,
                 Some(max_text_bytes.max(64 * 1024) as u64),
-            ) {
-                Ok(data) => content_from_bytes(data.bytes, data.size),
-                Err(err) => ViewerContent::Message(tr!("Cannot read archive entry: {}", err)),
-            },
-            None => ViewerContent::Message(tr!("Cannot resolve archive entry.").to_string()),
+            )
+            .map(|data| (data.bytes, data.size))
+            .map_err(|err| tr!("Cannot read archive entry: {}", err)),
+            None => Err(tr!("Cannot resolve archive entry.").to_string()),
         }
     } else {
-        load_viewer_with_limit(&entry.path, max_text_bytes)
+        load_file_prefix(&entry.path, max_text_bytes).map(|loaded| (loaded.bytes, loaded.file_size))
+    };
+    let markup = Markup::from_name(&entry.name);
+    let content = match read {
+        Ok((bytes, size)) => {
+            let encoding = markup.and_then(|markup| markup.encoding(&bytes));
+            content_from_bytes(bytes, size, encoding)
+        }
+        Err(err) => ViewerContent::Message(err),
     };
     if render_markdown
         && let ViewerContent::Text { text, .. } = &content
-        && crate::mdview::is_markdown_extension(&entry.name)
+        && let Some(markup) = markup
     {
-        return (
-            key,
-            QuickPreview::Markdown(crate::mdview::MarkdownView::build(ctx, text)),
-        );
+        return (key, QuickPreview::Markdown(markup.view(ctx, text)));
     }
     (key, QuickPreview::Content(content))
 }
@@ -15843,6 +15848,59 @@ mod tests {
         app.panels[LEFT].active_tab_mut().set_cursor(0);
         wait(&mut harness);
         assert!(!harness.state().panels[LEFT].active_tab().is_archive());
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// F3 與 Quick View 以排版後的內容顯示網頁；Text 模式仍是原始碼。
+    #[test]
+    fn html_pages_open_as_formatted_text() {
+        use crate::lister::{ListerDoc, ListerMode};
+
+        let root = temp_root("html_view");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let page = "<meta charset=windows-1252><h1>Café</h1><script>bad()</script>\
+                    <table><tr><th>Name<th>Count<tr><td>Apple<td>3</table>";
+        let (bytes, ..) = encoding_rs::WINDOWS_1252.encode(page);
+        std::fs::write(left.join("page.html"), &bytes).unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        let tab = harness.state_mut().panels[LEFT].active_tab_mut();
+        let index = tab.entries.iter().position(|e| e.name == "page.html");
+        tab.set_cursor(index.unwrap());
+        harness.key_press(Key::F3);
+        for _ in 0..3 {
+            harness.step();
+        }
+        for text in ["Café", "Name", "Count", "Apple", "Open in browser"] {
+            harness.get_by_label(text);
+        }
+        {
+            let mut window = harness.state().lister_windows[0].lock();
+            assert_eq!(window.mode, ListerMode::Preview);
+            let ListerDoc::Loaded(loaded) = &window.doc else {
+                panic!("expected loaded page");
+            };
+            let text = loaded.text.as_ref().unwrap();
+            assert_eq!((text.text.as_str(), text.encoding), (page, "windows-1252"));
+            window.mode = ListerMode::Text;
+        }
+        harness.step();
+        assert!(harness.query_by_label_contains("bad()").is_some());
+
+        harness.state_mut().lister_windows.clear();
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::Y);
+        for _ in 0..3 {
+            harness.step();
+        }
+        let quick_view = harness.state().quick_view.as_ref().unwrap();
+        assert!(matches!(quick_view.preview, QuickPreview::Markdown(_)));
+        harness.get_by_label("Apple");
 
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);

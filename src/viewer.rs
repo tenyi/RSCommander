@@ -80,7 +80,7 @@ pub fn load_file_prefix(path: &Path, max_bytes: usize) -> Result<LoadedPrefix, S
 /// 依指定位元組上限讀取檔案供 F3 檢視器／Quick View 顯示。
 pub fn load_viewer_with_limit(path: &Path, max_bytes: usize) -> ViewerContent {
     match load_file_prefix(path, max_bytes) {
-        Ok(loaded) => content_from_bytes(loaded.bytes, loaded.file_size),
+        Ok(loaded) => content_from_bytes(loaded.bytes, loaded.file_size, None),
         Err(msg) => ViewerContent::Message(msg),
     }
 }
@@ -153,7 +153,12 @@ pub fn decode_text_as(buffer: &[u8], file_size: u64, encoding: &'static Encoding
 
 /// Build viewer content from a prefix of a file's bytes. `file_size` is the
 /// full uncompressed/file size and is used to detect truncation.
-pub fn content_from_bytes(buffer: Vec<u8>, file_size: u64) -> ViewerContent {
+/// `encoding` is `None` to use the default decoding.
+pub fn content_from_bytes(
+    buffer: Vec<u8>,
+    file_size: u64,
+    encoding: Option<&'static Encoding>,
+) -> ViewerContent {
     if buffer.is_empty() && file_size == 0 {
         return ViewerContent::Empty;
     }
@@ -170,7 +175,10 @@ pub fn content_from_bytes(buffer: Vec<u8>, file_size: u64) -> ViewerContent {
         };
     }
 
-    let decoded = decode_text_bytes(&buffer, file_size);
+    let decoded = match encoding {
+        Some(encoding) => decode_text_as(&buffer, file_size, encoding),
+        None => decode_text_bytes(&buffer, file_size),
+    };
     ViewerContent::Text {
         text: decoded.text,
         encoding: decoded.encoding,
