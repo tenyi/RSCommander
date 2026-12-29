@@ -7,6 +7,9 @@ use std::sync::OnceLock;
 
 use eframe::egui::{self, Color32, RichText};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
+use encoding_rs::Encoding;
+
+use crate::htmlview::{html_to_markdown, is_html_extension, page_encoding};
 
 /// Body text size in the preview, in points.
 const BODY_FONT_SIZE: f32 = 15.0;
@@ -17,6 +20,43 @@ pub fn is_markdown_extension(name: &str) -> bool {
         .map(|e| e.to_string_lossy().to_lowercase())
         .unwrap_or_default();
     matches!(ext.as_str(), "md" | "markdown" | "mdown" | "mkd")
+}
+
+/// Markup that the viewers can show as a formatted page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Markup {
+    Markdown,
+    Html,
+}
+
+impl Markup {
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        if is_markdown_extension(name) {
+            Some(Self::Markdown)
+        } else {
+            is_html_extension(name).then_some(Self::Html)
+        }
+    }
+
+    pub(crate) fn view(self, ctx: &egui::Context, text: &str) -> MarkdownView {
+        match self {
+            Self::Markdown => MarkdownView::build(ctx, text),
+            Self::Html => MarkdownView::from_blocks(
+                html_to_markdown(text)
+                    .into_iter()
+                    .map(Block::Markdown)
+                    .collect(),
+            ),
+        }
+    }
+
+    /// Encoding declared by or guessed for the page; `None` keeps the default decoding.
+    pub(crate) fn encoding(self, bytes: &[u8]) -> Option<&'static Encoding> {
+        match self {
+            Self::Markdown => None,
+            Self::Html => page_encoding(bytes),
+        }
+    }
 }
 
 /// A piece of the document: Markdown text or the source of a Mermaid diagram.
@@ -103,6 +143,9 @@ enum Block {
 
 pub struct MarkdownView {
     blocks: Vec<Block>,
+    /// Height of each block at `layout_width`, once it has been laid out.
+    heights: Vec<Option<f32>>,
+    layout_width: f32,
     cache: CommonMarkCache,
 }
 
@@ -140,8 +183,14 @@ impl MarkdownView {
                 },
             })
             .collect();
+        Self::from_blocks(blocks)
+    }
+
+    fn from_blocks(blocks: Vec<Block>) -> Self {
         Self {
+            heights: vec![None; blocks.len()],
             blocks,
+            layout_width: 0.0,
             cache: CommonMarkCache::default(),
         }
     }
@@ -174,11 +223,24 @@ impl MarkdownView {
     }
 
     fn blocks_ui(&mut self, ui: &mut egui::Ui) {
+        if self.layout_width != ui.available_width() {
+            self.layout_width = ui.available_width();
+            self.heights.fill(None);
+        }
         for (i, block) in self.blocks.iter().enumerate() {
             if i > 0 {
                 ui.add_space(8.0);
             }
-            ui.push_id(i, |ui| match block {
+            // Laying out a long page on every frame makes scrolling slow.
+            if let Some(height) = self.heights[i] {
+                let size = egui::vec2(self.layout_width, height);
+                let rect = egui::Rect::from_min_size(ui.cursor().min, size);
+                if !ui.is_rect_visible(rect) {
+                    ui.allocate_space(size);
+                    continue;
+                }
+            }
+            let response = ui.push_id(i, |ui| match block {
                 Block::Markdown(md) => {
                     CommonMarkViewer::new().show(ui, &mut self.cache, md);
                 }
@@ -197,6 +259,7 @@ impl MarkdownView {
                     );
                 }
             });
+            self.heights[i] = Some(response.response.rect.height());
         }
     }
 }
@@ -295,6 +358,24 @@ mod tests {
         assert!(is_markdown_extension("README.md"));
         assert!(is_markdown_extension("a.MARKDOWN"));
         assert!(!is_markdown_extension("a.txt"));
+    }
+
+    /// Blocks outside the visible area keep their height, so the page length does not change.
+    #[test]
+    fn hidden_blocks_are_skipped_without_changing_the_layout() {
+        let page = "<h2>Title</h2><p>Some text</p><ul><li>a<li>b</ul>".repeat(2_000);
+        let view = std::cell::RefCell::new(Markup::Html.view(&egui::Context::default(), &page));
+        let mut harness = egui_kittest::Harness::new_ui(|ui| view.borrow_mut().ui(ui, 400.0));
+        harness.step();
+        let heights = view.borrow().heights.clone();
+        assert!(heights.len() > 10 && heights.iter().all(|height| height.is_some()));
+        // Skipped blocks are not laid out again, so a wrong height stays.
+        let last = heights.len() - 1;
+        view.borrow_mut().heights[last] = Some(1.0);
+        harness.step();
+        let view = view.borrow();
+        assert_eq!(view.heights[..last], heights[..last]);
+        assert_eq!(view.heights[last], Some(1.0));
     }
 
     #[test]

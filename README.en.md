@@ -53,8 +53,8 @@ A **Rust** dual-pane file manager (clean-room implementation; supports Windows, 
 - **Safety**: every archive extraction enforces zip-slip path normalization, refuses to traverse existing symlinked parent directories, and checks declared size limits. Archives are written to a temporary file first and then atomically replaced, so cancelling or failing never damages existing files.
 
 ### Standalone Lister window and Quick View (F3 / Ctrl+Y)
-- **Standalone Lister window (F3)**: opens a non-blocking viewer in a native window (up to 16; the same file refocuses and reloads). Switch live between **Preview** (images including SVG, TIFF and ICO / Markdown + Mermaid diagrams, synced with light / dark theme), **Text** (virtualized word wrap, live search with `Find` / `Aa` / `Prev` / `Next`, manual encoding choice) and **Hex** (first 64 KiB). Includes Reload and "Follow cursor".
-- **Inline Quick View (`Ctrl+Y`)**: instantly previews text, images, Markdown + Mermaid, folders and archive summaries in the other pane. The `Pop out` button at the top turns it into a standalone follow-cursor window.
+- **Standalone Lister window (F3)**: opens a non-blocking viewer in a native window (up to 16; the same file refocuses and reloads). Switch live between **Preview** (images including SVG, TIFF and ICO / Markdown + Mermaid diagrams / readable HTML, synced with light / dark theme), **Text** (virtualized word wrap, live search with `Find` / `Aa` / `Prev` / `Next`, manual encoding choice) and **Hex** (first 64 KiB). Includes Reload and "Follow cursor".
+- **Inline Quick View (`Ctrl+Y`)**: instantly previews text, images, Markdown + Mermaid, HTML, folders and archive summaries in the other pane. The `Pop out` button at the top turns it into a standalone follow-cursor window.
 - **Document preview (Quick View and Lister)**: PDF (page rendering, zoom), Excel / ODS (`xlsx`/`xlsm`/`xlsb`/`xls`/`ods`, sheet tabs and grid), Word (`docx`) and PowerPoint (`pptx`, text, tables and pictures only). Loads in the background and needs no Office or other program; the Lister Text mode searches the extracted text.
 
 ### Built-in editor (F4)
@@ -127,7 +127,7 @@ cargo build --release --offline
 .\target\release\rscommander.exe /L=D:\Work /R=D:\Data
 ```
 
-> The graphics backend is `wgpu`. Main third-party crates: `eframe` / `egui_extras`, `egui_commonmark`, `fermaid` / `resvg`, `zip`, `flate2`, `sevenz-rust2`, `zstd`, `tar`, `bzip2`, `lzma-rust2`, `regex`, `syntect`, `suppaftp`, `russh` / `russh-sftp`, `webpki-roots`, `image`, `encoding_rs`, `chardetng`, `unicode-normalization`, `sha2`, `md-5`; tests use `egui_kittest`.
+> The graphics backend is `wgpu`. Main third-party crates: `eframe` / `egui_extras`, `egui_commonmark`, `html5ever`, `fermaid` / `resvg`, `zip`, `flate2`, `sevenz-rust2`, `zstd`, `tar`, `bzip2`, `lzma-rust2`, `regex`, `syntect`, `suppaftp`, `russh` / `russh-sftp`, `webpki-roots`, `image`, `encoding_rs`, `chardetng`, `unicode-normalization`, `sha2`, `md-5`; tests use `egui_kittest`.
 
 ## Common shortcuts (Total Commander scheme; macOS also gets `Cmd` keys by default, switchable in Settings)
 
@@ -191,6 +191,7 @@ src/
   docview/          PDF, spreadsheet, Word / PowerPoint document preview (background loading)
   transfer_queue.rs background job queue (FIFO, pause / resume, reorder, cancel, retry, history)
   viewer.rs         safe file reading, line index, Unicode-safe search and Hex loading
+  htmlview.rs       Converts HTML to Markdown for reading
   mdview.rs         Markdown rendering and Mermaid diagram rasterization
   settings_ui.rs    macOS-style seven-tab settings UI and AppPrefs
   context_menu.rs   context menus for file rows, path bar, tab bar and empty areas
@@ -239,6 +240,7 @@ src/
 - A compressed tar has no index: viewing (F3) a file inside a large one decodes from the start. This runs in the background and the viewer shows a loading message until it finishes.
 - When verifying after a copy, the operating system may return cached data, so not every disk write error can be detected.
 - Compare by content: text line diff is capped at 4 MiB; comparisons involving an archive entry are limited to 64 MiB per file. Compare file lists checks only size and modification time and skips symlinks; with subfolders it marks whole folders, so review the conflict list when copying. Synchronize directories skips symlinks, and deletion is permanent with no undo when the Recycle Bin / Trash option is off.
+- The HTML view is for reading only: it does not reproduce the page design, run scripts or load images and other external resources, and links cannot be clicked. For the full page, use "Open in browser" in the F3 viewer.
 - The built-in editor has no Save As or word wrap, searches cannot span lines, and files are limited to 100 MB. Lines over 2 KB are not highlighted. It has been tried by hand on macOS only so far.
 - Not yet implemented: importing other `wincmd.ini` settings (only the directory hotlist is supported, via Directory Hotlist > Manage). WLX / WCX / WFX / WDX plugins and native shell icons are not supported.
 

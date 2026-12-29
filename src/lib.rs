@@ -15,6 +15,7 @@ pub mod core;
 pub(crate) mod dialogs;
 pub(crate) mod docview;
 pub mod editor;
+pub(crate) mod htmlview;
 pub mod icons;
 pub mod keymap;
 pub(crate) mod lister;

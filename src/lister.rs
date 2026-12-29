@@ -27,9 +27,9 @@ use crate::core::archive::{
 };
 use crate::core::entry::FileEntry;
 use crate::core::format::{display_path, format_size};
-use crate::core::platform::same_path;
+use crate::core::platform::{open_file, same_path};
 use crate::docview::{DocView, is_document_extension, loading_ui};
-use crate::mdview::{MarkdownView, is_markdown_extension, render_svg};
+use crate::mdview::{MarkdownView, Markup, render_svg};
 use crate::panel::Tab;
 use crate::settings_ui::AppPrefs;
 use crate::skin::{self, Tone};
@@ -413,7 +413,8 @@ pub(crate) struct LoadedDoc {
     /// 原始前綴位元組（圖片解碼後僅保留前 `MAX_HEX_BYTES` 節省記憶體）。
     bytes: Vec<u8>,
     file_size: u64,
-    is_markdown: bool,
+    /// 可顯示為排版後頁面的標記格式。
+    markup: Option<Markup>,
     is_image: bool,
     pub(crate) text: Option<TextCache>,
     pub(crate) hex: Option<HexCache>,
@@ -785,7 +786,8 @@ impl ListerWindow {
                     loaded.text = Some(build_text_cache(
                         &loaded.bytes,
                         loaded.file_size,
-                        self.encoding,
+                        self.encoding
+                            .or_else(|| loaded.markup.and_then(|m| m.encoding(&loaded.bytes))),
                     ));
                 }
             }
@@ -795,12 +797,12 @@ impl ListerWindow {
                 }
             }
             ListerMode::Preview => {
-                if loaded.is_markdown {
+                if let Some(markup) = loaded.markup {
                     if loaded.text.is_none() {
                         loaded.text = Some(build_text_cache(
                             &loaded.bytes,
                             loaded.file_size,
-                            self.encoding,
+                            self.encoding.or_else(|| markup.encoding(&loaded.bytes)),
                         ));
                     }
                     let needs_rebuild = loaded
@@ -809,7 +811,7 @@ impl ListerWindow {
                         .is_none_or(|cache| cache.dark_mode != dark_mode);
                     if needs_rebuild && let Some(text_cache) = loaded.text.as_ref() {
                         loaded.markdown = Some(MarkdownCache {
-                            view: MarkdownView::build(ctx, &text_cache.text),
+                            view: markup.view(ctx, &text_cache.text),
                             dark_mode,
                         });
                     }
@@ -966,7 +968,7 @@ impl ListerWindow {
         let is_loaded = matches!(self.doc, ListerDoc::Loaded(_));
         let has_preview = matches!(
             &self.doc,
-            ListerDoc::Loaded(loaded) if loaded.is_image || loaded.is_markdown || loaded.document.is_some()
+            ListerDoc::Loaded(loaded) if loaded.is_image || loaded.markup.is_some() || loaded.document.is_some()
         );
 
         // 原生獨立視窗直接處理視窗專屬快捷鍵（EmbeddedWindow 避免與主視窗快捷鍵衝突）。
@@ -1171,6 +1173,20 @@ impl ListerWindow {
                             } else {
                                 self.title = format_lister_title(&self.source, false);
                             }
+                        }
+
+                        // 封存檔內與遠端的檔案沒有可以交給瀏覽器的本機路徑。
+                        if matches!(&self.doc, ListerDoc::Loaded(loaded) if loaded.markup == Some(Markup::Html))
+                            && let ListerSource::File(path) = &self.source
+                            && skin::button(ui, tr!("Open in browser"))
+                                .on_hover_text(tr!(
+                                    "Open with the default application. The browser runs scripts and loads external content."
+                                ))
+                                .clicked()
+                            && let Err(err) = open_file(path)
+                            && let ListerDoc::Loaded(loaded) = &mut self.doc
+                        {
+                            loaded.notice = Some(tr!("Cannot open: {}", err));
                         }
 
                         if !matches!(self.source, ListerSource::Snapshot { .. })
@@ -1439,11 +1455,15 @@ impl ListerWindow {
                     } else if let Some(t) = &loaded.text {
                         StatusSummary {
                             left,
-                            right: tr!(
-                                "Markdown | {} | {} line(s)",
-                                format_size(loaded.file_size),
-                                t.lines.len()
-                            ),
+                            right: if loaded.markup == Some(Markup::Html) {
+                                format!("HTML | {} | {}", t.encoding, format_size(loaded.file_size))
+                            } else {
+                                tr!(
+                                    "Markdown | {} | {} line(s)",
+                                    format_size(loaded.file_size),
+                                    t.lines.len()
+                                )
+                            },
                             truncated: t.truncated,
                         }
                     } else {
@@ -1875,7 +1895,7 @@ fn build_image_doc(
         ListerDoc::Loaded(Box::new(LoadedDoc {
             bytes,
             file_size,
-            is_markdown: false,
+            markup: None,
             is_image: true,
             text: None,
             hex: None,
@@ -1898,7 +1918,7 @@ fn build_document_doc(document: DocView) -> (ListerDoc, ListerMode) {
         ListerDoc::Loaded(Box::new(LoadedDoc {
             bytes: Vec::new(),
             file_size: 0,
-            is_markdown: false,
+            markup: None,
             is_image: false,
             text: None,
             hex: None,
@@ -1931,7 +1951,7 @@ fn build_bytes_doc(
             ListerDoc::Loaded(Box::new(LoadedDoc {
                 bytes,
                 file_size,
-                is_markdown: false,
+                markup: None,
                 is_image: false,
                 text: None,
                 hex: Some(hex),
@@ -1943,11 +1963,11 @@ fn build_bytes_doc(
             ListerMode::Hex,
         );
     }
-    let text_cache = build_text_cache(&bytes, file_size, None);
-    let is_md = is_markdown_extension(name);
-    let (markdown, mode) = if is_md && cfg.render_markdown {
+    let markup = Markup::from_name(name);
+    let text_cache = build_text_cache(&bytes, file_size, markup.and_then(|m| m.encoding(&bytes)));
+    let (markdown, mode) = if let Some(markup) = markup.filter(|_| cfg.render_markdown) {
         let dark_mode = ctx.global_style().visuals.dark_mode;
-        let view = MarkdownView::build(ctx, &text_cache.text);
+        let view = markup.view(ctx, &text_cache.text);
         (Some(MarkdownCache { view, dark_mode }), ListerMode::Preview)
     } else {
         (None, ListerMode::Text)
@@ -1956,7 +1976,7 @@ fn build_bytes_doc(
         ListerDoc::Loaded(Box::new(LoadedDoc {
             bytes,
             file_size,
-            is_markdown: is_md,
+            markup,
             is_image: false,
             text: Some(text_cache),
             hex: None,
