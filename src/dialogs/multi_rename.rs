@@ -48,7 +48,9 @@ pub(crate) fn render_multi_rename_dialog(
                     ui.end_row();
                     ui.label(tr!("Tokens"));
                     ui.label(
-                        RichText::new(tr!("[N] original name, [E] extension, [C] counter"))
+                        RichText::new(tr!(
+                            "[N] original name, [E] extension, [C] counter, [YYYY] [MM] [DD] [hh] [nn] [ss] modification time"
+                        ))
                             .small()
                             .color(text_gray()),
                     );
@@ -68,6 +70,14 @@ pub(crate) fn render_multi_rename_dialog(
                         egui::TextEdit::singleline(&mut dialog.rules.replace)
                             .desired_width(460.0)
                             .font(TextStyle::Monospace),
+                    )
+                    .changed();
+                    ui.end_row();
+                    ui.label("");
+                    changed |= skin::checkbox(
+                        ui,
+                        &mut dialog.rules.regex,
+                        tr!("Regular expression ($1 = first group)"),
                     )
                     .changed();
                     ui.end_row();
