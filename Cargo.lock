@@ -3046,6 +3046,9 @@ name = "lzma-rust2"
 version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20067898f0c218545f6e00c366a15d9e266ef4214de13dd68923f4d57a62ce9f"
+dependencies = [
+ "sha2",
+]
 
 [[package]]
 name = "md-5"
@@ -4685,6 +4688,7 @@ name = "rscommander"
 version = "0.15.1"
 dependencies = [
  "arboard",
+ "bzip2",
  "calamine",
  "chardetng",
  "eframe",
@@ -4697,6 +4701,7 @@ dependencies = [
  "hayro",
  "image",
  "libc",
+ "lzma-rust2",
  "md-5",
  "msoffice-crypto",
  "muda",

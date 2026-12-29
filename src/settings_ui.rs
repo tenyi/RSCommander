@@ -1917,7 +1917,7 @@ fn render_settings_archives_tab(
         ui.label(RichText::new(status).small().color(palette.secondary));
         ui.label(
             RichText::new(tr!(
-                "ZIP, 7z, tar.zst, and zst are built-in. RAR packing always uses external rar; external unrar/rar cannot open encrypted RAR archives here."
+                "ZIP, 7z, tar (gz, bz2, xz, zst), and single-file compression are built-in. RAR packing always uses external rar; external unrar/rar cannot open encrypted RAR archives here."
             ))
             .small()
             .color(palette.secondary),

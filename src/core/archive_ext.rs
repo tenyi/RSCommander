@@ -7,8 +7,8 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sevenz_rust2::encoder_options::AesEncoderOptions;
@@ -18,7 +18,7 @@ use sevenz_rust2::{
 };
 
 use super::archive::{
-    ArchiveEntryData, COPY_BUFFER_BYTES, MAX_PASSWORD_PROBE_BYTES, PackItem, PasswordStatus,
+    ArchiveEntryData, COPY_BUFFER_BYTES, Codec, MAX_PASSWORD_PROBE_BYTES, PackItem, PasswordStatus,
     RawArchiveEntry, archive_password, commit_extract_temp, create_extract_temp, emit,
     ensure_no_symlink_ancestor, forget_archive_password, is_macos_metadata_entry, normalize_nfc,
     normalized_archive_name, remember_archive_password, safe_relative_path, selection_matches,
@@ -136,6 +136,10 @@ fn stream_extract_file(
             Err(err) => break Err(OpError::Io(err)),
         };
         if read == 0 {
+            // 截斷的 tar 會提早結束而不回報錯誤，不可用半個檔案取代既有目標。
+            if declared_size.is_some_and(|size| written < size) {
+                break Err(OpError::Io(io::ErrorKind::UnexpectedEof.into()));
+            }
             break Ok(written);
         }
         written = written.saturating_add(read as u64);
@@ -681,21 +685,99 @@ pub(super) fn write_7z_items(
 }
 
 // =========================================================================
-// tar.zst（純 Rust `zstd` + `tar`）
+// tar 系列（`tar` 加上可選的 gzip / bzip2 / xz / zstd 壓縮）
 // =========================================================================
+
+/// xz 解碼允許的記憶體上限（KiB），避免惡意檔案要求過大的字典。
+const XZ_MEMORY_LIMIT_KIB: u32 = 1024 * 1024;
+
+/// 開啟壓縮串流；gzip、bzip2、xz 可由多段串接而成，必須全部讀完。
+fn open_decoder(path: &Path, codec: Codec) -> io::Result<Box<dyn Read>> {
+    let file = File::open(path)?;
+    Ok(match codec {
+        Codec::Plain => Box::new(io::BufReader::new(file)),
+        Codec::Gz => Box::new(flate2::read::MultiGzDecoder::new(file)),
+        Codec::Bz2 => Box::new(bzip2::read::MultiBzDecoder::new(file)),
+        Codec::Xz => Box::new(lzma_rust2::XzReader::new_mem_limit(
+            io::BufReader::new(file),
+            true,
+            XZ_MEMORY_LIMIT_KIB,
+        )),
+        Codec::Zst => Box::new(zstd::stream::read::Decoder::new(file)?),
+    })
+}
 
 fn tar_entry_modified(header: &tar::Header) -> Option<SystemTime> {
     let secs = header.mtime().ok()?;
     Some(UNIX_EPOCH + Duration::from_secs(secs))
 }
 
-/// 列出 `.tar.zst` / `.tzst` 封存檔內的所有有效項目。
-pub(super) fn list_tar_zst_entries(path: &Path) -> io::Result<Vec<RawArchiveEntry>> {
-    let file = File::open(path)?;
-    let decoder = zstd::stream::read::Decoder::new(file)?;
-    let mut archive = tar::Archive::new(decoder);
+/// 最近讀過的 tar 清單。tar 沒有索引，壓縮過的必須整份解碼才能列出，
+/// 快取後切換子資料夾、檢查衝突與解壓都不必重新解碼。
+struct CachedTarList {
+    path: PathBuf,
+    size: u64,
+    modified: Option<SystemTime>,
+    entries: Vec<RawArchiveEntry>,
+}
+
+/// 快取保留的封存檔數量。
+const TAR_LIST_CACHE_LEN: usize = 4;
+
+static TAR_LISTS: Mutex<Vec<CachedTarList>> = Mutex::new(Vec::new());
+
+/// 查詢快取；檔案大小或修改時間不同時視為沒有快取。
+fn with_cached_tar_list<T>(
+    path: &Path,
+    meta: &fs::Metadata,
+    f: impl FnOnce(&[RawArchiveEntry]) -> T,
+) -> Option<T> {
+    let modified = meta.modified().ok();
+    let lists = TAR_LISTS.lock().unwrap_or_else(PoisonError::into_inner);
+    lists
+        .iter()
+        .find(|c| c.path == path && c.size == meta.len() && c.modified == modified)
+        .map(|c| f(&c.entries))
+}
+
+/// tar 清單是否已在快取中。
+pub(super) fn tar_list_is_cached(path: &Path) -> bool {
+    fs::canonicalize(path)
+        .and_then(|key| Ok((fs::metadata(&key)?, key)))
+        .is_ok_and(|(meta, key)| with_cached_tar_list(&key, &meta, |_| ()).is_some())
+}
+
+/// 列出 tar 系列封存檔內的所有有效項目。
+pub(super) fn list_tar_entries(path: &Path, codec: Codec) -> io::Result<Vec<RawArchiveEntry>> {
+    let key = fs::canonicalize(path)?;
+    // 讀取前先取得中繼資料；讀取途中檔案有變動時，下次就不會用到這份清單。
+    let meta = fs::metadata(&key)?;
+    if let Some(entries) = with_cached_tar_list(&key, &meta, <[_]>::to_vec) {
+        return Ok(entries);
+    }
+    let entries = if codec == Codec::Plain {
+        // 未壓縮時可直接跳過檔案內容。
+        collect_tar_entries(tar::Archive::new(File::open(&key)?).entries_with_seek()?)?
+    } else {
+        collect_tar_entries(tar::Archive::new(open_decoder(&key, codec)?).entries()?)?
+    };
+    let mut lists = TAR_LISTS.lock().unwrap_or_else(PoisonError::into_inner);
+    lists.retain(|c| c.path != key);
+    if lists.len() >= TAR_LIST_CACHE_LEN {
+        lists.remove(0);
+    }
+    lists.push(CachedTarList {
+        path: key,
+        size: meta.len(),
+        modified: meta.modified().ok(),
+        entries: entries.clone(),
+    });
+    Ok(entries)
+}
+
+fn collect_tar_entries<R: Read>(entries: tar::Entries<'_, R>) -> io::Result<Vec<RawArchiveEntry>> {
     let mut out = Vec::new();
-    for entry in archive.entries()? {
+    for entry in entries {
         let entry = entry?;
         let kind = entry.header().entry_type();
         let is_dir = kind.is_dir();
@@ -719,17 +801,29 @@ pub(super) fn list_tar_zst_entries(path: &Path) -> io::Result<Vec<RawArchiveEntr
     Ok(out)
 }
 
-/// 讀取 `.tar.zst` / `.tzst` 封存檔內的單一項目（最多 `max_bytes`）。
-pub(super) fn read_tar_zst_entry(
+/// 讀取 tar 系列封存檔內的單一項目（最多 `max_bytes`）。
+pub(super) fn read_tar_entry(
     path: &Path,
+    codec: Codec,
+    name: &str,
+    max_bytes: Option<u64>,
+) -> io::Result<ArchiveEntryData> {
+    if codec == Codec::Plain {
+        let mut archive = tar::Archive::new(File::open(path)?);
+        find_tar_entry(archive.entries_with_seek()?, name, max_bytes)
+    } else {
+        let mut archive = tar::Archive::new(open_decoder(path, codec)?);
+        find_tar_entry(archive.entries()?, name, max_bytes)
+    }
+}
+
+fn find_tar_entry<R: Read>(
+    entries: tar::Entries<'_, R>,
     name: &str,
     max_bytes: Option<u64>,
 ) -> io::Result<ArchiveEntryData> {
     let target = normalize_nfc(&normalized_archive_name(name));
-    let file = File::open(path)?;
-    let decoder = zstd::stream::read::Decoder::new(file)?;
-    let mut archive = tar::Archive::new(decoder);
-    for entry in archive.entries()? {
+    for entry in entries {
         let mut entry = entry?;
         if !entry.header().entry_type().is_file() {
             continue;
@@ -748,16 +842,17 @@ pub(super) fn read_tar_zst_entry(
     ))
 }
 
-/// 解壓 `.tar.zst` / `.tzst` 封存檔內被選取的項目至 `dest_dir`。
-pub(super) fn extract_tar_zst_controlled(
+/// 解壓 tar 系列封存檔內被選取的項目至 `dest_dir`。
+pub(super) fn extract_tar_controlled(
     archive_path: &Path,
+    codec: Codec,
     selections: &[String],
     dest_dir: &Path,
     policy: ConflictPolicy,
     cancel: &AtomicBool,
     progress: ProgressFn,
 ) -> Result<OpReport, OpError> {
-    let raw_entries = list_tar_zst_entries(archive_path).map_err(OpError::Io)?;
+    let raw_entries = list_tar_entries(archive_path, codec).map_err(OpError::Io)?;
     let mut selected_names: HashSet<String> = HashSet::new();
     let mut total_entries = 0u64;
     let mut total_bytes = 0u64;
@@ -782,8 +877,7 @@ pub(super) fn extract_tar_zst_controlled(
     emit(progress, &state, tr!("Preparing..."));
 
     let mut report = OpReport::default();
-    let file = File::open(archive_path).map_err(OpError::Io)?;
-    let decoder = zstd::stream::read::Decoder::new(file).map_err(OpError::Io)?;
+    let decoder = open_decoder(archive_path, codec).map_err(OpError::Io)?;
     let mut archive = tar::Archive::new(decoder);
 
     for entry in archive.entries().map_err(OpError::Io)? {
@@ -870,9 +964,11 @@ pub(super) fn extract_tar_zst_controlled(
     Ok(report)
 }
 
-/// 將 `items` 打包成 `.tar.zst` 封存檔。
-pub(super) fn write_tar_zst_items(
+/// 將 `items` 打包成 tar 系列封存檔。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn write_tar_items(
     temp_path: &Path,
+    codec: Codec,
     items: &[PackItem],
     compress: bool,
     cancel: &AtomicBool,
@@ -881,10 +977,59 @@ pub(super) fn write_tar_zst_items(
     report: &mut OpReport,
 ) -> Result<(), OpError> {
     let out_file = File::create(temp_path).map_err(OpError::Io)?;
-    // compress=true 使用標準壓縮等級 3；false 使用快速負等級 -1（接近不壓縮且仍符合 zstd 規格）。
-    let level = if compress { 3 } else { -1 };
-    let encoder = zstd::stream::write::Encoder::new(out_file, level).map_err(OpError::Io)?;
-    let mut builder = tar::Builder::new(encoder);
+    // compress=false 使用各格式最快或不壓縮的等級。
+    match codec {
+        Codec::Plain => {
+            append_tar_items(out_file, items, cancel, progress, state, report)?;
+        }
+        Codec::Gz => {
+            let level = if compress {
+                flate2::Compression::default()
+            } else {
+                flate2::Compression::none()
+            };
+            let encoder = flate2::write::GzEncoder::new(out_file, level);
+            append_tar_items(encoder, items, cancel, progress, state, report)?
+                .finish()
+                .map_err(OpError::Io)?;
+        }
+        Codec::Xz => {
+            let options = lzma_rust2::XzOptions::with_preset(if compress { 6 } else { 0 });
+            let encoder = lzma_rust2::XzWriter::new(io::BufWriter::new(out_file), options)
+                .map_err(OpError::Io)?;
+            append_tar_items(encoder, items, cancel, progress, state, report)?
+                .finish()
+                .and_then(|mut out| out.flush())
+                .map_err(OpError::Io)?;
+        }
+        Codec::Zst => {
+            let level = if compress { 3 } else { -1 };
+            let encoder =
+                zstd::stream::write::Encoder::new(out_file, level).map_err(OpError::Io)?;
+            append_tar_items(encoder, items, cancel, progress, state, report)?
+                .finish()
+                .map_err(OpError::Io)?;
+        }
+        Codec::Bz2 => {
+            return Err(OpError::Io(io::Error::new(
+                io::ErrorKind::Unsupported,
+                tr!("Creating bzip2 archives is not supported."),
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 將 `items` 依序寫入 tar 串流，完成後傳回底層的寫入端。
+fn append_tar_items<W: Write>(
+    writer: W,
+    items: &[PackItem],
+    cancel: &AtomicBool,
+    progress: ProgressFn,
+    state: &mut JobProgress,
+    report: &mut OpReport,
+) -> Result<W, OpError> {
+    let mut builder = tar::Builder::new(writer);
 
     for item in items {
         if cancel.load(Ordering::Relaxed) {
@@ -977,24 +1122,23 @@ pub(super) fn write_tar_zst_items(
         emit(progress, state, &display);
     }
 
-    let encoder = builder.into_inner().map_err(OpError::Io)?;
-    encoder.finish().map_err(OpError::Io)?;
-    Ok(())
+    builder.into_inner().map_err(OpError::Io)
 }
 
 // =========================================================================
-// 單檔 `.zst`（純 Rust `zstd`）
+// 單檔壓縮（`.gz` / `.bz2` / `.xz` / `.zst`）
 // =========================================================================
 
-/// 推導單檔 `.zst` 內部的虛擬檔名（移除尾端 `.zst` 副檔名）。
-pub(super) fn zst_inner_name(path: &Path) -> String {
+/// 推導單檔壓縮內部的虛擬檔名（移除尾端的壓縮副檔名）。
+pub(super) fn single_inner_name(path: &Path, codec: Codec) -> String {
     let fname = path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
     let lower = fname.to_ascii_lowercase();
-    let stripped = if lower.ends_with(".zst") {
-        &fname[..fname.len() - 4]
+    let ext = codec.extension();
+    let stripped = if lower.ends_with(&format!(".{ext}")) {
+        &fname[..fname.len() - ext.len() - 1]
     } else {
         fname.as_str()
     };
@@ -1006,28 +1150,28 @@ pub(super) fn zst_inner_name(path: &Path) -> String {
     }
 }
 
-/// 列出單檔 `.zst` 內的虛擬項目（固定 1 筆）。
-pub(super) fn list_zst_entries(path: &Path) -> io::Result<Vec<RawArchiveEntry>> {
-    // 先嘗試開啟並驗證為合法的 zstd 串流。
-    let file = File::open(path)?;
-    let _decoder = zstd::stream::read::Decoder::new(file)?;
+/// 列出單檔壓縮內的虛擬項目（固定 1 筆）。
+pub(super) fn list_single_entries(path: &Path, codec: Codec) -> io::Result<Vec<RawArchiveEntry>> {
+    // 讀 1 byte 確認是合法的壓縮串流。
+    read_retry(&mut *open_decoder(path, codec)?, &mut [0u8])?;
     let meta = fs::metadata(path)?;
     let modified = meta.modified().ok();
     Ok(vec![RawArchiveEntry {
-        inner: zst_inner_name(path),
+        inner: single_inner_name(path, codec),
         is_dir: false,
         size: meta.len(),
         modified,
     }])
 }
 
-/// 讀取單檔 `.zst` 解壓後的位元組（最多 `max_bytes`）。
-pub(super) fn read_zst_entry(
+/// 讀取單檔壓縮解壓後的位元組（最多 `max_bytes`）。
+pub(super) fn read_single_entry(
     path: &Path,
+    codec: Codec,
     name: &str,
     max_bytes: Option<u64>,
 ) -> io::Result<ArchiveEntryData> {
-    let expected = zst_inner_name(path);
+    let expected = single_inner_name(path, codec);
     let target = normalize_nfc(&normalized_archive_name(name));
     if !target.is_empty() && target != expected {
         return Err(io::Error::new(
@@ -1035,28 +1179,28 @@ pub(super) fn read_zst_entry(
             tr!("Entry not found in archive: {}", name),
         ));
     }
-    let file = File::open(path)?;
-    let mut decoder = zstd::stream::read::Decoder::new(file)?;
+    let mut decoder = open_decoder(path, codec)?;
     read_limited(&mut decoder, 0, max_bytes)
 }
 
-/// 解壓單檔 `.zst` 至 `dest_dir`。
-pub(super) fn extract_zst_controlled(
+/// 解壓單檔壓縮至 `dest_dir`。
+pub(super) fn extract_single_controlled(
     archive_path: &Path,
+    codec: Codec,
     selections: &[String],
     dest_dir: &Path,
     policy: ConflictPolicy,
     cancel: &AtomicBool,
     progress: ProgressFn,
 ) -> Result<OpReport, OpError> {
-    let inner = zst_inner_name(archive_path);
+    let inner = single_inner_name(archive_path, codec);
     if !selection_matches(selections, &inner, false) {
         return Ok(OpReport::default());
     }
     let Some(rel) = safe_relative_path(&inner) else {
         return Err(OpError::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
-            tr!("Invalid entry name in zstd archive."),
+            tr!("Invalid entry name in archive."),
         )));
     };
     let dest = dest_dir.join(&rel);
@@ -1083,8 +1227,7 @@ pub(super) fn extract_zst_controlled(
         return Ok(report);
     }
 
-    let file = File::open(archive_path).map_err(OpError::Io)?;
-    let mut decoder = zstd::stream::read::Decoder::new(file).map_err(OpError::Io)?;
+    let mut decoder = open_decoder(archive_path, codec).map_err(OpError::Io)?;
     let written = stream_extract_file(
         &mut decoder,
         &dest,
@@ -1940,10 +2083,23 @@ Details: RAR 5
     }
 
     #[test]
-    fn zst_inner_name_strips_extension_safely() {
-        assert_eq!(zst_inner_name(Path::new("/tmp/notes.txt.zst")), "notes.txt");
-        assert_eq!(zst_inner_name(Path::new("/tmp/DATA.ZST")), "DATA");
-        assert_eq!(zst_inner_name(Path::new("/tmp/.zst")), "content");
+    fn single_inner_name_strips_extension_safely() {
+        assert_eq!(
+            single_inner_name(Path::new("/tmp/notes.txt.zst"), Codec::Zst),
+            "notes.txt"
+        );
+        assert_eq!(
+            single_inner_name(Path::new("/tmp/DATA.ZST"), Codec::Zst),
+            "DATA"
+        );
+        assert_eq!(
+            single_inner_name(Path::new("/tmp/.zst"), Codec::Zst),
+            "content"
+        );
+        assert_eq!(
+            single_inner_name(Path::new("/tmp/a.LOG.Bz2"), Codec::Bz2),
+            "a.LOG"
+        );
     }
 
     // ---- 測試輔助 ----
@@ -2018,8 +2174,36 @@ Details: RAR 5
 
     /// 直接寫入標頭名稱位元組，繞過 `tar::Builder` 對 `..` 與絕對路徑的檢查。
     fn write_raw_tar_zst(path: &Path, entries: &[(&str, tar::EntryType, &[u8])]) {
-        let encoder = zstd::stream::write::Encoder::new(File::create(path).unwrap(), 3).unwrap();
-        let mut builder = tar::Builder::new(encoder);
+        fs::write(path, encode(Codec::Zst, &raw_tar(entries))).unwrap();
+    }
+
+    const CODECS: [Codec; 5] = [Codec::Plain, Codec::Gz, Codec::Bz2, Codec::Xz, Codec::Zst];
+
+    fn encode(codec: Codec, data: &[u8]) -> Vec<u8> {
+        match codec {
+            Codec::Plain => data.to_vec(),
+            Codec::Gz => {
+                let mut w = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+                w.write_all(data).unwrap();
+                w.finish().unwrap()
+            }
+            Codec::Bz2 => {
+                let mut w = bzip2::write::BzEncoder::new(Vec::new(), Default::default());
+                w.write_all(data).unwrap();
+                w.finish().unwrap()
+            }
+            Codec::Xz => {
+                let options = lzma_rust2::XzOptions::with_preset(1);
+                let mut w = lzma_rust2::XzWriter::new(Vec::new(), options).unwrap();
+                w.write_all(data).unwrap();
+                w.finish().unwrap()
+            }
+            Codec::Zst => zstd::encode_all(data, 3).unwrap(),
+        }
+    }
+
+    fn raw_tar(entries: &[(&str, tar::EntryType, &[u8])]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
         for (name, kind, data) in entries {
             let mut header = tar::Header::new_gnu();
             header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
@@ -2032,7 +2216,7 @@ Details: RAR 5
             header.set_cksum();
             builder.append(&header, *data).unwrap();
         }
-        builder.into_inner().unwrap().finish().unwrap();
+        builder.into_inner().unwrap()
     }
 
     fn extract_tar(
@@ -2041,8 +2225,9 @@ Details: RAR 5
         dest: &Path,
         policy: ConflictPolicy,
     ) -> Result<OpReport, OpError> {
-        extract_tar_zst_controlled(
+        extract_tar_controlled(
             archive,
+            Codec::Zst,
             &sels(names),
             dest,
             policy,
@@ -2282,13 +2467,13 @@ Details: RAR 5
                 ("ok.txt", file, b"good"),
             ],
         );
-        let names: Vec<String> = list_tar_zst_entries(&archive)
+        let names: Vec<String> = list_tar_entries(&archive, Codec::Zst)
             .unwrap()
             .into_iter()
             .map(|e| e.inner)
             .collect();
         assert_eq!(names, ["ok.txt"]);
-        let err = read_tar_zst_entry(&archive, "link.txt", None)
+        let err = read_tar_entry(&archive, Codec::Zst, "link.txt", None)
             .err()
             .unwrap();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
@@ -2353,8 +2538,9 @@ Details: RAR 5
         let out = root.dir("out");
         fs::write(out.join("a.bin"), "old").unwrap();
 
-        let cancelled = extract_tar_zst_controlled(
+        let cancelled = extract_tar_controlled(
             &archive,
+            Codec::Zst,
             &sels(&["a.bin"]),
             &out,
             ConflictPolicy::Overwrite,
@@ -2387,8 +2573,9 @@ Details: RAR 5
             let (temp, item) = (root.join("t.tmp"), file_item(&src, "big.bin"));
             std::thread::spawn(move || {
                 let mut fired = false;
-                let result = write_tar_zst_items(
+                let result = write_tar_items(
                     &temp,
+                    Codec::Zst,
                     &[item],
                     true,
                     &cancel,
@@ -2420,8 +2607,9 @@ Details: RAR 5
         for scanned in [0, 1, 1999, 2000, 2001, 5000] {
             let mut item = file_item(&src, "log.txt");
             item.size = scanned;
-            let packed = write_tar_zst_items(
+            let packed = write_tar_items(
                 &root.join("t.tar.zst"),
+                Codec::Zst,
                 &[item],
                 true,
                 &AtomicBool::new(false),
@@ -2440,7 +2628,176 @@ Details: RAR 5
         }
     }
 
-    // ---- 單檔 .zst ----
+    /// 每種 tar 壓縮都要能列出、讀取、解壓，並略過連結與不安全路徑。
+    #[test]
+    fn every_tar_codec_lists_reads_and_extracts_safely() {
+        for codec in CODECS {
+            let root = TempRoot::new("tar_codecs");
+            let archive = root.join("t.bin");
+            let file = tar::EntryType::Regular;
+            let tar = raw_tar(&[
+                ("../escape.txt", file, b"bad"),
+                ("link.txt", tar::EntryType::Symlink, b""),
+                ("dir/", tar::EntryType::Directory, b""),
+                ("dir/ok.txt", file, b"good"),
+            ]);
+            fs::write(&archive, encode(codec, &tar)).unwrap();
+            let names: Vec<String> = list_tar_entries(&archive, codec)
+                .unwrap()
+                .into_iter()
+                .map(|e| e.inner)
+                .collect();
+            assert_eq!(names.len(), 2, "{codec:?}: {names:?}");
+            let data = read_tar_entry(&archive, codec, "dir/ok.txt", None).unwrap();
+            assert_eq!(data.bytes, b"good", "{codec:?}");
+
+            let out = root.dir("out");
+            let extract = |cancel: bool| {
+                extract_tar_controlled(
+                    &archive,
+                    codec,
+                    &sels(&["../escape.txt", "link.txt", "dir/"]),
+                    &out,
+                    ConflictPolicy::Overwrite,
+                    &AtomicBool::new(cancel),
+                    &mut |_| {},
+                )
+            };
+            assert!(matches!(extract(true), Err(OpError::Cancelled(_))));
+            assert!(names_in(&out).is_empty());
+            assert_eq!(extract(false).unwrap().copied_files, 1);
+            assert_eq!(names_in(&out), ["dir"]);
+            assert_eq!(fs::read(out.join("dir/ok.txt")).unwrap(), b"good");
+            assert_eq!(names_in(&root.0), ["out", "t.bin"]);
+        }
+    }
+
+    /// 截斷的封存檔要回報錯誤，不可留下半個檔案。
+    #[test]
+    fn every_tar_codec_rejects_truncated_archive() {
+        let mut seed = 1u32;
+        let data: Vec<u8> = (0..200_000)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        let tar = raw_tar(&[("a.bin", tar::EntryType::Regular, &data)]);
+        for codec in CODECS {
+            let root = TempRoot::new("tar_cut");
+            let archive = root.join("t.bin");
+            let bytes = encode(codec, &tar);
+            fs::write(&archive, &bytes[..bytes.len() / 2]).unwrap();
+            let out = root.dir("out");
+            fs::write(out.join("a.bin"), "old").unwrap();
+            let result = extract_tar_controlled(
+                &archive,
+                codec,
+                &sels(&["a.bin"]),
+                &out,
+                ConflictPolicy::Overwrite,
+                &AtomicBool::new(false),
+                &mut |_| {},
+            );
+            assert!(matches!(result, Err(OpError::Io(_))), "{codec:?}");
+            assert_eq!(fs::read(out.join("a.bin")).unwrap(), b"old");
+            assert_eq!(names_in(&out), ["a.bin"]);
+        }
+    }
+
+    /// 封存檔內容改變後，快取的清單必須失效。
+    #[test]
+    fn tar_listing_cache_follows_file_changes() {
+        let root = TempRoot::new("tar_cache");
+        let archive = root.join("t.tar.gz");
+        let file = tar::EntryType::Regular;
+        assert!(!tar_list_is_cached(&archive));
+        for names in [&["a.txt"][..], &["b.txt", "c.txt"], &["d.txt"]] {
+            let entries: Vec<_> = names.iter().map(|n| (*n, file, n.as_bytes())).collect();
+            fs::write(&archive, encode(Codec::Gz, &raw_tar(&entries))).unwrap();
+            assert!(!tar_list_is_cached(&archive));
+            for _ in 0..2 {
+                let listed = list_tar_entries(&archive, Codec::Gz).unwrap();
+                let listed: Vec<_> = listed.iter().map(|e| e.inner.as_str()).collect();
+                assert_eq!(listed, names);
+                assert!(tar_list_is_cached(&archive));
+            }
+        }
+    }
+
+    /// 打包後再解壓，內容必須一致；壓縮與不壓縮都要測。
+    #[test]
+    fn tar_codecs_pack_and_extract_roundtrip() {
+        let root = TempRoot::new("tar_pack");
+        let src = root.join("src.txt");
+        let content = "hello tar ".repeat(5000);
+        fs::write(&src, &content).unwrap();
+        let archive = root.join("t.bin");
+        let pack = |codec, compress| {
+            write_tar_items(
+                &archive,
+                codec,
+                &[file_item(&src, "d/src.txt")],
+                compress,
+                &AtomicBool::new(false),
+                &mut |_| {},
+                &mut JobProgress::default(),
+                &mut OpReport::default(),
+            )
+        };
+        for codec in [Codec::Plain, Codec::Gz, Codec::Xz, Codec::Zst] {
+            for compress in [true, false] {
+                pack(codec, compress).unwrap();
+                let data = read_tar_entry(&archive, codec, "d/src.txt", None).unwrap();
+                assert_eq!(data.bytes, content.as_bytes(), "{codec:?} {compress}");
+            }
+        }
+        assert!(matches!(
+            pack(Codec::Bz2, true),
+            Err(OpError::Io(e)) if e.kind() == io::ErrorKind::Unsupported
+        ));
+    }
+
+    // ---- 單檔壓縮 ----
+
+    /// 由多段串接而成的壓縮檔要讀完所有段落；不是壓縮檔時要回報錯誤。
+    #[test]
+    fn single_file_codecs_read_all_streams_and_reject_garbage() {
+        for codec in [Codec::Gz, Codec::Bz2, Codec::Xz, Codec::Zst] {
+            let root = TempRoot::new("single_codecs");
+            let ext = codec.extension();
+            let archive = root.join(&format!("a.log.{ext}"));
+            let mut bytes = encode(codec, b"first ");
+            bytes.extend(encode(codec, b"second"));
+            fs::write(&archive, bytes).unwrap();
+
+            let entries = list_single_entries(&archive, codec).unwrap();
+            assert_eq!(entries[0].inner, "a.log");
+            let data = read_single_entry(&archive, codec, "a.log", None).unwrap();
+            assert_eq!(data.bytes, b"first second", "{codec:?}");
+
+            let out = root.dir("out");
+            let extract = || {
+                extract_single_controlled(
+                    &archive,
+                    codec,
+                    &sels(&["a.log"]),
+                    &out,
+                    ConflictPolicy::Overwrite,
+                    &AtomicBool::new(false),
+                    &mut |_| {},
+                )
+            };
+            assert_eq!(extract().unwrap().copied_files, 1);
+            assert_eq!(fs::read(out.join("a.log")).unwrap(), b"first second");
+
+            fs::write(&archive, b"this is not a compressed stream").unwrap();
+            assert!(list_single_entries(&archive, codec).is_err(), "{codec:?}");
+            assert!(extract().is_err());
+            assert_eq!(fs::read(out.join("a.log")).unwrap(), b"first second");
+            assert_eq!(names_in(&out), ["a.log"]);
+        }
+    }
 
     #[test]
     fn zst_selection_name_and_skip_rules() {
@@ -2449,8 +2806,9 @@ Details: RAR 5
         fs::write(&archive, zstd::encode_all(&b"new"[..], 3).unwrap()).unwrap();
         let out = root.dir("out");
         let extract = |name: &str, policy| {
-            extract_zst_controlled(
+            extract_single_controlled(
                 &archive,
+                Codec::Zst,
                 &sels(&[name]),
                 &out,
                 policy,
@@ -2475,7 +2833,9 @@ Details: RAR 5
         );
         assert_eq!(fs::read_to_string(out.join("notes.txt")).unwrap(), "new");
 
-        let err = read_zst_entry(&archive, "other.txt", None).err().unwrap();
+        let err = read_single_entry(&archive, Codec::Zst, "other.txt", None)
+            .err()
+            .unwrap();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 

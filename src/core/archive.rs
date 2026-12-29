@@ -36,9 +36,87 @@ pub(super) const COPY_BUFFER_BYTES: usize = 64 * 1024;
 pub enum ArchiveFormat {
     Zip,
     SevenZ,
-    TarZst,
-    Zst,
+    /// `.tar` 及其壓縮版本。
+    Tar(Codec),
+    /// 只含一個檔案的壓縮串流，例如 `.gz`。
+    Single(Codec),
     Rar,
+}
+
+/// tar 與單檔壓縮使用的串流編碼。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Codec {
+    Plain,
+    Gz,
+    Bz2,
+    Xz,
+    Zst,
+}
+
+impl Codec {
+    /// 單檔壓縮的副檔名（不含開頭點）。
+    pub(super) fn extension(self) -> &'static str {
+        match self {
+            Self::Plain => "",
+            Self::Gz => "gz",
+            Self::Bz2 => "bz2",
+            Self::Xz => "xz",
+            Self::Zst => "zst",
+        }
+    }
+}
+
+/// 封存副檔名對應的格式；複合副檔名必須排在單一副檔名前面。
+const ARCHIVE_EXTENSIONS: [(&str, ArchiveFormat); 17] = [
+    (".tar.zst", ArchiveFormat::Tar(Codec::Zst)),
+    (".tar.bz2", ArchiveFormat::Tar(Codec::Bz2)),
+    (".tar.gz", ArchiveFormat::Tar(Codec::Gz)),
+    (".tar.xz", ArchiveFormat::Tar(Codec::Xz)),
+    (".tzst", ArchiveFormat::Tar(Codec::Zst)),
+    (".tbz2", ArchiveFormat::Tar(Codec::Bz2)),
+    (".tbz", ArchiveFormat::Tar(Codec::Bz2)),
+    (".tgz", ArchiveFormat::Tar(Codec::Gz)),
+    (".txz", ArchiveFormat::Tar(Codec::Xz)),
+    (".tar", ArchiveFormat::Tar(Codec::Plain)),
+    (".zip", ArchiveFormat::Zip),
+    (".7z", ArchiveFormat::SevenZ),
+    (".rar", ArchiveFormat::Rar),
+    (".zst", ArchiveFormat::Single(Codec::Zst)),
+    (".bz2", ArchiveFormat::Single(Codec::Bz2)),
+    (".gz", ArchiveFormat::Single(Codec::Gz)),
+    (".xz", ArchiveFormat::Single(Codec::Xz)),
+];
+
+impl ArchiveFormat {
+    /// 預覽標題用的格式名稱。
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Zip => tr!("ZIP archive"),
+            Self::SevenZ => tr!("7z archive"),
+            Self::Tar(Codec::Plain) => tr!("tar archive"),
+            Self::Tar(Codec::Gz) => tr!("tar.gz archive"),
+            Self::Tar(Codec::Bz2) => tr!("tar.bz2 archive"),
+            Self::Tar(Codec::Xz) => tr!("tar.xz archive"),
+            Self::Tar(Codec::Zst) => tr!("tar.zst archive"),
+            Self::Single(Codec::Gz) => tr!("gzip archive"),
+            Self::Single(Codec::Bz2) => tr!("bzip2 archive"),
+            Self::Single(Codec::Xz) => tr!("xz archive"),
+            Self::Single(Codec::Plain | Codec::Zst) => tr!("zstd archive"),
+            Self::Rar => tr!("RAR archive"),
+        }
+    }
+}
+
+/// 去掉已知封存副檔名（含 `.tar.gz` 等複合副檔名）；不是封存檔名時原樣傳回。
+pub fn strip_archive_extension(name: &str) -> &str {
+    ARCHIVE_EXTENSIONS
+        .iter()
+        .find_map(|(ext, _)| {
+            let cut = name.len().checked_sub(ext.len())?;
+            let tail = name.get(cut..)?;
+            tail.eq_ignore_ascii_case(ext).then(|| &name[..cut])
+        })
+        .unwrap_or(name)
 }
 
 /// 支援封存建立（Pack）的格式選項。
@@ -47,6 +125,9 @@ pub enum PackFormat {
     #[default]
     Zip,
     SevenZ,
+    Tar,
+    TarGz,
+    TarXz,
     TarZst,
     Zst,
     Rar,
@@ -54,9 +135,12 @@ pub enum PackFormat {
 
 impl PackFormat {
     /// 設定與對話框列舉用的全部打包格式順序。
-    pub const ALL: [PackFormat; 5] = [
+    pub const ALL: [PackFormat; 8] = [
         PackFormat::Zip,
         PackFormat::SevenZ,
+        PackFormat::Tar,
+        PackFormat::TarGz,
+        PackFormat::TarXz,
         PackFormat::TarZst,
         PackFormat::Zst,
         PackFormat::Rar,
@@ -67,6 +151,9 @@ impl PackFormat {
         match self {
             Self::Zip => "zip",
             Self::SevenZ => "7z",
+            Self::Tar => "tar",
+            Self::TarGz => "tar.gz",
+            Self::TarXz => "tar.xz",
             Self::TarZst => "tar.zst",
             Self::Zst => "zst",
             Self::Rar => "rar",
@@ -78,6 +165,9 @@ impl PackFormat {
         match code.trim().to_ascii_lowercase().as_str() {
             "zip" => Some(Self::Zip),
             "7z" | "sevenz" => Some(Self::SevenZ),
+            "tar" => Some(Self::Tar),
+            "tar.gz" | "tgz" => Some(Self::TarGz),
+            "tar.xz" | "txz" => Some(Self::TarXz),
             "tar.zst" | "tzst" => Some(Self::TarZst),
             "zst" | "zstd" => Some(Self::Zst),
             "rar" => Some(Self::Rar),
@@ -90,6 +180,9 @@ impl PackFormat {
         match self {
             Self::Zip => "zip",
             Self::SevenZ => "7z",
+            Self::Tar => "tar",
+            Self::TarGz => "tar.gz",
+            Self::TarXz => "tar.xz",
             Self::TarZst => "tar.zst",
             Self::Zst => "zst",
             Self::Rar => "rar",
@@ -101,9 +194,23 @@ impl PackFormat {
         match self {
             Self::Zip => "ZIP (.zip)",
             Self::SevenZ => "7z (.7z)",
+            Self::Tar => "tar (.tar, no compression)",
+            Self::TarGz => "tar.gz (.tar.gz)",
+            Self::TarXz => "tar.xz (.tar.xz)",
             Self::TarZst => "tar.zst (.tar.zst)",
             Self::Zst => "zstd single file (.zst)",
             Self::Rar => "RAR (.rar, external rar)",
+        }
+    }
+
+    /// tar 系列使用的壓縮編碼；其他格式為 `None`。
+    fn tar_codec(self) -> Option<Codec> {
+        match self {
+            Self::Tar => Some(Codec::Plain),
+            Self::TarGz => Some(Codec::Gz),
+            Self::TarXz => Some(Codec::Xz),
+            Self::TarZst => Some(Codec::Zst),
+            Self::Zip | Self::SevenZ | Self::Zst | Self::Rar => None,
         }
     }
 
@@ -306,26 +413,11 @@ pub(super) fn commit_extract_temp(temp: &Path, dest: &Path) -> io::Result<()> {
 
 /// 只依副檔名判斷封存格式，不讀取磁碟。
 fn archive_format_from_name(path: &Path) -> Option<ArchiveFormat> {
-    let name_lower = path
-        .file_name()
-        .map(|s| s.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    if name_lower.ends_with(".tar.zst") || name_lower.ends_with(".tzst") {
-        return Some(ArchiveFormat::TarZst);
-    }
-    if name_lower.ends_with(".zip") {
-        return Some(ArchiveFormat::Zip);
-    }
-    if name_lower.ends_with(".7z") {
-        return Some(ArchiveFormat::SevenZ);
-    }
-    if name_lower.ends_with(".zst") {
-        return Some(ArchiveFormat::Zst);
-    }
-    if name_lower.ends_with(".rar") {
-        return Some(ArchiveFormat::Rar);
-    }
-    None
+    let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+    ARCHIVE_EXTENSIONS
+        .iter()
+        .find(|(ext, _)| name.ends_with(ext))
+        .map(|(_, format)| *format)
 }
 
 /// 標題用的封存格式標記，例如 `zip`、`rar`；不讀取磁碟，可在每幀呼叫。
@@ -334,8 +426,9 @@ pub fn archive_tag(path: &Path) -> String {
     match archive_format_from_name(path) {
         Some(ArchiveFormat::Zip) => "zip".to_string(),
         Some(ArchiveFormat::SevenZ) => "7z".to_string(),
-        Some(ArchiveFormat::TarZst) => "tar.zst".to_string(),
-        Some(ArchiveFormat::Zst) => "zst".to_string(),
+        Some(ArchiveFormat::Tar(Codec::Plain)) => "tar".to_string(),
+        Some(ArchiveFormat::Tar(codec)) => format!("tar.{}", codec.extension()),
+        Some(ArchiveFormat::Single(codec)) => codec.extension().to_string(),
         Some(ArchiveFormat::Rar) => "rar".to_string(),
         None => path
             .extension()
@@ -369,12 +462,12 @@ pub fn detect_archive_format(path: &Path) -> Option<ArchiveFormat> {
         return Some(ArchiveFormat::Rar);
     }
     if n >= 4 && magic[..4] == [0x28, 0xB5, 0x2F, 0xFD] {
-        return Some(ArchiveFormat::Zst);
+        return Some(ArchiveFormat::Single(Codec::Zst));
     }
     None
 }
 
-/// 檔案是否為任何支援的封存格式（ZIP / 7z / tar.zst / zst / RAR）。
+/// 檔案是否為任何支援的封存格式（ZIP / 7z / tar 系列 / 單檔壓縮 / RAR）。
 pub fn is_archive_file(path: &Path) -> bool {
     detect_archive_format(path).is_some()
 }
@@ -621,10 +714,29 @@ fn list_raw_archive_entries(archive_path: &Path) -> io::Result<Vec<RawArchiveEnt
             Ok(out)
         }
         ArchiveFormat::SevenZ => archive_ext::list_7z_entries(archive_path),
-        ArchiveFormat::TarZst => archive_ext::list_tar_zst_entries(archive_path),
-        ArchiveFormat::Zst => archive_ext::list_zst_entries(archive_path),
+        ArchiveFormat::Tar(codec) => archive_ext::list_tar_entries(archive_path, codec),
+        ArchiveFormat::Single(codec) => archive_ext::list_single_entries(archive_path, codec),
         ArchiveFormat::Rar => archive_ext::list_rar_entries(archive_path),
     }
+}
+
+/// 超過此大小的壓縮 tar 視為讀取緩慢，列出內容前要先在背景解碼。
+const SLOW_TAR_BYTES: u64 = 4 * 1024 * 1024;
+
+/// 是否為讀取任何項目都可能要解碼大量資料的封存檔。
+pub fn is_slow_archive(path: &Path) -> bool {
+    matches!(archive_format_from_name(path), Some(ArchiveFormat::Tar(codec)) if codec != Codec::Plain)
+        && fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > SLOW_TAR_BYTES)
+}
+
+/// 列出此封存檔是否會很慢；已讀過的清單在快取中，不算慢。
+pub fn archive_listing_is_slow(path: &Path) -> bool {
+    is_slow_archive(path) && !archive_ext::tar_list_is_cached(path)
+}
+
+/// 讀取封存檔清單並放入快取；供背景執行緒使用。
+pub fn warm_archive_listing(path: &Path) -> io::Result<()> {
+    list_raw_archive_entries(path).map(|_| ())
 }
 
 /// List the immediate children of `inner_dir` inside the archive.
@@ -736,8 +848,10 @@ pub fn read_archive_entry(
     match detect_archive_format(zip_path).unwrap_or(ArchiveFormat::Zip) {
         ArchiveFormat::Zip => read_zip_entry(zip_path, name, max_bytes),
         ArchiveFormat::SevenZ => archive_ext::read_7z_entry(zip_path, name, max_bytes),
-        ArchiveFormat::TarZst => archive_ext::read_tar_zst_entry(zip_path, name, max_bytes),
-        ArchiveFormat::Zst => archive_ext::read_zst_entry(zip_path, name, max_bytes),
+        ArchiveFormat::Tar(codec) => archive_ext::read_tar_entry(zip_path, codec, name, max_bytes),
+        ArchiveFormat::Single(codec) => {
+            archive_ext::read_single_entry(zip_path, codec, name, max_bytes)
+        }
         ArchiveFormat::Rar => archive_ext::read_rar_entry(zip_path, name, max_bytes),
     }
 }
@@ -937,16 +1051,18 @@ pub fn extract_archive_selection_controlled(
             cancel,
             progress,
         ),
-        ArchiveFormat::TarZst => archive_ext::extract_tar_zst_controlled(
+        ArchiveFormat::Tar(codec) => archive_ext::extract_tar_controlled(
             zip_path,
+            codec,
             selections,
             &canonical_dest,
             policy,
             cancel,
             progress,
         ),
-        ArchiveFormat::Zst => archive_ext::extract_zst_controlled(
+        ArchiveFormat::Single(codec) => archive_ext::extract_single_controlled(
             zip_path,
+            codec,
             selections,
             &canonical_dest,
             policy,
@@ -1263,10 +1379,8 @@ pub fn create_archive_controlled(
     emit(progress, &state, tr!("Preparing..."));
 
     let mut items: Vec<PackItem> = Vec::new();
-    if matches!(
-        options.format,
-        PackFormat::Zip | PackFormat::SevenZ | PackFormat::TarZst
-    ) {
+    let tar_codec = options.format.tar_codec();
+    if tar_codec.is_some() || matches!(options.format, PackFormat::Zip | PackFormat::SevenZ) {
         for source in sources {
             let Some(name) = source.file_name() else {
                 continue;
@@ -1309,15 +1423,18 @@ pub fn create_archive_controlled(
             &mut state,
             &mut report,
         ),
-        PackFormat::TarZst => archive_ext::write_tar_zst_items(
-            &temp_path,
-            &items,
-            options.compress,
-            cancel,
-            progress,
-            &mut state,
-            &mut report,
-        ),
+        PackFormat::Tar | PackFormat::TarGz | PackFormat::TarXz | PackFormat::TarZst => {
+            archive_ext::write_tar_items(
+                &temp_path,
+                tar_codec.unwrap_or(Codec::Plain),
+                &items,
+                options.compress,
+                cancel,
+                progress,
+                &mut state,
+                &mut report,
+            )
+        }
         PackFormat::Zst => archive_ext::write_zst_single(
             &temp_path,
             sources,
@@ -2473,47 +2590,59 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn tar_zst_pack_list_read_and_extract_roundtrip() {
-        let root = temp_dir("tar_zst_roundtrip");
-        let src_dir = root.join("docs");
-        fs::create_dir_all(src_dir.join("nested")).unwrap();
-        fs::write(src_dir.join("a.txt"), "alpha content").unwrap();
-        fs::write(src_dir.join("nested/b.txt"), "beta content").unwrap();
+    fn tar_family_pack_list_read_and_extract_roundtrip() {
+        for (pack, codec) in [
+            (PackFormat::Tar, Codec::Plain),
+            (PackFormat::TarGz, Codec::Gz),
+            (PackFormat::TarXz, Codec::Xz),
+            (PackFormat::TarZst, Codec::Zst),
+        ] {
+            assert_eq!(PackFormat::from_code(pack.code()), Some(pack));
+            let root = temp_dir("tar_zst_roundtrip");
+            let src_dir = root.join("docs");
+            fs::create_dir_all(src_dir.join("nested")).unwrap();
+            fs::write(src_dir.join("a.txt"), "alpha content").unwrap();
+            fs::write(src_dir.join("nested/b.txt"), "beta content").unwrap();
 
-        let archive = root.join("docs.tar.zst");
-        let opts = PackOptions {
-            format: PackFormat::TarZst,
-            compress: true,
-            ..Default::default()
-        };
-        let pack_report = create_archive(&archive, std::slice::from_ref(&src_dir), &opts).unwrap();
-        assert_eq!(pack_report.copied_files, 2);
-        assert_eq!(detect_archive_format(&archive), Some(ArchiveFormat::TarZst));
+            let archive = root.join(format!("docs.{}", pack.extension()));
+            let opts = PackOptions {
+                format: pack,
+                compress: true,
+                ..Default::default()
+            };
+            let pack_report =
+                create_archive(&archive, std::slice::from_ref(&src_dir), &opts).unwrap();
+            assert_eq!(pack_report.copied_files, 2);
+            assert_eq!(
+                detect_archive_format(&archive),
+                Some(ArchiveFormat::Tar(codec))
+            );
 
-        let listing = list_archive_directory(&archive, "docs").unwrap();
-        assert!(listing.iter().any(|e| e.name == "a.txt"));
-        assert!(listing.iter().any(|e| e.name == "nested" && e.is_dir()));
+            let listing = list_archive_directory(&archive, "docs").unwrap();
+            assert!(listing.iter().any(|e| e.name == "a.txt"));
+            assert!(listing.iter().any(|e| e.name == "nested" && e.is_dir()));
 
-        let data = read_archive_entry(&archive, "docs/nested/b.txt", None).unwrap();
-        assert_eq!(data.bytes, b"beta content");
-        assert!(!data.truncated);
+            let data = read_archive_entry(&archive, "docs/nested/b.txt", None).unwrap();
+            assert_eq!(data.bytes, b"beta content");
+            assert!(!data.truncated);
 
-        let out = root.join("out");
-        fs::create_dir_all(&out).unwrap();
-        let report = extract_archive_selection(
-            &archive,
-            &["docs/nested/".to_string()],
-            &out,
-            ConflictPolicy::Overwrite,
-        )
-        .unwrap();
-        assert_eq!(report.copied_files, 1);
-        assert_eq!(
-            fs::read_to_string(out.join("docs/nested/b.txt")).unwrap(),
-            "beta content"
-        );
-        assert!(!out.join("docs/a.txt").exists());
-        let _ = fs::remove_dir_all(&root);
+            let out = root.join("out");
+            fs::create_dir_all(&out).unwrap();
+            let report = extract_archive_selection(
+                &archive,
+                &["docs/nested/".to_string()],
+                &out,
+                ConflictPolicy::Overwrite,
+            )
+            .unwrap();
+            assert_eq!(report.copied_files, 1);
+            assert_eq!(
+                fs::read_to_string(out.join("docs/nested/b.txt")).unwrap(),
+                "beta content"
+            );
+            assert!(!out.join("docs/a.txt").exists());
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 
     #[test]
@@ -2529,7 +2658,10 @@ pub(crate) mod tests {
             ..Default::default()
         };
         create_archive(&archive, std::slice::from_ref(&src), &opts).unwrap();
-        assert_eq!(detect_archive_format(&archive), Some(ArchiveFormat::Zst));
+        assert_eq!(
+            detect_archive_format(&archive),
+            Some(ArchiveFormat::Single(Codec::Zst))
+        );
 
         let entries = list_archive_directory(&archive, "").unwrap();
         assert!(entries.iter().any(|e| e.name == "notes.txt" && !e.is_dir()));
@@ -2600,6 +2732,11 @@ pub(crate) mod tests {
             ("a.tar.zst", "tar.zst"),
             ("a.tzst", "tar.zst"),
             ("a.txt.zst", "zst"),
+            ("a.tar", "tar"),
+            ("A.TGZ", "tar.gz"),
+            ("a.tar.xz", "tar.xz"),
+            ("a.tbz2", "tar.bz2"),
+            ("a.log.gz", "gz"),
             ("a.jar", "jar"),
             ("noext", "archive"),
         ] {

@@ -18,9 +18,10 @@ use eframe::egui::{
 
 use crate::context_menu::ContextMenuAction;
 use crate::core::archive::{
-    ArchiveFormat, ExternalArchiveTools, PackFormat, PackOptions, archive_selection_stats,
-    detect_archive_format, inner_path_from_entry, is_archive_file, list_archive_directory,
-    read_archive_entry, set_external_archive_tools,
+    ExternalArchiveTools, PackFormat, PackOptions, archive_listing_is_slow,
+    archive_selection_stats, detect_archive_format, inner_path_from_entry, is_archive_file,
+    is_slow_archive, list_archive_directory, read_archive_entry, set_external_archive_tools,
+    warm_archive_listing,
 };
 use crate::core::attrs::{self, AttrChange};
 use crate::core::checksum::{
@@ -721,6 +722,7 @@ pub struct App {
     space_calc: Option<mpsc::Receiver<Result<(u64, u64), String>>>,
     /// 背景資料夾大小計算頻道（Space / Alt+Shift+Enter），每算完一個資料夾即時寫入 Size 欄。
     dir_size_rx: Option<mpsc::Receiver<DirSizeEvent>>,
+    archive_load: Option<ArchiveLoad>,
     /// 背景 Branch View（Ctrl+B）子資料夾掃描頻道。
     branch_view_rx: Option<mpsc::Receiver<BranchViewResult>>,
     /// 啟動時設定檔存在但無法讀取：關閉時不自動覆寫它。
@@ -1086,6 +1088,7 @@ impl App {
             config_fallback,
             space_calc: None,
             dir_size_rx: None,
+            archive_load: None,
             branch_view_rx: None,
             config_load_failed,
             drives: platform::drives(),
@@ -1700,15 +1703,16 @@ impl App {
         inner_dir: &str,
         activate: bool,
     ) {
+        let next = AfterPassword::Open {
+            panel,
+            inner_dir: inner_dir.to_string(),
+            new_tab: Some(activate),
+        };
+        if self.defer_slow_archive(panel, zip_path, &next) {
+            return;
+        }
         if needs_archive_password(zip_path, &[]) {
-            self.ask_archive_password(
-                zip_path,
-                AfterPassword::Open {
-                    panel,
-                    inner_dir: inner_dir.to_string(),
-                    new_tab: Some(activate),
-                },
-            );
+            self.ask_archive_password(zip_path, next);
             return;
         }
         let show_hidden = self.show_hidden;
@@ -1732,7 +1736,92 @@ impl App {
         }
     }
 
+    /// 大型壓縮 tar 先在背景讀取清單，讀完再執行 `next`；不需要等待時傳回 `false`。
+    fn defer_slow_archive(&mut self, panel: usize, zip_path: &Path, next: &AfterPassword) -> bool {
+        if !archive_listing_is_slow(zip_path) {
+            return false;
+        }
+        let (tx, rx) = mpsc::channel();
+        let (path, repaint) = (zip_path.to_path_buf(), self.repaint_ctx.clone());
+        thread::spawn(move || {
+            let _ = tx.send(warm_archive_listing(&path));
+            if let Some(ctx) = &repaint {
+                ctx.request_repaint();
+            }
+        });
+        self.archive_load = Some(ArchiveLoad {
+            rx,
+            panel,
+            zip_path: zip_path.to_path_buf(),
+            from: self.archive_load_origin(panel),
+            next: next.clone(),
+        });
+        self.set_status(tr!("Reading archive..."));
+        true
+    }
+
+    /// 執行等待密碼或背景讀取完成的封存檔動作。
+    fn resume_archive_action(&mut self, zip_path: PathBuf, next: AfterPassword) {
+        match next {
+            AfterPassword::View {
+                inner_path,
+                display_name,
+            } => self.open_lister_archive_entry(zip_path, inner_path, display_name),
+            AfterPassword::Open {
+                panel,
+                inner_dir,
+                new_tab: Some(activate),
+            } => self.new_archive_tab_panel(panel, &zip_path, &inner_dir, activate),
+            AfterPassword::Open {
+                panel, inner_dir, ..
+            } => self.open_archive_panel(panel, &zip_path, &inner_dir),
+            AfterPassword::Extract { into_subfolder } => {
+                self.start_extract_zip_file(into_subfolder);
+            }
+        }
+    }
+
+    /// 開始讀取時的位置；使用者之後移動過就不再自動開啟封存檔。
+    fn archive_load_origin(&self, panel: usize) -> (PathBuf, Option<PathBuf>) {
+        let tab = self.panels[panel].active_tab();
+        let cursor = tab.cursor_entry().map(|entry| entry.path.clone());
+        (tab.display_path().into(), cursor)
+    }
+
+    fn poll_archive_load(&mut self, ctx: &egui::Context) {
+        let Some(load) = &self.archive_load else {
+            return;
+        };
+        let result = match load.rx.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return;
+            }
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(std::io::Error::other(tr!("Calculation failed.")))
+            }
+        };
+        let Some(load) = self.archive_load.take() else {
+            return;
+        };
+        self.set_status("");
+        if let Err(err) = result {
+            self.set_error(tr!("Cannot open archive: {}", err));
+        } else if self.modal.is_none() && self.archive_load_origin(load.panel) == load.from {
+            self.resume_archive_action(load.zip_path, load.next);
+        }
+    }
+
     fn open_archive_panel(&mut self, panel: usize, zip_path: &Path, inner_dir: &str) {
+        let next = AfterPassword::Open {
+            panel,
+            inner_dir: inner_dir.to_string(),
+            new_tab: None,
+        };
+        if self.defer_slow_archive(panel, zip_path, &next) {
+            return;
+        }
         let show_hidden = self.show_hidden;
         let dirs_first = self.dirs_first;
         let result = self.panels[panel].active_tab_mut().open_archive(
@@ -1750,14 +1839,7 @@ impl App {
                 if err.kind() == std::io::ErrorKind::PermissionDenied
                     && needs_archive_password(zip_path, &[]) =>
             {
-                self.ask_archive_password(
-                    zip_path,
-                    AfterPassword::Open {
-                        panel,
-                        inner_dir: inner_dir.to_string(),
-                        new_tab: None,
-                    },
-                );
+                self.ask_archive_password(zip_path, next);
             }
             Err(err) => self.set_error(tr!("Cannot open archive: {}", err)),
         }
@@ -7538,13 +7620,17 @@ impl App {
         if !is_archive_file(&entry.path) {
             return;
         }
+        let next = AfterPassword::Extract { into_subfolder };
+        if self.defer_slow_archive(active, &entry.path, &next) {
+            return;
+        }
         let entries = match list_archive_directory(&entry.path, "") {
             Ok(list) => list,
             Err(err)
                 if err.kind() == std::io::ErrorKind::PermissionDenied
                     && needs_archive_password(&entry.path, &[]) =>
             {
-                self.ask_archive_password(&entry.path, AfterPassword::Extract { into_subfolder });
+                self.ask_archive_password(&entry.path, next);
                 return;
             }
             Err(err) => {
@@ -8550,23 +8636,7 @@ impl App {
                         window.request_reload();
                     }
                 }
-                match next {
-                    AfterPassword::View {
-                        inner_path,
-                        display_name,
-                    } => self.open_lister_archive_entry(zip_path, inner_path, display_name),
-                    AfterPassword::Open {
-                        panel,
-                        inner_dir,
-                        new_tab: Some(activate),
-                    } => self.new_archive_tab_panel(panel, &zip_path, &inner_dir, activate),
-                    AfterPassword::Open {
-                        panel, inner_dir, ..
-                    } => self.open_archive_panel(panel, &zip_path, &inner_dir),
-                    AfterPassword::Extract { into_subfolder } => {
-                        self.start_extract_zip_file(into_subfolder);
-                    }
-                }
+                self.resume_archive_action(zip_path, next);
             }
             Outcome::RemoteConnect { panel, spec } => {
                 self.spawn_remote_connect(panel, spec);
@@ -8915,6 +8985,7 @@ impl eframe::App for App {
         self.poll_drive_watcher(ui.ctx());
         self.poll_remote_task(ui.ctx());
         self.poll_space_calc(ui.ctx());
+        self.poll_archive_load(ui.ctx());
         self.poll_dir_sizes(ui.ctx());
         self.poll_branch_view(ui.ctx());
         self.poll_inline_rename(ui.ctx());
@@ -9597,7 +9668,16 @@ fn complete_cmdline_candidates(cmdline: &str, base_dir: &Path) -> Vec<String> {
         .collect()
 }
 
-/// 封存檔密碼驗證成功後要繼續的動作。
+/// 背景讀取中的大型封存檔，見 [`App::defer_slow_archive`]。
+struct ArchiveLoad {
+    rx: mpsc::Receiver<std::io::Result<()>>,
+    panel: usize,
+    zip_path: PathBuf,
+    from: (PathBuf, Option<PathBuf>),
+    next: AfterPassword,
+}
+
+/// 封存檔密碼驗證成功，或背景讀完清單後要繼續的動作。
 #[derive(Clone)]
 pub(crate) enum AfterPassword {
     /// 檢視加密項目。
@@ -9891,13 +9971,13 @@ fn build_quick_preview(
     if !tab.is_archive()
         && let Some(format) = detect_archive_format(&entry.path)
     {
-        let format_title = match format {
-            ArchiveFormat::Zip => tr!("ZIP archive"),
-            ArchiveFormat::SevenZ => tr!("7z archive"),
-            ArchiveFormat::TarZst => tr!("tar.zst archive"),
-            ArchiveFormat::Zst => tr!("zstd archive"),
-            ArchiveFormat::Rar => tr!("RAR archive"),
-        };
+        let format_title = format.title();
+        if archive_listing_is_slow(&entry.path) {
+            return (
+                key,
+                QuickPreview::Folder(slow_archive_summary(entry, format_title)),
+            );
+        }
         let summary = match crate::core::archive::list_archive_directory(&entry.path, "") {
             Ok(entries) => {
                 let count = entries.iter().filter(|e| e.is_selectable()).count();
@@ -9922,6 +10002,18 @@ fn build_quick_preview(
             Err(err) => tr!("Cannot read archive: {}", err),
         };
         return (key, QuickPreview::Folder(summary));
+    }
+
+    if tab
+        .archive
+        .as_ref()
+        .is_some_and(|arch| is_slow_archive(&arch.zip_path))
+    {
+        // 每移動一次游標就要解碼一大段資料，畫面會卡住。
+        return (
+            key,
+            QuickPreview::Empty(tr!("Large archive. Press F3 to view this file.").to_string()),
+        );
     }
 
     if is_image_extension(&entry.name) {
@@ -9997,6 +10089,18 @@ fn build_quick_preview(
         );
     }
     (key, QuickPreview::Content(content))
+}
+
+/// 還沒讀過清單的大型壓縮 tar 只顯示基本資訊，不為了預覽解碼整份檔案。
+pub(crate) fn slow_archive_summary(entry: &FileEntry, title: &str) -> String {
+    [
+        title.to_string(),
+        display_path(&entry.path),
+        format_size(entry.size),
+        String::new(),
+        tr!("Large archive. Open it to list its contents.").to_string(),
+    ]
+    .join("\n")
 }
 
 fn render_quick_preview_ui(
@@ -15237,6 +15341,90 @@ mod tests {
             archive_folder_stem(Path::new("/tmp/backup.tar.zst")).as_deref(),
             Some("backup")
         );
+        for (name, stem) in [
+            ("/tmp/b.TAR.GZ", "b"),
+            ("/tmp/b.v1.tgz", "b.v1"),
+            ("/tmp/app.jar", "app"),
+            ("/tmp/備份.tar.xz", "備份"),
+        ] {
+            assert_eq!(archive_folder_stem(Path::new(name)).as_deref(), Some(stem));
+        }
+        assert_eq!(
+            replace_pack_extension("/tmp/demo.tar.gz", PackFormat::TarXz),
+            "/tmp/demo.tar.xz"
+        );
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 大型壓縮 tar 在背景讀取，讀完才進入；期間離開原位置就不再自動開啟。
+    #[test]
+    fn large_compressed_tar_opens_in_background() {
+        use crate::core::archive::{PackOptions, create_archive};
+
+        let root = temp_root("slow_tar");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(left.join("sub")).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let mut seed = 1u32;
+        let data: Vec<u8> = (0..5 * 1024 * 1024)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        let payload = root.join("payload.bin");
+        std::fs::write(&payload, data).unwrap();
+        let options = PackOptions {
+            format: PackFormat::TarGz,
+            compress: false,
+            ..Default::default()
+        };
+        for name in ["a.tar.gz", "b.tar.gz"] {
+            create_archive(&left.join(name), std::slice::from_ref(&payload), &options).unwrap();
+        }
+        let wait = |harness: &mut egui_kittest::Harness<'static, App>| {
+            let start = std::time::Instant::now();
+            while harness.state().archive_load.is_some() {
+                assert!(start.elapsed() < Duration::from_secs(60));
+                thread::sleep(Duration::from_millis(10));
+                harness.step();
+            }
+        };
+
+        let mut harness = build_harness(&root, &left, &right);
+        let app = harness.state_mut();
+        let row = |app: &App, name: &str| {
+            let entries = &app.panels[LEFT].active_tab().entries;
+            entries.iter().position(|e| e.name == name).unwrap()
+        };
+        let index = row(app, "a.tar.gz");
+        app.panels[LEFT].active_tab_mut().set_cursor(index);
+        app.open_archive_panel(LEFT, &left.join("a.tar.gz"), "");
+        assert!(app.archive_load.is_some());
+        assert!(!app.panels[LEFT].active_tab().is_archive());
+        wait(&mut harness);
+        let tab = harness.state().panels[LEFT].active_tab();
+        assert!(tab.is_archive());
+        assert!(tab.entries.iter().any(|e| e.name == "payload.bin"));
+
+        // 已讀過的封存檔直接開啟。
+        let app = harness.state_mut();
+        app.new_archive_tab_panel(RIGHT, &left.join("a.tar.gz"), "", true);
+        assert!(app.archive_load.is_none());
+        assert!(app.panels[RIGHT].active_tab().is_archive());
+
+        // 等待期間移動游標：清單讀完也不會切換過去。
+        app.new_tab_panel(LEFT, true, Some(left.clone()));
+        let index = row(app, "b.tar.gz");
+        app.panels[LEFT].active_tab_mut().set_cursor(index);
+        app.open_archive_panel(LEFT, &left.join("b.tar.gz"), "");
+        assert!(app.archive_load.is_some());
+        app.panels[LEFT].active_tab_mut().set_cursor(0);
+        wait(&mut harness);
+        assert!(!harness.state().panels[LEFT].active_tab().is_archive());
 
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
