@@ -4,9 +4,9 @@
 
 以 **Rust** 製作雙面板檔案管理器（clean-room 實作，支援 Windows、macOS 與 Linux）。
 
-## 目前狀態：0.16.0（Windows、macOS、Linux 都會自動編譯並執行測試）
+## 目前狀態：0.17.0（Windows、macOS、Linux 都會自動編譯並執行測試）
 
-> 0.16.0 的多數新功能只在 macOS 實際操作過；Windows 與 Linux 只跑過自動測試。
+> 0.16.0 與 0.17.0 的多數新功能只在 macOS 實際操作過；Windows 與 Linux 只跑過自動測試。
 
 ### 核心瀏覽與檢視模式
 - **雙面板**：左 / 右面板、可拖曳分隔線、可於設定調整分割比例（20%–80%）、作用中面板高亮、`Tab` 切換。
