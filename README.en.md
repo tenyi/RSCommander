@@ -4,9 +4,9 @@
 
 A **Rust** dual-pane file manager (clean-room implementation; supports Windows, macOS and Linux).
 
-## Status: 0.17.0 (built and tested automatically on Windows, macOS and Linux)
+## Status: 0.17.1 (built and tested automatically on Windows, macOS and Linux)
 
-> Most new features in 0.16.0 and 0.17.0 have been tried by hand on macOS only; Windows and Linux have automated test coverage only.
+> Most new features in 0.16.0 and 0.17.x have been tried by hand on macOS only; Windows and Linux have automated test coverage only.
 
 ### Core browsing and view modes
 - **Dual panes**: left / right panes, draggable divider, adjustable split ratio in Settings (20%–80%), highlighted active pane, `Tab` to switch.
