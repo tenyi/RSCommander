@@ -18,10 +18,10 @@ use eframe::egui::{
 
 use crate::context_menu::ContextMenuAction;
 use crate::core::archive::{
-    ExternalArchiveTools, PackFormat, PackOptions, archive_listing_is_slow,
-    archive_selection_stats, detect_archive_format, inner_path_from_entry, is_archive_file,
-    is_slow_archive, list_archive_directory, read_archive_entry, set_external_archive_tools,
-    warm_archive_listing,
+    ArchiveFormat, ArchiveTestReport, ExternalArchiveTools, PackFormat, PackOptions,
+    archive_listing_is_slow, archive_selection_stats, detect_archive_format, inner_path_from_entry,
+    is_archive_file, is_slow_archive, list_archive_directory, read_archive_entry,
+    set_external_archive_tools, test_archive_controlled, warm_archive_listing,
 };
 use crate::core::attrs::{self, AttrChange};
 use crate::core::checksum::{
@@ -43,7 +43,9 @@ use crate::core::format::{
     display_path, format_attributes, format_datetime, format_size, format_size_short,
 };
 use crate::core::listing::{SortColumn, SortOrder};
-use crate::core::ops::{self, ConflictPolicy, JobProgress, LinkKind, OpError, OpReport};
+use crate::core::ops::{
+    self, ConflictPolicy, JobProgress, LinkKind, OpError, OpReport, set_verify_copies,
+};
 use crate::core::platform::{self, DriveInfo, path_key, same_path};
 #[cfg(not(test))]
 use crate::core::platform::{clipboard_clear, clipboard_read_paths, clipboard_write_paths};
@@ -52,7 +54,7 @@ use crate::core::remote::{
     RemoteSession, format_remote_url, join_remote_path, normalize_remote_path, parent_remote_path,
     validate_remote_segment,
 };
-use crate::core::rename::{RenameRules, build_rename_plan, execute_rename_plan};
+use crate::core::rename::{RenamePreset, RenameRules, build_rename_plan, execute_rename_plan};
 use crate::core::search::{SearchMatch, SearchProgress};
 use crate::core::smb_native::{self, NativeSmbResult, SmbUrl};
 use crate::core::split::{
@@ -335,6 +337,7 @@ enum JobKind {
     CompareLists,
     CreateChecksum,
     VerifyChecksum,
+    TestArchive,
     Split,
     Combine,
 }
@@ -354,6 +357,7 @@ impl JobKind {
             JobKind::CompareLists => tr!("Compare Lists"),
             JobKind::CreateChecksum => tr!("Create Checksum"),
             JobKind::VerifyChecksum => tr!("Verify Checksums"),
+            JobKind::TestArchive => tr!("Test Archive"),
             JobKind::Split => tr!("Split File"),
             JobKind::Combine => tr!("Combine Files"),
         }
@@ -424,9 +428,13 @@ enum JobEvent {
     Finished(Result<OpReport, JobFailure>),
     ChecksumCreated(Result<ChecksumCreateReport, ChecksumError>),
     ChecksumVerified(Result<ChecksumVerifyReport, ChecksumError>),
+    ArchiveTested(Result<ArchiveTestReport, JobFailure>),
     SplitDone(Result<SplitReport, SplitError>),
     CombineDone(Result<CombineReport, SplitError>),
 }
+
+/// 封存檔測試結果最多逐項列出的損壞項目數。
+const MAX_LISTED_PROBLEMS: usize = 10;
 
 enum JobFailure {
     Cancelled(OpReport),
@@ -723,6 +731,8 @@ pub struct App {
     /// 背景資料夾大小計算頻道（Space / Alt+Shift+Enter），每算完一個資料夾即時寫入 Size 欄。
     dir_size_rx: Option<mpsc::Receiver<DirSizeEvent>>,
     archive_load: Option<ArchiveLoad>,
+    /// 「儲存選取」記住的名稱，可在任一面板還原。
+    saved_selection: HashSet<String>,
     /// 背景 Branch View（Ctrl+B）子資料夾掃描頻道。
     branch_view_rx: Option<mpsc::Receiver<BranchViewResult>>,
     /// 啟動時設定檔存在但無法讀取：關閉時不自動覆寫它。
@@ -778,6 +788,7 @@ pub struct App {
     keymap: Keymap,
     /// 目錄熱清單（常用資料夾書籤，持久化至 `rscommander.ini`）。
     hotlist: Vec<HotlistItem>,
+    rename_presets: Vec<RenamePreset>,
     /// 遠端連線設定清單（FTP / FTPS / SFTP，不含密碼，持久化至 `rscommander.ini`）。
     remote_profiles: Vec<RemoteProfile>,
     /// 活躍中的遠端工作階段表（以 `session_id` 索引）。
@@ -994,6 +1005,8 @@ impl App {
             external_rar: prefs.external_rar,
         });
 
+        set_verify_copies(prefs.verify_copies);
+
         let left_tabs = make_tabs(&cfg.left_tabs, &startup.left, &prefs.default_left_path);
         let right_tabs = make_tabs(&cfg.right_tabs, &startup.right, &prefs.default_right_path);
         let left_active = if startup.left.is_some() || !prefs.restore_tabs_on_startup {
@@ -1089,6 +1102,7 @@ impl App {
             space_calc: None,
             dir_size_rx: None,
             archive_load: None,
+            saved_selection: HashSet::new(),
             branch_view_rx: None,
             config_load_failed,
             drives: platform::drives(),
@@ -1125,6 +1139,7 @@ impl App {
                     .map(|(id, keys)| (id.as_str(), keys.as_str())),
             ),
             hotlist: cfg.hotlist.clone(),
+            rename_presets: cfg.rename_presets.clone(),
             remote_profiles: cfg.remote_profiles.clone(),
             remote_sessions: HashMap::new(),
             next_remote_session_id: 1,
@@ -1223,6 +1238,7 @@ impl App {
             panel_split_ratio: self.prefs.panel_split_ratio,
             hidden_toolbar_buttons: self.prefs.hidden_toolbar_buttons.clone(),
             toolbar_commands: self.prefs.toolbar_commands.clone(),
+            name_colors: self.prefs.name_colors.clone(),
             row_density: self.prefs.row_density,
             font_family: self.font_family.clone(),
             font_size: self.font_size,
@@ -1246,6 +1262,7 @@ impl App {
             confirm_delete: self.prefs.confirm_delete,
             default_conflict_policy: self.prefs.default_conflict_policy,
             confirm_transfer: self.prefs.confirm_transfer,
+            verify_copies: self.prefs.verify_copies,
             single_click_open: self.prefs.single_click_open,
             slow_click_rename: self.prefs.slow_click_rename,
             right_click_select: self.prefs.right_click_select,
@@ -1267,6 +1284,7 @@ impl App {
             keymap_preset: self.keymap.preset(),
             shortcuts: self.keymap.overrides(),
             hotlist: self.hotlist.clone(),
+            rename_presets: self.rename_presets.clone(),
             remote_profiles: self.remote_profiles.clone(),
         }
     }
@@ -1776,6 +1794,7 @@ impl App {
             AfterPassword::Open {
                 panel, inner_dir, ..
             } => self.open_archive_panel(panel, &zip_path, &inner_dir),
+            AfterPassword::Test { .. } => self.test_archive(&zip_path),
             AfterPassword::Extract { into_subfolder } => {
                 self.start_extract_zip_file(into_subfolder);
             }
@@ -3626,6 +3645,9 @@ impl App {
             rules,
             preview,
             dirty: false,
+            presets: self.rename_presets.clone(),
+            preset_name: String::new(),
+            needs_save: false,
         }));
     }
 
@@ -5413,6 +5435,7 @@ impl App {
             Standard(Result<OpReport, JobFailure>),
             ChecksumCreated(Result<ChecksumCreateReport, ChecksumError>),
             ChecksumVerified(Result<ChecksumVerifyReport, ChecksumError>),
+            ArchiveTested(Result<ArchiveTestReport, JobFailure>),
             SplitDone(Result<SplitReport, SplitError>),
             CombineDone(Result<CombineReport, SplitError>),
         }
@@ -5470,6 +5493,14 @@ impl App {
                             finished = Some((
                                 job.kind,
                                 JobDone::ChecksumCreated(result),
+                                job.clear_cut_on_success,
+                            ));
+                            break;
+                        }
+                        Ok(JobEvent::ArchiveTested(result)) => {
+                            finished = Some((
+                                job.kind,
+                                JobDone::ArchiveTested(result),
                                 job.clear_cut_on_success,
                             ));
                             break;
@@ -5544,6 +5575,34 @@ impl App {
                     }
                 }
                 self.set_status(format_job_success(kind, &report));
+            }
+            JobDone::ArchiveTested(Ok(report)) if report.problems.is_empty() => {
+                self.set_status(tr!(
+                    "Archive is OK: {} file(s), {}",
+                    report.files,
+                    format_size(report.bytes)
+                ));
+            }
+            JobDone::ArchiveTested(Ok(report)) => {
+                let mut lines: Vec<String> = report
+                    .problems
+                    .iter()
+                    .take(MAX_LISTED_PROBLEMS)
+                    .map(|(name, error)| format!("{name}: {error}"))
+                    .collect();
+                if report.problems.len() > MAX_LISTED_PROBLEMS {
+                    lines.push(tr!(
+                        "... and {} more",
+                        report.problems.len() - MAX_LISTED_PROBLEMS
+                    ));
+                }
+                self.fail(tr!("The archive is damaged"), lines.join("\n"));
+            }
+            JobDone::ArchiveTested(Err(JobFailure::Cancelled(_))) => {
+                self.set_status(tr!("{} cancelled", kind.title()));
+            }
+            JobDone::ArchiveTested(Err(JobFailure::Message(message))) => {
+                self.fail(tr!("{} failed", kind.title()), message);
             }
             JobDone::Standard(Err(JobFailure::Cancelled(report))) => {
                 self.pending_move_undo = None;
@@ -6532,6 +6591,24 @@ impl App {
             Command::DirectoryHotlist => self.start_hotlist(active),
             Command::SelectAll => self.panels[active].active_tab_mut().select_all(),
             Command::DeselectAll => self.panels[active].active_tab_mut().deselect_all(),
+            Command::SaveSelection => {
+                let names = self.panels[active].active_tab().selected_names();
+                self.set_status(tr!("Selection saved: {} item(s)", names.len()));
+                self.saved_selection = names;
+            }
+            Command::RestoreSelection => {
+                if self.saved_selection.is_empty() {
+                    self.set_error(tr!("There is no saved selection."));
+                    return;
+                }
+                let tab = self.panels[active].active_tab_mut();
+                let restored = tab.select_names(&self.saved_selection);
+                self.set_status(tr!(
+                    "Selection restored: {} of {} item(s)",
+                    restored,
+                    self.saved_selection.len()
+                ));
+            }
             Command::InvertSelection => self.panels[active].active_tab_mut().invert_selection(),
             Command::SelectMask => self.start_select_mask(true),
             Command::DeselectMask => self.start_select_mask(false),
@@ -6591,6 +6668,7 @@ impl App {
             Command::SyncDirs => self.start_sync_dirs(),
             Command::CreateChecksum => self.start_create_checksum(),
             Command::VerifyChecksum => self.start_verify_checksum(ctx),
+            Command::TestArchive => self.start_test_archive(ctx),
             Command::SplitFile => self.start_split_file(),
             Command::CombineFiles => self.start_combine_files(),
             Command::CommandHistory => self.show_command_history(),
@@ -7220,6 +7298,10 @@ impl App {
                 self.active = panel;
                 self.start_extract_zip_file(true);
             }
+            ContextMenuAction::TestArchive { panel } => {
+                self.active = panel;
+                self.start_test_archive(ctx);
+            }
             ContextMenuAction::CompareByContent { panel } => {
                 self.active = panel;
                 self.start_compare();
@@ -7649,17 +7731,7 @@ impl App {
                 return;
             }
         };
-        let selections: Vec<String> = entries
-            .iter()
-            .filter(|e| e.is_selectable())
-            .map(|e| {
-                if e.is_dir_like() {
-                    format!("{}/", e.name.trim_matches('/'))
-                } else {
-                    e.name.clone()
-                }
-            })
-            .collect();
+        let selections = archive_root_selections(&entries);
         if selections.is_empty() {
             self.set_error(tr!("Archive is empty."));
             return;
@@ -7685,6 +7757,70 @@ impl App {
             ask_password,
             password: String::new(),
         }));
+    }
+
+    /// 測試游標所在（或目前瀏覽中）的封存檔是否損壞。
+    fn start_test_archive(&mut self, ctx: &egui::Context) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        self.repaint_ctx = Some(ctx.clone());
+        let tab = self.panels[self.active].active_tab();
+        let path = match (&tab.archive, tab.targets().as_slice()) {
+            (Some(archive), _) => archive.zip_path.clone(),
+            (None, [entry]) if !tab.is_remote() && is_archive_file(&entry.path) => {
+                entry.path.clone()
+            }
+            _ => {
+                self.set_error(tr!("Select one archive to test."));
+                return;
+            }
+        };
+        self.test_archive(&path);
+    }
+
+    fn test_archive(&mut self, path: &Path) {
+        // tar 與單檔壓縮沒有密碼，不必先讀清單。
+        let may_be_encrypted = !matches!(
+            detect_archive_format(path),
+            Some(ArchiveFormat::Tar(_) | ArchiveFormat::Single(_))
+        );
+        if may_be_encrypted {
+            let selections = match list_archive_directory(path, "") {
+                Ok(entries) => archive_root_selections(&entries),
+                // 清單讀不出來時交由測試回報原因。
+                Err(_) => Vec::new(),
+            };
+            if needs_archive_password(path, &selections) {
+                self.ask_archive_password(path, AfterPassword::Test { selections });
+                return;
+            }
+        }
+        let (tx, cancel, pause_gate) =
+            self.begin_job(JobKind::TestArchive, false, tr!("Testing"), 0, 0);
+        let (path, repaint) = (path.to_path_buf(), self.repaint_ctx.clone());
+        thread::spawn(move || {
+            let wake = || {
+                if let Some(ctx) = &repaint {
+                    ctx.request_repaint();
+                }
+            };
+            let mut last_emit: Option<Instant> = None;
+            let result = test_archive_controlled(&path, &cancel, &mut |p| {
+                pause_gate.wait_if_paused(&cancel);
+                if last_emit.is_none_or(|at| at.elapsed() >= Duration::from_millis(50)) {
+                    last_emit = Some(Instant::now());
+                    let _ = tx.send(JobEvent::Progress(p.clone()));
+                    wake();
+                }
+            });
+            let result = result.map_err(|err| match err {
+                OpError::Cancelled(report) => JobFailure::Cancelled(report),
+                OpError::Io(err) => JobFailure::Message(err.to_string()),
+            });
+            let _ = tx.send(JobEvent::ArchiveTested(result));
+            wake();
+        });
     }
 
     fn show_current_dir_properties(&mut self) {
@@ -8519,6 +8655,17 @@ impl App {
                     self.set_error(tr!("Failed to save hotlist: {}", err));
                 }
             }
+            if let Modal::MultiRename(dialog) = &mut modal
+                && dialog.needs_save
+            {
+                dialog.needs_save = false;
+                self.rename_presets = dialog.presets.clone();
+                if let Err(err) = self.save_config() {
+                    self.set_error(tr!("Failed to save rename presets: {}", err));
+                } else {
+                    self.set_status(tr!("Rename presets saved."));
+                }
+            }
             if let Modal::RemoteManager(dialog) = &mut modal
                 && dialog.needs_save
             {
@@ -8966,6 +9113,7 @@ impl App {
                     unrar_path: self.prefs.unrar_path.clone(),
                     external_rar: self.prefs.external_rar,
                 });
+                set_verify_copies(self.prefs.verify_copies);
                 if clear_history {
                     self.cmd_history.clear();
                 } else {
@@ -9741,6 +9889,21 @@ struct ArchiveLoad {
     next: AfterPassword,
 }
 
+/// 封存檔根目錄的所有項目，作為「全部」的選取。
+fn archive_root_selections(entries: &[FileEntry]) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|e| e.is_selectable())
+        .map(|e| {
+            if e.is_dir_like() {
+                format!("{}/", e.name.trim_matches('/'))
+            } else {
+                e.name.clone()
+            }
+        })
+        .collect()
+}
+
 /// 封存檔密碼驗證成功，或背景讀完清單後要繼續的動作。
 #[derive(Clone)]
 pub(crate) enum AfterPassword {
@@ -9755,6 +9918,8 @@ pub(crate) enum AfterPassword {
         inner_dir: String,
         new_tab: Option<bool>,
     },
+    /// 測試封存檔；`selections` 供驗證密碼，檔名清單已加密時為空。
+    Test { selections: Vec<String> },
     /// 對游標所在、檔名清單已加密的封存檔開啟解壓對話框。
     Extract { into_subfolder: bool },
 }
@@ -10300,6 +10465,7 @@ fn format_job_success(kind: JobKind, report: &OpReport) -> String {
         JobKind::CompareLists
         | JobKind::CreateChecksum
         | JobKind::VerifyChecksum
+        | JobKind::TestArchive
         | JobKind::Split
         | JobKind::Combine => String::new(),
     }
@@ -18564,6 +18730,171 @@ mod tests {
         assert!(harness.state().status.contains("SHA-256 verified"));
 
         drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn put_cursor_on(app: &mut App, name: &str) {
+        app.active = LEFT;
+        let tab = app.panels[LEFT].active_tab_mut();
+        let index = tab.entries.iter().position(|e| e.name == name).unwrap();
+        tab.set_cursor(index);
+    }
+
+    #[test]
+    fn test_archive_reports_ok_damage_and_asks_password() {
+        let root = temp_root("test_archive");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let payload = root.join("a.txt");
+        std::fs::write(&payload, b"UNIQUE-PAYLOAD").unwrap();
+        let other = root.join("b.txt");
+        std::fs::write(&other, b"intact").unwrap();
+        let good = left.join("good.zip");
+        crate::core::archive::create_zip(&good, &[payload, other], false).unwrap();
+        let mut bytes = std::fs::read(&good).unwrap();
+        let pos = bytes.windows(14).position(|w| w == b"UNIQUE-PAYLOAD");
+        bytes[pos.unwrap()] = b'X';
+        std::fs::write(left.join("bad.zip"), bytes).unwrap();
+        crate::core::archive::tests::write_encrypted_7z(&left.join("list.7z"), true);
+        crate::core::archive::tests::write_encrypted_7z(&left.join("data.7z"), false);
+        std::fs::write(left.join("note.txt"), b"x").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.run_steps(2);
+        let press = |harness: &mut egui_kittest::Harness<'static, App>, name: &str| {
+            put_cursor_on(harness.state_mut(), name);
+            harness.key_press_modifiers(egui::Modifiers::ALT | egui::Modifiers::SHIFT, Key::F9);
+            harness.step();
+        };
+        press(&mut harness, "good.zip");
+        wait_for_job(&mut harness);
+        harness.step();
+        harness.get_by_label_contains("Archive is OK: 2 file(s)");
+
+        press(&mut harness, "bad.zip");
+        wait_for_job(&mut harness);
+        harness.step();
+        harness.get_by_label_contains("The archive is damaged");
+        harness.get_by_label_contains("a.txt: ");
+        harness.state_mut().modal = None;
+
+        for name in ["list.7z", "data.7z"] {
+            press(&mut harness, name);
+            match &mut harness.state_mut().modal {
+                Some(Modal::ArchivePassword(dialog)) => dialog.password = "secret".into(),
+                _ => panic!("{name}: password dialog expected"),
+            }
+            harness.key_press(Key::Enter);
+            harness.step();
+            harness.step();
+            wait_for_job(&mut harness);
+            harness.step();
+            assert!(harness.state().modal.is_none(), "{name}");
+            harness.get_by_label_contains("Archive is OK");
+        }
+
+        press(&mut harness, "note.txt");
+        assert!(harness.state().job.is_none());
+        harness.get_by_label_contains("Select one archive to test.");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saved_selection_is_restored_in_another_folder() {
+        let root = temp_root("saved_selection");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        for name in ["a.txt", "b.txt", "c.log"] {
+            std::fs::write(left.join(name), b"x").unwrap();
+        }
+        for name in ["b.txt", "c.log", "d.txt"] {
+            std::fs::write(right.join(name), b"x").unwrap();
+        }
+        let mut harness = build_harness(&root, &left, &right);
+        harness.run_steps(2);
+        let ctx = harness.ctx.clone();
+        let app = harness.state_mut();
+        app.run_command(&ctx, Command::RestoreSelection);
+        app.panels[LEFT]
+            .active_tab_mut()
+            .select_by_mask("*.txt", true);
+        app.run_command(&ctx, Command::SaveSelection);
+        app.panels[LEFT].active_tab_mut().deselect_all();
+        app.run_command(&ctx, Command::RestoreSelection);
+        assert_eq!(app.panels[LEFT].active_tab().selected_names().len(), 2);
+
+        app.active = RIGHT;
+        app.panels[RIGHT]
+            .active_tab_mut()
+            .select_by_mask("c.log", true);
+        app.run_command(&ctx, Command::RestoreSelection);
+        let names = app.panels[RIGHT].active_tab().selected_names();
+        assert_eq!(names, HashSet::from(["b.txt".to_string()]));
+        harness.step();
+        harness.get_by_label_contains("Selection restored: 1 of 2 item(s)");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rename_presets_are_saved_applied_and_deleted() {
+        let root = temp_root("rename_presets");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("a.txt"), b"x").unwrap();
+        let mut harness = build_harness(&root, &left, &right);
+        harness.run_steps(2);
+        type AppHarness = egui_kittest::Harness<'static, App>;
+        let open = |harness: &mut AppHarness| {
+            put_cursor_on(harness.state_mut(), "a.txt");
+            harness.state_mut().start_multi_rename();
+            harness.run_steps(3);
+        };
+        fn dialog(harness: &mut AppHarness) -> &mut MultiRenameDialog {
+            match &mut harness.state_mut().modal {
+                Some(Modal::MultiRename(dialog)) => dialog,
+                _ => panic!("expected multi-rename dialog"),
+            }
+        }
+        let click = |harness: &mut AppHarness, label: &str| {
+            harness
+                .get_by_role_and_label(egui::Role::Button, label)
+                .click();
+            harness.run_steps(3);
+        };
+        open(&mut harness);
+        dialog(&mut harness).rules.pattern = "x_[N]".to_string();
+        dialog(&mut harness).preset_name = "mine".to_string();
+        harness.run_steps(2);
+        click(&mut harness, "Save preset");
+        // 同名再存一次是覆寫，不會多一組。
+        dialog(&mut harness).rules.pattern = "y_[N]".to_string();
+        click(&mut harness, "Save preset");
+        let saved = || {
+            Config::try_load(&root.join("test.ini"))
+                .unwrap()
+                .rename_presets
+        };
+        assert_eq!(saved().len(), 1);
+        assert_eq!(saved()[0].rules.pattern, "y_[N]");
+        assert!(harness.state().modal.is_some());
+
+        harness.state_mut().modal = None;
+        open(&mut harness);
+        assert_eq!(dialog(&mut harness).rules.pattern, "[N]");
+        harness.get_by_value("(choose)").click();
+        harness.run_steps(3);
+        harness.get_by_label("mine").click();
+        harness.run_steps(3);
+        assert_eq!(dialog(&mut harness).rules.pattern, "y_[N]");
+        harness.get_by_label_contains("y_a.txt");
+        click(&mut harness, "Delete preset");
+        assert!(saved().is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

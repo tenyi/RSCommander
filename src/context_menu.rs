@@ -46,6 +46,7 @@ pub enum ContextMenuAction {
     PackZip { panel: usize },
     ExtractToOtherPanel { panel: usize },
     ExtractHere { panel: usize },
+    TestArchive { panel: usize },
     CompareByContent { panel: usize },
     FindInFolder { panel: usize },
     SyncDirs { panel: usize },
@@ -523,6 +524,17 @@ pub fn render_entry_menu(
             false,
         ) {
             picked = Some(ContextMenuAction::ExtractHere { panel });
+        }
+        if menu_item(
+            ui,
+            icons,
+            Some(Icon::Archive),
+            tr!("Test archive"),
+            &keymap.label(Command::TestArchive),
+            true,
+            false,
+        ) {
+            picked = Some(ContextMenuAction::TestArchive { panel });
         }
     }
     if menu_item(

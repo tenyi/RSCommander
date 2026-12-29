@@ -990,7 +990,7 @@ fn render_thumbnail_card(
         (true, true) => Color32::from_rgb(255, 196, 196),
         (true, false) => Color32::WHITE,
         (false, true) => marked_color,
-        (false, false) => normal_color,
+        (false, false) => prefs.name_color(entry).unwrap_or(normal_color),
     };
     let label_rect = egui::Rect::from_min_max(
         egui::Pos2::new(card_rect.min.x + 4.0, card_rect.max.y - 24.0),
@@ -1443,7 +1443,7 @@ fn render_file_row(
         (true, true) => Color32::from_rgb(255, 196, 196),
         (true, false) => Color32::WHITE,
         (false, true) => marked_color,
-        (false, false) => normal_color,
+        (false, false) => prefs.name_color(entry).unwrap_or(normal_color),
     };
 
     let mut name_col_rect = egui::Rect::NOTHING;

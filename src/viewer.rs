@@ -5,6 +5,8 @@ use std::io::{ErrorKind, Read};
 use std::ops::Range;
 use std::path::Path;
 
+use encoding_rs::Encoding;
+
 pub const MAX_HEX_BYTES: usize = 64 * 1024;
 
 /// 讀取檔案前綴位元組的結果（附帶原始檔案完整大小，供判斷是否截斷）。
@@ -121,6 +123,30 @@ pub fn decode_text_bytes(buffer: &[u8], file_size: u64) -> DecodedText {
         text: String::from_utf8_lossy(body).into_owned(),
         encoding,
         truncated,
+        bytes_read: buffer.len(),
+    }
+}
+
+/// 檢視器可手動選擇的文字編碼。
+pub const TEXT_ENCODINGS: [&Encoding; 10] = [
+    encoding_rs::UTF_8,
+    encoding_rs::BIG5,
+    encoding_rs::GB18030,
+    encoding_rs::SHIFT_JIS,
+    encoding_rs::EUC_JP,
+    encoding_rs::ISO_2022_JP,
+    encoding_rs::EUC_KR,
+    encoding_rs::WINDOWS_1252,
+    encoding_rs::UTF_16LE,
+    encoding_rs::UTF_16BE,
+];
+
+/// 以指定編碼解碼；無法辨識的位元組顯示為替代字元。
+pub fn decode_text_as(buffer: &[u8], file_size: u64, encoding: &'static Encoding) -> DecodedText {
+    DecodedText {
+        text: encoding.decode_with_bom_removal(buffer).0.into_owned(),
+        encoding: encoding.name(),
+        truncated: file_size > buffer.len() as u64,
         bytes_read: buffer.len(),
     }
 }

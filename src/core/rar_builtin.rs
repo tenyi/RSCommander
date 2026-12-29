@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use unrar_rs::{RarArchive, RarError};
 
 use super::archive::{
-    ArchiveEntryData, MAX_PASSWORD_PROBE_BYTES, PasswordStatus, RawArchiveEntry, archive_password,
-    commit_extract_temp, create_extract_temp, emit, ensure_no_symlink_ancestor,
+    ArchiveEntryData, ArchiveTester, MAX_PASSWORD_PROBE_BYTES, PasswordStatus, RawArchiveEntry,
+    archive_password, commit_extract_temp, create_extract_temp, emit, ensure_no_symlink_ancestor,
     forget_archive_password, is_macos_metadata_entry, normalize_nfc, normalized_archive_name,
     remember_archive_password, safe_relative_path, selection_matches, wrong_password_error,
 };
@@ -344,6 +344,39 @@ pub(super) fn read_entry(
         bytes,
         truncated: !complete,
     })
+}
+
+/// 測試所有檔案內容；固實檔後面的項目依賴前面的內容，遇到第一個問題就停止。
+pub(super) fn test(path: &Path, tester: &mut ArchiveTester) -> Result<(), OpError> {
+    let password = archive_password(path);
+    let to_io = |err| rar_err(path, password.as_deref(), err);
+    let archive = open_rar(path, password.as_deref()).map_err(to_io)?;
+    let files: Vec<Member> = members(&archive)
+        .into_iter()
+        .filter(|m| !m.entry.is_dir && !m.is_reference)
+        .collect();
+    tester.set_totals(files.len() as u64, files.iter().map(|m| m.entry.size).sum());
+    let mut decoder = Decoder {
+        archive,
+        cancel: tester.cancel,
+        next: 0,
+    };
+    for member in files {
+        let name = member.entry.inner;
+        let mut bytes = 0u64;
+        let result = match decoder.decode(member.source, &mut |chunk| {
+            bytes += chunk.len() as u64;
+            Ok(tester.advance(&name, chunk.len()))
+        }) {
+            Ok(false) => return Err(ArchiveTester::cancelled()),
+            Ok(true) => Ok(bytes),
+            Err(err) => Err(to_io(err)),
+        };
+        if !tester.finish(&name, result)? && decoder.archive.is_solid() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// 解壓選取的項目至 `dest_dir`（含不安全路徑、符號連結與取消防護）。
@@ -762,5 +795,38 @@ mod tests {
         assert!(matches!(result, Err(OpError::Io(_))));
         assert_eq!(names_in(&out), ["noise.bin"]);
         assert_eq!(fs::read_to_string(out.join("noise.bin")).unwrap(), "old");
+    }
+
+    #[test]
+    fn testing_reports_damage_and_missing_password() {
+        let check = |path: &Path| {
+            super::super::archive::test_archive_controlled(
+                path,
+                &AtomicBool::new(false),
+                &mut |_| {},
+            )
+        };
+        for file in ["plain.rar", "rar4.rar", "solid_ref.rar"] {
+            let report = check(&fixture(file)).ok().unwrap();
+            assert!(report.problems.is_empty(), "{file}: {:?}", report.problems);
+            assert!(report.files >= 3 && report.bytes > BIG, "{file}");
+        }
+        let enc_dir = TempDir::new("test_enc");
+        let encrypted = enc_dir.copy("enc.rar");
+        assert!(matches!(
+            check(&encrypted),
+            Err(OpError::Io(err)) if err.kind() == io::ErrorKind::PermissionDenied
+        ));
+
+        let dir = TempDir::new("test_damage");
+        let mut bytes = fs::read(fixture("vol.part1.rar")).unwrap();
+        bytes[8000] ^= 0xff;
+        let path = dir.0.join("vol.part1.rar");
+        fs::write(&path, bytes).unwrap();
+        dir.copy("vol.part2.rar");
+        dir.copy("vol.part3.rar");
+        let report = check(&path).ok().unwrap();
+        assert!(!report.problems.is_empty());
+        assert_eq!(report.problems[0].0, "noise.bin");
     }
 }
