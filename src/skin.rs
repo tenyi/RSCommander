@@ -396,7 +396,8 @@ pub fn tool_item(ui: &mut Ui, icons: &IconSet, icon: Icon, label: &str, a11y: &s
     let width = (galley.size().x + 12.0).max(52.0);
     let height = icon_size + galley.size().y + 10.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, a11y));
+    let enabled = ui.is_enabled();
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, a11y));
     if !ui.is_rect_visible(rect) {
         return response;
     }
@@ -447,7 +448,7 @@ pub fn tool_item(ui: &mut Ui, icons: &IconSet, icon: Icon, label: &str, a11y: &s
         Pos2::new(rect.center().x - icon_size * 0.5, rect.top() + 3.0 + nudge),
         Vec2::splat(icon_size),
     );
-    icons.paint(painter, icon_rect, icon, false, false);
+    icons.paint(painter, icon_rect, icon, !enabled, false);
     let pos = Pos2::new(
         rect.center().x - galley.size().x * 0.5,
         icon_rect.bottom() + 2.0,

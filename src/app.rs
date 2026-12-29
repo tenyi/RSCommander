@@ -8367,15 +8367,17 @@ impl App {
                         "" => command,
                         title => title,
                     };
-                    ui.add_enabled_ui(is_local, |ui| {
-                        if skin::bar_button(ui, icons, None, title, Tone::Silver, title)
-                            .on_hover_text(command)
-                            .on_disabled_hover_text(tr!("Only available in local folders."))
-                            .clicked()
-                        {
-                            clicked_command = Some(command.to_string());
-                        }
-                    });
+                    // 直接 `add`：包在子 `Ui` 裡的按鈕放不下時不會換行。
+                    if ui
+                        .add_enabled(is_local, |ui: &mut egui::Ui| {
+                            skin::tool_item(ui, icons, Icon::Run, title, title)
+                        })
+                        .on_hover_text(command)
+                        .on_disabled_hover_text(tr!("Only available in local folders."))
+                        .clicked()
+                    {
+                        clicked_command = Some(command.to_string());
+                    }
                 }
                 // 不使用巢狀 right_to_left layout：在換行 layout 中它會取得整塊剩餘高度，
                 // 視窗變窄時會把工具列撐滿。直接併入同一個換行流程。
@@ -16052,13 +16054,23 @@ mod tests {
         if let Some(Modal::Settings(dialog)) = &mut harness.state_mut().modal {
             dialog.tab = SettingsTab::Tools;
         }
-        harness.run_steps(3);
+        harness.run_steps(10);
+        let ok_right = |harness: &egui_kittest::Harness<'static, App>| {
+            harness
+                .get_by_role_and_label(egui::Role::Button, "OK")
+                .rect()
+                .right()
+        };
+        let before = ok_right(&harness);
         for _ in 0..3 {
             harness
                 .get_by_role_and_label(egui::Role::Button, "Add button")
                 .click();
             harness.run_steps(3);
         }
+        harness.run_steps(10);
+        // 編輯列不可撐寬設定頁。
+        assert!((ok_right(&harness) - before).abs() < 1.0);
         let commands = |harness: &mut egui_kittest::Harness<'static, App>| {
             let Some(Modal::Settings(dialog)) = &mut harness.state_mut().modal else {
                 panic!("expected settings dialog");
