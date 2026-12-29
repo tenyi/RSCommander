@@ -63,6 +63,8 @@ hayro = "0.10.0"
 calamine = "0.41.0"
 roxmltree = "0.21"
 msoffice-crypto = { version = "0.1.1", features = ["legacy-binary"] }
+# 內建編輯器的語法上色；只用內建的語法與配色，不讀取外部定義檔。
+syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "default-themes", "regex-onig"] }
 # 線上檢查更新用輕量級 HTTP 用戶端（隨 `update-check` feature 開關）。
 ureq = { version = "3", default-features = false, features = ["rustls"], optional = true }
 

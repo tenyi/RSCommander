@@ -157,6 +157,7 @@ pub(crate) struct AppPrefs {
     pub(crate) right_click_select: bool,
     pub(crate) left_click_clears_selection: bool,
     // --- Tools & Viewer ---
+    pub(crate) builtin_editor: bool,
     pub(crate) external_editor: String,
     pub(crate) external_terminal: String,
     pub(crate) viewer_word_wrap: bool,
@@ -232,6 +233,7 @@ impl AppPrefs {
             slow_click_rename: cfg.slow_click_rename,
             right_click_select: cfg.right_click_select,
             left_click_clears_selection: cfg.left_click_clears_selection,
+            builtin_editor: cfg.builtin_editor,
             external_editor: cfg.external_editor.clone(),
             external_terminal: cfg.external_terminal.clone(),
             viewer_word_wrap: cfg.viewer_word_wrap,
@@ -681,6 +683,7 @@ fn restore_tab_defaults(dialog: &mut SettingsDialog) {
             dialog.settings.prefs.left_click_clears_selection = def.left_click_clears_selection;
         }
         SettingsTab::Tools => {
+            dialog.settings.prefs.builtin_editor = def.builtin_editor;
             dialog.settings.prefs.external_editor = def.external_editor;
             dialog.settings.prefs.toolbar_commands = def.toolbar_commands;
             dialog.settings.prefs.external_terminal = def.external_terminal;
@@ -1839,13 +1842,21 @@ fn render_settings_tools_tab(
 
     settings_section_title(ui, palette, tr!("External Programs"));
     settings_card(ui, palette, |ui| {
-        settings_row(ui, tr!("External editor (F4):"), |ui| {
-            skin::field(
-                ui,
-                egui::TextEdit::singleline(&mut prefs.external_editor)
-                    .desired_width(240.0)
-                    .hint_text(tr!("Empty = system default, e.g. code -g \"%1\"")),
-            );
+        settings_checkbox_row(
+            ui,
+            &mut prefs.builtin_editor,
+            tr!("Edit files with the built-in editor (F4)"),
+        );
+        settings_row_separator(ui, palette);
+        ui.add_enabled_ui(!prefs.builtin_editor, |ui| {
+            settings_row(ui, tr!("External editor (F4):"), |ui| {
+                skin::field(
+                    ui,
+                    egui::TextEdit::singleline(&mut prefs.external_editor)
+                        .desired_width(240.0)
+                        .hint_text(tr!("Empty = system default, e.g. code -g \"%1\"")),
+                );
+            });
         });
         settings_row_separator(ui, palette);
         settings_row(ui, tr!("Default terminal:"), |ui| {
@@ -2456,6 +2467,7 @@ mod tests {
                 slow_click_rename: false,
                 right_click_select: true,
                 left_click_clears_selection: true,
+                builtin_editor: false,
                 external_editor: "editor".to_string(),
                 external_terminal: "terminal".to_string(),
                 viewer_word_wrap: true,
