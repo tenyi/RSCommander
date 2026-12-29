@@ -267,6 +267,28 @@ mod windows_impl {
         ) -> *mut c_void;
     }
 
+    /// Win32 `BY_HANDLE_FILE_INFORMATION`；`FILETIME` 由兩個 32 位元欄位組成。
+    #[repr(C)]
+    #[derive(Default)]
+    struct ByHandleFileInformation {
+        attributes: u32,
+        creation_time: [u32; 2],
+        last_access_time: [u32; 2],
+        last_write_time: [u32; 2],
+        volume_serial: u32,
+        size_high: u32,
+        size_low: u32,
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(file: *mut c_void, info: *mut ByHandleFileInformation)
+        -> i32;
+    }
+
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(std::iter::once(0)).collect()
     }
@@ -460,6 +482,19 @@ mod windows_impl {
                 format!("{:04}-{:02}-{:02}", st.year, st.month, st.day)
             }
         }
+    }
+
+    /// 檔案資料的識別碼；同一個檔案的硬連結會得到相同的值。
+    pub fn hard_link_id(path: &Path) -> Option<(u64, u64)> {
+        use std::os::windows::io::AsRawHandle;
+        let file = std::fs::File::open(path).ok()?;
+        let mut info = ByHandleFileInformation::default();
+        // SAFETY: 控制代碼在呼叫期間有效，`info` 的配置與 Win32 結構相同。
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut info) };
+        (ok != 0).then(|| {
+            let index = (u64::from(info.index_high) << 32) | u64::from(info.index_low);
+            (u64::from(info.volume_serial), index)
+        })
     }
 
     pub fn local_datetime_to_system_time(
@@ -1678,6 +1713,14 @@ function run(argv) {
         }
     }
 
+    /// 檔案資料的識別碼；同一個檔案的硬連結會得到相同的值。
+    pub fn hard_link_id(path: &Path) -> Option<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(path).ok()?;
+        #[allow(clippy::unnecessary_cast)]
+        Some((meta.dev() as u64, meta.ino() as u64))
+    }
+
     pub fn local_datetime_to_system_time(
         year: u16,
         month: u16,
@@ -2255,15 +2298,16 @@ pub(super) use unix_impl::percent_encode_path;
 #[cfg(not(windows))]
 pub use unix_impl::{
     TrashBin, clipboard_clear, clipboard_read_paths, clipboard_write_paths, drive_roots, drives,
-    format_local_datetime, format_local_datetime_with, free_space, local_datetime_to_system_time,
-    open_file, open_terminal, recycle_paths, reveal_in_file_manager, spawn_shell_command,
+    format_local_datetime, format_local_datetime_with, free_space, hard_link_id,
+    local_datetime_to_system_time, open_file, open_terminal, recycle_paths, reveal_in_file_manager,
+    spawn_shell_command,
 };
 #[cfg(windows)]
 pub use windows_impl::{
     RecycleError, RecycleUpdate, TrashBin, clipboard_clear, clipboard_read_paths,
     clipboard_write_paths, drive_roots, drives, format_local_datetime, format_local_datetime_with,
-    free_space, local_datetime_to_system_time, open_file, open_terminal, recycle_paths,
-    reveal_in_file_manager, spawn_shell_command,
+    free_space, hard_link_id, local_datetime_to_system_time, open_file, open_terminal,
+    recycle_paths, reveal_in_file_manager, spawn_shell_command,
 };
 
 #[cfg(test)]

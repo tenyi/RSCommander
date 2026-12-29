@@ -384,6 +384,8 @@ pub struct SearchMatch {
     pub line_number: Option<u64>,
     /// Preview of the matching line (content search only).
     pub line_preview: Option<String>,
+    /// 重複檔群組編號（從 1 起算）；一般搜尋為 `None`。
+    pub group: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -392,6 +394,9 @@ pub struct SearchProgress {
     pub files_scanned: u64,
     pub matches: u64,
     pub current_dir: String,
+    /// 尋找重複檔時已比對與總共要比對的位元組數；一般搜尋為 0。
+    pub compared: u64,
+    pub compare_total: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -401,6 +406,8 @@ pub struct SearchResult {
     pub truncated: bool,
     pub dirs_scanned: u64,
     pub files_scanned: u64,
+    /// 尋找重複檔時讀不到內容的檔案數。
+    pub unreadable: u64,
 }
 
 /// 正則內容搜尋的單行長度上限；更長的行（多半是二進位檔）分段比對。
@@ -641,6 +648,7 @@ pub fn search_files(
                                 modified,
                                 line_number: None,
                                 line_preview: None,
+                                group: None,
                             });
                             stats.matches = result.matches.len() as u64;
                             progress(stats);
@@ -712,6 +720,7 @@ pub fn search_files(
                                 modified,
                                 line_number: Some(line_number),
                                 line_preview: Some(line_preview),
+                                group: None,
                             });
                             stats.matches = result.matches.len() as u64;
                             progress(stats);
@@ -731,6 +740,7 @@ pub fn search_files(
                         modified,
                         line_number: None,
                         line_preview: None,
+                        group: None,
                     });
                     stats.matches = result.matches.len() as u64;
                     progress(stats);
