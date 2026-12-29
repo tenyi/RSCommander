@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use super::archive::PackFormat;
 use super::listing::{SortColumn, SortOrder};
 use super::remote::{RemoteProfile, RemoteProtocol};
+use super::rename::{RenamePreset, RenameRules};
 use crate::i18n::Language;
 use crate::keymap::KeymapPreset;
 
@@ -27,6 +28,30 @@ pub struct TabConfig {
 pub struct ToolbarCommand {
     pub title: String,
     pub command: String,
+}
+
+/// 檔名符合遮罩時使用的文字色。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NameColor {
+    /// 可用分號分隔多個，例如 `*.zip;*.7z`。
+    pub mask: String,
+    pub color: [u8; 3],
+}
+
+impl NameColor {
+    /// 解析 `RRGGBB 遮罩`。
+    fn parse(text: &str) -> Option<Self> {
+        let (color, mask) = text.split_once(' ')?;
+        let value = u32::from_str_radix(color, 16).ok()?;
+        let [0, r, g, b] = value.to_be_bytes() else {
+            return None;
+        };
+        let mask = mask.trim();
+        (!mask.is_empty()).then(|| Self {
+            mask: mask.to_string(),
+            color: [r, g, b],
+        })
+    }
 }
 
 /// 目錄熱清單（Directory Hotlist）中的單一書籤項目。
@@ -743,6 +768,8 @@ pub struct Config {
     pub default_conflict_policy: DefaultConflictPolicy,
     /// F5/F6 複製／移動前是否顯示確認對話框。
     pub confirm_transfer: bool,
+    /// 複製後是否重新讀取目標並比對內容。
+    pub verify_copies: bool,
     /// 是否啟用單擊開啟資料夾／檔案（預設雙擊）。
     pub single_click_open: bool,
     /// 是否啟用慢點兩下就地編輯檔名（點擊已選中列的檔名後進入就地編輯；單擊開啟時自動停用）。
@@ -787,6 +814,10 @@ pub struct Config {
     pub hotlist: Vec<HotlistItem>,
     /// 自訂工具列按鈕。
     pub toolbar_commands: Vec<ToolbarCommand>,
+    /// 多重改名的規則預設組。
+    pub rename_presets: Vec<RenamePreset>,
+    /// 依檔名遮罩設定的文字色，依序比對，第一個符合者生效。
+    pub name_colors: Vec<NameColor>,
     /// 遠端連線設定清單（FTP / FTPS / SFTP；絕不包含密碼）。
     pub remote_profiles: Vec<RemoteProfile>,
 }
@@ -873,6 +904,7 @@ impl Default for Config {
             confirm_delete: true,
             default_conflict_policy: DefaultConflictPolicy::default(),
             confirm_transfer: true,
+            verify_copies: false,
             single_click_open: false,
             slow_click_rename: true,
             right_click_select: false,
@@ -895,6 +927,8 @@ impl Default for Config {
             shortcuts: Vec::new(),
             hotlist: Vec::new(),
             toolbar_commands: Vec::new(),
+            rename_presets: Vec::new(),
+            name_colors: Vec::new(),
             remote_profiles: Vec::new(),
         }
     }
@@ -1169,6 +1203,8 @@ impl Config {
                     cfg.default_conflict_policy = DefaultConflictPolicy::from_code(&value)
                 }
                 "confirm_transfer" => cfg.confirm_transfer = flag,
+                "verify_copies" => cfg.verify_copies = flag,
+                "name_color" => cfg.name_colors.extend(NameColor::parse(&value)),
                 "single_click_open" => cfg.single_click_open = flag,
                 "slow_click_rename" => cfg.slow_click_rename = flag,
                 "right_click_select" => cfg.right_click_select = flag,
@@ -1219,6 +1255,17 @@ impl Config {
                 "command" => {
                     if !value.is_empty() {
                         cfg.command_history.push(value);
+                    }
+                }
+                "rename_preset" => cfg.rename_presets.push(RenamePreset {
+                    name: value,
+                    rules: RenameRules::default(),
+                }),
+                key if key.starts_with("rename_preset.") => {
+                    if let Some(preset) = cfg.rename_presets.last_mut() {
+                        preset
+                            .rules
+                            .set_field(&key["rename_preset.".len()..], &value);
                     }
                 }
                 "toolbar_command_title" => cfg.toolbar_commands.push(ToolbarCommand {
@@ -1491,6 +1538,7 @@ impl Config {
             self.default_conflict_policy.code()
         ));
         bool_line(&mut out, "confirm_transfer", self.confirm_transfer);
+        bool_line(&mut out, "verify_copies", self.verify_copies);
         bool_line(&mut out, "single_click_open", self.single_click_open);
         bool_line(&mut out, "slow_click_rename", self.slow_click_rename);
         bool_line(&mut out, "right_click_select", self.right_click_select);
@@ -1532,6 +1580,22 @@ impl Config {
         out.push_str(&format!("keymap_preset={}\n", self.keymap_preset.code()));
         for (id, keys) in &self.shortcuts {
             out.push_str(&format!("shortcut.{id}={}\n", encode_value(keys)));
+        }
+        for item in &self.name_colors {
+            if item.mask.trim().is_empty() {
+                continue;
+            }
+            let [r, g, b] = item.color;
+            out.push_str(&format!(
+                "name_color={r:02x}{g:02x}{b:02x} {}\n",
+                encode_value(&item.mask)
+            ));
+        }
+        for preset in &self.rename_presets {
+            out.push_str(&format!("rename_preset={}\n", encode_value(&preset.name)));
+            for (key, value) in preset.rules.to_fields() {
+                out.push_str(&format!("rename_preset.{key}={}\n", encode_value(&value)));
+            }
         }
         for item in &self.toolbar_commands {
             if item.command.trim().is_empty() {
@@ -1672,6 +1736,7 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::rename::CaseMode;
 
     #[test]
     fn round_trips_settings() {
@@ -1766,6 +1831,26 @@ mod tests {
             right_view_mode: ViewMode::Thumbnails,
             panel_split_ratio: 0.65,
             hidden_toolbar_buttons: vec![ToolbarButton::Help, ToolbarButton::Split],
+            rename_presets: vec![
+                RenamePreset {
+                    name: "照片 = 日期".to_string(),
+                    rules: RenameRules {
+                        pattern: "[YYYY]-[MM]_[N]".to_string(),
+                        search: r"(\d+)=".to_string(),
+                        replace: "$1 ".to_string(),
+                        regex: true,
+                        case_mode: CaseMode::Upper,
+                        prefix: " a".to_string(),
+                        suffix: "# ".to_string(),
+                        counter_start: 7,
+                        counter_digits: 4,
+                    },
+                },
+                RenamePreset {
+                    name: "second".to_string(),
+                    rules: RenameRules::default(),
+                },
+            ],
             toolbar_commands: vec![
                 ToolbarCommand {
                     title: "壓縮 = 100%".to_string(),
@@ -1790,6 +1875,17 @@ mod tests {
             confirm_delete: false,
             default_conflict_policy: DefaultConflictPolicy::Overwrite,
             confirm_transfer: false,
+            verify_copies: true,
+            name_colors: vec![
+                NameColor {
+                    mask: "*.zip;*.7z".to_string(),
+                    color: [0x0a, 0x64, 0xc8],
+                },
+                NameColor {
+                    mask: " ".to_string(),
+                    color: [1, 2, 3],
+                },
+            ],
             single_click_open: true,
             slow_click_rename: false,
             right_click_select: true,
@@ -1878,6 +1974,9 @@ mod tests {
             DefaultConflictPolicy::Overwrite
         );
         assert!(!parsed.confirm_transfer);
+        assert!(parsed.verify_copies);
+        assert_eq!(parsed.rename_presets, cfg.rename_presets);
+        assert_eq!(parsed.name_colors, cfg.name_colors[..1]);
         assert!(parsed.single_click_open);
         assert!(!parsed.slow_click_rename);
         assert!(parsed.right_click_select);

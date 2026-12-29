@@ -1612,6 +1612,27 @@ impl Tab {
         }
     }
 
+    /// 選取項目的名稱，供「儲存選取」使用。
+    pub fn selected_names(&self) -> HashSet<String> {
+        self.entries
+            .iter()
+            .filter(|e| self.selected.contains(&e.path))
+            .map(|e| e.name.clone())
+            .collect()
+    }
+
+    /// 只選取名稱在 `names` 內的項目，回傳選取的數量。
+    pub fn select_names(&mut self, names: &HashSet<String>) -> usize {
+        self.selected_bytes_cache.set(None);
+        self.selected = self
+            .entries
+            .iter()
+            .filter(|e| e.is_selectable() && names.contains(&e.name))
+            .map(|e| e.path.clone())
+            .collect();
+        self.selected.len()
+    }
+
     pub fn select_by_mask(&mut self, mask: &str, select: bool) {
         self.selected_bytes_cache.set(None);
         for entry in &self.entries {

@@ -1010,6 +1010,145 @@ pub(super) fn emit(progress: &mut dyn FnMut(&JobProgress), state: &JobProgress, 
     progress(&snap);
 }
 
+/// 完整性測試的結果。
+#[derive(Clone, Debug, Default)]
+pub struct ArchiveTestReport {
+    /// 內容完整的檔案數與解開後的大小。
+    pub files: u64,
+    pub bytes: u64,
+    /// 損壞的項目名稱與原因；無法跳過損壞處的格式只會有第一個。
+    pub problems: Vec<(String, String)>,
+}
+
+/// 測試進行中的狀態：解開每個項目但不寫入磁碟，讀到結尾時由各解碼器核對校驗碼。
+pub(super) struct ArchiveTester<'a> {
+    pub(super) cancel: &'a AtomicBool,
+    progress: ProgressFn<'a>,
+    state: JobProgress,
+    pub(super) report: ArchiveTestReport,
+}
+
+impl<'a> ArchiveTester<'a> {
+    pub(super) fn new(cancel: &'a AtomicBool, progress: ProgressFn<'a>) -> Self {
+        Self {
+            cancel,
+            progress,
+            state: JobProgress {
+                phase: tr!("Testing").to_string(),
+                current: String::new(),
+                items_done: 0,
+                items_total: 0,
+                bytes_done: 0,
+                bytes_total: 0,
+                work_ratio: None,
+            },
+            report: ArchiveTestReport::default(),
+        }
+    }
+
+    pub(super) fn set_totals(&mut self, items: u64, bytes: u64) {
+        self.state.items_total = items;
+        self.state.bytes_total = bytes;
+        emit(self.progress, &self.state, tr!("Preparing..."));
+    }
+
+    /// 回報解開了 `len` 位元組；已取消時傳回 `false`。
+    pub(super) fn advance(&mut self, name: &str, len: usize) -> bool {
+        self.state.bytes_done += len as u64;
+        emit(self.progress, &self.state, name);
+        !self.cancel.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn cancelled() -> OpError {
+        OpError::Cancelled(OpReport::default())
+    }
+
+    /// 記錄單一項目的結果；密碼問題不算損壞，直接結束測試。
+    pub(super) fn finish(&mut self, name: &str, result: io::Result<u64>) -> Result<bool, OpError> {
+        self.state.items_done += 1;
+        match result {
+            Ok(bytes) => {
+                self.report.files += 1;
+                self.report.bytes += bytes;
+                Ok(true)
+            }
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Err(OpError::Io(err)),
+            Err(err) => {
+                self.report
+                    .problems
+                    .push((name.to_string(), err.to_string()));
+                Ok(false)
+            }
+        }
+    }
+
+    /// 把 `reader` 讀到結尾；`Ok(None)` 代表已取消。
+    pub(super) fn drain(&mut self, name: &str, reader: &mut dyn Read) -> io::Result<Option<u64>> {
+        let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
+        let mut total = 0u64;
+        while self.advance(name, 0) {
+            match reader.read(&mut buffer) {
+                Ok(0) => return Ok(Some(total)),
+                Ok(read) => {
+                    total += read as u64;
+                    self.state.bytes_done += read as u64;
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// 解開整個封存檔以檢查是否損壞，不寫入任何檔案。
+pub fn test_archive_controlled(
+    path: &Path,
+    cancel: &AtomicBool,
+    progress: ProgressFn,
+) -> Result<ArchiveTestReport, OpError> {
+    let mut tester = ArchiveTester::new(cancel, progress);
+    match detect_archive_format(path).unwrap_or(ArchiveFormat::Zip) {
+        ArchiveFormat::Zip => test_zip(path, &mut tester),
+        ArchiveFormat::SevenZ => archive_ext::test_7z(path, &mut tester),
+        ArchiveFormat::Tar(codec) => archive_ext::test_tar(path, codec, &mut tester),
+        ArchiveFormat::Single(codec) => archive_ext::test_single(path, codec, &mut tester),
+        ArchiveFormat::Rar => archive_ext::test_rar(path, &mut tester),
+    }?;
+    Ok(tester.report)
+}
+
+fn test_zip(path: &Path, tester: &mut ArchiveTester) -> Result<(), OpError> {
+    let mut archive =
+        ZipArchive::new(File::open(path)?).map_err(|err| OpError::Io(zip_err(err)))?;
+    let legacy_enc = detect_archive_encoding(&mut archive);
+    let password = archive_password(path);
+    let total = archive
+        .decompressed_size()
+        .and_then(|size| u64::try_from(size).ok())
+        .unwrap_or(0);
+    tester.set_totals(archive.len() as u64, total);
+    for idx in 0..archive.len() {
+        let name = match archive.by_index_raw(idx) {
+            Ok(zf) => entry_name(&zf, legacy_enc),
+            Err(err) => {
+                tester.finish(&format!("#{}", idx + 1), Err(zip_err(err)))?;
+                continue;
+            }
+        };
+        let result = match open_zip_entry(&mut archive, idx, password.as_deref()) {
+            Ok(zf) if zf.is_dir() => continue,
+            Ok(mut zf) => tester.drain(&name, &mut zf),
+            Err(err) => Err(err),
+        };
+        match result.transpose() {
+            Some(result) => tester.finish(&name, result)?,
+            None => return Err(ArchiveTester::cancelled()),
+        };
+    }
+    Ok(())
+}
+
 /// Extract selected archive entries to `dest_dir` with progress and
 /// cancellation. Unsafe entry names (zip-slip) are skipped.
 pub fn extract_archive_selection_controlled(
