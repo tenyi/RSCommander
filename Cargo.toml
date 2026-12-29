@@ -31,6 +31,8 @@ eframe = { version = "0.38.1", default-features = false, features = [
 egui_extras = "0.38.1"
 # Pinned: the vendored egui_commonmark_backend patch only applies to 0.27.0.
 egui_commonmark = { version = "=0.27.0", default-features = false, features = ["pulldown_cmark"] }
+# HTML 閱讀檢視只用標記解析器，不建立文件樹。
+html5ever = "0.39"
 # Mermaid diagrams in the Markdown Quick View
 fermaid = "0.5.2"
 resvg = "0.51"
