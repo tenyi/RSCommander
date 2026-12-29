@@ -19,7 +19,7 @@ use crate::core::config::{
     DEFAULT_PANEL_SPLIT_RATIO, DEFAULT_VIEWER_MAX_MB, DateFormat, DefaultConflictPolicy, IconTheme,
     MAX_COL_WIDTH, MAX_FONT_SIZE, MAX_HISTORY_LIMIT, MAX_PANEL_SPLIT_RATIO, MAX_VIEWER_MAX_MB,
     MIN_COL_WIDTH, MIN_FONT_SIZE, MIN_HISTORY_LIMIT, MIN_PANEL_SPLIT_RATIO, MIN_VIEWER_MAX_MB,
-    RowDensity, SizeFormat, ThemeMode, ToolbarButton, ViewMode,
+    RowDensity, SizeFormat, ThemeMode, ToolbarButton, ToolbarCommand, ViewMode,
 };
 use crate::core::fonts::{self, FontEntry};
 use crate::core::platform;
@@ -121,6 +121,7 @@ pub(crate) struct AppPrefs {
     pub(crate) show_function_bar: bool,
     pub(crate) hide_single_tab: bool,
     pub(crate) hidden_toolbar_buttons: Vec<ToolbarButton>,
+    pub(crate) toolbar_commands: Vec<ToolbarCommand>,
     // --- Display ---
     pub(crate) dirs_sort_by_name: bool,
     pub(crate) natural_sort: bool,
@@ -195,6 +196,7 @@ impl AppPrefs {
             show_function_bar: cfg.show_function_bar,
             hide_single_tab: cfg.hide_single_tab,
             hidden_toolbar_buttons: cfg.hidden_toolbar_buttons.clone(),
+            toolbar_commands: cfg.toolbar_commands.clone(),
             dirs_sort_by_name: cfg.dirs_sort_by_name,
             natural_sort: cfg.natural_sort,
             size_format: cfg.size_format,
@@ -661,6 +663,7 @@ fn restore_tab_defaults(dialog: &mut SettingsDialog) {
         }
         SettingsTab::Tools => {
             dialog.settings.prefs.external_editor = def.external_editor;
+            dialog.settings.prefs.toolbar_commands = def.toolbar_commands;
             dialog.settings.prefs.external_terminal = def.external_terminal;
             dialog.settings.prefs.viewer_word_wrap = def.viewer_word_wrap;
             dialog.settings.prefs.viewer_font_size = def.viewer_font_size;
@@ -1710,6 +1713,50 @@ fn render_settings_operation_tab(
 // 5. Tools & Viewer 分頁
 // =========================================================================
 
+/// 自訂工具列按鈕的編輯清單：名稱、命令列、調整順序與刪除。
+fn render_toolbar_commands(ui: &mut egui::Ui, commands: &mut Vec<ToolbarCommand>) {
+    enum Edit {
+        MoveUp(usize),
+        Remove(usize),
+    }
+    let mut edit = None;
+    for (index, item) in commands.iter_mut().enumerate() {
+        ui.push_id(("toolbar_command", index), |ui| {
+            ui.horizontal(|ui| {
+                skin::field(
+                    ui,
+                    egui::TextEdit::singleline(&mut item.title)
+                        .desired_width(110.0)
+                        .hint_text(tr!("Button name")),
+                );
+                skin::field(
+                    ui,
+                    egui::TextEdit::singleline(&mut item.command)
+                        .desired_width(270.0)
+                        .hint_text(tr!("Command, e.g. code %s")),
+                );
+                if skin::enabled_button(ui, index > 0, tr!("Move up"), Tone::Silver).clicked() {
+                    edit = Some(Edit::MoveUp(index));
+                }
+                if skin::button_tone(ui, tr!("Remove"), Tone::Red).clicked() {
+                    edit = Some(Edit::Remove(index));
+                }
+            });
+        });
+        ui.add_space(2.0);
+    }
+    match edit {
+        Some(Edit::MoveUp(index)) => commands.swap(index - 1, index),
+        Some(Edit::Remove(index)) => {
+            commands.remove(index);
+        }
+        None => {}
+    }
+    if skin::button(ui, tr!("Add button")).clicked() {
+        commands.push(ToolbarCommand::default());
+    }
+}
+
 fn render_settings_tools_tab(
     ui: &mut egui::Ui,
     palette: &SettingsPalette,
@@ -1754,6 +1801,19 @@ fn render_settings_tools_tab(
                     .hint_text(tr!("Empty = system default, %d = folder")),
             );
         });
+    });
+
+    settings_section_title(ui, palette, tr!("Custom Toolbar Buttons"));
+    settings_card(ui, palette, |ui| {
+        ui.label(
+            RichText::new(tr!(
+                "%1 = file under cursor, %s = all selected items, %d = current folder, %t = folder in other panel"
+            ))
+            .small(),
+        );
+        ui.add_space(4.0);
+        render_toolbar_commands(ui, &mut prefs.toolbar_commands);
+        ui.add_space(4.0);
     });
 
     settings_section_title(ui, palette, tr!("Built-in Viewer (F3) & Quick View"));
@@ -2285,6 +2345,7 @@ mod tests {
                 show_function_bar: false,
                 hide_single_tab: true,
                 hidden_toolbar_buttons: vec![ToolbarButton::Help],
+                toolbar_commands: vec![ToolbarCommand::default()],
                 dirs_sort_by_name: !AppPrefs::default().dirs_sort_by_name,
                 natural_sort: !AppPrefs::default().natural_sort,
                 size_format: SizeFormat::Auto,

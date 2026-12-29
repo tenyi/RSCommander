@@ -1,7 +1,8 @@
 //! Thin platform helpers (drive list, free space, shell open, recycle bin /
 //! Trash, file clipboard, local time formatting) for Windows and Unix/macOS.
 
-use std::path::Path;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 use super::config::DateFormat;
 
@@ -1265,6 +1266,84 @@ pub(crate) fn split_command_tokens(cmd: &str) -> Vec<String> {
     tokens
 }
 
+/// 自訂工具列按鈕可代入的路徑。
+#[derive(Clone, Debug, Default)]
+pub struct CommandPaths {
+    /// `%1`：游標所在的檔案或資料夾。
+    pub cursor: Option<PathBuf>,
+    /// `%s`：所有選取的項目，每個項目是一個獨立參數。
+    pub selected: Vec<PathBuf>,
+    /// `%d`：目前資料夾。
+    pub dir: PathBuf,
+    /// `%t`：另一面板的資料夾；另一面板不是本機資料夾時為 `None`。
+    pub target: Option<PathBuf>,
+}
+
+/// 把命令列拆成參數並代入路徑；代號有 `%1`、`%s`、`%d`、`%t` 與 `%%`（百分號）。
+///
+/// 先拆參數再代入，而且只代入一次，因此檔名中的空白、引號或 `%d` 都不會被重新解讀。
+pub fn expand_command(command: &str, paths: &CommandPaths) -> Result<Vec<OsString>, String> {
+    let mut args = Vec::new();
+    for token in split_command_tokens(command) {
+        if token == "%s" {
+            if paths.selected.is_empty() {
+                return Err(tr!("Select a file or folder first.").to_string());
+            }
+            args.extend(paths.selected.iter().map(|p| p.clone().into_os_string()));
+            continue;
+        }
+        let mut arg = OsString::new();
+        let mut rest = token.as_str();
+        while let Some(pos) = rest.find('%') {
+            arg.push(&rest[..pos]);
+            let code = rest[pos + 1..].chars().next();
+            match code {
+                Some('1') => arg.push(
+                    paths
+                        .cursor
+                        .as_ref()
+                        .ok_or(tr!("Select a file or folder first."))?,
+                ),
+                Some('d') => arg.push(&paths.dir),
+                Some('t') => arg.push(
+                    paths
+                        .target
+                        .as_ref()
+                        .ok_or(tr!("The other panel is not a local folder."))?,
+                ),
+                Some('%') => arg.push("%"),
+                Some('s') => {
+                    return Err(tr!("%s must be a separate argument.").to_string());
+                }
+                // 不認得的代號原樣保留。
+                _ => {
+                    arg.push("%");
+                    rest = &rest[pos + 1..];
+                    continue;
+                }
+            }
+            rest = &rest[pos + 2..];
+        }
+        arg.push(rest);
+        args.push(arg);
+    }
+    if args.first().is_none_or(|program| program.is_empty()) {
+        return Err(tr!("The button has no command.").to_string());
+    }
+    Ok(args)
+}
+
+/// 在目前資料夾執行自訂命令。直接啟動程式而不經過 shell，檔名不會被當成指令。
+pub fn run_custom_command(command: &str, paths: &CommandPaths) -> Result<(), String> {
+    let args = expand_command(command, paths)?;
+    spawn_detached(
+        std::process::Command::new(&args[0])
+            .args(&args[1..])
+            .current_dir(&paths.dir),
+    )
+    .map_err(|err| tr!("Cannot start {}: {}", args[0].to_string_lossy(), err))
+}
+
 /// 啟動程式後不等它結束。Unix 上由背景執行緒回收，否則子行程結束後會變成殭屍行程。
 fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result<()> {
     #[cfg_attr(windows, allow(unused_mut, unused_variables))]
@@ -2522,6 +2601,74 @@ mod tests {
     }
 
     #[cfg(not(windows))]
+    #[test]
+    fn expand_command_substitutes_paths_once_per_argument() {
+        let paths = CommandPaths {
+            cursor: Some(PathBuf::from("/w/a b'%d\";$(x).txt")),
+            selected: vec![PathBuf::from("/w/一 二.txt"), PathBuf::from("/w/%t")],
+            dir: PathBuf::from("/w"),
+            target: Some(PathBuf::from("/other dir")),
+        };
+        let expand = |cmd: &str| -> Result<Vec<String>, String> {
+            expand_command(cmd, &paths).map(|args| {
+                args.iter()
+                    .map(|a| a.to_str().unwrap().to_string())
+                    .collect()
+            })
+        };
+        assert_eq!(
+            expand(r#""my tool" --in="%1" %s %d:%t 100%% %x %"#).unwrap(),
+            [
+                "my tool",
+                "--in=/w/a b'%d\";$(x).txt",
+                "/w/一 二.txt",
+                "/w/%t",
+                "/w:/other dir",
+                "100%",
+                "%x",
+                "%"
+            ]
+        );
+        assert!(expand("tool --files=%s").is_err());
+        assert!(expand("  ").is_err());
+        assert!(expand("\"\"").is_err());
+
+        let empty = CommandPaths {
+            dir: PathBuf::from("/w"),
+            ..Default::default()
+        };
+        for cmd in ["t %1", "t %s", "t %t"] {
+            assert!(expand_command(cmd, &empty).is_err(), "{cmd}");
+        }
+        assert_eq!(expand_command("t %d", &empty).unwrap().len(), 2);
+        assert!(run_custom_command("rscommander-no-such-program", &empty).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn custom_command_receives_exact_file_names() {
+        let dir = std::env::temp_dir().join(format!("rscommander_cmd_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = "a b $(touch hacked) \"q\".txt";
+        std::fs::write(dir.join(name), "content").unwrap();
+        let paths = CommandPaths {
+            selected: vec![dir.join(name)],
+            dir: dir.clone(),
+            ..Default::default()
+        };
+        run_custom_command("cp %s copied.txt", &paths).unwrap();
+        let copied = dir.join("copied.txt");
+        for _ in 0..200 {
+            if std::fs::read(&copied).is_ok_and(|data| data == b"content") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(std::fs::read(&copied).unwrap(), b"content");
+        assert!(!dir.join("hacked").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn split_command_tokens_respects_quotes() {
         assert_eq!(

@@ -1222,6 +1222,7 @@ impl App {
             right_view_mode: self.panel_view_modes[RIGHT],
             panel_split_ratio: self.prefs.panel_split_ratio,
             hidden_toolbar_buttons: self.prefs.hidden_toolbar_buttons.clone(),
+            toolbar_commands: self.prefs.toolbar_commands.clone(),
             row_density: self.prefs.row_density,
             font_family: self.font_family.clone(),
             font_size: self.font_size,
@@ -8026,9 +8027,36 @@ impl App {
         }
     }
 
+    /// 在作用中面板的資料夾執行自訂工具列命令。
+    fn run_toolbar_command(&mut self, command: &str) {
+        let tab = self.panels[self.active].active_tab();
+        if !tab.is_local_folder() {
+            self.set_error(tr!("Only available in local folders."));
+            return;
+        }
+        let other = self.panels[1 - self.active].active_tab();
+        let paths = platform::CommandPaths {
+            cursor: tab
+                .cursor_entry()
+                .filter(|entry| entry.is_selectable())
+                .map(|entry| entry.path.clone()),
+            selected: tab.targets().into_iter().map(|entry| entry.path).collect(),
+            dir: tab.path.clone(),
+            target: other.is_local_folder().then(|| other.path.clone()),
+        };
+        match platform::run_custom_command(command, &paths) {
+            Ok(()) => self.set_status(tr!("Started: {}", command)),
+            Err(err) => self.set_error(err),
+        }
+    }
+
     fn top_summary_ui(&mut self, ui: &mut egui::Ui) {
         let icons = &self.icons;
         let mut clicked: Option<Icon> = None;
+        let mut clicked_command: Option<String> = None;
+        let commands = self.effective_prefs().toolbar_commands.clone();
+        // 封存檔、遠端與結果清單的項目沒有共同的本機資料夾。
+        let is_local = self.panels[self.active].active_tab().is_local_folder();
         skin::with_toolbar_background(ui, 4.0, false, |ui| {
             let layout = Layout::left_to_right(Align::Min).with_main_wrap(true);
             ui.with_layout(layout, |ui| {
@@ -8182,6 +8210,29 @@ impl App {
                         clicked = Some(icon);
                     }
                 }
+                let mut first = true;
+                for item in &commands {
+                    let command = item.command.trim();
+                    if command.is_empty() {
+                        continue;
+                    }
+                    if std::mem::take(&mut first) {
+                        skin::separator(ui, 44.0);
+                    }
+                    let title = match item.title.trim() {
+                        "" => command,
+                        title => title,
+                    };
+                    ui.add_enabled_ui(is_local, |ui| {
+                        if skin::bar_button(ui, icons, None, title, Tone::Silver, title)
+                            .on_hover_text(command)
+                            .on_disabled_hover_text(tr!("Only available in local folders."))
+                            .clicked()
+                        {
+                            clicked_command = Some(command.to_string());
+                        }
+                    });
+                }
                 // 不使用巢狀 right_to_left layout：在換行 layout 中它會取得整塊剩餘高度，
                 // 視窗變窄時會把工具列撐滿。直接併入同一個換行流程。
                 // 不換行：放不下時整段移到下一列，避免文字逐字折行讓工具列逐幀長高。
@@ -8198,6 +8249,9 @@ impl App {
                 }
             });
         });
+        if let Some(command) = clicked_command {
+            self.run_toolbar_command(&command);
+        }
         match clicked {
             Some(Icon::Help) => self.show_help(),
             Some(Icon::Settings) => self.start_settings(),
@@ -15745,6 +15799,92 @@ mod tests {
             loaded.hidden_toolbar_buttons,
             vec![ToolbarButton::Help, ToolbarButton::Split]
         );
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn custom_toolbar_buttons_can_be_edited_run_and_persisted() {
+        let root = temp_root("toolbar_commands");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let payload = root.join("payload");
+        std::fs::create_dir_all(&payload).unwrap();
+        crate::core::archive::create_zip(&left.join("a.zip"), &[payload], true).unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.run_steps(3);
+        harness.state_mut().start_settings();
+        if let Some(Modal::Settings(dialog)) = &mut harness.state_mut().modal {
+            dialog.tab = SettingsTab::Tools;
+        }
+        harness.run_steps(3);
+        for _ in 0..3 {
+            harness
+                .get_by_role_and_label(egui::Role::Button, "Add button")
+                .click();
+            harness.run_steps(3);
+        }
+        let commands = |harness: &mut egui_kittest::Harness<'static, App>| {
+            let Some(Modal::Settings(dialog)) = &mut harness.state_mut().modal else {
+                panic!("expected settings dialog");
+            };
+            dialog.settings.prefs.toolbar_commands.clone()
+        };
+        assert_eq!(commands(&mut harness).len(), 3);
+        if let Some(Modal::Settings(dialog)) = &mut harness.state_mut().modal {
+            for (item, title) in dialog
+                .settings
+                .prefs
+                .toolbar_commands
+                .iter_mut()
+                .zip(["First", "Second", "Third"])
+            {
+                item.title = title.to_string();
+                item.command = "rscommander-no-such-program %d".to_string();
+            }
+        }
+        harness.run_steps(2);
+        // 刪除 First，再把 Third 移到 Second 前面。
+        harness.get_all_by_label("Remove").next().unwrap().click();
+        harness.run_steps(3);
+        harness.get_all_by_label("Move up").nth(1).unwrap().click();
+        harness.run_steps(3);
+        let titles: Vec<String> = commands(&mut harness)
+            .into_iter()
+            .map(|c| c.title)
+            .collect();
+        assert_eq!(titles, ["Third", "Second"]);
+        harness
+            .get_by_role_and_label(egui::Role::Button, "OK")
+            .click();
+        harness.run_steps(3);
+        assert!(harness.state().modal.is_none());
+        let saved = Config::try_load(&root.join("test.ini")).unwrap();
+        assert_eq!(saved.toolbar_commands.len(), 2);
+        assert_eq!(saved.toolbar_commands[0].title, "Third");
+
+        harness.state_mut().set_status("");
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Second")
+            .click();
+        harness.run_steps(3);
+        harness.get_by_label_contains("rscommander-no-such-program");
+
+        // 封存檔內沒有本機路徑，按鈕停用。
+        let app = harness.state_mut();
+        app.open_archive_panel(LEFT, &left.join("a.zip"), "");
+        assert!(app.panels[LEFT].active_tab().is_archive());
+        app.set_status("");
+        harness.run_steps(3);
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Second")
+            .click();
+        harness.run_steps(3);
+        assert!(harness.query_by_label_contains("no-such-program").is_none());
 
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
