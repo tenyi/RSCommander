@@ -113,7 +113,7 @@ use crate::lister::{
 };
 use crate::menu::{AppAction, MenuEntry};
 use crate::menubar;
-use crate::panel::{ArchiveLocation, Panel, RemoteLocation, Tab, fallback_dir};
+use crate::panel::{ArchiveLocation, ListingContext, Panel, RemoteLocation, Tab, fallback_dir};
 use crate::settings_ui::{
     AppPrefs, DisplaySettings, SettingsDialog, SettingsOutcome, SettingsSave, SettingsTab,
     ThemeSettings, color_to_hex, render_settings_dialog as render_settings_ui,
@@ -677,6 +677,33 @@ fn decode_thumbnail_image(path: &Path) -> Option<egui::ColorImage> {
     ))
 }
 
+/// 小資料夾在此期間內讀完，畫面直接更新；大資料夾轉為背景讀取，UI 不停頓。
+#[cfg(not(test))]
+const LISTING_GRACE: Duration = Duration::from_millis(30);
+/// 測試預設等到讀完，結果才不受電腦速度影響。
+#[cfg(test)]
+const LISTING_GRACE: Duration = Duration::from_secs(60);
+
+/// 目前資料夾已被刪除或改名：移到仍存在的最近上層。
+fn leave_missing_folder(tab: &mut Tab, err: &std::io::Error, listing: &ListingContext) {
+    // 瀏覽封存檔時 tab.path 已是封存檔所在資料夾，先試它本身再往上。
+    let mut target = if tab.is_archive() {
+        Some(tab.path.clone())
+    } else {
+        tab.path.parent().map(Path::to_path_buf)
+    };
+    while let Some(candidate) = target {
+        if tab
+            .navigate(&candidate, listing.show_hidden, listing.dirs_first)
+            .is_ok()
+        {
+            return;
+        }
+        target = candidate.parent().map(Path::to_path_buf);
+    }
+    tab.error = Some(err.to_string());
+}
+
 pub struct App {
     panels: [Panel; 2],
     active: usize,
@@ -760,6 +787,8 @@ pub struct App {
     remote_tasks: Vec<PendingRemoteTask>,
     /// 最近一幀的 egui Context（供背景遠端執行緒完成後主動觸發重繪）。
     repaint_ctx: Option<egui::Context>,
+    /// 讀取資料夾時 UI 最多先等待的時間，超過就轉為背景讀取。
+    listing_grace: Duration,
     /// 監看兩側資料夾，其他程式改動檔案時自動更新面板。
     dir_watcher: Option<DirWatcher>,
     /// 掛載或卸載磁碟後由背景送來的新磁碟清單。
@@ -1098,6 +1127,7 @@ impl App {
             next_remote_session_id: 1,
             remote_tasks: Vec::new(),
             repaint_ctx: None,
+            listing_grace: LISTING_GRACE,
             dir_watcher: None,
             drive_watcher: None,
             panel_view_modes: [cfg.left_view_mode, cfg.right_view_mode],
@@ -1324,17 +1354,85 @@ impl App {
     // Navigation / panel operations
     // ------------------------------------------------------------------
 
+    fn listing_context(&self) -> ListingContext {
+        let repaint = self.repaint_ctx.clone();
+        ListingContext {
+            show_hidden: self.show_hidden,
+            dirs_first: self.dirs_first,
+            grace: self.listing_grace,
+            wake: Arc::new(move || {
+                if let Some(ctx) = &repaint {
+                    ctx.request_repaint();
+                }
+            }),
+        }
+    }
+
+    /// 套用已在背景讀完的資料夾清單。
+    fn poll_listings(&mut self, ctx: &egui::Context) {
+        let loading = |panel: &Panel| panel.tabs.iter().any(Tab::is_loading);
+        if !self.panels.iter().any(loading) {
+            return;
+        }
+        // 操作途中更新清單會讓列的位置改變，等結束後再套用。
+        if self.modal.is_some()
+            || self.inline_rename.is_some()
+            || ctx.input(|i| i.pointer.any_down())
+            || egui::Popup::is_any_open(ctx)
+        {
+            ctx.request_repaint_after(Duration::from_millis(300));
+            return;
+        }
+        for panel in [LEFT, RIGHT] {
+            for index in 0..self.panels[panel].tabs.len() {
+                self.finish_listing(panel, index, Duration::ZERO);
+            }
+        }
+    }
+
+    fn finish_listing(&mut self, panel: usize, index: usize, wait: Duration) {
+        let listing = self.listing_context();
+        let tab = &mut self.panels[panel].tabs[index];
+        let typed = (tab.path_input != tab.display_path()).then(|| tab.path_input.clone());
+        let Some(done) = tab.finish_listing(wait, &listing) else {
+            return;
+        };
+        match done.result {
+            Ok(()) if done.navigated => {
+                let path = display_path(&tab.path);
+                self.set_status(tr!("Folder: {}", path));
+            }
+            // 重新整理不清掉輸入到一半的路徑。
+            Ok(()) => {
+                if let Some(text) = typed {
+                    tab.path_input = text;
+                }
+            }
+            Err(err) if done.navigated => self.set_error(tr!("Cannot open folder: {}", err)),
+            Err(err) => leave_missing_folder(tab, &err, &listing),
+        }
+    }
+
+    /// 等待作用中面板切換完資料夾，讓接下來的按鍵作用在新清單上。
+    fn finish_navigation(&mut self) {
+        let panel = self.active;
+        while self.panels[panel].active_tab().is_navigating() {
+            let index = self.panels[panel].active;
+            self.finish_listing(panel, index, Duration::from_secs(1));
+        }
+    }
+
     fn navigate_panel(&mut self, panel: usize, path: &Path) {
-        let show_hidden = self.show_hidden;
-        let dirs_first = self.dirs_first;
+        let listing = self.listing_context();
         let result = self.panels[panel]
             .active_tab_mut()
-            .navigate(path, show_hidden, dirs_first);
+            .navigate_in_background(path, None, &listing);
         match result {
-            Ok(()) => self.set_status(tr!(
+            Ok(true) => self.set_status(tr!(
                 "Folder: {}",
                 display_path(&self.panels[panel].active_tab().path)
             )),
+            Ok(false) => self.set_status(tr!("Loading folder: {}", display_path(path))),
             Err(err) => {
                 if panel == self.active {
                     self.panels[panel].active_tab_mut().path_input =
@@ -1358,9 +1456,14 @@ impl App {
         }
         let show_hidden = self.show_hidden;
         let dirs_first = self.dirs_first;
-        let result = self.panels[panel]
-            .active_tab_mut()
-            .go_up(show_hidden, dirs_first);
+        let listing = self.listing_context();
+        let tab = self.panels[panel].active_tab_mut();
+        let result = match tab.parent_folder() {
+            Some(parent) => tab
+                .navigate_in_background(&parent, None, &listing)
+                .map(|_| ()),
+            None => tab.go_up(show_hidden, dirs_first),
+        };
         if let Err(err) = result {
             self.set_error(tr!("Cannot go up: {}", err));
         }
@@ -1374,9 +1477,14 @@ impl App {
         }
         let show_hidden = self.show_hidden;
         let dirs_first = self.dirs_first;
-        let result = self.panels[panel]
-            .active_tab_mut()
-            .go_back(show_hidden, dirs_first);
+        let listing = self.listing_context();
+        let tab = self.panels[panel].active_tab_mut();
+        let result = match tab.history_folder(false) {
+            Some((index, path)) => tab
+                .navigate_in_background(&path, Some(index), &listing)
+                .map(|_| ()),
+            None => tab.go_back(show_hidden, dirs_first),
+        };
         if let Err(err) = result {
             self.set_error(tr!("Cannot go back: {}", err));
         }
@@ -1390,9 +1498,14 @@ impl App {
         }
         let show_hidden = self.show_hidden;
         let dirs_first = self.dirs_first;
-        let result = self.panels[panel]
-            .active_tab_mut()
-            .go_forward(show_hidden, dirs_first);
+        let listing = self.listing_context();
+        let tab = self.panels[panel].active_tab_mut();
+        let result = match tab.history_folder(true) {
+            Some((index, path)) => tab
+                .navigate_in_background(&path, Some(index), &listing)
+                .map(|_| ()),
+            None => tab.go_forward(show_hidden, dirs_first),
+        };
         if let Err(err) = result {
             self.set_error(tr!("Cannot go forward: {}", err));
         }
@@ -1404,29 +1517,10 @@ impl App {
             self.spawn_remote_list_dir(panel, remote, dir, false, None, None, None);
             return;
         }
-        let show_hidden = self.show_hidden;
-        let dirs_first = self.dirs_first;
+        let listing = self.listing_context();
         let tab = self.panels[panel].active_tab_mut();
-        if let Err(err) = tab.reload(show_hidden, dirs_first) {
-            // The current folder may have been deleted/renamed: walk up to the
-            // nearest ancestor that still exists.
-            // 瀏覽封存檔時 tab.path 已是封存檔所在資料夾，先試它本身再往上。
-            let mut moved = false;
-            let mut target = if tab.is_archive() {
-                Some(tab.path.clone())
-            } else {
-                tab.path.parent().map(Path::to_path_buf)
-            };
-            while let Some(candidate) = target {
-                if tab.navigate(&candidate, show_hidden, dirs_first).is_ok() {
-                    moved = true;
-                    break;
-                }
-                target = candidate.parent().map(Path::to_path_buf);
-            }
-            if !moved {
-                tab.error = Some(err.to_string());
-            }
+        if let Err(err) = tab.reload_in_background(&listing) {
+            leave_missing_folder(tab, &err, &listing);
         }
     }
 
@@ -3821,14 +3915,7 @@ impl App {
         let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
             return;
         };
-        if let Some(pos) = self.panels[panel]
-            .active_tab()
-            .entries
-            .iter()
-            .position(|e| e.name == name)
-        {
-            self.panels[panel].active_tab_mut().set_cursor(pos);
-        }
+        self.panels[panel].active_tab_mut().focus_name(&name);
     }
 
     /// 將 Find Files 的搜尋結果送進指定面板（Feed to listbox）。
@@ -4091,8 +4178,14 @@ impl App {
         for panel in [LEFT, RIGHT] {
             self.panels[panel].active_tab_mut().comparison = None;
         }
-        self.refresh_panel(LEFT);
-        self.refresh_panel(RIGHT);
+        // 比較結果要標記在最新的清單上，這裡必須等到讀完。
+        let listing = self.listing_context();
+        for panel in [LEFT, RIGHT] {
+            let tab = self.panels[panel].active_tab_mut();
+            if let Err(err) = tab.reload(listing.show_hidden, listing.dirs_first) {
+                leave_missing_folder(tab, &err, &listing);
+            }
+        }
         Some((
             self.panels[LEFT].active_tab().path.clone(),
             self.panels[RIGHT].active_tab().path.clone(),
@@ -6125,6 +6218,7 @@ impl App {
                         continue;
                     }
                     self.pending_inline_rename = None;
+                    self.finish_navigation();
                     self.handle_quick_search(&text);
                 }
                 egui::Event::Key {
@@ -6134,6 +6228,9 @@ impl App {
                     ..
                 } => {
                     self.pending_inline_rename = None;
+                    if !wants_kb {
+                        self.finish_navigation();
+                    }
                     shortcut_text = modifiers.alt
                         && self
                             .keymap
@@ -6551,9 +6648,9 @@ impl App {
                 self.refresh_both_active_panels();
                 if cursor_on_renamed
                     && let Some(tab) = self.panels[panel].tabs.get_mut(tab_idx)
-                    && let Some(pos) = tab.entries.iter().position(|e| e.path == new_path)
+                    && let Some(name) = new_path.file_name()
                 {
-                    tab.set_cursor(pos);
+                    tab.focus_name(&name.to_string_lossy());
                 }
                 self.set_status(tr!("Renamed {} to {}", state.original_name, new_name));
             }
@@ -7752,10 +7849,7 @@ impl App {
         if let Some(parent) = path.parent() {
             let panel = self.active;
             self.navigate_panel(panel, parent);
-            let tab = self.panels[panel].active_tab_mut();
-            if let Some(idx) = tab.entries.iter().position(|e| e.name == filename) {
-                tab.set_cursor(idx);
-            }
+            self.panels[panel].active_tab_mut().focus_name(filename);
         }
         self.set_status(tr!("Downloaded {} (SHA-256 verified)", filename));
     }
@@ -8816,6 +8910,7 @@ impl eframe::App for App {
             self.start_dir_watcher(ui.ctx());
             self.start_drive_watcher(ui.ctx());
         }
+        self.poll_listings(ui.ctx());
         self.poll_dir_watcher(ui.ctx());
         self.poll_drive_watcher(ui.ctx());
         self.poll_remote_task(ui.ctx());
@@ -13166,6 +13261,93 @@ mod tests {
         harness.step();
         harness.step();
         assert_eq!(harness.query_all_by_label("RSCUSB").count(), 0);
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 不先等待，一律走背景讀取。
+    #[test]
+    fn folders_load_in_background_and_keep_list_until_ready() {
+        let root = temp_root("bglist");
+        let left = root.join("left");
+        let sub = left.join("sub");
+        let right = root.join("right");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(left.join(name), b"x").unwrap();
+        }
+        std::fs::write(sub.join("inner.txt"), b"x").unwrap();
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        harness.state_mut().listing_grace = Duration::ZERO;
+        let settle = |harness: &mut egui_kittest::Harness<'static, App>| {
+            for _ in 0..500 {
+                harness.step();
+                if !harness.state().panels[LEFT].active_tab().is_loading() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("listing timed out");
+        };
+        let cursor = |app: &App| {
+            let tab = app.panels[LEFT].active_tab();
+            tab.cursor_entry().unwrap().name.clone()
+        };
+
+        // 讀完前維持原清單；讀完後才切換並更新狀態列。
+        let app = harness.state_mut();
+        app.navigate_panel(LEFT, &sub);
+        assert_eq!(app.panels[LEFT].active_tab().path, left);
+        assert!(app.status.starts_with("Loading folder"));
+        settle(&mut harness);
+        let app = harness.state();
+        assert_eq!(app.panels[LEFT].active_tab().path, sub);
+        assert!(app.status.starts_with("Folder"));
+
+        // 上一層：游標在剛離開的資料夾；上一頁、下一頁的歷史位置正確。
+        harness.state_mut().go_up_panel(LEFT);
+        settle(&mut harness);
+        assert_eq!(cursor(harness.state()), "sub");
+        harness.state_mut().go_back_panel(LEFT);
+        settle(&mut harness);
+        let tab = harness.state().panels[LEFT].active_tab();
+        assert_eq!((&tab.path, tab.hist_index), (&sub, 1));
+        harness.state_mut().go_forward_panel(LEFT);
+        settle(&mut harness);
+        let tab = harness.state().panels[LEFT].active_tab();
+        assert_eq!((&tab.path, tab.hist_index), (&left, 2));
+
+        // 重新整理途中移動游標、選取、改排序並新增檔案，都要反映在結果中。
+        let app = harness.state_mut();
+        app.refresh_panel(LEFT);
+        std::fs::write(left.join("c.txt"), b"xx").unwrap();
+        app.refresh_panel(LEFT);
+        let tab = app.panels[LEFT].active_tab_mut();
+        tab.focus_name("c.txt");
+        tab.selected.insert(left.join("a.txt"));
+        tab.sort_by(SortColumn::Size, true, true);
+        settle(&mut harness);
+        assert_eq!(cursor(harness.state()), "c.txt");
+        let tab = harness.state().panels[LEFT].active_tab();
+        assert_eq!(tab.selected, HashSet::from([left.join("a.txt")]));
+        assert_eq!(tab.entries[2].name, "c.txt");
+
+        // 切換資料夾途中按鍵：先等切換完成，按鍵才作用在新清單上。
+        harness.state_mut().navigate_panel(LEFT, &sub);
+        harness.key_press(Key::ArrowDown);
+        harness.step();
+        let app = harness.state();
+        assert_eq!(app.panels[LEFT].active_tab().path, sub);
+        assert_eq!(cursor(app), "inner.txt");
+
+        // 重新整理時資料夾已被刪除：移到仍存在的上層。
+        std::fs::remove_dir_all(&sub).unwrap();
+        harness.state_mut().refresh_panel(LEFT);
+        settle(&mut harness);
+        assert_eq!(harness.state().panels[LEFT].active_tab().path, left);
+
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
     }

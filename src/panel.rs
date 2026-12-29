@@ -5,6 +5,8 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 use crate::core::archive::{
     archive_tag, list_archive_directory, normalize_inner_dir, post_process_archive_entries,
@@ -76,6 +78,55 @@ struct DirMemory {
     scroll_offset_y: Option<f32>,
 }
 
+/// 背景讀取資料夾所需的設定。
+#[derive(Clone)]
+pub struct ListingContext {
+    pub show_hidden: bool,
+    pub dirs_first: bool,
+    /// 先等待這麼久；小資料夾在此期間讀完就直接更新，不會多等一幀。
+    pub grace: Duration,
+    /// 讀完時在背景執行緒呼叫，用來喚醒 UI。
+    pub wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ListingAction {
+    /// 重新整理目前資料夾。
+    Reload,
+    /// 切換到另一個資料夾；`history` 為上一頁／下一頁的目標索引，`None` 表示新增一筆歷史。
+    Navigate { history: Option<usize> },
+}
+
+/// 背景讀取中的資料夾清單。
+#[derive(Debug)]
+struct PendingListing {
+    rx: mpsc::Receiver<io::Result<Vec<FileEntry>>>,
+    path: PathBuf,
+    options: ListOptions,
+    action: ListingAction,
+    /// 讀取途中又要求重新整理：讀完後再讀一次，才不會漏掉較新的變動。
+    again: bool,
+    /// 讀完後游標要移到的項目名稱。
+    focus: Option<String>,
+}
+
+/// 複製分頁時不複製進行中的讀取。
+#[derive(Debug, Default)]
+struct PendingSlot(Option<PendingListing>);
+
+impl Clone for PendingSlot {
+    fn clone(&self) -> Self {
+        Self(None)
+    }
+}
+
+/// 已完成並套用的背景讀取。
+#[derive(Debug)]
+pub struct ListingDone {
+    pub navigated: bool,
+    pub result: io::Result<()>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Tab {
     /// Filesystem directory; when browsing an archive this is the folder that
@@ -124,6 +175,7 @@ pub struct Tab {
     pub dir_sizes: HashMap<PathBuf, u64>,
     /// `selected_bytes()` 的快取（狀態列每幀讀取）；選取、清單或資料夾大小改變時清為 `None`。
     selected_bytes_cache: Cell<Option<u64>>,
+    pending_listing: PendingSlot,
 }
 
 impl Tab {
@@ -170,6 +222,7 @@ impl Tab {
             locked: false,
             dir_sizes: HashMap::new(),
             selected_bytes_cache: Cell::new(None),
+            pending_listing: PendingSlot::default(),
         };
         tab.history.push(HistoryLocation::Fs(tab.path.clone()));
         tab.hist_index = 0;
@@ -397,10 +450,19 @@ impl Tab {
             {
                 cursor = pos;
             }
-            for path in &saved.selected {
-                if entries.iter().any(|e| e.is_selectable() && &e.path == path) {
-                    selected.insert(path.clone());
-                }
+            if !saved.selected.is_empty() {
+                let existing: HashSet<&PathBuf> = entries
+                    .iter()
+                    .filter(|e| e.is_selectable())
+                    .map(|e| &e.path)
+                    .collect();
+                selected.extend(
+                    saved
+                        .selected
+                        .iter()
+                        .filter(|p| existing.contains(p))
+                        .cloned(),
+                );
             }
             scroll_offset_y = saved.scroll_offset_y;
         }
@@ -477,6 +539,7 @@ impl Tab {
         show_hidden: bool,
         dirs_first: bool,
     ) -> usize {
+        self.pending_listing.0 = None;
         self.save_current_memory();
         self.comparison = None;
         self.archive = None;
@@ -541,6 +604,7 @@ impl Tab {
         show_hidden: bool,
         dirs_first: bool,
     ) -> usize {
+        self.pending_listing.0 = None;
         self.save_current_memory();
         self.comparison = None;
         self.archive = None;
@@ -640,27 +704,219 @@ impl Tab {
             self.free_bytes = None;
             self.total_bytes = None;
         } else {
-            let mut entries = list_directory(&self.path, &opts)?;
-            if !self.dir_sizes.is_empty() {
-                let mut updated = false;
-                for entry in &mut entries {
-                    if entry.is_dir()
-                        && !entry.is_parent()
-                        && let Some(&bytes) = self.dir_sizes.get(&entry.path)
-                    {
-                        entry.size = bytes;
-                        updated = true;
-                    }
-                }
-                if updated && opts.sort_column == SortColumn::Size {
-                    sort_entries(&mut entries, &opts);
-                }
+            let entries = list_directory(&self.path, &opts)?;
+            // 這份清單較新，取代進行中的重新整理。
+            if !self.is_navigating() {
+                self.pending_listing.0 = None;
             }
-            self.install_entries(entries, previous_name);
-            self.update_free_space();
+            self.install_directory(entries, &opts);
         }
         self.error = None;
         Ok(())
+    }
+
+    /// 以剛讀到的內容更新目前資料夾，套用已算好的資料夾大小並維持游標項目。
+    fn install_directory(&mut self, mut entries: Vec<FileEntry>, opts: &ListOptions) {
+        if !self.dir_sizes.is_empty() {
+            let mut updated = false;
+            for entry in &mut entries {
+                if entry.is_dir()
+                    && !entry.is_parent()
+                    && let Some(&bytes) = self.dir_sizes.get(&entry.path)
+                {
+                    entry.size = bytes;
+                    updated = true;
+                }
+            }
+            if updated && opts.sort_column == SortColumn::Size {
+                sort_entries(&mut entries, opts);
+            }
+        }
+        let previous_name = self.entries.get(self.cursor).map(|e| e.name.clone());
+        self.install_entries(entries, previous_name);
+        self.update_free_space();
+    }
+
+    /// 是否有資料夾正在背景讀取。
+    pub fn is_loading(&self) -> bool {
+        self.pending_listing.0.is_some()
+    }
+
+    /// 是否正在背景讀取要切換過去的資料夾。
+    pub fn is_navigating(&self) -> bool {
+        self.pending_listing
+            .0
+            .as_ref()
+            .is_some_and(|p| matches!(p.action, ListingAction::Navigate { .. }))
+    }
+
+    /// 同 [`Tab::reload`]，但一般資料夾在背景讀取。
+    /// 回傳 `false` 表示仍在讀取，稍後由 [`Tab::finish_listing`] 套用。
+    pub fn reload_in_background(&mut self, ctx: &ListingContext) -> io::Result<bool> {
+        if self.search_feed.is_some() || self.remote.is_some() || self.archive.is_some() {
+            return self.reload(ctx.show_hidden, ctx.dirs_first).map(|()| true);
+        }
+        if let Some(pending) = &mut self.pending_listing.0 {
+            pending.again = true;
+            return Ok(false);
+        }
+        self.start_listing(self.path.clone(), ListingAction::Reload, None, ctx);
+        self.wait_grace(ctx)
+    }
+
+    /// 同 [`Tab::navigate`]，但在背景讀取；回傳值同 [`Tab::reload_in_background`]。
+    /// `history` 為上一頁／下一頁的目標索引（見 [`Tab::history_folder`]）。
+    pub fn navigate_in_background(
+        &mut self,
+        target: &Path,
+        history: Option<usize>,
+        ctx: &ListingContext,
+    ) -> io::Result<bool> {
+        let path = self.resolve_folder(target)?;
+        let action = ListingAction::Navigate { history };
+        // 重複開啟同一個資料夾（例如連點）時沿用進行中的讀取。
+        if let Some(pending) = &self.pending_listing.0
+            && pending.path == path
+            && pending.action == action
+        {
+            return Ok(false);
+        }
+        self.start_listing(path, action, None, ctx);
+        self.wait_grace(ctx)
+    }
+
+    fn start_listing(
+        &mut self,
+        path: PathBuf,
+        action: ListingAction,
+        focus: Option<String>,
+        ctx: &ListingContext,
+    ) {
+        let options = self.options(ctx.show_hidden, ctx.dirs_first);
+        let (tx, rx) = mpsc::channel();
+        let (dir, opts, wake) = (path.clone(), options.clone(), ctx.wake.clone());
+        std::thread::spawn(move || {
+            // 分頁已關閉或改去別處時接收端已不在，結果直接丟棄。
+            if tx.send(list_directory(&dir, &opts)).is_ok() {
+                wake();
+            }
+        });
+        self.pending_listing.0 = Some(PendingListing {
+            rx,
+            path,
+            options,
+            action,
+            again: false,
+            focus,
+        });
+    }
+
+    fn wait_grace(&mut self, ctx: &ListingContext) -> io::Result<bool> {
+        match self.finish_listing(ctx.grace, ctx) {
+            Some(done) => done.result.map(|()| true),
+            None => Ok(false),
+        }
+    }
+
+    /// 最多等待 `wait`；讀取完成就套用到分頁。仍在讀取（或需要重讀）時回傳 `None`。
+    pub fn finish_listing(&mut self, wait: Duration, ctx: &ListingContext) -> Option<ListingDone> {
+        let result = match self.pending_listing.0.as_ref()?.rx.recv_timeout(wait) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => return None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(io::Error::other("folder listing stopped"))
+            }
+        };
+        let pending = self.pending_listing.0.take()?;
+        let navigated = pending.action != ListingAction::Reload;
+        let entries = match result {
+            Ok(entries) => entries,
+            Err(err) => {
+                return Some(ListingDone {
+                    navigated,
+                    result: Err(err),
+                });
+            }
+        };
+        let options = self.options(ctx.show_hidden, ctx.dirs_first);
+        if options != pending.options {
+            // 讀取途中改了排序、篩選或隱藏檔設定。
+            self.start_listing(pending.path, pending.action, pending.focus, ctx);
+            return None;
+        }
+        match pending.action {
+            ListingAction::Reload => {
+                self.install_directory(entries, &options);
+                self.error = None;
+            }
+            ListingAction::Navigate { history } => {
+                self.apply_location(
+                    HistoryLocation::Fs(pending.path.clone()),
+                    pending.path,
+                    None,
+                    None,
+                    entries,
+                    ctx.show_hidden,
+                    ctx.dirs_first,
+                    history.is_none(),
+                );
+                if let Some(index) = history {
+                    self.hist_index = index;
+                }
+            }
+        }
+        let focus = pending.focus.filter(|name| !self.set_cursor_by_name(name));
+        if pending.again {
+            self.start_listing(self.path.clone(), ListingAction::Reload, focus, ctx);
+        }
+        Some(ListingDone {
+            navigated,
+            result: Ok(()),
+        })
+    }
+
+    fn set_cursor_by_name(&mut self, name: &str) -> bool {
+        let pos = self.entries.iter().position(|e| e.name == name);
+        if let Some(pos) = pos {
+            self.set_cursor(pos);
+        }
+        pos.is_some()
+    }
+
+    /// 將游標移到指定名稱的項目；資料夾仍在讀取時，讀完後才移動。
+    pub fn focus_name(&mut self, name: &str) {
+        match &mut self.pending_listing.0 {
+            Some(pending) => pending.focus = Some(name.to_string()),
+            None => {
+                self.set_cursor_by_name(name);
+            }
+        }
+    }
+
+    /// 「上一層」會到達的本機資料夾；壓縮檔內部、搜尋結果與遠端清單回傳 `None`。
+    pub fn parent_folder(&self) -> Option<PathBuf> {
+        if self.search_feed.is_some() || self.remote.is_some() {
+            return None;
+        }
+        let from = match &self.archive {
+            Some(arch) if !arch.inner_dir.is_empty() => return None,
+            Some(arch) => &arch.zip_path,
+            None => &self.path,
+        };
+        from.parent().map(Path::to_path_buf)
+    }
+
+    /// 上一頁／下一頁若是本機資料夾，回傳其歷史索引與路徑。
+    pub fn history_folder(&self, forward: bool) -> Option<(usize, PathBuf)> {
+        let index = if forward {
+            self.hist_index + 1
+        } else {
+            self.hist_index.checked_sub(1)?
+        };
+        match self.history.get(index)? {
+            HistoryLocation::Fs(path) => Some((index, path.clone())),
+            _ => None,
+        }
     }
 
     fn update_free_space(&mut self) {
@@ -677,6 +933,9 @@ impl Tab {
     }
 
     fn prune_selection(&mut self) {
+        if self.selected.is_empty() {
+            return;
+        }
         let existing: HashSet<&PathBuf> = self.entries.iter().map(|e| &e.path).collect();
         self.selected.retain(|p| existing.contains(p));
     }
@@ -699,6 +958,24 @@ impl Tab {
         dirs_first: bool,
         push_history: bool,
     ) -> io::Result<()> {
+        let normalized = self.resolve_folder(target)?;
+        let opts = self.options(show_hidden, dirs_first);
+        let entries = list_directory(&normalized, &opts)?;
+        self.apply_location(
+            HistoryLocation::Fs(normalized.clone()),
+            normalized,
+            None,
+            None,
+            entries,
+            show_hidden,
+            dirs_first,
+            push_history,
+        );
+        Ok(())
+    }
+
+    /// 將目標轉為正規化的絕對路徑，並確認它是資料夾。
+    fn resolve_folder(&self, target: &Path) -> io::Result<PathBuf> {
         let resolved = if target.is_absolute() {
             target.to_path_buf()
         } else {
@@ -720,19 +997,7 @@ impl Tab {
                 ),
             ));
         }
-        let opts = self.options(show_hidden, dirs_first);
-        let entries = list_directory(&normalized, &opts)?;
-        self.apply_location(
-            HistoryLocation::Fs(normalized.clone()),
-            normalized,
-            None,
-            None,
-            entries,
-            show_hidden,
-            dirs_first,
-            push_history,
-        );
-        Ok(())
+        Ok(normalized)
     }
 
     /// Open a ZIP archive (optionally inside a sub-directory prefix) in this tab.
@@ -940,6 +1205,7 @@ impl Tab {
         push_history: bool,
     ) {
         let _ = (show_hidden, dirs_first);
+        self.pending_listing.0 = None;
         self.save_current_memory();
         self.comparison = None;
         self.search_feed = None;
