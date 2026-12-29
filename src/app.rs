@@ -1267,6 +1267,7 @@ impl App {
             slow_click_rename: self.prefs.slow_click_rename,
             right_click_select: self.prefs.right_click_select,
             left_click_clears_selection: self.prefs.left_click_clears_selection,
+            builtin_editor: self.prefs.builtin_editor,
             external_editor: self.prefs.external_editor.clone(),
             external_terminal: self.prefs.external_terminal.clone(),
             viewer_word_wrap: self.prefs.viewer_word_wrap,
@@ -2599,7 +2600,12 @@ impl App {
             ));
             return;
         }
-        match platform::edit_file_with(&entry.path, &self.prefs.external_editor) {
+        let started = if self.prefs.builtin_editor {
+            platform::edit_file_builtin(&entry.path)
+        } else {
+            platform::edit_file_with(&entry.path, &self.prefs.external_editor)
+        };
+        match started {
             Ok(()) => self.set_status(tr!("Editing: {}", entry.name)),
             Err(err) => self.set_error(tr!("Cannot start the text editor: {}", err)),
         }
@@ -9421,6 +9427,51 @@ fn apply_font_settings(
     let bytes = fonts::read_font_file(&entry.path).map_err(|err| err.to_string())?;
     install_user_font(ctx, size, Arc::new(egui::FontData::from_owned(bytes)));
     Ok(())
+}
+
+/// 讓編輯器視窗沿用檔案管理器的語言、字型、配色與圖示；`first` 以外只在深淺色改變時重新套用。
+pub(crate) fn apply_editor_look(ctx: &egui::Context, cfg: &Config, first: bool) {
+    if first {
+        configure_style(ctx);
+        i18n::set_language(cfg.language);
+        let family = cfg.font_family.trim();
+        let installed = if family.is_empty() {
+            Vec::new()
+        } else {
+            fonts::installed_fonts()
+        };
+        // 找不到字型時主程式已提示過，這裡直接使用內建字型。
+        if apply_font_settings(
+            ctx,
+            &installed,
+            family,
+            cfg.font_size,
+            cfg.font_bold,
+            cfg.font_italic,
+        )
+        .is_err()
+        {
+            install_builtin_font(ctx, cfg.font_size);
+        }
+        apply_app_icon(ctx, cfg.app_icon);
+    } else if resolve_dark(ctx, cfg.theme) == skin::is_dark() {
+        return;
+    }
+    let light = ThemeSettings::from_hex(
+        &cfg.panel_bg,
+        &cfg.text_color,
+        &cfg.selection_color,
+        &cfg.marked_color,
+        ThemeSettings::default(),
+    );
+    let dark = ThemeSettings::from_hex(
+        &cfg.dark_panel_bg,
+        &cfg.dark_text_color,
+        &cfg.dark_selection_color,
+        &cfg.dark_marked_color,
+        ThemeSettings::dark_default(),
+    );
+    apply_appearance(ctx, cfg.theme, &light, &dark);
 }
 
 /// 套用配色：面板背景、選取高亮與一般文字色。

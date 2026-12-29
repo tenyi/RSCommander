@@ -57,6 +57,13 @@ A **Rust** dual-pane file manager (clean-room implementation; supports Windows, 
 - **Inline Quick View (`Ctrl+Y`)**: instantly previews text, images, Markdown + Mermaid, folders and archive summaries in the other pane. The `Pop out` button at the top turns it into a standalone follow-cursor window.
 - **Document preview (Quick View and Lister)**: PDF (page rendering, zoom), Excel / ODS (`xlsx`/`xlsm`/`xlsb`/`xls`/`ods`, sheet tabs and grid), Word (`docx`) and PowerPoint (`pptx`, text, tables and pictures only). Loads in the background and needs no Office or other program; the Lister Text mode searches the extracted text.
 
+### Built-in editor (F4)
+- **Runs as a separate process**: press F4 on a file to open it in a new window, or run `rscommander --edit <file>`. Closing the window releases the editor's memory and never affects the main program.
+- **Editing**: syntax highlighting, undo / redo, indentation, find and replace (match case, regular expressions), and input method support.
+- **Encodings and line endings**: detected automatically and switchable (UTF-8, UTF-16, Big5, GB18030, Shift_JIS and others). Saving is refused when the target encoding cannot represent a character, so text is never silently replaced.
+- **Safe saving**: writes a temporary file before replacing the original and keeps permissions; asks first when another program changed the file; prompts for unsaved changes when closing or quitting.
+- **Using an external editor instead**: clear "Edit files with the built-in editor (F4)" in Settings > Tools & Viewer. If you had already set an external editor, that setting is kept.
+
 ### Search, compare, synchronize and tools
 - **Find Files (`Alt+F7`)**: name masks, content search (both accept regular expressions), advanced conditions (date range / not older than / file size limits / attribute filters), background cancel, **Feed to listbox** to send results to a panel list, and viewing results directly in a standalone Lister window.
 - **Duplicate files**: tick "Find duplicate files" in Find Files to group files by size and SHA-256 content; send the groups to a panel list and handle them yourself. Empty files and hard links are left out, and nothing is deleted automatically.
@@ -85,7 +92,7 @@ A **Rust** dual-pane file manager (clean-room implementation; supports Windows, 
   2. **Display**: UI language (English / Traditional Chinese), font family / size / **bold / italic**, sort rules, size / date formats, row density, **custom columns (visibility / order / width)**, **per-pane view mode and split ratio**.
   3. **Appearance**: light / dark mode, separate color schemes for each, zebra stripes, icon style, App Icon and **file name colors by mask**.
   4. **Operation**: default delete and conflict policies, confirmation toggles, single-click open, slow double-click in-place rename, right-click selection mode, verify after copying.
-  5. **Tools & Viewer**: custom external editor, **custom toolbar buttons**, **default terminal (pick an installed one or enter a command line; used by the toolbar Terminal button and `Alt+T`)**, viewer and Quick View preferences.
+  5. **Tools & Viewer**: built-in or custom external editor, **custom toolbar buttons**, **default terminal (pick an installed one or enter a command line; used by the toolbar Terminal button and `Alt+T`)**, viewer and Quick View preferences.
   6. **Archives**: archive opening behavior, default pack format, default compression, create a subfolder on extraction, external `rar` / `unrar` paths and live detection status.
   7. **Shortcuts**: Total Commander / macOS dual shortcut schemes and a searchable custom editor.
 - **Packaging and installation**: on macOS, `scripts/package_macos.sh` and `scripts/install_macos.sh` (`.app`); on Linux, `scripts/install_linux.sh`.
@@ -120,7 +127,7 @@ cargo build --release --offline
 .\target\release\rscommander.exe /L=D:\Work /R=D:\Data
 ```
 
-> The graphics backend is `wgpu`. Main third-party crates: `eframe` / `egui_extras`, `egui_commonmark`, `fermaid` / `resvg`, `zip`, `flate2`, `sevenz-rust2`, `zstd`, `tar`, `bzip2`, `lzma-rust2`, `regex`, `suppaftp`, `russh` / `russh-sftp`, `webpki-roots`, `image`, `encoding_rs`, `chardetng`, `unicode-normalization`, `sha2`, `md-5`; tests use `egui_kittest`.
+> The graphics backend is `wgpu`. Main third-party crates: `eframe` / `egui_extras`, `egui_commonmark`, `fermaid` / `resvg`, `zip`, `flate2`, `sevenz-rust2`, `zstd`, `tar`, `bzip2`, `lzma-rust2`, `regex`, `syntect`, `suppaftp`, `russh` / `russh-sftp`, `webpki-roots`, `image`, `encoding_rs`, `chardetng`, `unicode-normalization`, `sha2`, `md-5`; tests use `egui_kittest`.
 
 ## Common shortcuts (Total Commander scheme; macOS also gets `Cmd` keys by default, switchable in Settings)
 
@@ -141,7 +148,7 @@ cargo build --release --offline
 | `F2` / `Ctrl+R` | Refresh |
 | `F3` / `Ctrl+Y` | Open standalone Lister window / toggle Quick View |
 | `Ctrl+Shift+Y` | Open Quick View in a separate window (`Ctrl+Y` closes it) |
-| `F4` / `Shift+F4` | Edit with external editor / new text file |
+| `F4` / `Shift+F4` | Edit file (built-in or external editor) / new text file |
 | `F5` / `Shift+F5` / `Alt+F5` | Copy or extract / copy-and-rename in same directory / pack into archive |
 | `F6` / `Shift+F6` | Move or rename / rename in same directory (slow double-click also renames in place) |
 | `F7` / `Shift+F7` | New folder (current pane / other pane) |
@@ -180,6 +187,7 @@ src/
   app.rs            egui dual-pane UI, view modes and thumbnail cache, dialogs, background jobs, directory hotlist, in-place rename
   panel.rs          tab and panel state (archive browsing, history, scroll / cursor memory, compare and search result lists)
   lister.rs         standalone Lister / Quick View windows (text search, Hex, image thumbnails and Markdown preview)
+  editor/           built-in editor (`--edit`): text buffer, file I/O, syntax highlighting, find and replace
   docview/          PDF, spreadsheet, Word / PowerPoint document preview (background loading)
   transfer_queue.rs background job queue (FIFO, pause / resume, reorder, cancel, retry, history)
   viewer.rs         safe file reading, line index, Unicode-safe search and Hex loading
@@ -231,6 +239,7 @@ src/
 - A compressed tar has no index: viewing (F3) a file inside a large one decodes from the start, and the window does not respond meanwhile.
 - When verifying after a copy, the operating system may return cached data, so not every disk write error can be detected.
 - Compare by content: text line diff is capped at 4 MiB; comparisons involving an archive entry are limited to 64 MiB per file. Compare file lists checks only size and modification time and skips symlinks; with subfolders it marks whole folders, so review the conflict list when copying. Synchronize directories skips symlinks, and deletion is permanent with no undo when the Recycle Bin / Trash option is off.
+- The built-in editor has no Save As or word wrap, searches cannot span lines, and files are limited to 100 MB. Lines over 2 KB are not highlighted. It has only been tested on macOS so far.
 - Not yet implemented: importing other `wincmd.ini` settings (only the directory hotlist is supported, via Directory Hotlist > Manage). WLX / WCX / WFX / WDX plugins and native shell icons are not supported.
 
 ## License and contributing

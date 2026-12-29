@@ -2354,6 +2354,59 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ),
     ("Skip this version", "略過此版本"),
     ("Remind me later", "稍後提醒"),
+    // 內建編輯器
+    ("Undo", "復原"),
+    ("Redo", "重做"),
+    ("Find next", "找下一個"),
+    ("Find previous", "找上一個"),
+    ("Replace next", "取代並找下一個"),
+    ("Replace all", "全部取代"),
+    ("Not found.", "找不到。"),
+    ("Replaced {} match(es).", "已取代 {} 處。"),
+    ("Saved.", "已儲存。"),
+    ("Plain text", "純文字"),
+    ("Ln {}, Col {}", "第 {} 行，第 {} 欄"),
+    ("Text editor", "文字編輯區"),
+    ("Save with encoding", "以指定編碼儲存"),
+    ("Reopen with encoding", "以指定編碼重新開啟"),
+    ("Save changes?", "要儲存變更嗎？"),
+    ("\"{}\" has unsaved changes.", "「{}」有尚未儲存的變更。"),
+    ("Don't save", "不儲存"),
+    ("File changed on disk", "檔案已在磁碟上變更"),
+    (
+        "Another program changed \"{}\" after it was opened. Overwriting discards those changes.",
+        "開啟後，其他程式改過「{}」。覆寫會丟失那些變更。",
+    ),
+    (
+        "Mixed line endings. Saving changes all of them to {}.",
+        "檔案混用多種換行格式，儲存時會全部改成 {}。",
+    ),
+    (
+        "Some bytes could not be decoded. Reopen with another encoding before saving.",
+        "部分內容無法解碼。請先以其他編碼重新開啟，才能儲存。",
+    ),
+    (
+        "Not saved: some bytes could not be decoded, so saving would lose data.",
+        "未儲存：部分內容無法解碼，儲存會遺失資料。",
+    ),
+    (
+        "{} cannot represent the character \"{}\". Choose another encoding, then save again.",
+        "{} 無法表示字元「{}」。請改選其他編碼後再儲存。",
+    ),
+    ("Cannot save the file: {}", "無法儲存檔案：{}"),
+    ("the file is read-only", "檔案是唯讀的"),
+    (
+        "The file is too large for the built-in editor (limit {} MB).",
+        "檔案太大，內建編輯器無法開啟（上限 {} MB）。",
+    ),
+    (
+        "This looks like a binary file, so it was not opened for editing.",
+        "這看起來是二進位檔，因此未開啟編輯。",
+    ),
+    (
+        "Edit files with the built-in editor (F4)",
+        "用內建編輯器編輯檔案（F4）",
+    ),
 ];
 
 const FIXED_KEYS_HELP: &str = "\

@@ -57,6 +57,13 @@
 - **內嵌 Quick View（Ctrl+Y）**：在另一面板即時預覽文字、圖片、Markdown＋Mermaid、資料夾與封存檔摘要，頂部提供 `Pop out` 一鍵彈出為獨立跟隨視窗。
 - **文件預覽（Quick View 與 Lister 共用）**：PDF（逐頁繪製、縮放）、Excel／ODS（`xlsx`/`xlsm`/`xlsb`/`xls`/`ods`，工作表分頁與格線）、Word（`docx`）與 PowerPoint（`pptx`，只列出文字、表格與圖片）。背景載入，不需要安裝 Office 或其他程式；Lister 的 Text 模式可搜尋擷取出的文字。
 
+### 內建編輯器（F4）
+- **以獨立行程執行**：在游標檔案按 F4 開啟新視窗，也可執行 `rscommander --edit <檔案>`；關閉視窗即釋放編輯器使用的記憶體，不影響主程式。
+- **編輯**：語法上色、復原／重做、縮排、搜尋與取代（可區分大小寫、可用正則表達式），支援輸入法。
+- **編碼與換行**：自動偵測並可切換編碼（UTF-8、UTF-16、Big5、GB18030、Shift_JIS 等）與換行格式；目標編碼無法表示的字元會拒絕儲存，不會悄悄換成其他字元。
+- **安全儲存**：先寫入暫存檔再取代原檔並保留權限；檔案被其他程式修改時會先詢問；關閉視窗或結束程式時提示未儲存的變更。
+- **改用外部編輯器**：在「設定 > 工具與檢視」取消勾選「用內建編輯器編輯檔案（F4）」。先前已設定外部編輯器的使用者會維持原設定。
+
 ### 搜尋、比較、同步與工具
 - **Find Files（Alt+F7）**：名稱遮罩、內容搜尋（兩者皆可用正則表達式）、進階條件（日期區間 / 不早於 / 檔案大小上下限 / 屬性篩選）、背景取消、**Feed to listbox** 送至面板清單，並支援在搜尋結果直接以獨立 Lister 視窗檢視。
 - **找重複檔**：在 Find Files 勾選「找重複檔」，依大小與 SHA-256 內容比對並分組列出，可送至面板清單後自行處理；空檔案與硬連結不列入，不會自動刪除。
@@ -96,7 +103,7 @@
   2. **Display**：介面語言（English / 繁體中文）、字型家族／大小／**粗體／斜體**、排序規則、大小／日期格式、列高密度、**自訂欄位（顯示／順序／寬度）**、**各面板檢視模式與分割比例**。
   3. **Appearance**：深淺色模式、各自獨立配色、斑馬紋、圖示風格、App Icon 與**依檔名遮罩設定的檔名顏色**。
   4. **Operation**：刪除與衝突預設策略、確認開關、單擊開啟、慢點兩下就地改名、右鍵選取模式、複製後驗證。
-  5. **Tools & Viewer**：自訂外部編輯器、**自訂工具列按鈕**、**預設終端機（列出已安裝的終端機，或自訂命令列；工具列「終端機」鈕與 `Alt+T` 使用）**、檢視器與 Quick View 偏好。
+  5. **Tools & Viewer**：內建或自訂外部編輯器、**自訂工具列按鈕**、**預設終端機（列出已安裝的終端機，或自訂命令列；工具列「終端機」鈕與 `Alt+T` 使用）**、檢視器與 Quick View 偏好。
   6. **Archives**：開啟封存行為、預設打包格式、預設壓縮、解壓建子資料夾、外部 `rar`/`unrar` 路徑與即時偵測狀態。
   7. **Shortcuts**：Total Commander / macOS 雙快速鍵配置方案與可搜尋自訂編輯器。
 - **打包與安裝**：macOS 提供 `scripts/package_macos.sh` 與 `scripts/install_macos.sh`（`.app`）；Linux 提供 `scripts/install_linux.sh`。
@@ -131,7 +138,7 @@ cargo build --release --offline
 .\target\release\rscommander.exe /L=D:\Work /R=D:\Data
 ```
 
-> 圖形後端使用 `wgpu`。主要第三方套件：`eframe` / `egui_extras`、`egui_commonmark`、`fermaid` / `resvg`、`zip`、`flate2`、`sevenz-rust2`、`zstd`、`tar`、`bzip2`、`lzma-rust2`、`regex`、`suppaftp`、`russh` / `russh-sftp`、`webpki-roots`、`image`、`encoding_rs`、`chardetng`、`unicode-normalization`、`sha2`、`md-5`；測試使用 `egui_kittest`。
+> 圖形後端使用 `wgpu`。主要第三方套件：`eframe` / `egui_extras`、`egui_commonmark`、`fermaid` / `resvg`、`zip`、`flate2`、`sevenz-rust2`、`zstd`、`tar`、`bzip2`、`lzma-rust2`、`regex`、`syntect`、`suppaftp`、`russh` / `russh-sftp`、`webpki-roots`、`image`、`encoding_rs`、`chardetng`、`unicode-normalization`、`sha2`、`md-5`；測試使用 `egui_kittest`。
 
 ## 常用快捷鍵（Total Commander 方案；macOS 預設另附 `Cmd` 鍵，可於設定切換）
 
@@ -152,7 +159,7 @@ cargo build --release --offline
 | `F2` / `Ctrl+R` | 重新整理 |
 | `F3` / `Ctrl+Y` | 開啟獨立 Lister 檢視視窗 / 切換 Quick View |
 | `Ctrl+Shift+Y` | 在獨立視窗開啟 Quick View（開啟時按 `Ctrl+Y` 關閉） |
-| `F4` / `Shift+F4` | 外部編輯器編輯 / 新建文字檔 |
+| `F4` / `Shift+F4` | 編輯檔案（內建或外部編輯器）/ 新建文字檔 |
 | `F5` / `Shift+F5` / `Alt+F5` | 複製或解壓 / 同目錄複製改名 / 多格式打包封存 |
 | `F6` / `Shift+F6` | 移動或改名 / 同目錄改名（另支援慢點兩下就地改名） |
 | `F7` / `Shift+F7` | 新建資料夾（目前面板 / 另一面板） |
@@ -192,6 +199,7 @@ src/
   app.rs            egui 雙面板 UI、檢視模式與縮圖快取、對話框、背景工作、目錄熱清單、就地改名
   panel.rs          分頁與面板狀態（封存瀏覽、歷史、捲動／游標記憶、比較與搜尋結果清單）
   lister.rs         獨立 Lister／Quick View 多視窗（文字搜尋、Hex、圖片縮圖與 Markdown 預覽）
+  editor/           內建編輯器（`--edit`）：文字緩衝區、檔案讀寫、語法上色、搜尋取代
   docview/          PDF、試算表、Word／PowerPoint 文件預覽（背景載入）
   transfer_queue.rs 背景作業佇列（FIFO、暫停／恢復、調序、取消、重試、歷史紀錄）
   viewer.rs         檔案安全讀取、行索引、Unicode 安全搜尋與 Hex 載入
@@ -244,6 +252,7 @@ src/
 - 大型壓縮 tar 沒有索引，檢視（F3）其中的檔案時須從頭解碼，期間視窗會暫停回應。
 - 複製後驗證時作業系統可能從快取讀回資料，無法保證偵測到所有磁碟寫入錯誤。
 - Compare by content 文字逐行 diff 上限 4 MiB，與封存檔內項目比對時單檔上限 64 MiB；Compare file lists 只看檔案大小與修改時間並略過 symlink，含子資料夾時標記整個資料夾，複製時請留意衝突清單；Synchronize directories 略過 symlink 並顯示略過數量，取消「移至資源回收筒／垃圾桶」選項時為永久刪除無 undo。
+- 內建編輯器沒有另存新檔與自動換行，搜尋無法跨行，檔案上限 100 MB；超過 2 KB 的長行不上色。目前只在 macOS 實際測試。
 - 尚未實作：`wincmd.ini` 其他設定匯入（目前只支援目錄熱清單）。不支援 WLX / WCX / WFX / WDX 外掛與原生 Shell 圖示。
 
 ## 授權與貢獻

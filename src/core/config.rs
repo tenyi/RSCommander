@@ -778,6 +778,8 @@ pub struct Config {
     pub right_click_select: bool,
     /// 左鍵單擊其他項目時清除現有多選（現代檔案管理員模式）。
     pub left_click_clears_selection: bool,
+    /// F4 使用內建編輯器；關閉時改用 `external_editor`。
+    pub builtin_editor: bool,
     /// 自訂外部編輯器命令列（空字串＝系統預設，可用 `%1` 代表檔案路徑）。
     pub external_editor: String,
     /// 自訂外部終端機命令列（空字串＝系統預設，可用 `%d` 代表目錄路徑）。
@@ -909,6 +911,7 @@ impl Default for Config {
             slow_click_rename: true,
             right_click_select: false,
             left_click_clears_selection: false,
+            builtin_editor: true,
             external_editor: String::new(),
             external_terminal: String::new(),
             viewer_word_wrap: false,
@@ -1072,6 +1075,7 @@ impl Config {
 
     pub fn parse(text: &str) -> Config {
         let mut cfg = Config::default();
+        let mut builtin_editor = None;
         let mut left_tabs: Vec<TabConfig> = Vec::new();
         let mut right_tabs: Vec<TabConfig> = Vec::new();
         let mut left_active = 0usize;
@@ -1209,6 +1213,7 @@ impl Config {
                 "slow_click_rename" => cfg.slow_click_rename = flag,
                 "right_click_select" => cfg.right_click_select = flag,
                 "left_click_clears_selection" => cfg.left_click_clears_selection = flag,
+                "builtin_editor" => builtin_editor = Some(flag),
                 "external_editor" => cfg.external_editor = value.trim().to_string(),
                 "external_terminal" => cfg.external_terminal = value.trim().to_string(),
                 "viewer_word_wrap" => cfg.viewer_word_wrap = flag,
@@ -1394,6 +1399,9 @@ impl Config {
         if right_tabs.is_empty() {
             right_tabs.push(TabConfig::default());
         }
+        // 舊設定檔沒有這個欄位：已指定外部編輯器的人繼續用原本的編輯器。
+        cfg.builtin_editor =
+            builtin_editor.unwrap_or_else(|| cfg.external_editor.trim().is_empty());
         cfg.left_active = left_active.min(left_tabs.len() - 1);
         cfg.right_active = right_active.min(right_tabs.len() - 1);
         cfg.left_tabs = left_tabs;
@@ -1547,6 +1555,7 @@ impl Config {
             "left_click_clears_selection",
             self.left_click_clears_selection,
         );
+        bool_line(&mut out, "builtin_editor", self.builtin_editor);
         out.push_str(&format!(
             "external_editor={}\n",
             encode_value(self.external_editor.trim())
@@ -1890,6 +1899,7 @@ mod tests {
             slow_click_rename: false,
             right_click_select: true,
             left_click_clears_selection: true,
+            builtin_editor: true,
             external_editor: "code -g \"%1\"".to_string(),
             external_terminal: "open -a iTerm \"%d\"".to_string(),
             viewer_word_wrap: true,
@@ -1982,6 +1992,9 @@ mod tests {
         assert!(parsed.right_click_select);
         assert!(parsed.left_click_clears_selection);
         assert_eq!(parsed.external_editor, "code -g \"%1\"");
+        assert!(parsed.builtin_editor);
+        assert!(!Config::parse("external_editor=vim\n").builtin_editor);
+        assert!(Config::parse("external_editor=\n").builtin_editor);
         assert_eq!(parsed.external_terminal, "open -a iTerm \"%d\"");
         assert!(parsed.viewer_word_wrap);
         assert_eq!(parsed.viewer_font_size, 15.0);

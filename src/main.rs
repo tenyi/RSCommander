@@ -6,6 +6,14 @@ use rscommander::app::{App, StartupPaths};
 use rscommander::core::config::Config;
 
 fn main() -> eframe::Result {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == "--edit") {
+        let Some(path) = args.next() else {
+            eprintln!("usage: rscommander --edit <file>");
+            std::process::exit(2);
+        };
+        return rscommander::editor::run(path.as_ref());
+    }
     let startup = StartupPaths::from_args(std::env::args().skip(1));
     // 啟動前先讀取設定檔中的 App Icon 樣式，讓視窗與 Dock 一開啟就套用使用者偏好的圖示。
     let initial_app_icon = Config::load_first(&Config::default_path()).app_icon;
