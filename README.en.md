@@ -6,6 +6,8 @@ A **Rust** dual-pane file manager (clean-room implementation; supports Windows, 
 
 ## Status: 0.15.1 (builds and runs on Windows / macOS / Linux; tests for this version pass on Windows, macOS and Linux not yet re-run)
 
+> Features added after 0.15.1 (tar family archives, regular expressions, custom toolbar buttons, duplicate search, archive testing and others) have been tested on macOS only so far.
+
 ### Core browsing and view modes
 - **Dual panes**: left / right panes, draggable divider, adjustable split ratio in Settings (20%–80%), highlighted active pane, `Tab` to switch.
 - **Directory browsing and Directory Hotlist**: drive buttons, path input (`Enter` to go, `Esc` to revert), up / back / forward history, `..` entry, refresh (`F2` / `Ctrl+R`), and the **Directory Hotlist (`Ctrl+D` / macOS `Cmd+B`, toolbar bookmark button or `*` in the path bar)** with live filtering, keyboard jumping, one-click add for the current pane or both panes, editing, sorting and persistence.
@@ -14,14 +16,16 @@ A **Rust** dual-pane file manager (clean-room implementation; supports Windows, 
   - **Brief (`Ctrl+F1`)**: icon and file name only, maximizing list width.
   - **Thumbnails (`Ctrl+Shift+F1`)**: virtualized card grid; images are decoded asynchronously in the background (96×96 LRU cache, zero blocking of the main thread); non-images show a large 3D icon. Supports click, multi-select, double-click to open and context menus.
 - **Directory memory**: leaving a folder or switching tabs remembers the cursor item, the selection set and the exact scroll position, and restores them on return.
+- **Save / restore selection (`Alt+Shift+M` / `Alt+Shift+R`)**: remembers the selected names so they can be selected again in the same or another folder; not kept after the program exits.
 - **Selection and in-place rename**: `Insert` / `Space`, `Ctrl/Cmd` + click for non-contiguous selection, `Ctrl+A`, `+` / `-` by mask, `Alt+Plus` / `Alt+Minus` by same extension, context menu and the Total Commander right-click selection mode. **Slow double-click on a file name to rename in place** (files preselect the base name; can be toggled in Settings).
 - **Quick search / quick filter / tabs**: type a prefix to jump, `Ctrl+S` for a mask filter; `Ctrl+T` / `Ctrl+Shift+T` / `Ctrl+W` / `Ctrl+Tab` / `Ctrl+Up` for multi-tab management, plus a tab context menu. The close button is embedded in each tab, and middle-click closes a tab.
 
 ### Background file operations
 - **Background threads + progress window + cancel + quit confirmation**: copy, move, delete (including per-item progress and cancel for Recycle Bin / Trash), archive extract / pack, checksum create / verify, and split / merge all run in the background. If operations are still running when the window is closed, a confirmation prompt appears first.
 - **F5 copy / extract** and **Shift+F5 copy-and-rename in the same directory**: the conflict list supports per-item checkboxes, Overwrite all, Skip all and Cancel.
+- **Verify after copying (Settings > Operation, off by default)**: reads the target back and compares CRC-32; on a mismatch an error is reported and any existing file is kept.
 - **F6 move / rename**, **Shift+F6 rename in the same directory**, **F7 / Shift+F7 new folder**, **Shift+F4 new text file**, **F8 / Delete move to Trash / Recycle Bin**, **Shift+F8 delete permanently**.
-- **Multi-Rename Tool (`Ctrl+M`)**: `[N]` / `[E]` / `[C]` rules, search and replace, prefix / suffix, case conversion, live preview and two-phase swap rename.
+- **Multi-Rename Tool (`Ctrl+M`)**: `[N]` / `[E]` / `[C]` and modification time `[YYYY]` `[MM]` `[DD]` `[hh]` `[nn]` `[ss]` rules, search and replace (with optional regular expressions and `$1` groups), prefix / suffix, case conversion, live preview, two-phase swap rename, and rules that can be saved as presets.
 - **File clipboard (`Ctrl+C` / `Ctrl+X` / `Ctrl+V`)**: Windows `CF_HDROP`, macOS JXA / `NSPasteboard`, interoperable with the system file manager.
 
 ### Background Transfer Manager (`Ctrl+Shift+B` / macOS `Cmd+Shift+B`)
@@ -37,23 +41,26 @@ A **Rust** dual-pane file manager (clean-room implementation; supports Windows, 
 - **Upload and download**: integrated with the background queue, streamed, and can be paused or cancelled. An upload goes to a temporary remote file (`rscmd-part-*`) and replaces the original only when complete; upload the same file again after an interruption to resume.
 - **Security**: passwords and private-key passphrases are kept in memory only, are never written to `rscommander.ini`, and never appear in `Debug` logs. Every remote file name is checked before building a path: it must not contain `/`, `\`, `\0`, `..` or line-break characters, which prevents path traversal and FTP command injection.
 
-### Multi-format archives (ZIP / 7z / tar.zst / zst / RAR)
+### Multi-format archives (ZIP / 7z / tar / gz / bz2 / xz / zst / RAR)
 - **Open formats built in with pure Rust**:
   - **ZIP (`.zip`)**: `zip` crate (Stored / Deflate). Cross-platform file name encoding detection (UTF-8 / `chardetng` Big5 / GBK / Shift-JIS / CP437), Unicode NFC normalization and `__MACOSX` filtering. Encrypted ZIP files (AES / ZipCrypto) can be browsed, viewed and extracted; passwords are kept in memory only. AES-256 encrypted ZIP files can be created (contents only; file names stay visible).
   - **7z (`.7z`)**: pure-Rust `sevenz-rust2` for browsing, single-file reading, extraction and packing (LZMA2 / COPY, with optional AES-256 password encryption). Encrypted 7z files, including those with an encrypted file list, can be opened and extracted (the password is kept in memory only).
-  - **tar.zst / zst (`.tar.zst` / `.tzst` / `.zst`)**: pure-Rust `zstd` + `tar` for browsing, single-file reading, extraction and packing.
+  - **tar family (`.tar`, `.tar.gz` / `.tgz`, `.tar.bz2`, `.tar.xz`, `.tar.zst`) and single compressed files (`.gz` / `.bz2` / `.xz` / `.zst`)**: browsing, single-file reading and extraction. tar, tar.gz, tar.xz, tar.zst and zst can be created; bz2 is read-only. The file list of a large compressed tar is read in the background.
 - **RAR (`.rar`)**:
   - **Packing and encryption**: run through the external `rar` program (supports `-hp` header and data encryption; set the path in "Settings > Archives" or let it auto-detect).
   - **Browsing and extraction**: uses the built-in `unrar-rs` by default (RAR4 / RAR5, encrypted, solid and split archives); "Settings > Archives" can switch to the external `unrar` / `rar` instead (which cannot open encrypted RAR archives here).
+- **Test archive (`Alt+Shift+F9`)**: decodes all contents and checks the checksums without writing to disk, then lists the damaged entries.
 - **Safety**: every archive extraction enforces zip-slip path normalization, refuses to traverse existing symlinked parent directories, and checks declared size limits. Archives are written to a temporary file first and then atomically replaced, so cancelling or failing never damages existing files.
 
 ### Standalone Lister window and Quick View (F3 / Ctrl+Y)
-- **Standalone Lister window (F3)**: opens a non-blocking viewer in a native window (up to 16; the same file refocuses and reloads). Switch live between **Preview** (images / Markdown + Mermaid diagrams, synced with light / dark theme), **Text** (virtualized word wrap, live search with `Find` / `Aa` / `Prev` / `Next`) and **Hex** (first 64 KiB). Includes Reload and "Follow cursor".
+- **Standalone Lister window (F3)**: opens a non-blocking viewer in a native window (up to 16; the same file refocuses and reloads). Switch live between **Preview** (images including SVG, TIFF and ICO / Markdown + Mermaid diagrams, synced with light / dark theme), **Text** (virtualized word wrap, live search with `Find` / `Aa` / `Prev` / `Next`, manual encoding choice) and **Hex** (first 64 KiB). Includes Reload and "Follow cursor".
 - **Inline Quick View (`Ctrl+Y`)**: instantly previews text, images, Markdown + Mermaid, folders and archive summaries in the other pane. The `Pop out` button at the top turns it into a standalone follow-cursor window.
 - **Document preview (Quick View and Lister)**: PDF (page rendering, zoom), Excel / ODS (`xlsx`/`xlsm`/`xlsb`/`xls`/`ods`, sheet tabs and grid), Word (`docx`) and PowerPoint (`pptx`, text, tables and pictures only). Loads in the background and needs no Office or other program; the Lister Text mode searches the extracted text.
 
 ### Search, compare, synchronize and tools
-- **Find Files (`Alt+F7`)**: name masks, content search, advanced conditions (date range / not older than / file size limits / attribute filters), background cancel, **Feed to listbox** to send results to a panel list, and viewing results directly in a standalone Lister window.
+- **Find Files (`Alt+F7`)**: name masks, content search (both accept regular expressions), advanced conditions (date range / not older than / file size limits / attribute filters), background cancel, **Feed to listbox** to send results to a panel list, and viewing results directly in a standalone Lister window.
+- **Duplicate files**: tick "Find duplicate files" in Find Files to group files by size and SHA-256 content; send the groups to a panel list and handle them yourself. Empty files and hard links are left out, and nothing is deleted automatically.
+- **Custom toolbar buttons**: add external commands in "Settings > Tools & Viewer" with `%1` (file under the cursor), `%s` (selected items), `%d` (current folder) and `%t` (folder of the other pane). Programs are started directly, without a shell.
 - **Compare by content (`Alt+C`)**: full support for four selection pairing rules, side-by-side line diff with difference navigation, line-ending / encoding difference notices, and the offset of the first binary difference. Whitespace can be ignored, and files inside archives can be compared.
 - **Synchronize directories (`Alt+S`)**: background scan and execution (subfolders and content comparison supported), action cycling and mtime preservation. One-sided empty folders can be created or deleted, and deletions go to the Recycle Bin / Trash by default.
 - **Compare file lists (`Shift+F2`)**, **with subfolders (`Alt+Shift+F2`, scans in the background and marks folders that differ)** and **Mark newer, hide same (`Ctrl+Shift+F2`)**.
@@ -62,7 +69,7 @@ A **Rust** dual-pane file manager (clean-room implementation; supports Windows, 
 
 ### Menu bar and system tray (cross-platform native menus)
 
-- **Unified menu tree (`src/menu.rs`)**: six top-level menus (File / Edit / View / Select / Tools / Options) covering all 67 commands, sharing the same `Command` set and i18n strings with the toolbar and shortcuts.
+- **Unified menu tree (`src/menu.rs`)**: six top-level menus (File / Edit / View / Select / Tools / Options) covering all 85 commands, sharing the same `Command` set and i18n strings with the toolbar and shortcuts.
 - **In-window menu bar (Linux / Windows)**: drawn with the egui `MenuBar`, shows shortcut hints, automatically disables commands that need a selection depending on pane state, and checks the current view mode.
 - **macOS native menu bar**: `muda` builds an `NSMenu` attached to `NSApp`, so the system menu bar appears at the top of the screen (with the Apple application menu, ⌘, for Settings and ⌘Q to quit). All other shortcuts are still handled by egui, which prevents AppKit from swallowing keys and breaking copy / paste in text fields.
 - **Linux global menu (D-Bus, experimental)**: exports `com.canonical.dbusmenu` (`/MenuBar`), `org.gtk.Menus` (`/org/rscommander/MenuBar`) and `org.gtk.Actions` (`/org/rscommander`) on the session bus as `org.rscommander.RSCommander`; menu clicks return to the main loop to run the existing commands.
@@ -76,9 +83,9 @@ A **Rust** dual-pane file manager (clean-room implementation; supports Windows, 
 - **Seven-tab macOS-style settings window**:
   1. **General**: restore on startup, default paths, command history limit, UI element toggles and **toolbar button customization**.
   2. **Display**: UI language (English / Traditional Chinese), font family / size / **bold / italic**, sort rules, size / date formats, row density, **custom columns (visibility / order / width)**, **per-pane view mode and split ratio**.
-  3. **Appearance**: light / dark mode, separate color schemes for each, zebra stripes, icon style and App Icon.
-  4. **Operation**: default delete and conflict policies, confirmation toggles, single-click open, slow double-click in-place rename, right-click selection mode.
-  5. **Tools & Viewer**: custom external editor, **default terminal (pick an installed one or enter a command line; used by the toolbar Terminal button and `Alt+T`)**, viewer and Quick View preferences.
+  3. **Appearance**: light / dark mode, separate color schemes for each, zebra stripes, icon style, App Icon and **file name colors by mask**.
+  4. **Operation**: default delete and conflict policies, confirmation toggles, single-click open, slow double-click in-place rename, right-click selection mode, verify after copying.
+  5. **Tools & Viewer**: custom external editor, **custom toolbar buttons**, **default terminal (pick an installed one or enter a command line; used by the toolbar Terminal button and `Alt+T`)**, viewer and Quick View preferences.
   6. **Archives**: archive opening behavior, default pack format, default compression, create a subfolder on extraction, external `rar` / `unrar` paths and live detection status.
   7. **Shortcuts**: Total Commander / macOS dual shortcut schemes and a searchable custom editor.
 - **Packaging and installation**: on macOS, `scripts/package_macos.sh` and `scripts/install_macos.sh` (`.app`); on Linux, `scripts/install_linux.sh`.
@@ -113,7 +120,7 @@ cargo build --release --offline
 .\target\release\rscommander.exe /L=D:\Work /R=D:\Data
 ```
 
-> The graphics backend is `wgpu`. Main third-party crates: `eframe` / `egui_extras`, `egui_commonmark`, `fermaid` / `resvg`, `zip`, `flate2`, `sevenz-rust2`, `zstd`, `tar`, `suppaftp`, `russh` / `russh-sftp`, `webpki-roots`, `image`, `encoding_rs`, `chardetng`, `unicode-normalization`, `sha2`, `md-5`; tests use `egui_kittest`.
+> The graphics backend is `wgpu`. Main third-party crates: `eframe` / `egui_extras`, `egui_commonmark`, `fermaid` / `resvg`, `zip`, `flate2`, `sevenz-rust2`, `zstd`, `tar`, `bzip2`, `lzma-rust2`, `regex`, `suppaftp`, `russh` / `russh-sftp`, `webpki-roots`, `image`, `encoding_rs`, `chardetng`, `unicode-normalization`, `sha2`, `md-5`; tests use `egui_kittest`.
 
 ## Common shortcuts (Total Commander scheme; macOS also gets `Cmd` keys by default, switchable in Settings)
 
@@ -149,6 +156,8 @@ cargo build --release --offline
 | `Alt+Shift+F2` | Compare file lists with subfolders |
 | `Ctrl+Shift+H` / `Alt+Shift+H` | Create / verify SHA-256 or MD5 checksum files |
 | `Ctrl+Shift+S` / `Alt+Shift+S` | Split file / merge parts (`.001` / `.crc`) |
+| `Alt+Shift+F9` | Test archive |
+| `Alt+Shift+M` / `Alt+Shift+R` | Save / restore selection |
 | `Alt+O` (macOS: `Cmd+,`) | Open Settings |
 | `Alt+Enter` / `Ctrl+L` / `Alt+F8` / `F1` | Properties / calculate size / command history / help |
 
@@ -160,7 +169,7 @@ cargo test --offline
 cargo clippy --all-targets --offline -- -D warnings
 ```
 
-**All tests pass** on Linux, Windows and macOS. They cover the core algorithms (listing, sorting, file operations, background queue, remote connections, multi-rename, ZIP / 7z / tar.zst / zst / RAR archives, checksums, split / merge, search, compare, sync, font parsing, config round-trip, Traditional Chinese i18n completeness, shortcut schemes, icons and skeuomorphic widgets) and headless `egui_kittest` end-to-end UI flows.
+**All tests pass** on Linux, Windows and macOS. They cover the core algorithms (listing, sorting, file operations, background queue, remote connections, multi-rename, ZIP / 7z / tar family / RAR archives, checksums, split / merge, search, compare, sync, font parsing, config round-trip, Traditional Chinese i18n completeness, shortcut schemes, icons and skeuomorphic widgets) and headless `egui_kittest` end-to-end UI flows.
 
 ## Project structure
 
@@ -178,7 +187,7 @@ src/
   settings_ui.rs    macOS-style seven-tab settings UI and AppPrefs
   context_menu.rs   context menus for file rows, path bar, tab bar and empty areas
   keymap.rs         Command enum, Total Commander / macOS shortcut schemes and overrides
-  menu.rs           unified menu tree (six top-level menus covering all 67 commands) and compact tray menu
+  menu.rs           unified menu tree (six top-level menus covering all 85 commands) and compact tray menu
   menubar.rs        in-window menu bar (egui MenuBar; Linux / Windows)
   menu_macos.rs     macOS native menu bar (muda NSMenu, with ⌘Q quit and ⌘, Settings)
   menu_dbus.rs      Linux global menu export (dbusmenu + org.gtk.Menus / org.gtk.Actions) and AppMenu registration
@@ -197,11 +206,12 @@ src/
     ops.rs          background copy, move, delete, Recycle Bin, create folder / file (with progress / cancel)
     rename.rs       multi-rename rules and two-phase execution
     archive.rs      unified archive entry point and ZIP implementation (encoding detection, NFC normalization, zip-slip protection)
-    archive_ext.rs  7z (sevenz-rust2), tar.zst / zst (zstd + tar) and external RAR backends
+    archive_ext.rs  7z (sevenz-rust2), tar family, single compressed files and external RAR backends
     rar_builtin.rs  built-in RAR reading backend (unrar-rs)
     checksum.rs     SHA-256 / MD5 creation and verification
     split.rs        file split and merge (.001/.crc + CRC-32)
     search.rs       recursive name / content / advanced-condition search
+    duplicates.rs   finds files with the same content
     compare.rs      Compare by content and Compare file lists
     sync.rs         directory synchronization scan and execution
     wincmd.rs       `wincmd.ini` directory hotlist import
@@ -216,8 +226,10 @@ src/
 - Remote connections: SFTP checks the server host key against `~/.ssh/known_hosts`: you confirm the fingerprint on first connection, and a changed key is rejected (host certificates and wildcard entries are not supported). Plain FTP is not encrypted.
 - Moving to Recycle Bin / Trash can be cancelled only per top-level item. On macOS, moving to Trash across volumes reports an error, and the file clipboard works through `osascript`.
 - Browsing inside archives is read-only (no direct delete / rename / add; extract first). RAR packing and encryption depend on the external `rar` program.
-- Quick View / Lister image support covers PNG / JPEG / GIF (first frame) / BMP / WebP. Video / audio are not supported. Document preview opens encrypted files after asking for the password (kept in memory only), does not support legacy `doc`/`ppt`, and is limited to 128 MiB per file (32 MiB remote). Word pagination, headers and footers, and spreadsheet number formats, merged cells and charts are not reproduced.
-- Find Files does not search inside archives, does not follow symlinks and does not support regular expressions.
+- Quick View / Lister image support covers PNG / JPEG / GIF (first frame) / BMP / WebP / TIFF (first page) / ICO / SVG (linked external files are not loaded). Video / audio are not supported. Document preview opens encrypted files after asking for the password (kept in memory only), does not support legacy `doc`/`ppt`, and is limited to 128 MiB per file (32 MiB remote). Word pagination, headers and footers, and spreadsheet number formats, merged cells and charts are not reproduced.
+- Find Files does not search inside archives and does not follow symlinks. Content regular expressions match line by line, never across lines.
+- A compressed tar has no index: viewing (F3) a file inside a large one decodes from the start, and the window does not respond meanwhile.
+- When verifying after a copy, the operating system may return cached data, so not every disk write error can be detected.
 - Compare by content: text line diff is capped at 4 MiB; comparisons involving an archive entry are limited to 64 MiB per file. Compare file lists checks only size and modification time and skips symlinks; with subfolders it marks whole folders, so review the conflict list when copying. Synchronize directories skips symlinks, and deletion is permanent with no undo when the Recycle Bin / Trash option is off.
 - Not yet implemented: importing other `wincmd.ini` settings (only the directory hotlist is supported, via Directory Hotlist > Manage). WLX / WCX / WFX / WDX plugins and native shell icons are not supported.
 
