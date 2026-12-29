@@ -1,6 +1,7 @@
 name: Release
 
 # release/** 分支只建置並保存打包檔；推送 v* 標籤時另外建立草稿 release，由維護者確認後公開。
+# macOS 版在維護者的 Mac 上以 scripts/package_macos.sh 打包，再把壓縮檔與它的 SHA-256 加進草稿。
 on:
   push:
     branches: ["release/**"]
@@ -21,7 +22,6 @@ jobs:
           # 22.04 讓執行檔只需要 glibc 2.35 以上。
           - { os: ubuntu-22.04, target: linux-x86_64 }
           - { os: windows-latest, target: windows-x86_64 }
-          - { os: macos-15, target: macos-arm64 }
     defaults:
       run:
         shell: bash
@@ -48,13 +48,7 @@ jobs:
         run: |
           mkdir -p dist stage
           cp -R LICENSE licenses README.md README.en.md stage/
-          cargo fetch --locked
-          if [[ "$RUNNER_OS" == macOS ]]; then
-            ./scripts/package_macos.sh
-            cp -R target/macos/RSCommander.app stage/
-          else
-            cargo build --release --locked --bin rscommander
-          fi
+          cargo build --release --locked --bin rscommander
       - name: Package
         run: |
           case "$RUNNER_OS" in
@@ -64,9 +58,6 @@ jobs:
             Windows)
               cp target/release/rscommander.exe stage/
               (cd stage && 7z a -tzip "../dist/$NAME.zip" .) ;;
-            macOS)
-              codesign --verify --deep --strict stage/RSCommander.app
-              ditto -c -k stage "dist/$NAME.zip" ;;
           esac
       # 沒有檔名的 --edit 只印用法並以 2 結束，可確認執行檔能載入。
       - name: Check package
@@ -74,7 +65,6 @@ jobs:
           case "$RUNNER_OS" in
             Linux) tar -tzf "dist/$NAME.tar.gz"; bin=stage/rscommander ;;
             Windows) 7z l "dist/$NAME.zip"; bin=stage/rscommander.exe ;;
-            macOS) unzip -l "dist/$NAME.zip"; bin=stage/RSCommander.app/Contents/MacOS/rscommander ;;
           esac
           code=0
           "$bin" --edit || code=$?
