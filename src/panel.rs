@@ -1,6 +1,7 @@
 //! UI-independent state for one file panel tab: directory listing, cursor,
 //! selection, history, sorting, filtering and read-only ZIP archive browsing.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -121,6 +122,8 @@ pub struct Tab {
     pub locked: bool,
     /// 已背景計算完成的資料夾大小快取（路徑 → 位元組數），供 `Size` 欄顯示與排序。
     pub dir_sizes: HashMap<PathBuf, u64>,
+    /// `selected_bytes()` 的快取（狀態列每幀讀取）；選取、清單或資料夾大小改變時清為 `None`。
+    selected_bytes_cache: Cell<Option<u64>>,
 }
 
 impl Tab {
@@ -166,6 +169,7 @@ impl Tab {
             natural_sort: false,
             locked: false,
             dir_sizes: HashMap::new(),
+            selected_bytes_cache: Cell::new(None),
         };
         tab.history.push(HistoryLocation::Fs(tab.path.clone()));
         tab.hist_index = 0;
@@ -417,6 +421,7 @@ impl Tab {
 
     fn install_entries(&mut self, entries: Vec<FileEntry>, previous_cursor_name: Option<String>) {
         self.entries = entries;
+        self.selected_bytes_cache.set(None);
         self.apply_comparison_filter();
         if let Some(name) = previous_cursor_name
             && let Some(pos) = self.entries.iter().position(|e| e.name == name)
@@ -574,7 +579,7 @@ impl Tab {
         self.reload_with(show_hidden, dirs_first, true)
     }
 
-    /// `restat_feed == false` 時（只改排序／篩選）不重新 stat 搜尋結果。
+    /// `restat_feed == false` 時（只改篩選）不重新 stat 搜尋結果。
     fn reload_with(
         &mut self,
         show_hidden: bool,
@@ -967,6 +972,7 @@ impl Tab {
         self.cursor = cursor.min(self.entries.len().saturating_sub(1));
         self.selection_anchor = None;
         self.selected = selected;
+        self.selected_bytes_cache.set(None);
         self.scroll_offset_y = saved_scroll.unwrap_or(0.0);
         self.pending_scroll_offset_y = Some(self.scroll_offset_y);
         // 回到上一層時，剛離開的項目一定要可見（例如沒有舊位置，或視窗已縮小）。
@@ -1139,6 +1145,7 @@ impl Tab {
         let target = target.min(len - 1);
         let anchor = self.selection_anchor.unwrap_or(self.cursor).min(len - 1);
         self.selection_anchor = Some(anchor);
+        self.selected_bytes_cache.set(None);
         if !additive {
             self.selected.clear();
         }
@@ -1185,6 +1192,7 @@ impl Tab {
             return None;
         }
         self.selection_anchor = Some(index);
+        self.selected_bytes_cache.set(None);
         let path = entry.path.clone();
         let now_selected = if self.selected.contains(&path) {
             self.selected.remove(&path);
@@ -1213,6 +1221,7 @@ impl Tab {
         dirs_first: bool,
     ) -> bool {
         self.dir_sizes.insert(dir_path.to_path_buf(), bytes);
+        self.selected_bytes_cache.set(None);
         let mut matched = false;
         for entry in &mut self.entries {
             if entry.is_dir() && !entry.is_parent() && entry.path == dir_path {
@@ -1221,24 +1230,40 @@ impl Tab {
             }
         }
         if matched && self.sort_column == SortColumn::Size {
-            let previous_name = self.entries.get(self.cursor).map(|e| e.name.clone());
-            let opts = self.options(show_hidden, dirs_first);
-            sort_entries(&mut self.entries, &opts);
-            if let Some(name) = previous_name
-                && let Some(pos) = self.entries.iter().position(|e| e.name == name)
-            {
-                self.cursor = pos;
-            }
+            self.resort(show_hidden, dirs_first);
         }
         matched
+    }
+
+    /// 依目前排序設定重排現有清單，不重新讀取來源；維持游標項目。
+    fn resort(&mut self, show_hidden: bool, dirs_first: bool) {
+        let previous_name = self.entries.get(self.cursor).map(|e| e.name.clone());
+        let opts = self.options(show_hidden, dirs_first);
+        sort_entries(&mut self.entries, &opts);
+        if let Some(name) = previous_name
+            && let Some(pos) = self.entries.iter().position(|e| e.name == name)
+        {
+            self.cursor = pos;
+        }
     }
 
     /// 清除目前面板已快取的資料夾大小（明確重新整理 F2 時呼叫）。
     pub fn clear_dir_sizes(&mut self) {
         self.dir_sizes.clear();
+        self.selected_bytes_cache.set(None);
     }
 
     pub fn selected_bytes(&self) -> u64 {
+        if let Some(bytes) = self.selected_bytes_cache.get() {
+            debug_assert_eq!(bytes, self.compute_selected_bytes(), "選取大小快取未清除");
+            return bytes;
+        }
+        let bytes = self.compute_selected_bytes();
+        self.selected_bytes_cache.set(Some(bytes));
+        bytes
+    }
+
+    fn compute_selected_bytes(&self) -> u64 {
         self.entries
             .iter()
             .filter(|e| self.selected.contains(&e.path))
@@ -1253,6 +1278,7 @@ impl Tab {
     }
 
     pub fn select_all(&mut self) {
+        self.selected_bytes_cache.set(None);
         for entry in &self.entries {
             if entry.is_selectable() {
                 self.selected.insert(entry.path.clone());
@@ -1261,6 +1287,7 @@ impl Tab {
     }
 
     pub fn deselect_all(&mut self) {
+        self.selected_bytes_cache.set(None);
         self.selected.clear();
     }
 
@@ -1268,6 +1295,7 @@ impl Tab {
     /// 名單中不存在於目前面板項目的檔名會被忽略（例如被 filter 隱藏）。
     /// 回傳實際被選取的項目數；`names` 為空時等同清除選取。
     pub fn select_files_by_names(&mut self, names: &[String]) -> usize {
+        self.selected_bytes_cache.set(None);
         let wanted: HashSet<String> = names.iter().map(|name| name.to_lowercase()).collect();
         self.selected.clear();
         let mut count = 0usize;
@@ -1285,6 +1313,7 @@ impl Tab {
 
     /// 將名單中的資料夾加入目前選取（不分大小寫），回傳加入的項目數。
     pub fn add_dirs_to_selection(&mut self, names: &[String]) -> usize {
+        self.selected_bytes_cache.set(None);
         let wanted: HashSet<String> = names.iter().map(|name| name.to_lowercase()).collect();
         let before = self.selected.len();
         for entry in &self.entries {
@@ -1299,6 +1328,7 @@ impl Tab {
     }
 
     pub fn invert_selection(&mut self) {
+        self.selected_bytes_cache.set(None);
         for entry in &self.entries {
             if !entry.is_selectable() {
                 continue;
@@ -1312,6 +1342,7 @@ impl Tab {
     }
 
     pub fn select_by_mask(&mut self, mask: &str, select: bool) {
+        self.selected_bytes_cache.set(None);
         for entry in &self.entries {
             if !entry.is_selectable() {
                 continue;
@@ -1327,6 +1358,7 @@ impl Tab {
     }
 
     pub fn select_same_extension(&mut self, select: bool) {
+        self.selected_bytes_cache.set(None);
         let Some(ext) = self.entries.get(self.cursor).map(|e| e.extension.clone()) else {
             return;
         };
@@ -1404,7 +1436,7 @@ impl Tab {
         }
     }
 
-    /// Toggle sorting by `column` and reload the listing.
+    /// Toggle sorting by `column` and reorder the current listing.
     pub fn sort_by(&mut self, column: SortColumn, show_hidden: bool, dirs_first: bool) {
         if self.sort_column == column {
             self.sort_order = match self.sort_order {
@@ -1415,7 +1447,7 @@ impl Tab {
             self.sort_column = column;
             self.sort_order = column.default_order();
         }
-        let _ = self.reload_with(show_hidden, dirs_first, false);
+        self.resort(show_hidden, dirs_first);
     }
 
     pub fn set_filter(&mut self, mask: String, show_hidden: bool, dirs_first: bool) {
@@ -1748,6 +1780,64 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// 每次改變前都先讀一次，讓快取有值；改變後要得到新的總和。
+    #[test]
+    fn selected_bytes_follows_every_change() {
+        let root = temp_dir("sel_bytes");
+        let dir = root.join("dir");
+        fs::create_dir(&dir).unwrap();
+        fs::write(root.join("a.txt"), [0; 1]).unwrap();
+        fs::write(root.join("b.txt"), [0; 10]).unwrap();
+        fs::write(root.join("c.rs"), [0; 100]).unwrap();
+        let mut tab = Tab::new(
+            &root,
+            SortColumn::Name,
+            SortOrder::Ascending,
+            String::new(),
+            true,
+            true,
+        );
+        // 順序：..、dir、a.txt、b.txt、c.rs
+        assert_eq!(tab.selected_bytes(), 0);
+        tab.select_all();
+        assert_eq!(tab.selected_bytes(), 111);
+        let dir_path = tab.entries[1].path.clone();
+        tab.apply_dir_size(&dir_path, 1000, true, true);
+        assert_eq!(tab.selected_bytes(), 1111);
+        tab.clear_dir_sizes();
+        assert_eq!(tab.selected_bytes(), 111);
+        tab.toggle_select(2);
+        assert_eq!(tab.selected_bytes(), 110);
+        tab.invert_selection();
+        assert_eq!(tab.selected_bytes(), 1);
+        tab.select_by_mask("*.rs", true);
+        assert_eq!(tab.selected_bytes(), 101);
+        tab.set_cursor(2);
+        tab.select_same_extension(true);
+        assert_eq!(tab.selected_bytes(), 111);
+        tab.select_files_by_names(&["b.txt".to_string()]);
+        assert_eq!(tab.selected_bytes(), 10);
+        tab.select_range_to(3, false, false);
+        assert_eq!(tab.selected_bytes(), 11);
+
+        // 重新整理：檔案變大、選取的檔案消失。
+        fs::write(root.join("a.txt"), [0; 5]).unwrap();
+        fs::remove_file(root.join("b.txt")).unwrap();
+        tab.reload(true, true).unwrap();
+        assert_eq!(tab.selected_bytes(), 5);
+
+        // 切換目錄後清空，返回時還原選取。
+        tab.navigate(&dir, true, true).unwrap();
+        assert_eq!(tab.selected_bytes(), 0);
+        tab.go_up(true, true).unwrap();
+        assert_eq!(tab.selected_bytes(), 5);
+
+        tab.deselect_all();
+        assert_eq!(tab.selected_bytes(), 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn remembers_selection_and_puts_cursor_on_left_folder() {
         let root = temp_dir("memory");
@@ -1817,6 +1907,16 @@ mod tests {
             .map(|e| e.name.as_str())
             .collect();
         assert_eq!(files_asc, vec!["data.rs", "small.txt", "large.txt"]);
+
+        // 排序只重排現有清單：游標留在同一個檔案，也不重新讀取磁碟。
+        tab.set_cursor(tab.entries.len() - 1);
+        tab.toggle_select(tab.cursor);
+        File::create(root.join("new.txt")).unwrap();
+        tab.sort_by(SortColumn::Name, true, true);
+        let names: Vec<&str> = tab.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["..", "data.rs", "large.txt", "small.txt"]);
+        assert_eq!(tab.cursor_entry().unwrap().name, "large.txt");
+        assert_eq!(tab.selected_bytes(), 100);
 
         tab.set_filter("*.rs".to_string(), true, true);
         let files: Vec<&str> = tab
