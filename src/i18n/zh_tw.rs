@@ -502,8 +502,8 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("Name pattern", "名稱樣式"),
     ("Tokens", "代碼"),
     (
-        "[N] original name, [E] extension, [C] counter",
-        "[N] 原名稱、[E] 副檔名、[C] 計數器",
+        "[N] original name, [E] extension, [C] counter, [YYYY] [MM] [DD] [hh] [nn] [ss] modification time",
+        "[N] 原名稱、[E] 副檔名、[C] 計數器、[YYYY] [MM] [DD] [hh] [nn] [ss] 修改時間",
     ),
     ("Search", "搜尋"),
     ("Replace", "取代"),
@@ -1521,6 +1521,17 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ),
     // 多格式封存（7z / tar.zst / zst / RAR）
     ("7z archive", "7z 封存檔"),
+    // 正則表達式與改名日期欄位
+    ("Regex", "正則表達式"),
+    (
+        "Regular expression ($1 = first group)",
+        "正則表達式（$1 代表第一個群組）",
+    ),
+    ("Invalid regular expression: {}", "正則表達式語法錯誤：{}"),
+    (
+        "{}: cannot read the modification time",
+        "{}：無法讀取修改時間",
+    ),
     ("tar archive", "tar 封存檔"),
     ("Reading archive...", "正在讀取封存檔..."),
     (

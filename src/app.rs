@@ -3971,6 +3971,8 @@ impl App {
             root: root_display,
             mask,
             contains: String::new(),
+            mask_regex: false,
+            contains_regex: false,
             case_sensitive: false,
             include_subdirs: true,
             advanced: FinderAdvanced::default(),
@@ -12806,6 +12808,84 @@ mod tests {
             }
             _ => panic!("expected loaded zip image"),
         }
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn regex_options_work_in_finder_and_multi_rename() {
+        let root = temp_root("regex_ui");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        for name in ["log1.txt", "log22.txt", "notes.txt"] {
+            std::fs::write(left.join(name), b"x").unwrap();
+        }
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        harness.state_mut().start_finder();
+        harness.run_steps(3);
+        let finder = |app: &mut App, f: &mut dyn FnMut(&mut FinderDialog)| {
+            let Some(Modal::Finder(dialog)) = app.modal.as_mut() else {
+                panic!("expected finder dialog");
+            };
+            f(dialog);
+        };
+        finder(harness.state_mut(), &mut |d| d.mask = r"log(\d".to_string());
+        harness.get_all_by_label("Regex").next().unwrap().click();
+        harness.run_steps(3);
+        // 語法錯誤立即顯示，且不會開始搜尋。
+        harness.get_by_label_contains("Invalid regular expression");
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Search")
+            .click();
+        harness.run_steps(3);
+        finder(harness.state_mut(), &mut |d| {
+            assert!(d.mask_regex && !d.contains_regex);
+            assert!(d.running.is_none() && !d.finished && d.error.is_some());
+            d.mask = r"log(\d)\.txt".to_string();
+        });
+        harness.run_steps(2);
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Search")
+            .click();
+        let mut found = Vec::new();
+        for _ in 0..200 {
+            harness.step();
+            let mut done = false;
+            finder(harness.state_mut(), &mut |d| {
+                done = d.finished;
+                found = d.results.iter().map(|m| m.name.clone()).collect();
+            });
+            if done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(found, ["log1.txt"]);
+
+        harness.state_mut().modal = None;
+        let tab = harness.state_mut().panels[LEFT].active_tab_mut();
+        let index = tab.entries.iter().position(|e| e.name == "log22.txt");
+        tab.set_cursor(index.unwrap());
+        harness.state_mut().start_multi_rename();
+        harness.run_steps(2);
+        let Some(Modal::MultiRename(dialog)) = harness.state_mut().modal.as_mut() else {
+            panic!("expected multi rename dialog");
+        };
+        dialog.rules.search = r"log(\d+)".to_string();
+        dialog.rules.replace = "$1-log".to_string();
+        harness.run_steps(2);
+        harness
+            .get_by_label("Regular expression ($1 = first group)")
+            .click();
+        harness.run_steps(3);
+        let Some(Modal::MultiRename(dialog)) = &harness.state().modal else {
+            panic!("expected multi rename dialog");
+        };
+        assert_eq!(dialog.preview.as_ref().unwrap()[0].new_name, "22-log.txt");
 
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
