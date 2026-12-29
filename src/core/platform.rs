@@ -1390,7 +1390,13 @@ fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result<()> {
     Ok(())
 }
 
-/// 用文字編輯器開啟檔案（F4）：Windows 為 Notepad，macOS 為預設文字編輯器
+/// 用內建編輯器開啟檔案：以另一個行程執行本程式，關閉後記憶體全部歸還系統。
+pub fn edit_file_builtin(path: &Path) -> std::io::Result<()> {
+    let exe = std::env::current_exe()?;
+    spawn_detached(std::process::Command::new(exe).arg("--edit").arg(path))
+}
+
+/// 用系統的文字編輯器開啟檔案：Windows 為 Notepad，macOS 為預設文字編輯器
 /// （`open -t`），其他 Unix 依 `xdg-open`。
 pub fn edit_file(path: &Path) -> std::io::Result<()> {
     let mut cmd = if cfg!(windows) {
