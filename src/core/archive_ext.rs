@@ -73,6 +73,25 @@ fn read_retry(reader: &mut dyn Read, buf: &mut [u8]) -> io::Result<usize> {
     }
 }
 
+fn cancelled_error() -> io::Error {
+    io::Error::other(tr!("Cancelled"))
+}
+
+/// `cancel` 設為 `true` 後，下一次讀取即傳回錯誤。
+struct CancelReader<'a, R> {
+    inner: R,
+    cancel: &'a AtomicBool,
+}
+
+impl<R: Read> Read for CancelReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(cancelled_error());
+        }
+        self.inner.read(buf)
+    }
+}
+
 /// 從串流讀取最多 `max_bytes`（多讀 1 byte 以偵測是否截斷）。
 pub(super) fn read_limited(
     reader: &mut dyn Read,
@@ -427,6 +446,7 @@ pub(super) fn read_7z_entry(
     path: &Path,
     name: &str,
     max_bytes: Option<u64>,
+    cancel: &AtomicBool,
 ) -> io::Result<ArchiveEntryData> {
     let target = normalize_nfc(&normalized_archive_name(name));
     let password = archive_password(path);
@@ -436,6 +456,10 @@ pub(super) fn read_7z_entry(
         !entry.is_anti_item() && !entry.is_directory() && sevenz_name(entry).0 == target
     };
     let iter_res = opened.for_each_entry(is_target, |entry, stream| {
+        if cancel.load(Ordering::Relaxed) {
+            found = Some(Err(cancelled_error()));
+            return Ok(false);
+        }
         if !is_target(entry) {
             return Ok(true);
         }
@@ -849,12 +873,14 @@ pub(super) fn read_tar_entry(
     codec: Codec,
     name: &str,
     max_bytes: Option<u64>,
+    cancel: &AtomicBool,
 ) -> io::Result<ArchiveEntryData> {
     if codec == Codec::Plain {
         let mut archive = tar::Archive::new(File::open(path)?);
         find_tar_entry(archive.entries_with_seek()?, name, max_bytes)
     } else {
-        let mut archive = tar::Archive::new(open_decoder(path, codec)?);
+        let inner = open_decoder(path, codec)?;
+        let mut archive = tar::Archive::new(CancelReader { inner, cancel });
         find_tar_entry(archive.entries()?, name, max_bytes)
     }
 }
@@ -1212,6 +1238,7 @@ pub(super) fn read_single_entry(
     codec: Codec,
     name: &str,
     max_bytes: Option<u64>,
+    cancel: &AtomicBool,
 ) -> io::Result<ArchiveEntryData> {
     let expected = single_inner_name(path, codec);
     let target = normalize_nfc(&normalized_archive_name(name));
@@ -1221,8 +1248,8 @@ pub(super) fn read_single_entry(
             tr!("Entry not found in archive: {}", name),
         ));
     }
-    let mut decoder = open_decoder(path, codec)?;
-    read_limited(&mut decoder, 0, max_bytes)
+    let inner = open_decoder(path, codec)?;
+    read_limited(&mut CancelReader { inner, cancel }, 0, max_bytes)
 }
 
 /// 解壓單檔壓縮至 `dest_dir`。
@@ -2403,6 +2430,36 @@ Details: RAR 5
 
     // ---- 共用串流工具 ----
 
+    /// 取消後，須從頭解碼的格式都會停止讀取。
+    #[test]
+    fn cancelled_read_stops_decoding() {
+        use super::super::archive::{
+            PackFormat, PackOptions, create_archive, read_archive_entry_cancellable,
+        };
+
+        let root = std::env::temp_dir().join(format!("rsc_cancel_read_{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("a.txt");
+        fs::write(&file, "data").unwrap();
+        for (name, format) in [
+            ("a.tar.gz", PackFormat::TarGz),
+            ("a.7z", PackFormat::SevenZ),
+        ] {
+            let archive = root.join(name);
+            let options = PackOptions {
+                format,
+                ..Default::default()
+            };
+            create_archive(&archive, std::slice::from_ref(&file), &options).unwrap();
+            let read = |cancel| {
+                read_archive_entry_cancellable(&archive, "a.txt", None, &AtomicBool::new(cancel))
+            };
+            assert_eq!(read(false).unwrap().bytes, b"data", "{name}");
+            assert!(read(true).is_err(), "{name}");
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn read_limited_reports_truncation_only_past_limit() {
         let data = b"12345";
@@ -2515,16 +2572,20 @@ Details: RAR 5
         );
 
         assert_eq!(
-            read_7z_entry(&archive, "b.txt", None).unwrap().bytes,
+            read_7z_entry(&archive, "b.txt", None, &AtomicBool::new(false))
+                .unwrap()
+                .bytes,
             b"bbbb"
         );
         assert!(
-            read_7z_entry(&archive, "empty.txt", None)
+            read_7z_entry(&archive, "empty.txt", None, &AtomicBool::new(false))
                 .unwrap()
                 .bytes
                 .is_empty()
         );
-        let missing = read_7z_entry(&archive, "nope.txt", None).err().unwrap();
+        let missing = read_7z_entry(&archive, "nope.txt", None, &AtomicBool::new(false))
+            .err()
+            .unwrap();
         assert_eq!(missing.kind(), io::ErrorKind::NotFound);
 
         // 只選其中幾項：未選的不可寫出，空檔與空資料夾也要建立。
@@ -2608,9 +2669,15 @@ Details: RAR 5
             .map(|e| e.inner)
             .collect();
         assert_eq!(names, ["ok.txt"]);
-        let err = read_tar_entry(&archive, Codec::Zst, "link.txt", None)
-            .err()
-            .unwrap();
+        let err = read_tar_entry(
+            &archive,
+            Codec::Zst,
+            "link.txt",
+            None,
+            &AtomicBool::new(false),
+        )
+        .err()
+        .unwrap();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
 
         let out = root.dir("out");
@@ -2783,7 +2850,8 @@ Details: RAR 5
                 .map(|e| e.inner)
                 .collect();
             assert_eq!(names.len(), 2, "{codec:?}: {names:?}");
-            let data = read_tar_entry(&archive, codec, "dir/ok.txt", None).unwrap();
+            let data = read_tar_entry(&archive, codec, "dir/ok.txt", None, &AtomicBool::new(false))
+                .unwrap();
             assert_eq!(data.bytes, b"good", "{codec:?}");
 
             let out = root.dir("out");
@@ -2883,7 +2951,9 @@ Details: RAR 5
         for codec in [Codec::Plain, Codec::Gz, Codec::Xz, Codec::Zst] {
             for compress in [true, false] {
                 pack(codec, compress).unwrap();
-                let data = read_tar_entry(&archive, codec, "d/src.txt", None).unwrap();
+                let data =
+                    read_tar_entry(&archive, codec, "d/src.txt", None, &AtomicBool::new(false))
+                        .unwrap();
                 assert_eq!(data.bytes, content.as_bytes(), "{codec:?} {compress}");
             }
         }
@@ -2908,7 +2978,8 @@ Details: RAR 5
 
             let entries = list_single_entries(&archive, codec).unwrap();
             assert_eq!(entries[0].inner, "a.log");
-            let data = read_single_entry(&archive, codec, "a.log", None).unwrap();
+            let data =
+                read_single_entry(&archive, codec, "a.log", None, &AtomicBool::new(false)).unwrap();
             assert_eq!(data.bytes, b"first second", "{codec:?}");
 
             let out = root.dir("out");
@@ -2968,9 +3039,15 @@ Details: RAR 5
         );
         assert_eq!(fs::read_to_string(out.join("notes.txt")).unwrap(), "new");
 
-        let err = read_single_entry(&archive, Codec::Zst, "other.txt", None)
-            .err()
-            .unwrap();
+        let err = read_single_entry(
+            &archive,
+            Codec::Zst,
+            "other.txt",
+            None,
+            &AtomicBool::new(false),
+        )
+        .err()
+        .unwrap();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 
