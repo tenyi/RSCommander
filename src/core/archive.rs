@@ -845,12 +845,25 @@ pub fn read_archive_entry(
     name: &str,
     max_bytes: Option<u64>,
 ) -> io::Result<ArchiveEntryData> {
+    read_archive_entry_cancellable(zip_path, name, max_bytes, &AtomicBool::new(false))
+}
+
+/// 同 [`read_archive_entry`]，但 `cancel` 設為 `true` 後會儘早停止並傳回錯誤。
+/// 只有必須從頭解碼的格式（壓縮 tar、單檔壓縮與 7z）會中途檢查。
+pub fn read_archive_entry_cancellable(
+    zip_path: &Path,
+    name: &str,
+    max_bytes: Option<u64>,
+    cancel: &AtomicBool,
+) -> io::Result<ArchiveEntryData> {
     match detect_archive_format(zip_path).unwrap_or(ArchiveFormat::Zip) {
         ArchiveFormat::Zip => read_zip_entry(zip_path, name, max_bytes),
-        ArchiveFormat::SevenZ => archive_ext::read_7z_entry(zip_path, name, max_bytes),
-        ArchiveFormat::Tar(codec) => archive_ext::read_tar_entry(zip_path, codec, name, max_bytes),
+        ArchiveFormat::SevenZ => archive_ext::read_7z_entry(zip_path, name, max_bytes, cancel),
+        ArchiveFormat::Tar(codec) => {
+            archive_ext::read_tar_entry(zip_path, codec, name, max_bytes, cancel)
+        }
         ArchiveFormat::Single(codec) => {
-            archive_ext::read_single_entry(zip_path, codec, name, max_bytes)
+            archive_ext::read_single_entry(zip_path, codec, name, max_bytes, cancel)
         }
         ArchiveFormat::Rar => archive_ext::read_rar_entry(zip_path, name, max_bytes),
     }

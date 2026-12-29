@@ -9,8 +9,9 @@
 use std::io::{ErrorKind, Read};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 use eframe::egui::mutex::{Mutex, MutexGuard};
@@ -21,8 +22,8 @@ use eframe::egui::{
 use encoding_rs::Encoding;
 
 use crate::core::archive::{
-    archive_listing_is_slow, archive_tag, detect_archive_format, inner_path_from_entry,
-    list_archive_directory, read_archive_entry,
+    ArchiveEntryData, archive_listing_is_slow, archive_tag, detect_archive_format,
+    inner_path_from_entry, is_slow_archive, list_archive_directory, read_archive_entry_cancellable,
 };
 use crate::core::entry::FileEntry;
 use crate::core::format::{display_path, format_size};
@@ -429,7 +430,29 @@ pub(crate) enum ListerDoc {
     Empty(String),
     Folder(String),
     Message(String),
+    /// 封存檔項目正在背景解碼。
+    Reading(ArchiveRead),
     Loaded(Box<LoadedDoc>),
+}
+
+/// 小型封存檔項目通常很快讀完，先等一下可避免閃過「載入中」；逾時才改在背景繼續。
+#[cfg(not(test))]
+const ARCHIVE_READ_GRACE: Duration = Duration::from_millis(30);
+/// 測試機忙碌時也要在同一幀讀完，結果才固定；大型壓縮 tar 不等待。
+#[cfg(test)]
+const ARCHIVE_READ_GRACE: Duration = Duration::from_secs(60);
+
+/// 背景讀取中的封存檔項目；丟棄時通知執行緒停止解碼。
+pub(crate) struct ArchiveRead {
+    rx: mpsc::Receiver<std::io::Result<ArchiveEntryData>>,
+    name: String,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for ArchiveRead {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 /// 主視窗與 Lister 視窗共用的狀態；兩邊各自重繪，存取時才鎖定。
@@ -500,6 +523,7 @@ impl ListerHandle {
                 // 內嵌視窗（如測試環境）設定明確最小尺寸，避免首幀高度未定導致版面塌縮。
                 ui.set_min_size(Vec2::new(660.0, 440.0));
             }
+            window.poll_archive_read(ui.ctx(), cfg);
             if !window.render_inner(ui, class, cfg) {
                 window.closed = true;
             }
@@ -594,6 +618,8 @@ pub(crate) struct ListerWindow {
     /// 使用者指定的文字編碼；`None` 為自動判斷。
     encoding: Option<&'static Encoding>,
     pub(crate) doc: ListerDoc,
+    /// 同一視窗一次只解碼一個封存檔項目，快速移動游標時不會同時跑很多個。
+    pub(crate) read_slot: Arc<std::sync::Mutex<()>>,
     /// Follow 模式下用於比對是否需要重建預覽的識別鍵。
     identity: String,
     /// 是否需要在下一幀載入內容（支援無 `egui::Context` 時建立視窗）。
@@ -629,6 +655,7 @@ impl ListerWindow {
             image_fit: true,
             encoding: None,
             doc: ListerDoc::Empty(tr!("Loading preview...").to_string()),
+            read_slot: Arc::default(),
             identity: String::new(),
             needs_load: true,
             closed: false,
@@ -674,8 +701,11 @@ impl ListerWindow {
     }
 
     /// 標記於下一幀重新載入並將視窗帶至前景。
+    /// 仍在背景讀取時不重新開始，以免重複按 F3 讓進度歸零。
     pub(crate) fn request_reload_and_focus(&mut self) {
-        self.needs_load = true;
+        if !matches!(self.doc, ListerDoc::Reading(_)) {
+            self.needs_load = true;
+        }
         self.pending_focus = true;
     }
 
@@ -811,19 +841,11 @@ impl ListerWindow {
             }
             self.needs_load = false;
             self.identity = id;
-            let (source, doc, default_mode) = load_from_tab_entry(ctx, active_tab, entry, cfg);
+            let (source, doc, default_mode) =
+                load_from_tab_entry(ctx, active_tab, entry, cfg, &self.read_slot);
             self.source = source;
             self.title = format_lister_title(&self.source, true);
-            self.doc = doc;
-            if self.encoding.is_some() {
-                self.discard_decoded_text();
-            }
-            self.mode = default_mode;
-            self.reset_search_results();
-            self.ensure_mode_cache(ctx);
-            if self.find_open && !self.find_query.is_empty() {
-                self.sync_search(false);
-            }
+            self.set_doc(ctx, doc, default_mode);
             return;
         }
 
@@ -834,21 +856,40 @@ impl ListerWindow {
     fn sync_locked_content(&mut self, ctx: &egui::Context, cfg: ListerRenderConfig) {
         if self.needs_load {
             self.needs_load = false;
-            let (doc, default_mode) = load_from_source(ctx, &self.source, cfg);
+            let (doc, default_mode) = load_from_source(ctx, &self.source, cfg, &self.read_slot);
             self.title = format_lister_title(&self.source, false);
-            self.doc = doc;
-            if self.encoding.is_some() {
-                self.discard_decoded_text();
-            }
-            self.mode = default_mode;
-            self.reset_search_results();
-            self.ensure_mode_cache(ctx);
-            if self.find_open && !self.find_query.is_empty() {
-                self.sync_search(false);
-            }
+            self.set_doc(ctx, doc, default_mode);
             return;
         }
         self.ensure_mode_cache(ctx);
+    }
+
+    /// 換上新載入的內容，並備妥顯示與搜尋所需的快取。
+    fn set_doc(&mut self, ctx: &egui::Context, doc: ListerDoc, default_mode: ListerMode) {
+        self.doc = doc;
+        if self.encoding.is_some() {
+            self.discard_decoded_text();
+        }
+        self.mode = default_mode;
+        self.reset_search_results();
+        self.ensure_mode_cache(ctx);
+        if self.find_open && !self.find_query.is_empty() {
+            self.sync_search(false);
+        }
+    }
+
+    /// 收取背景讀取的封存檔項目；由視窗自己的繪製呼叫，主視窗隱藏時也能更新。
+    fn poll_archive_read(&mut self, ctx: &egui::Context, cfg: ListerRenderConfig) {
+        let ListerDoc::Reading(read) = &self.doc else {
+            return;
+        };
+        let result = match read.rx.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Ok(result) => result,
+            Err(TryRecvError::Disconnected) => Err(archive_reader_stopped()),
+        };
+        let (doc, mode) = build_archive_doc(ctx, result, &read.name, cfg);
+        self.set_doc(ctx, doc, mode);
     }
 
     /// 更新文字搜尋結果；若查詢有變更或檔案切換則重新掃描。
@@ -1307,6 +1348,7 @@ impl ListerWindow {
             ListerDoc::Message(msg) => {
                 ui.colored_label(error_red(), msg.as_str());
             }
+            ListerDoc::Reading(_) => loading_ui(ui),
             ListerDoc::Loaded(loaded) => match self.mode {
                 ListerMode::Preview => {
                     if let Some(document) = &mut loaded.document {
@@ -1361,7 +1403,10 @@ impl ListerWindow {
     fn build_status_summary(&self) -> StatusSummary {
         let left = self.source.status_path();
         match &self.doc {
-            ListerDoc::Empty(_) | ListerDoc::Folder(_) | ListerDoc::Message(_) => StatusSummary {
+            ListerDoc::Empty(_)
+            | ListerDoc::Folder(_)
+            | ListerDoc::Message(_)
+            | ListerDoc::Reading(_) => StatusSummary {
                 left,
                 right: String::new(),
                 truncated: false,
@@ -1494,6 +1539,7 @@ fn load_from_source(
     ctx: &egui::Context,
     source: &ListerSource,
     cfg: ListerRenderConfig,
+    slot: &Arc<std::sync::Mutex<()>>,
 ) -> (ListerDoc, ListerMode) {
     match source {
         ListerSource::File(path) => {
@@ -1507,7 +1553,7 @@ fn load_from_source(
             zip_path,
             inner_path,
             display_name,
-        } => load_archive_file(ctx, zip_path, inner_path, display_name, cfg),
+        } => load_archive_file(ctx, zip_path, inner_path, display_name, cfg, slot),
         ListerSource::RemoteBuffer {
             display_name,
             bytes,
@@ -1539,6 +1585,7 @@ fn load_from_tab_entry(
     tab: &Tab,
     entry: Option<&FileEntry>,
     cfg: ListerRenderConfig,
+    slot: &Arc<std::sync::Mutex<()>>,
 ) -> (ListerSource, ListerDoc, ListerMode) {
     let Some(entry) = entry else {
         return (
@@ -1652,7 +1699,7 @@ fn load_from_tab_entry(
             inner_path: inner.clone(),
             display_name: entry.name.clone(),
         };
-        let (doc, mode) = load_archive_file(ctx, &arch.zip_path, &inner, &entry.name, cfg);
+        let (doc, mode) = load_archive_file(ctx, &arch.zip_path, &inner, &entry.name, cfg, slot);
         (source, doc, mode)
     } else {
         let source = ListerSource::File(entry.path.clone());
@@ -1697,13 +1744,15 @@ fn load_disk_file(
     with_notice(doc, image_err)
 }
 
-/// 載入 ZIP 封存內的單一檔案（支援圖片、Markdown、純文字與二進位）。
+/// 載入封存檔內的單一檔案（支援圖片、Markdown、純文字與二進位）。
+/// 在背景解碼；短時間內沒有讀完就先傳回 [`ListerDoc::Reading`]。
 fn load_archive_file(
     ctx: &egui::Context,
     zip_path: &Path,
     inner_path: &str,
     name: &str,
     cfg: ListerRenderConfig,
+    slot: &Arc<std::sync::Mutex<()>>,
 ) -> (ListerDoc, ListerMode) {
     if is_document_extension(name) {
         return build_document_doc(DocView::open_archive_entry(
@@ -1712,45 +1761,91 @@ fn load_archive_file(
             name,
         ));
     }
-    let limit = cfg.max_text_bytes.max(MAX_HEX_BYTES);
-    let image_err = if is_image_extension(name) {
-        match read_archive_entry(zip_path, inner_path, Some(MAX_IMAGE_BYTES + 1)) {
-            Ok(data)
-                if data.size > MAX_IMAGE_BYTES || data.bytes.len() as u64 > MAX_IMAGE_BYTES =>
-            {
-                Some(tr!(
-                    "Image too large for preview ({} bytes)",
-                    format_size(data.size)
-                ))
+    let mut limit = cfg.max_text_bytes.max(MAX_HEX_BYTES) as u64;
+    if is_image_extension(name) {
+        // 多讀 1 位元組以判斷是否超過圖片預覽上限。
+        limit = limit.max(MAX_IMAGE_BYTES + 1);
+    }
+    let (tx, rx) = mpsc::channel();
+    let read = ArchiveRead {
+        rx,
+        name: name.to_string(),
+        cancel: Arc::default(),
+    };
+    let (path, inner) = (zip_path.to_path_buf(), inner_path.to_string());
+    let (cancel, slot) = (read.cancel.clone(), slot.clone());
+    let spawned = std::thread::Builder::new()
+        .name("archive-preview".to_string())
+        .spawn(move || {
+            let _turn = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            if !cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(read_archive_entry_cancellable(
+                    &path,
+                    &inner,
+                    Some(limit),
+                    &cancel,
+                ));
             }
-            Ok(data) => match build_image_doc(ctx, data.bytes, data.size) {
+        });
+    if let Err(err) = spawned {
+        return build_archive_doc(ctx, Err(err), name, cfg);
+    }
+    let grace = if is_slow_archive(zip_path) {
+        Duration::ZERO
+    } else {
+        ARCHIVE_READ_GRACE
+    };
+    let result = match read.rx.recv_timeout(grace) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => return (ListerDoc::Reading(read), ListerMode::Text),
+        Err(RecvTimeoutError::Disconnected) => Err(archive_reader_stopped()),
+    };
+    build_archive_doc(ctx, result, name, cfg)
+}
+
+/// 背景執行緒沒有送回結果就結束（例如解碼器 panic）。
+fn archive_reader_stopped() -> std::io::Error {
+    std::io::Error::other(tr!("Calculation failed."))
+}
+
+/// 從已讀出的封存檔項目建立圖片、Markdown、文字或 Hex 內容。
+fn build_archive_doc(
+    ctx: &egui::Context,
+    result: std::io::Result<ArchiveEntryData>,
+    name: &str,
+    cfg: ListerRenderConfig,
+) -> (ListerDoc, ListerMode) {
+    let data = match result {
+        Ok(data) => data,
+        Err(err) => {
+            return (
+                ListerDoc::Message(tr!("Cannot read archive entry: {}", err)),
+                ListerMode::Text,
+            );
+        }
+    };
+    let (mut bytes, size) = (data.bytes, data.size);
+    let mut notice = None;
+    if is_image_extension(name) {
+        if size > MAX_IMAGE_BYTES || bytes.len() as u64 > MAX_IMAGE_BYTES {
+            notice = Some(tr!(
+                "Image too large for preview ({} bytes)",
+                format_size(size)
+            ));
+        } else {
+            match build_image_doc(ctx, bytes, size) {
                 Ok(doc) => return doc,
-                // 解碼失敗時直接重用已解壓的位元組，避免重解 ZIP 第二次。
-                Err((mut bytes, err)) => {
-                    bytes.truncate(limit);
-                    bytes.shrink_to_fit();
-                    let doc = build_bytes_doc(ctx, bytes, data.size, name, cfg);
-                    return with_notice(doc, Some(err));
+                // 解碼失敗時直接重用已解壓的位元組。
+                Err((original, err)) => {
+                    bytes = original;
+                    notice = Some(err);
                 }
-            },
-            Err(err) => {
-                return (
-                    ListerDoc::Message(tr!("Cannot read archive entry: {}", err)),
-                    ListerMode::Text,
-                );
             }
         }
-    } else {
-        None
-    };
-    let doc = match read_archive_entry(zip_path, inner_path, Some(limit as u64)) {
-        Ok(data) => build_bytes_doc(ctx, data.bytes, data.size, name, cfg),
-        Err(err) => (
-            ListerDoc::Message(tr!("Cannot read archive entry: {}", err)),
-            ListerMode::Text,
-        ),
-    };
-    with_notice(doc, image_err)
+        bytes.truncate(cfg.max_text_bytes.max(MAX_HEX_BYTES));
+        bytes.shrink_to_fit();
+    }
+    with_notice(build_bytes_doc(ctx, bytes, size, name, cfg), notice)
 }
 
 /// 圖片無法預覽而改以文字／Hex 檢視時，把原因附在文件上供狀態列顯示。
