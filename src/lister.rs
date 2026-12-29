@@ -20,7 +20,7 @@ use eframe::egui::{
 };
 
 use crate::core::archive::{
-    ArchiveFormat, archive_tag, detect_archive_format, inner_path_from_entry,
+    archive_listing_is_slow, archive_tag, detect_archive_format, inner_path_from_entry,
     list_archive_directory, read_archive_entry,
 };
 use crate::core::entry::FileEntry;
@@ -1496,15 +1496,15 @@ fn load_from_tab_entry(
         && !is_document_extension(&entry.name)
         && let Some(format) = detect_archive_format(&entry.path)
     {
-        let format_title = match format {
-            ArchiveFormat::Zip => tr!("ZIP archive"),
-            ArchiveFormat::SevenZ => tr!("7z archive"),
-            ArchiveFormat::TarZst => tr!("tar.zst archive"),
-            ArchiveFormat::Zst => tr!("zstd archive"),
-            ArchiveFormat::Rar => tr!("RAR archive"),
+        let format_title = format.title();
+        let listing = if archive_listing_is_slow(&entry.path) {
+            None
+        } else {
+            Some(list_archive_directory(&entry.path, ""))
         };
-        let summary = match list_archive_directory(&entry.path, "") {
-            Ok(entries) => {
+        let summary = match listing {
+            None => crate::app::slow_archive_summary(entry, format_title),
+            Some(Ok(entries)) => {
                 let count = entries.iter().filter(|e| e.is_selectable()).count();
                 let mut lines = vec![
                     format_title.to_string(),
@@ -1524,7 +1524,7 @@ fn load_from_tab_entry(
                 }
                 lines.join("\n")
             }
-            Err(err) => tr!("Cannot read archive: {}", err),
+            Some(Err(err)) => tr!("Cannot read archive: {}", err),
         };
         return (
             ListerSource::Snapshot {
