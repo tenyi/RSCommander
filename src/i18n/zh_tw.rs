@@ -1521,6 +1521,25 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ),
     // 多格式封存（7z / tar.zst / zst / RAR）
     ("7z archive", "7z 封存檔"),
+    // 自訂工具列按鈕
+    ("Custom Toolbar Buttons", "自訂工具列按鈕"),
+    (
+        "%1 = file under cursor, %s = all selected items, %d = current folder, %t = folder in other panel",
+        "%1 = 游標所在的檔案、%s = 所有選取項目、%d = 目前資料夾、%t = 另一面板的資料夾",
+    ),
+    ("Button name", "按鈕名稱"),
+    ("Command, e.g. code %s", "命令，例如 code %s"),
+    ("Add button", "新增按鈕"),
+    ("Move up", "上移"),
+    ("Select a file or folder first.", "請先選取檔案或資料夾。"),
+    (
+        "The other panel is not a local folder.",
+        "另一面板不是本機資料夾。",
+    ),
+    ("%s must be a separate argument.", "%s 必須是獨立的參數。"),
+    ("The button has no command.", "這個按鈕沒有設定命令。"),
+    ("Cannot start {}: {}", "無法啟動 {}：{}"),
+    ("Only available in local folders.", "只能在本機資料夾使用。"),
     // 正則表達式與改名日期欄位
     ("Regex", "正則表達式"),
     (

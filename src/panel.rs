@@ -290,6 +290,11 @@ impl Tab {
         }
     }
 
+    /// 是否為一般本機資料夾（不是封存檔、遠端目錄或搜尋結果等清單）。
+    pub fn is_local_folder(&self) -> bool {
+        self.archive.is_none() && self.remote.is_none() && self.search_feed.is_none()
+    }
+
     pub fn is_archive(&self) -> bool {
         self.archive.is_some()
     }
