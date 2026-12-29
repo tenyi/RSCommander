@@ -15848,6 +15848,109 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// F3 檢視大型壓縮 tar 內的檔案：視窗先開啟並顯示載入中，內容在背景解碼。
+    #[test]
+    fn f3_reads_large_compressed_tar_in_background() {
+        use crate::core::archive::{PackOptions, create_archive, warm_archive_listing};
+        use crate::lister::ListerDoc;
+
+        let root = temp_root("slow_tar_view");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let mut seed = 1u32;
+        let data: Vec<u8> = (0..5 * 1024 * 1024)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        let sources = ["a.bin", "note.txt", "pic.png"].map(|name| root.join(name));
+        std::fs::write(&sources[0], data).unwrap();
+        std::fs::write(&sources[1], "after the big file").unwrap();
+        image::RgbaImage::from_pixel(4, 5, image::Rgba([255, 0, 128, 255]))
+            .save(&sources[2])
+            .unwrap();
+        let archive = left.join("big.tar.gz");
+        let options = PackOptions {
+            format: PackFormat::TarGz,
+            compress: false,
+            ..Default::default()
+        };
+        create_archive(&archive, &sources, &options).unwrap();
+        warm_archive_listing(&archive).unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.state_mut().open_archive_panel(LEFT, &archive, "");
+        let select = |harness: &mut egui_kittest::Harness<'static, App>, name: &str| {
+            let tab = harness.state_mut().panels[LEFT].active_tab_mut();
+            let index = tab.entries.iter().position(|e| e.name == name).unwrap();
+            tab.set_cursor(index);
+        };
+        let reading = |harness: &egui_kittest::Harness<'static, App>| {
+            let window = harness.state().lister_windows[0].lock();
+            matches!(window.doc, ListerDoc::Reading(_))
+        };
+        let wait = |harness: &mut egui_kittest::Harness<'static, App>| {
+            let start = std::time::Instant::now();
+            while reading(harness) {
+                assert!(start.elapsed() < Duration::from_secs(60));
+                thread::sleep(Duration::from_millis(10));
+                harness.step();
+            }
+        };
+
+        // 佔住此視窗的解碼順位，讓背景讀取停在開始之前。
+        select(&mut harness, "note.txt");
+        let entry = harness.state().panels[LEFT].active_tab().cursor_entry();
+        let entry = entry.unwrap().clone();
+        harness.state_mut().view_archive_entry(&archive, &entry);
+        let slot = harness.state().lister_windows[0].lock().read_slot.clone();
+        let turn = slot.lock().unwrap();
+        harness.step();
+        harness.step();
+        assert!(reading(&harness));
+        harness.get_by_label("Loading preview...");
+
+        // 讀取中再按一次 F3 不會重新開始，也不會多開視窗。
+        harness.state_mut().view_archive_entry(&archive, &entry);
+        harness.step();
+        assert_eq!(harness.state().lister_windows.len(), 1);
+        assert!(reading(&harness));
+        drop(turn);
+        wait(&mut harness);
+        match &harness.state().lister_windows[0].lock().doc {
+            ListerDoc::Loaded(loaded) => {
+                let text = &loaded.text.as_ref().unwrap().text;
+                assert_eq!(text, "after the big file");
+            }
+            _ => panic!("expected loaded text"),
+        }
+
+        // 跟隨游標時，切換檔案會放棄前一個讀取，只顯示最後一個。
+        harness.state().lister_windows[0].lock().follow_cursor = true;
+        let turn = slot.lock().unwrap();
+        select(&mut harness, "a.bin");
+        harness.step();
+        assert!(reading(&harness));
+        select(&mut harness, "pic.png");
+        harness.step();
+        assert!(reading(&harness));
+        drop(turn);
+        wait(&mut harness);
+        match &harness.state().lister_windows[0].lock().doc {
+            ListerDoc::Loaded(loaded) => {
+                let image = loaded.image.as_ref().unwrap();
+                assert_eq!((image.width, image.height), (4, 5));
+            }
+            _ => panic!("expected loaded image"),
+        }
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn directory_hotlist_add_jump_manage_and_persist() {
         let root = temp_root("hotlist_ui");
