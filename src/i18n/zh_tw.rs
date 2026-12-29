@@ -33,6 +33,7 @@ pub const ENTRIES: &[(&str, &str)] = &[
         "RSCommander 0.15.1 - F1 說明 | Tab 切換面板 | Insert/空白鍵 選取",
     ),
     ("Folder: {}", "資料夾：{}"),
+    ("Loading folder: {}", "正在讀取資料夾：{}"),
     ("Cannot open folder: {}", "無法開啟資料夾：{}"),
     ("Cannot go up: {}", "無法回到上層：{}"),
     ("Cannot go back: {}", "無法返回上一個位置：{}"),
