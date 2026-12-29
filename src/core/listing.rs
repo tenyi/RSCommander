@@ -32,7 +32,7 @@ pub enum SortOrder {
     Descending,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListOptions {
     pub show_hidden: bool,
     pub dirs_first: bool,

@@ -341,7 +341,8 @@ const STEPS: &[(&str, Input, usize)] = &[
     ("repaint, no input", Input::None, 100),
     ("wheel scroll", Input::Wheel, 150),
     ("PageDown", Input::PageDown, 100),
-    ("refresh (F2)", Input::Press(Key::F2, Modifiers::NONE), 8),
+    // 大資料夾在背景讀取，幀數要足以涵蓋讀完後套用的那一幀。
+    ("refresh (F2)", Input::Press(Key::F2, Modifiers::NONE), 300),
     ("sort size", Input::Press(Key::F6, Modifiers::CTRL), 8),
     ("sort date", Input::Press(Key::F5, Modifiers::CTRL), 8),
     ("sort name", Input::Press(Key::F3, Modifiers::CTRL), 8),
