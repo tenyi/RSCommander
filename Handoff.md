@@ -10,7 +10,7 @@
   - 快取選取大小（`selected_bytes()`），選取、清單或資料夾大小改變時才重算。
   - 切換排序只重排現有清單，不再重新讀取資料夾。
   - `examples/perf.rs`：效能量測工具。
-- `perf/background-listing`（在實體 Mac 上驗證；Windows 實體機已通過自動檢查，手動確認未做）
+- `perf/background-listing`（在實體 Mac 上驗證；Windows 實體機已通過自動檢查與手動確認）
   - 重新整理與開啟資料夾改為背景讀取。UI 最多先等 30 ms（`LISTING_GRACE`），讀完前保留原清單。
   - 切換資料夾途中的按鍵，先等新清單載入才作用。
 
