@@ -6,6 +6,8 @@
 
 ## 当前状态：0.15.1（Windows / macOS / Linux 可编译、可启动；本版测试在 Windows 通过，macOS 与 Linux 尚未重跑）
 
+> 0.15.1 之后新增的功能（tar 系列压缩包、正则表达式、自定义工具栏按钮、查找重复文件、压缩包测试等）目前只在 macOS 测试过。
+
 ### 核心浏览与查看模式
 - **双面板**：左 / 右面板、可拖动分隔线、可在设置中调整分割比例（20%–80%）、活动面板高亮、`Tab` 切换。
 - **目录浏览与目录热列表**：磁盘按钮、路径输入（`Enter` 前往、`Esc` 还原）、上级 / 上一页 / 下一页历史、`..` 项目、刷新（`F2` / `Ctrl+R`）、**目录热列表（`Ctrl+D` / macOS `Cmd+B`、工具栏书签按钮或路径栏 `*`）** 支持实时过滤、键盘跳转、单／双面板一键添加、编辑、排序与持久化。
@@ -14,14 +16,16 @@
   - **Brief（精简，`Ctrl+F1`）**：仅显示图标与文件名，最大化列表宽度。
   - **Thumbnails（缩略图网格，`Ctrl+Shift+F1`）**：虚拟化卡片网格，图片在后台异步解码缩略图（96×96 LRU 缓存，主线程零阻塞），非图片显示 3D 大图标，支持单击、多选、双击打开与右键菜单。
 - **目录记忆**：离开文件夹或切换标签页时记住光标项目、选择集合与精确滚动位置，返回时自动还原。
+- **保存／还原选择（`Alt+Shift+M` / `Alt+Shift+R`）**：记住选择的文件名，可在同一个或另一个文件夹还原；退出程序后不保留。
 - **选择与就地重命名**：`Insert` / `Space`、`Ctrl/Cmd` 点击非连续多选、`Ctrl+A`、`+` / `-` 按掩码、`Alt+Plus` / `Alt+Minus` 同扩展名、右键菜单与 Total Commander 右键选择模式；支持**慢速双击文件名就地编辑重命名**（文件预选主文件名，可在设置中开关）。
 - **快速搜索 / 快速筛选 / 标签页**：直接输入前缀跳转、`Ctrl+S` 掩码筛选；`Ctrl+T` / `Ctrl+Shift+T` / `Ctrl+W` / `Ctrl+Tab` / `Ctrl+Up` 多标签页管理与标签页右键菜单；标签页关闭按钮内嵌于标签页，并支持中键关闭。
 
 ### 后台文件操作
 - **后台线程 + 进度窗口 + 取消 + 退出确认**：复制、移动、删除（含回收站／废纸篓逐项进度与取消）、压缩包解压／压缩、校验文件创建／验证、分割／合并均在后台执行；窗口关闭时若仍有作业进行，会先显示确认提示。
 - **F5 复制 / 解压**与 **Shift+F5 同目录复制重命名**：冲突列表支持逐项勾选 / Overwrite all / Skip all / Cancel。
+- **复制后验证（设置 > 操作，默认关闭）**：写入后重新读取目标并比较 CRC-32，不同时报告错误并保留原有文件。
 - **F6 移动 / 重命名**、**Shift+F6 同目录重命名**、**F7 / Shift+F7 新建文件夹**、**Shift+F4 新建文本文件**、**F8 / Delete 移至废纸篓／回收站**、**Shift+F8 永久删除**。
-- **批量重命名工具（`Ctrl+M`）**：`[N]` / `[E]` / `[C]` 规则、搜索替换、前后缀、大小写转换、实时预览与两阶段交换重命名。
+- **批量重命名工具（`Ctrl+M`）**：`[N]` / `[E]` / `[C]` 与修改时间 `[YYYY]` `[MM]` `[DD]` `[hh]` `[nn]` `[ss]` 规则、搜索替换（可用正则表达式与 `$1` 分组）、前后缀、大小写转换、实时预览、两阶段交换重命名，规则可保存为预设。
 - **文件剪贴板（`Ctrl+C` / `Ctrl+X` / `Ctrl+V`）**：Windows `CF_HDROP`、macOS JXA / `NSPasteboard`，与系统文件管理器互通。
 
 ### 后台作业队列（Background Transfer Manager，`Ctrl+Shift+B` / macOS `Cmd+Shift+B`）
@@ -37,23 +41,26 @@
 - **上传与下载**：集成后台作业队列，流式传输并可暂停、取消。上传先写入远程临时文件（`rscmd-part-*`），完成后才替换原文件；中断后再次上传同一个文件即可续传。
 - **安全**：密码与私钥口令仅保存在内存中，绝不写入 `rscommander.ini`，也不会出现在 `Debug` 日志里；所有远程文件名在组成路径前都会验证不含 `/`、`\`、`\0`、`..` 与换行字符，防止路径穿越与 FTP 命令注入。
 
-### 多格式压缩包（ZIP / 7z / tar.zst / zst / RAR）
+### 多格式压缩包（ZIP / 7z / tar / gz / bz2 / xz / zst / RAR）
 - **纯 Rust 内置开放格式**：
   - **ZIP（`.zip`）**：`zip` crate（Stored / Deflate），支持跨平台文件名编码检测（UTF-8 / `chardetng` Big5 / GBK / Shift-JIS / CP437）、Unicode NFC 规范化与 `__MACOSX` 过滤；可浏览、查看与解压加密 ZIP（AES / ZipCrypto，密码只存于内存），也可创建 AES-256 加密 ZIP（只加密内容，文件名仍可见）。
   - **7z（`.7z`）**：`sevenz-rust2` 纯 Rust 支持浏览、单文件读取、解压与压缩（LZMA2 / COPY，支持可选 AES-256 密码加密）；可打开与解压加密 7z，包括文件名列表也加密的文件（密码只存于内存）。
-  - **tar.zst / zst（`.tar.zst` / `.tzst` / `.zst`）**：`zstd` + `tar` 纯 Rust 支持压缩包浏览、单文件读取、解压与压缩。
+  - **tar 系列（`.tar`、`.tar.gz` / `.tgz`、`.tar.bz2`、`.tar.xz`、`.tar.zst`）与单文件压缩（`.gz` / `.bz2` / `.xz` / `.zst`）**：浏览、单文件读取与解压；可创建 tar、tar.gz、tar.xz、tar.zst 与 zst，bz2 只能读取。大型压缩 tar 在后台读取列表。
 - **RAR（`.rar`）**：
   - **压缩与加密**：通过外部 `rar` 程序执行（支持 `-hp` 文件头与数据加密，可在「设置 > 压缩与归档」指定路径或自动检测）。
   - **浏览与解压**：默认使用内置的 `unrar-rs`（支持 RAR4 / RAR5、加密、固实与分卷），也可在「设置 > 压缩与归档」改用外部 `unrar` / `rar`（不支持加密的 RAR）。
+- **测试压缩包（`Alt+Shift+F9`）**：解开全部内容并核对校验码，不写入磁盘，并列出损坏的项目。
 - **安全防护**：所有压缩包解压均强制执行 zip-slip 路径规范化检查、禁止穿越已有 symlink 父目录并检查声明大小上限；写入压缩包时先写临时文件再原子替换，取消或失败不会破坏已有文件。
 
 ### 独立 Lister 窗口与 Quick View（F3 / Ctrl+Y）
-- **独立 Lister 窗口（F3）**：以原生多窗口打开非阻塞查看器（最多 16 个，同一文件聚焦并重新加载），支持 **Preview**（图片／Markdown＋Mermaid 图表，深浅色同步）／**Text**（虚拟化换行、实时搜索 `Find` / `Aa` / `Prev` / `Next`）／**Hex**（前 64 KiB）实时切换、Reload 与「跟随光标（Follow cursor）」。
+- **独立 Lister 窗口（F3）**：以原生多窗口打开非阻塞查看器（最多 16 个，同一文件聚焦并重新加载），支持 **Preview**（图片（含 SVG、TIFF、ICO）／Markdown＋Mermaid 图表，深浅色同步）／**Text**（虚拟化换行、实时搜索 `Find` / `Aa` / `Prev` / `Next`、手动选择编码）／**Hex**（前 64 KiB）实时切换、Reload 与「跟随光标（Follow cursor）」。
 - **内嵌 Quick View（`Ctrl+Y`）**：在另一面板实时预览文本、图片、Markdown＋Mermaid、文件夹与压缩包摘要，顶部提供 `Pop out` 一键弹出为独立跟随窗口。
 - **文档预览（Quick View 与 Lister 共用）**：PDF（逐页绘制、缩放）、Excel／ODS（`xlsx`/`xlsm`/`xlsb`/`xls`/`ods`，工作表标签与网格）、Word（`docx`）与 PowerPoint（`pptx`，仅列出文本、表格与图片）。后台加载，无需安装 Office 或其他程序；Lister 的 Text 模式可搜索提取出的文本。
 
 ### 搜索、比较、同步与工具
-- **Find Files（`Alt+F7`）**：名称掩码、内容搜索、高级条件（日期区间 / 不早于 / 文件大小上下限 / 属性筛选）、后台取消、**Feed to listbox** 送至面板列表，并支持在搜索结果中直接用独立 Lister 窗口查看。
+- **Find Files（`Alt+F7`）**：名称掩码、内容搜索（两者均可用正则表达式）、高级条件（日期区间 / 不早于 / 文件大小上下限 / 属性筛选）、后台取消、**Feed to listbox** 送至面板列表，并支持在搜索结果中直接用独立 Lister 窗口查看。
+- **查找重复文件**：在 Find Files 勾选查找重复文件，按大小与 SHA-256 内容比较并分组列出，可送至面板列表后自行处理；空文件与硬链接不列入，不会自动删除。
+- **自定义工具栏按钮**：在设置的 Tools & Viewer 添加外部命令，可用 `%1`（光标文件）、`%s`（选择项目）、`%d`（当前文件夹）、`%t`（另一面板文件夹）；直接运行程序，不经过 shell。
 - **Compare by content（`Alt+C`）**：完整支持四条选择配对规则、并排逐行文本 diff 与差异跳转、换行／编码差异提示与二进制首个差异 offset；可忽略空白，也可比较压缩包内的文件。
 - **Synchronize directories（`Alt+S`）**：后台扫描与执行（支持子文件夹与内容比较），动作循环切换并保留 mtime；可创建／删除单侧空文件夹，删除默认移至回收站／废纸篓。
 - **Compare file lists（`Shift+F2`）**、**含子文件夹（`Alt+Shift+F2`，后台扫描并标记有差异的文件夹）** 与 **Mark newer, hide same（`Ctrl+Shift+F2`）**。
@@ -62,7 +69,7 @@
 
 ### 菜单栏与系统托盘（跨平台原生菜单）
 
-- **统一菜单树（`src/menu.rs`）**：文件 / 编辑 / 查看 / 选择 / 工具 / 选项 六个顶层菜单，涵盖全部 67 个命令，与工具栏、快捷键共用同一套 `Command` 与 i18n 文案。
+- **统一菜单树（`src/menu.rs`）**：文件 / 编辑 / 查看 / 选择 / 工具 / 选项 六个顶层菜单，涵盖全部 85 个命令，与工具栏、快捷键共用同一套 `Command` 与 i18n 文案。
 - **窗口内菜单栏（Linux / Windows）**：以 egui `MenuBar` 绘制，显示快捷键提示，按面板状态自动停用需要选择的命令，并为当前查看模式打勾。
 - **macOS 原生菜单栏**：`muda` 创建 `NSMenu` 挂到 `NSApp`，屏幕最上方即出现系统菜单栏（含 Apple 应用程序菜单、⌘, 设置、⌘Q 退出）；其余快捷键仍由 egui 处理，避免 AppKit 吃掉按键后文本框无法复制粘贴。
 - **Linux 全局菜单（D-Bus，实验性）**：在 session bus 上以 `org.rscommander.RSCommander` 导出 `com.canonical.dbusmenu`（`/MenuBar`）、`org.gtk.Menus`（`/org/rscommander/MenuBar`）与 `org.gtk.Actions`（`/org/rscommander`）；菜单点击会回到主循环执行已有命令。
@@ -76,9 +83,9 @@
 - **七大标签页 macOS 风格设置界面**：
   1. **General**：启动还原、默认路径、命令历史上限、界面组件开关与**工具栏按钮自定义**。
   2. **Display**：界面语言（English / 繁体中文）、字体族／大小／**粗体／斜体**、排序规则、大小／日期格式、行高密度、**自定义列（显示／顺序／宽度）**、**各面板查看模式与分割比例**。
-  3. **Appearance**：深浅色模式、各自独立配色、斑马纹、图标风格与 App Icon。
-  4. **Operation**：删除与冲突默认策略、确认开关、单击打开、慢速双击就地重命名、右键选择模式。
-  5. **Tools & Viewer**：自定义外部编辑器、**默认终端（列出已安装的终端，或自定义命令行；工具栏「终端」按钮与 `Alt+T` 使用）**、查看器与 Quick View 偏好。
+  3. **Appearance**：深浅色模式、各自独立配色、斑马纹、图标风格、App Icon 与**按文件名掩码设置的文件名颜色**。
+  4. **Operation**：删除与冲突默认策略、确认开关、单击打开、慢速双击就地重命名、右键选择模式、复制后验证。
+  5. **Tools & Viewer**：自定义外部编辑器、**自定义工具栏按钮**、**默认终端（列出已安装的终端，或自定义命令行；工具栏「终端」按钮与 `Alt+T` 使用）**、查看器与 Quick View 偏好。
   6. **Archives**：打开压缩包行为、默认打包格式、默认压缩、解压创建子文件夹、外部 `rar` / `unrar` 路径与实时检测状态。
   7. **Shortcuts**：Total Commander / macOS 双快捷键方案与可搜索的自定义编辑器。
 - **打包与安装**：macOS 提供 `scripts/package_macos.sh` 与 `scripts/install_macos.sh`（`.app`）；Linux 提供 `scripts/install_linux.sh`。
@@ -113,7 +120,7 @@ cargo build --release --offline
 .\target\release\rscommander.exe /L=D:\Work /R=D:\Data
 ```
 
-> 图形后端使用 `wgpu`。主要第三方库：`eframe` / `egui_extras`、`egui_commonmark`、`fermaid` / `resvg`、`zip`、`flate2`、`sevenz-rust2`、`zstd`、`tar`、`suppaftp`、`russh` / `russh-sftp`、`webpki-roots`、`image`、`encoding_rs`、`chardetng`、`unicode-normalization`、`sha2`、`md-5`；测试使用 `egui_kittest`。
+> 图形后端使用 `wgpu`。主要第三方库：`eframe` / `egui_extras`、`egui_commonmark`、`fermaid` / `resvg`、`zip`、`flate2`、`sevenz-rust2`、`zstd`、`tar`、`bzip2`、`lzma-rust2`、`regex`、`suppaftp`、`russh` / `russh-sftp`、`webpki-roots`、`image`、`encoding_rs`、`chardetng`、`unicode-normalization`、`sha2`、`md-5`；测试使用 `egui_kittest`。
 
 ## 常用快捷键（Total Commander 方案；macOS 默认另附 `Cmd` 键，可在设置中切换）
 
@@ -149,6 +156,8 @@ cargo build --release --offline
 | `Alt+Shift+F2` | Compare file lists（含子文件夹） |
 | `Ctrl+Shift+H` / `Alt+Shift+H` | 创建 / 验证 SHA-256 或 MD5 校验文件 |
 | `Ctrl+Shift+S` / `Alt+Shift+S` | 分割文件 / 合并分片（`.001` / `.crc`） |
+| `Alt+Shift+F9` | 测试压缩包 |
+| `Alt+Shift+M` / `Alt+Shift+R` | 保存 / 还原选择 |
 | `Alt+O`（macOS：`Cmd+,`） | 打开设置界面 |
 | `Alt+Enter` / `Ctrl+L` / `Alt+F8` / `F1` | 属性 / 计算大小 / 命令历史 / 帮助 |
 
@@ -160,7 +169,7 @@ cargo test --offline
 cargo clippy --all-targets --offline -- -D warnings
 ```
 
-测试在 Linux、Windows 与 macOS 上**全部通过**，涵盖核心算法（枚举、排序、文件操作、后台作业队列、远程连接、批量重命名、ZIP / 7z / tar.zst / zst / RAR 压缩包、哈希校验、分割合并、搜索、比较、同步、字体解析、配置文件 round-trip、繁中 i18n 完整度、快捷键方案、图标与拟物化组件）与无头 `egui_kittest` UI 端到端流程测试。
+测试在 Linux、Windows 与 macOS 上**全部通过**，涵盖核心算法（枚举、排序、文件操作、后台作业队列、远程连接、批量重命名、ZIP / 7z / tar 系列 / RAR 压缩包、哈希校验、分割合并、搜索、比较、同步、字体解析、配置文件 round-trip、繁中 i18n 完整度、快捷键方案、图标与拟物化组件）与无头 `egui_kittest` UI 端到端流程测试。
 
 ## 项目结构
 
@@ -178,7 +187,7 @@ src/
   settings_ui.rs    macOS 风格七大标签页设置界面与 AppPrefs
   context_menu.rs   文件行、路径栏、标签栏与空白区域右键菜单
   keymap.rs         Command 枚举、Total Commander / macOS 快捷键配置方案与覆盖
-  menu.rs           统一菜单树（六个顶层菜单、涵盖全部 67 个命令）与系统托盘精简菜单
+  menu.rs           统一菜单树（六个顶层菜单、涵盖全部 85 个命令）与系统托盘精简菜单
   menubar.rs        窗口内菜单栏（egui MenuBar；Linux / Windows）
   menu_macos.rs     macOS 原生菜单栏（muda NSMenu，含 ⌘Q 退出与 ⌘, 设置）
   menu_dbus.rs      Linux 全局菜单导出（dbusmenu + org.gtk.Menus / org.gtk.Actions）与 AppMenu 注册
@@ -197,11 +206,12 @@ src/
     ops.rs          后台复制、移动、删除、回收站、新建目录／文件（可控进度／取消）
     rename.rs       批量重命名规则与两阶段执行
     archive.rs      统一压缩包入口与 ZIP 实现（编码检测、NFC 规范化、zip-slip 防护）
-    archive_ext.rs  7z（sevenz-rust2）、tar.zst / zst（zstd + tar）与外部 RAR 后端
+    archive_ext.rs  7z（sevenz-rust2）、tar 系列与单文件压缩、外部 RAR 后端
     rar_builtin.rs  内置 RAR 读取后端（unrar-rs）
     checksum.rs     SHA-256 / MD5 创建与验证
     split.rs        文件分割与合并（.001/.crc + CRC-32）
     search.rs       递归文件名／内容／高级条件搜索
+    duplicates.rs   查找内容相同的文件
     compare.rs      Compare by content 与 Compare file lists
     sync.rs         目录同步扫描与执行
     wincmd.rs       导入 `wincmd.ini` 目录热列表
@@ -216,8 +226,10 @@ src/
 - 远程连接：SFTP 以 `~/.ssh/known_hosts` 核对主机密钥，首次连接须确认指纹，密钥变更时拒绝连接（不支持主机证书与通配符条目）；纯 FTP 不加密传输。
 - 移到回收站／废纸篓以顶层项目为单位取消；macOS 跨磁盘卷移至废纸篓会报告错误，文件剪贴板通过 `osascript` 运作。
 - 压缩包内浏览为只读（不支持直接删除／重命名／添加，须先解压）；RAR 压缩与加密依赖外部 `rar` 程序。
-- Quick View / Lister 图片支持 PNG / JPEG / GIF（首帧）/ BMP / WebP，不支持视频／音频。文档预览可输入密码打开加密文件（密码仅保存在内存中），不支持旧版 `doc`/`ppt`，单文件上限 128 MiB（远程 32 MiB）；Word 不还原分页、页眉页脚，电子表格不显示数字格式、合并单元格与图表。
-- Find Files 不搜索压缩包内部、不跟随 symlink、不支持正则表达式。
+- Quick View / Lister 图片支持 PNG / JPEG / GIF（首帧）/ BMP / WebP / TIFF（首页）/ ICO / SVG（不加载链接的外部文件），不支持视频／音频。文档预览可输入密码打开加密文件（密码仅保存在内存中），不支持旧版 `doc`/`ppt`，单文件上限 128 MiB（远程 32 MiB）；Word 不还原分页、页眉页脚，电子表格不显示数字格式、合并单元格与图表。
+- Find Files 不搜索压缩包内部、不跟随 symlink；内容的正则表达式逐行匹配，无法跨行。
+- 大型压缩 tar 没有索引，查看（F3）其中的文件时须从头解码，期间窗口会暂停响应。
+- 复制后验证时操作系统可能从缓存读回数据，无法保证检测到所有磁盘写入错误。
 - Compare by content 文本逐行 diff 上限 4 MiB，与压缩包内项目比较时单文件上限 64 MiB；Compare file lists 只看文件大小与修改时间并跳过 symlink，含子文件夹时标记整个文件夹，复制时请留意冲突列表；Synchronize directories 跳过 symlink 并显示跳过数量，取消「移至回收站／废纸篓」选项时为永久删除且无 undo。
 - 尚未实现：`wincmd.ini` 其他设置导入（目前仅支持目录热列表，位于「管理」）。不支持 WLX / WCX / WFX / WDX 插件与原生 Shell 图标。
 

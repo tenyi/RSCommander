@@ -1799,18 +1799,21 @@ fn render_toolbar_commands(ui: &mut egui::Ui, commands: &mut Vec<ToolbarCommand>
                         .desired_width(110.0)
                         .hint_text(tr!("Button name")),
                 );
-                skin::field(
-                    ui,
-                    egui::TextEdit::singleline(&mut item.command)
-                        .desired_width(270.0)
-                        .hint_text(tr!("Command, e.g. code %s")),
-                );
-                if skin::enabled_button(ui, index > 0, tr!("Move up"), Tone::Silver).clicked() {
-                    edit = Some(Edit::MoveUp(index));
-                }
-                if skin::button_tone(ui, tr!("Remove"), Tone::Red).clicked() {
-                    edit = Some(Edit::Remove(index));
-                }
+                // 按鈕靠右、命令列填滿其餘寬度，才不會撐寬整個分頁。
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if skin::button_tone(ui, tr!("Remove"), Tone::Red).clicked() {
+                        edit = Some(Edit::Remove(index));
+                    }
+                    if skin::enabled_button(ui, index > 0, tr!("Move up"), Tone::Silver).clicked() {
+                        edit = Some(Edit::MoveUp(index));
+                    }
+                    skin::field(
+                        ui,
+                        egui::TextEdit::singleline(&mut item.command)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(tr!("Command, e.g. code %s")),
+                    );
+                });
             });
         });
         ui.add_space(2.0);
