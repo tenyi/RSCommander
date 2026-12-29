@@ -1521,6 +1521,17 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ),
     // 多格式封存（7z / tar.zst / zst / RAR）
     ("7z archive", "7z 封存檔"),
+    // 找重複檔
+    (
+        "Find duplicate files (same content)",
+        "找重複檔（內容相同）",
+    ),
+    ("Comparing contents: {} / {}", "正在比對內容：{} / {}"),
+    (
+        "Found {} duplicate group(s), {} file(s), up to {} can be freed",
+        "找到 {} 組重複檔，共 {} 個檔案，最多可釋放 {}",
+    ),
+    ("{} file(s) could not be read.", "有 {} 個檔案無法讀取。"),
     // 自訂工具列按鈕
     ("Custom Toolbar Buttons", "自訂工具列按鈕"),
     (
