@@ -1521,7 +1521,27 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ),
     // 多格式封存（7z / tar.zst / zst / RAR）
     ("7z archive", "7z 封存檔"),
+    ("tar archive", "tar 封存檔"),
+    ("Reading archive...", "正在讀取封存檔..."),
+    (
+        "Large archive. Open it to list its contents.",
+        "大型封存檔，開啟後才會列出內容。",
+    ),
+    (
+        "Large archive. Press F3 to view this file.",
+        "大型封存檔，按 F3 檢視這個檔案。",
+    ),
+    ("tar.gz archive", "tar.gz 封存檔"),
+    ("tar.bz2 archive", "tar.bz2 封存檔"),
+    ("tar.xz archive", "tar.xz 封存檔"),
     ("tar.zst archive", "tar.zst 封存檔"),
+    ("gzip archive", "gzip 封存檔"),
+    ("bzip2 archive", "bzip2 封存檔"),
+    ("xz archive", "xz 封存檔"),
+    (
+        "Creating bzip2 archives is not supported.",
+        "不支援建立 bzip2 封存檔。",
+    ),
     ("zstd archive", "zstd 封存檔"),
     ("RAR archive", "RAR 封存檔"),
     ("Pack Archive", "封存檔案"),
@@ -1569,11 +1589,11 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("UnRAR executable (optional):", "UnRAR 執行檔（選填）："),
     ("Auto-detect unrar", "自動偵測 unrar"),
     (
-        "ZIP, 7z, tar.zst, and zst are built-in. RAR packing always uses external rar; external unrar/rar cannot open encrypted RAR archives here.",
-        "ZIP、7z、tar.zst 與 zst 為內建實作。RAR 壓縮一律透過外部 rar 執行；加密的 RAR 只有內建功能可以開啟。",
+        "ZIP, 7z, tar (gz, bz2, xz, zst), and single-file compression are built-in. RAR packing always uses external rar; external unrar/rar cannot open encrypted RAR archives here.",
+        "ZIP、7z、tar（gz、bz2、xz、zst）與單檔壓縮為內建實作。RAR 壓縮一律透過外部 rar 執行；加密的 RAR 只有內建功能可以開啟。",
     ),
     (
-        "Invalid entry name in zstd archive.",
+        "Invalid entry name in archive.",
         "zstd 封存檔內的項目名稱無效。",
     ),
     (

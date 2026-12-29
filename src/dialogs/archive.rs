@@ -10,6 +10,7 @@ use crate::app::{
 };
 use crate::core::archive::{
     PackFormat, PasswordStatus, check_archive_password, collect_archive_conflicts,
+    strip_archive_extension,
 };
 use crate::core::format::display_path;
 use crate::core::ops::ConflictPolicy;
@@ -345,9 +346,9 @@ pub(crate) fn render_extract_dialog(ctx: &egui::Context, dialog: &mut ExtractDia
 /// 取得封存檔對應的解壓子資料夾主檔名（正確移除 `.tar.zst` 等複合副檔名）。
 pub(crate) fn archive_folder_stem(path: &Path) -> Option<String> {
     let fname = path.file_name()?.to_string_lossy().into_owned();
-    let lower = fname.to_ascii_lowercase();
-    let stem = if lower.ends_with(".tar.zst") && fname.len() > 8 {
-        fname[..fname.len() - 8].to_string()
+    let stripped = strip_archive_extension(&fname);
+    let stem = if stripped.len() < fname.len() {
+        stripped.to_string()
     } else {
         path.file_stem()?.to_string_lossy().into_owned()
     };
@@ -357,13 +358,7 @@ pub(crate) fn archive_folder_stem(path: &Path) -> Option<String> {
 /// 切換 Pack 格式時替換目標路徑的封存副檔名。
 pub(crate) fn replace_pack_extension(path_text: &str, new_format: PackFormat) -> String {
     let trimmed = path_text.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    let known = [".tar.zst", ".tzst", ".zip", ".7z", ".zst", ".rar"];
-    let base = known
-        .iter()
-        .find(|ext| lower.ends_with(**ext))
-        .map(|ext| &trimmed[..trimmed.len() - ext.len()])
-        .unwrap_or(trimmed);
+    let base = strip_archive_extension(trimmed);
     format!("{base}.{}", new_format.extension())
 }
 
