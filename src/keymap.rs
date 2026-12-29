@@ -96,6 +96,8 @@ pub enum Command {
     SelectAll,
     DeselectAll,
     InvertSelection,
+    SaveSelection,
+    RestoreSelection,
     SelectMask,
     DeselectMask,
     SelectSameExt,
@@ -149,6 +151,7 @@ pub enum Command {
     SyncDirs,
     CreateChecksum,
     VerifyChecksum,
+    TestArchive,
     SplitFile,
     CombineFiles,
     CommandHistory,
@@ -187,7 +190,7 @@ impl Category {
 
 impl Command {
     /// 所有指令（說明畫面依此順序列出）。
-    pub const ALL: [Command; 82] = [
+    pub const ALL: [Command; 85] = [
         Command::DrivesLeft,
         Command::DrivesRight,
         Command::Back,
@@ -212,6 +215,8 @@ impl Command {
         Command::SelectAll,
         Command::DeselectAll,
         Command::InvertSelection,
+        Command::SaveSelection,
+        Command::RestoreSelection,
         Command::SelectMask,
         Command::DeselectMask,
         Command::SelectSameExt,
@@ -263,6 +268,7 @@ impl Command {
         Command::SyncDirs,
         Command::CreateChecksum,
         Command::VerifyChecksum,
+        Command::TestArchive,
         Command::SplitFile,
         Command::CombineFiles,
         Command::CommandHistory,
@@ -299,6 +305,8 @@ impl Command {
             Command::SelectAll => tr!("Select All"),
             Command::DeselectAll => tr!("Deselect all"),
             Command::InvertSelection => tr!("Invert selection"),
+            Command::SaveSelection => tr!("Save selection"),
+            Command::RestoreSelection => tr!("Restore selection"),
             Command::SelectMask => tr!("Select mask"),
             Command::DeselectMask => tr!("Deselect by mask"),
             Command::SelectSameExt => tr!("Select same extension"),
@@ -350,6 +358,7 @@ impl Command {
             Command::SyncDirs => tr!("Sync Dirs"),
             Command::CreateChecksum => tr!("Create Checksum File"),
             Command::VerifyChecksum => tr!("Verify Checksums"),
+            Command::TestArchive => tr!("Test Archive"),
             Command::SplitFile => tr!("Split File"),
             Command::CombineFiles => tr!("Combine Files"),
             Command::CommandHistory => tr!("Command history"),
@@ -379,6 +388,8 @@ impl Command {
             SelectAll
             | DeselectAll
             | InvertSelection
+            | SaveSelection
+            | RestoreSelection
             | SelectMask
             | DeselectMask
             | SelectSameExt
@@ -424,8 +435,8 @@ impl Command {
             | ChangeAttributes
             | CreateLink => Category::Files,
             Help | Settings | FindFiles | Compare | SyncDirs | CreateChecksum | VerifyChecksum
-            | SplitFile | CombineFiles | CommandHistory | OpenTerminal | TransferManager
-            | RemoteConnect | RemoteDisconnect => Category::Tools,
+            | TestArchive | SplitFile | CombineFiles | CommandHistory | OpenTerminal
+            | TransferManager | RemoteConnect | RemoteDisconnect => Category::Tools,
         }
     }
 }
@@ -675,6 +686,8 @@ impl Keymap {
             (k(Key::Plus).ctrl(), SelectAll),
             (k(Key::Minus).ctrl(), DeselectAll),
             (k(Key::I).ctrl(), InvertSelection),
+            (k(Key::M).alt().shift(), SaveSelection),
+            (k(Key::R).alt().shift(), RestoreSelection),
             (k(Key::Plus), SelectMask),
             (k(Key::Minus), DeselectMask),
             (k(Key::Plus).alt(), SelectSameExt),
@@ -732,6 +745,7 @@ impl Keymap {
             (k(Key::S).alt(), SyncDirs),
             (k(Key::H).ctrl().shift(), CreateChecksum),
             (k(Key::H).alt().shift(), VerifyChecksum),
+            (k(Key::F9).alt().shift(), TestArchive),
             (k(Key::S).ctrl().shift(), SplitFile),
             (k(Key::S).alt().shift(), CombineFiles),
             (k(Key::F8).alt(), CommandHistory),
@@ -836,6 +850,8 @@ impl Keymap {
             (k(Key::Minus).ctrl(), DeselectAll),
             (k(Key::I).cmd().alt(), InvertSelection),
             (k(Key::I).ctrl(), InvertSelection),
+            (k(Key::M).alt().shift(), SaveSelection),
+            (k(Key::R).alt().shift(), RestoreSelection),
             (k(Key::Plus), SelectMask),
             (k(Key::Minus), DeselectMask),
             (k(Key::Plus).alt(), SelectSameExt),
@@ -925,6 +941,7 @@ impl Keymap {
             (k(Key::H).ctrl().shift(), CreateChecksum),
             (k(Key::V).cmd().alt(), VerifyChecksum),
             (k(Key::H).alt().shift(), VerifyChecksum),
+            (k(Key::F9).alt().shift(), TestArchive),
             (k(Key::S).cmd().shift(), SplitFile),
             (k(Key::S).ctrl().shift(), SplitFile),
             (k(Key::J).cmd().shift(), CombineFiles),

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use eframe::egui::{self, Align2, RichText, TextStyle};
 
 use crate::app::{Outcome, error_red, text_gray};
-use crate::core::rename::{CaseMode, RenameRules, build_rename_plan};
+use crate::core::rename::{CaseMode, RenamePreset, RenameRules, build_rename_plan};
 use crate::skin::{self, Tone};
 
 pub(crate) struct MultiRenameDialog {
@@ -14,6 +14,65 @@ pub(crate) struct MultiRenameDialog {
     pub(crate) rules: RenameRules,
     pub(crate) preview: Result<Vec<crate::core::rename::RenamePlanItem>, Vec<String>>,
     pub(crate) dirty: bool,
+    pub(crate) presets: Vec<RenamePreset>,
+    pub(crate) preset_name: String,
+    /// 預設組有變動，等主程式寫入設定檔。
+    pub(crate) needs_save: bool,
+}
+
+/// 規則預設組：選用、以名稱儲存（同名即覆寫）與刪除；選用時傳回 `true`。
+fn render_presets(ui: &mut egui::Ui, dialog: &mut MultiRenameDialog) -> bool {
+    let mut applied = false;
+    ui.horizontal(|ui| {
+        ui.label(tr!("Preset"));
+        let saved = dialog
+            .presets
+            .iter()
+            .position(|p| p.name == dialog.preset_name.trim());
+        ui.add_enabled_ui(!dialog.presets.is_empty(), |ui| {
+            egui::ComboBox::from_id_salt("multi_rename_preset")
+                .width(150.0)
+                .selected_text(saved.map_or(tr!("(choose)"), |i| dialog.presets[i].name.as_str()))
+                .show_ui(ui, |ui| {
+                    for (index, preset) in dialog.presets.iter().enumerate() {
+                        if ui
+                            .selectable_label(saved == Some(index), &preset.name)
+                            .clicked()
+                        {
+                            dialog.preset_name = preset.name.clone();
+                            dialog.rules = preset.rules.clone();
+                            applied = true;
+                        }
+                    }
+                });
+        });
+        skin::field(
+            ui,
+            egui::TextEdit::singleline(&mut dialog.preset_name)
+                .desired_width(150.0)
+                .hint_text(tr!("Preset name")),
+        );
+        let name = dialog.preset_name.trim().to_string();
+        if skin::enabled_button(ui, !name.is_empty(), tr!("Save preset"), Tone::Silver).clicked() {
+            let preset = RenamePreset {
+                name,
+                rules: dialog.rules.clone(),
+            };
+            match saved {
+                Some(index) => dialog.presets[index] = preset,
+                None => dialog.presets.push(preset),
+            }
+            dialog.needs_save = true;
+        }
+        if let Some(index) = saved
+            && skin::button_tone(ui, tr!("Delete preset"), Tone::Red).clicked()
+        {
+            dialog.presets.remove(index);
+            dialog.preset_name.clear();
+            dialog.needs_save = true;
+        }
+    });
+    applied
 }
 
 pub(crate) fn render_multi_rename_dialog(
@@ -32,7 +91,7 @@ pub(crate) fn render_multi_rename_dialog(
         .default_width(650.0)
         .show(ctx, |ui| {
             ui.label(tr!("{} item(s) selected", dialog.sources.len()));
-            let mut changed = false;
+            let mut changed = render_presets(ui, dialog);
             egui::Grid::new("multi_rename_rules")
                 .num_columns(2)
                 .spacing([8.0, 4.0])

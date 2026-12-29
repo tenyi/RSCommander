@@ -19,10 +19,12 @@ use crate::core::config::{
     DEFAULT_PANEL_SPLIT_RATIO, DEFAULT_VIEWER_MAX_MB, DateFormat, DefaultConflictPolicy, IconTheme,
     MAX_COL_WIDTH, MAX_FONT_SIZE, MAX_HISTORY_LIMIT, MAX_PANEL_SPLIT_RATIO, MAX_VIEWER_MAX_MB,
     MIN_COL_WIDTH, MIN_FONT_SIZE, MIN_HISTORY_LIMIT, MIN_PANEL_SPLIT_RATIO, MIN_VIEWER_MAX_MB,
-    RowDensity, SizeFormat, ThemeMode, ToolbarButton, ToolbarCommand, ViewMode,
+    NameColor, RowDensity, SizeFormat, ThemeMode, ToolbarButton, ToolbarCommand, ViewMode,
 };
+use crate::core::entry::FileEntry;
 use crate::core::fonts::{self, FontEntry};
 use crate::core::platform;
+use crate::core::wildcard::matches_mask;
 use crate::i18n::Language;
 use crate::icons::IconSet;
 use crate::keymap::{Category, Command, Keymap, KeymapPreset, Shortcut};
@@ -122,6 +124,7 @@ pub(crate) struct AppPrefs {
     pub(crate) hide_single_tab: bool,
     pub(crate) hidden_toolbar_buttons: Vec<ToolbarButton>,
     pub(crate) toolbar_commands: Vec<ToolbarCommand>,
+    pub(crate) name_colors: Vec<NameColor>,
     // --- Display ---
     pub(crate) dirs_sort_by_name: bool,
     pub(crate) natural_sort: bool,
@@ -148,6 +151,7 @@ pub(crate) struct AppPrefs {
     pub(crate) confirm_delete: bool,
     pub(crate) default_conflict_policy: DefaultConflictPolicy,
     pub(crate) confirm_transfer: bool,
+    pub(crate) verify_copies: bool,
     pub(crate) single_click_open: bool,
     pub(crate) slow_click_rename: bool,
     pub(crate) right_click_select: bool,
@@ -197,6 +201,7 @@ impl AppPrefs {
             hide_single_tab: cfg.hide_single_tab,
             hidden_toolbar_buttons: cfg.hidden_toolbar_buttons.clone(),
             toolbar_commands: cfg.toolbar_commands.clone(),
+            name_colors: cfg.name_colors.clone(),
             dirs_sort_by_name: cfg.dirs_sort_by_name,
             natural_sort: cfg.natural_sort,
             size_format: cfg.size_format,
@@ -222,6 +227,7 @@ impl AppPrefs {
             confirm_delete: cfg.confirm_delete,
             default_conflict_policy: cfg.default_conflict_policy,
             confirm_transfer: cfg.confirm_transfer,
+            verify_copies: cfg.verify_copies,
             single_click_open: cfg.single_click_open,
             slow_click_rename: cfg.slow_click_rename,
             right_click_select: cfg.right_click_select,
@@ -243,6 +249,17 @@ impl AppPrefs {
             unrar_path: cfg.unrar_path.clone(),
             external_rar: cfg.external_rar,
         }
+    }
+
+    /// 檔名遮罩指定的文字色；資料夾不套用。
+    pub(crate) fn name_color(&self, entry: &FileEntry) -> Option<Color32> {
+        if entry.is_dir_like() {
+            return None;
+        }
+        self.name_colors
+            .iter()
+            .find(|rule| !rule.mask.trim().is_empty() && matches_mask(&rule.mask, &entry.name))
+            .map(|rule| Color32::from_rgb(rule.color[0], rule.color[1], rule.color[2]))
     }
 
     /// 查詢指定附加欄位是否顯示。
@@ -650,12 +667,14 @@ fn restore_tab_defaults(dialog: &mut SettingsDialog) {
             dialog.settings.app_icon = AppIconStyle::default();
             dialog.settings.prefs.striped_rows = def.striped_rows;
             dialog.settings.prefs.show_file_icons = def.show_file_icons;
+            dialog.settings.prefs.name_colors = def.name_colors;
         }
         SettingsTab::Operation => {
             dialog.settings.prefs.delete_to_trash = def.delete_to_trash;
             dialog.settings.prefs.confirm_delete = def.confirm_delete;
             dialog.settings.prefs.default_conflict_policy = def.default_conflict_policy;
             dialog.settings.prefs.confirm_transfer = def.confirm_transfer;
+            dialog.settings.prefs.verify_copies = def.verify_copies;
             dialog.settings.prefs.single_click_open = def.single_click_open;
             dialog.settings.prefs.slow_click_rename = def.slow_click_rename;
             dialog.settings.prefs.right_click_select = def.right_click_select;
@@ -1618,6 +1637,51 @@ fn render_settings_appearance_tab(
         }
         ui.add_space(2.0);
     });
+
+    settings_section_title(ui, palette, tr!("File Name Colors"));
+    settings_card(ui, palette, |ui| {
+        ui.add_space(6.0);
+        render_name_colors(ui, &mut dialog.settings.prefs.name_colors);
+        ui.add_space(6.0);
+    });
+}
+
+/// 檔名顏色規則的編輯清單；依序比對，第一個符合者生效。
+fn render_name_colors(ui: &mut egui::Ui, rules: &mut Vec<NameColor>) {
+    let mut move_up = None;
+    let mut remove = None;
+    for (index, rule) in rules.iter_mut().enumerate() {
+        ui.push_id(("name_color", index), |ui| {
+            ui.horizontal(|ui| {
+                ui.color_edit_button_srgb(&mut rule.color);
+                skin::field(
+                    ui,
+                    egui::TextEdit::singleline(&mut rule.mask)
+                        .desired_width(300.0)
+                        .hint_text(tr!("File mask, e.g. *.zip;*.7z")),
+                );
+                if skin::enabled_button(ui, index > 0, tr!("Move up"), Tone::Silver).clicked() {
+                    move_up = Some(index);
+                }
+                if skin::button_tone(ui, tr!("Remove"), Tone::Red).clicked() {
+                    remove = Some(index);
+                }
+            });
+        });
+        ui.add_space(2.0);
+    }
+    if let Some(index) = move_up {
+        rules.swap(index - 1, index);
+    }
+    if let Some(index) = remove {
+        rules.remove(index);
+    }
+    if skin::button(ui, tr!("Add color rule")).clicked() {
+        rules.push(NameColor {
+            mask: String::new(),
+            color: [0x2f, 0x7c, 0xf6],
+        });
+    }
 }
 
 // =========================================================================
@@ -1675,6 +1739,12 @@ fn render_settings_operation_tab(
             ui,
             &mut prefs.confirm_transfer,
             tr!("Show confirmation dialog before Copy / Move"),
+        );
+        settings_row_separator(ui, palette);
+        settings_checkbox_row(
+            ui,
+            &mut prefs.verify_copies,
+            tr!("Verify file contents after copying (slower)"),
         );
     });
 
@@ -2374,6 +2444,11 @@ mod tests {
                 confirm_delete: false,
                 default_conflict_policy: DefaultConflictPolicy::Skip,
                 confirm_transfer: false,
+                verify_copies: true,
+                name_colors: vec![NameColor {
+                    mask: "*.zip".to_string(),
+                    color: [1, 2, 3],
+                }],
                 single_click_open: true,
                 slow_click_rename: false,
                 right_click_select: true,
@@ -2909,5 +2984,46 @@ mod tests {
         click(&mut harness, Role::Tab, "General");
         assert_eq!(harness.state().dialog.tab, SettingsTab::General);
         assert!(harness.state().dialog.capturing.is_none());
+    }
+
+    #[test]
+    fn name_color_rules_are_edited_and_first_match_wins() {
+        let mut harness = open(SettingsTab::Appearance);
+        for _ in 0..2 {
+            click(&mut harness, Role::Button, "Add color rule");
+        }
+        let rules = &mut harness.state_mut().dialog.settings.prefs.name_colors;
+        assert_eq!(rules.len(), 2);
+        rules[0].mask = "*.zip;*.7z".to_string();
+        rules[0].color = [1, 2, 3];
+        rules[1].mask = "a*".to_string();
+        rules[1].color = [4, 5, 6];
+        settle(&mut harness);
+
+        let entry = |name: &str, kind| FileEntry {
+            name: name.to_string(),
+            kind,
+            ..FileEntry::parent_entry(std::path::Path::new("/a")).unwrap()
+        };
+        let color = |harness: &Harness<'static, State>, name: &str| {
+            prefs(harness).name_color(&entry(name, crate::core::EntryKind::File))
+        };
+        let (first, second) = (Color32::from_rgb(1, 2, 3), Color32::from_rgb(4, 5, 6));
+        assert_eq!(color(&harness, "A.ZIP"), Some(first));
+        assert_eq!(color(&harness, "abc.txt"), Some(second));
+        assert_eq!(color(&harness, "b.txt"), None);
+        assert_eq!(
+            prefs(&harness).name_color(&entry("a.zip", crate::core::EntryKind::Directory)),
+            None
+        );
+
+        let up = harness.get_all_by_label("Move up").last().unwrap();
+        up.click();
+        settle(&mut harness);
+        assert_eq!(color(&harness, "a.zip"), Some(second));
+        let remove = harness.get_all_by_label("Remove").next().unwrap();
+        remove.click();
+        settle(&mut harness);
+        assert_eq!(color(&harness, "abc.txt"), None);
     }
 }

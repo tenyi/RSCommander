@@ -18,11 +18,11 @@ use sevenz_rust2::{
 };
 
 use super::archive::{
-    ArchiveEntryData, COPY_BUFFER_BYTES, Codec, MAX_PASSWORD_PROBE_BYTES, PackItem, PasswordStatus,
-    RawArchiveEntry, archive_password, commit_extract_temp, create_extract_temp, emit,
-    ensure_no_symlink_ancestor, forget_archive_password, is_macos_metadata_entry, normalize_nfc,
-    normalized_archive_name, remember_archive_password, safe_relative_path, selection_matches,
-    wrong_password_error,
+    ArchiveEntryData, ArchiveTester, COPY_BUFFER_BYTES, Codec, MAX_PASSWORD_PROBE_BYTES, PackItem,
+    PasswordStatus, RawArchiveEntry, archive_password, commit_extract_temp, create_extract_temp,
+    emit, ensure_no_symlink_ancestor, forget_archive_password, is_macos_metadata_entry,
+    normalize_nfc, normalized_archive_name, remember_archive_password, safe_relative_path,
+    selection_matches, wrong_password_error,
 };
 use super::ops::{ConflictPolicy, JobProgress, OpError, OpReport, ProgressFn};
 use super::platform::local_datetime_to_system_time;
@@ -583,6 +583,48 @@ pub(super) fn extract_7z_controlled(
     iter_res.map_err(|e| data_err(sevenz_err(e)))?;
     emit(progress, &state, "");
     Ok(report)
+}
+
+/// 測試 7z 的所有內容；固實區塊無法跳過損壞處，遇到第一個問題就停止。
+pub(super) fn test_7z(path: &Path, tester: &mut ArchiveTester) -> Result<(), OpError> {
+    let password = archive_password(path);
+    let mut opened =
+        OpenSevenZ::open(path, password.as_deref()).map_err(|e| OpError::Io(sevenz_err(e)))?;
+    let files = &opened.archive.files;
+    tester.set_totals(
+        files.iter().filter(|f| f.has_stream()).count() as u64,
+        files.iter().map(|f| f.size()).sum(),
+    );
+    let data_err = |err| sevenz_data_err(path, password.as_deref(), err);
+    let mut stopped = None;
+    let mut current = String::new();
+    let outcome = opened.for_each_entry(
+        |_| true,
+        |entry, stream| {
+            if entry.is_anti_item() || entry.is_directory() {
+                return Ok(true);
+            }
+            current = normalize_nfc(entry.name());
+            let result = match tester.drain(&current, stream).transpose() {
+                Some(result) => tester.finish(&current, result.map_err(data_err)),
+                None => Err(ArchiveTester::cancelled()),
+            };
+            match result {
+                Ok(intact) => Ok(intact),
+                Err(err) => {
+                    stopped = Some(err);
+                    Ok(false)
+                }
+            }
+        },
+    );
+    if let Some(err) = stopped {
+        return Err(err);
+    }
+    if let Err(err) = outcome {
+        tester.finish(&current, Err(data_err(sevenz_err(err))))?;
+    }
+    Ok(())
 }
 
 /// 金鑰衍生做 2^19 次 SHA-256，與 7-Zip 相同；套件預設的 2^8 次太容易被暴力破解。
@@ -1245,6 +1287,65 @@ pub(super) fn extract_single_controlled(
     Ok(report)
 }
 
+/// 測試 tar。tar 只有檔頭校驗碼，內容靠外層壓縮的校驗碼，因此要一路讀到壓縮串流的結尾。
+pub(super) fn test_tar(
+    path: &Path,
+    codec: Codec,
+    tester: &mut ArchiveTester,
+) -> Result<(), OpError> {
+    let mut archive = tar::Archive::new(open_decoder(path, codec)?);
+    let archive_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    for entry in archive.entries()? {
+        let result = entry.and_then(|mut entry| {
+            let name = normalize_nfc(&entry.path()?.to_string_lossy());
+            let is_file = entry.header().entry_type().is_file();
+            let expected = entry.size();
+            let result = tester.drain(&name, &mut entry).and_then(|read| match read {
+                Some(read) if read < expected => Err(io::ErrorKind::UnexpectedEof.into()),
+                read => Ok(read),
+            });
+            Ok((name, is_file, result))
+        });
+        let (name, is_file, result) = match result {
+            Ok(item) => item,
+            Err(err) => {
+                tester.finish(&archive_name, Err(err))?;
+                return Ok(());
+            }
+        };
+        match result.transpose() {
+            None => return Err(ArchiveTester::cancelled()),
+            Some(Ok(_)) if !is_file => {}
+            Some(result) => {
+                if !tester.finish(&name, result)? {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    let mut rest = archive.into_inner();
+    match tester.drain(&archive_name, &mut rest) {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(ArchiveTester::cancelled()),
+        Err(err) => tester.finish(&archive_name, Err(err)).map(|_| ()),
+    }
+}
+
+/// 測試單檔壓縮。
+pub(super) fn test_single(
+    path: &Path,
+    codec: Codec,
+    tester: &mut ArchiveTester,
+) -> Result<(), OpError> {
+    let name = single_inner_name(path, codec);
+    let result = tester.drain(&name, &mut open_decoder(path, codec)?);
+    let result = result.transpose().ok_or_else(ArchiveTester::cancelled)?;
+    tester.finish(&name, result).map(|_| ())
+}
+
 /// 壓縮單一一般檔案為 `.zst`。
 pub(super) fn write_zst_single(
     temp_path: &Path,
@@ -1776,6 +1877,39 @@ pub(super) fn extract_rar_controlled(
     )
 }
 
+/// 測試 RAR：依設定使用內建後端或外部程式的 `t` 指令。
+pub(super) fn test_rar(path: &Path, tester: &mut ArchiveTester) -> Result<(), OpError> {
+    let tools = external_archive_tools();
+    if !tools.external_rar {
+        return rar_builtin::test(path, tester);
+    }
+    test_rar_with(&external_rar_extractor(&tools)?, path, tester)
+}
+
+fn test_rar_with(bin: &Path, path: &Path, tester: &mut ArchiveTester) -> Result<(), OpError> {
+    let entries = list_rar_entries_with(bin, path)?;
+    let files = entries.iter().filter(|e| !e.is_dir).count() as u64;
+    tester.set_totals(files, 0);
+    tester.advance(&tr!("Running {}...", tool_label(bin)), 0);
+    let child = rar_command(bin)
+        .args(["t", "-y", "-p-", "--", &safe_cli_arg(path)])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let output = wait_child_cancellable(child, tester.cancel, &OpReport::default())?;
+    if output.status.success() {
+        tester.report.files = files;
+        tester.report.bytes = entries.iter().map(|e| e.size).sum();
+        return Ok(());
+    }
+    if rar_builtin::is_encrypted(path, None) {
+        return Err(OpError::Io(external_encrypted_error()));
+    }
+    let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    tester.finish(&tool_label(bin), Err(io::Error::other(message)))?;
+    Ok(())
+}
+
 /// 以指定的 `unrar`/`rar` 解壓 RAR 中選取的項目。
 fn extract_rar_with(
     bin: &Path,
@@ -2035,6 +2169,7 @@ fn dedup_raw_entries(raw: Vec<RawArchiveEntry>) -> Vec<RawArchiveEntry> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::archive::{ArchiveTestReport, test_archive_controlled};
     use super::*;
 
     /// 表格取自 UnRAR 7.30 的實際輸出，另加 Unix 屬性與不安全路徑。
@@ -3432,5 +3567,98 @@ Details: RAR 5
         }
         assert!(names_in(&out).is_empty());
         assert!(!logged_stage(&root).exists());
+    }
+
+    fn test_file(path: &Path) -> ArchiveTestReport {
+        test_archive_controlled(path, &AtomicBool::new(false), &mut |_| {}).unwrap()
+    }
+
+    /// 壓縮格式的尾端校驗碼在 tar 內容之後，也必須讀到。
+    #[test]
+    fn testing_tar_and_single_files_reads_every_checksum() {
+        let tar = raw_tar(&[
+            ("dir/", tar::EntryType::Directory, b""),
+            ("dir/a.txt", tar::EntryType::Regular, b"hello"),
+            ("b.txt", tar::EntryType::Regular, b"world!"),
+        ]);
+        for (codec, name) in [
+            (Codec::Plain, "t.tar"),
+            (Codec::Gz, "t.tar.gz"),
+            (Codec::Bz2, "t.tar.bz2"),
+            (Codec::Xz, "t.tar.xz"),
+            (Codec::Zst, "t.tar.zst"),
+        ] {
+            let root = TempRoot::new("test_tar");
+            let path = root.join(name);
+            let good = encode(codec, &tar);
+            fs::write(&path, &good).unwrap();
+            let report = test_file(&path);
+            assert_eq!((report.files, report.bytes), (2, 11), "{name}");
+            assert!(report.problems.is_empty(), "{name}: {:?}", report.problems);
+
+            let cancelled = test_archive_controlled(&path, &AtomicBool::new(true), &mut |_| {});
+            assert!(matches!(cancelled, Err(OpError::Cancelled(_))), "{name}");
+
+            // 截斷；未壓縮的 tar 切在 b.txt 的內容中間。
+            let cut = if codec == Codec::Plain {
+                512 * 4 + 3
+            } else {
+                good.len() / 2
+            };
+            fs::write(&path, &good[..cut]).unwrap();
+            assert_eq!(test_file(&path).problems.len(), 1, "{name}");
+            assert_eq!(names_in(&root.0), [name], "測試不可寫入任何檔案");
+        }
+
+        let root = TempRoot::new("test_gz");
+        for (name, data) in [("t.tar.gz", tar.as_slice()), ("a.txt.gz", b"hello")] {
+            let path = root.join(name);
+            let mut bytes = encode(Codec::Gz, data);
+            fs::write(&path, &bytes).unwrap();
+            assert!(test_file(&path).problems.is_empty(), "{name}");
+            let crc = bytes.len() - 8;
+            bytes[crc] ^= 0xff;
+            fs::write(&path, &bytes).unwrap();
+            assert_eq!(test_file(&path).problems.len(), 1, "{name}");
+        }
+    }
+
+    #[test]
+    fn testing_7z_reports_the_damaged_entry() {
+        let root = TempRoot::new("test_7z");
+        let mut seed = 1u32;
+        let body: Vec<u8> = std::iter::repeat_with(|| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 24) as u8
+        })
+        .take(100_000)
+        .collect();
+        let src = root.join("a.bin");
+        fs::write(&src, &body).unwrap();
+        let path = root.join("t.7z");
+        pack_7z(&path, &[file_item(&src, "a.bin")]);
+        let report = test_file(&path);
+        assert_eq!((report.files, report.bytes), (1, 100_000));
+        assert!(report.problems.is_empty());
+
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[50_000] ^= 0xff;
+        fs::write(&path, bytes).unwrap();
+        let report = test_file(&path);
+        assert_eq!(report.files, 0);
+        assert_eq!(report.problems.len(), 1);
+        assert_eq!(report.problems[0].0, "a.bin");
+    }
+
+    #[test]
+    fn testing_rar_with_external_tool_uses_test_command() {
+        let root = TempRoot::new("test_rar_tool");
+        let tool = printing_tool(&root, "");
+        let cancel = AtomicBool::new(false);
+        let mut progress = |_: &JobProgress| {};
+        let mut tester = ArchiveTester::new(&cancel, &mut progress);
+        test_rar_with(&tool, Path::new("demo.rar"), &mut tester).unwrap();
+        assert!(tester.report.problems.is_empty());
+        assert_eq!(logged_args(&root), ["t", "-y", "-p-", "--", "demo.rar"]);
     }
 }
