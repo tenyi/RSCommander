@@ -26,7 +26,7 @@ jobs:
       fail-fast: false
       matrix:
         # 發布檔的 glibc 下限是 2.35，所以 Linux 用 22.04。
-        os: [ubuntu-22.04, windows-latest, macos-latest]
+        os: [ubuntu-22.04, windows-latest, macos-15]
     steps:
       - uses: actions/checkout@v7
       - name: Install Rust
