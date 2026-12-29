@@ -21,7 +21,7 @@ jobs:
           # 22.04 讓執行檔只需要 glibc 2.35 以上。
           - { os: ubuntu-22.04, target: linux-x86_64 }
           - { os: windows-latest, target: windows-x86_64 }
-          - { os: macos-latest, target: macos-arm64 }
+          - { os: macos-15, target: macos-arm64 }
     defaults:
       run:
         shell: bash
@@ -68,6 +68,18 @@ jobs:
               codesign --verify --deep --strict stage/RSCommander.app
               ditto -c -k stage "dist/$NAME.zip" ;;
           esac
+      # 沒有檔名的 --edit 只印用法並以 2 結束，可確認執行檔能載入。
+      - name: Check package
+        run: |
+          case "$RUNNER_OS" in
+            Linux) tar -tzf "dist/$NAME.tar.gz"; bin=stage/rscommander ;;
+            Windows) 7z l "dist/$NAME.zip"; bin=stage/rscommander.exe ;;
+            macOS) unzip -l "dist/$NAME.zip"; bin=stage/RSCommander.app/Contents/MacOS/rscommander ;;
+          esac
+          code=0
+          "$bin" --edit || code=$?
+          echo "exit code: $code"
+          test "$code" -eq 2
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.target }}
