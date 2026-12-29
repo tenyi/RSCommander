@@ -105,7 +105,8 @@ pub(crate) fn load(path: &Path, encoding: Option<&'static Encoding>) -> Result<L
     })
 }
 
-fn detect(bytes: &[u8]) -> &'static Encoding {
+/// 猜測沒有 BOM 的文字編碼。
+pub(crate) fn detect(bytes: &[u8]) -> &'static Encoding {
     let sample = &bytes[..bytes.len().min(64 * 1024)];
     if let Some(utf16) = guess_utf16(sample) {
         return utf16;

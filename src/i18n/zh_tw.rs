@@ -1249,8 +1249,8 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("Tab width:", "Tab 寬度："),
     ("spaces", "格空白"),
     (
-        "Render Markdown & Mermaid diagrams in Quick View",
-        "快速檢視啟用 Markdown 與 Mermaid 圖表渲染",
+        "Show Markdown, Mermaid and HTML files as formatted pages",
+        "以排版後的頁面顯示 Markdown、Mermaid 與 HTML 檔案",
     ),
     ("Max preview size:", "文字預覽大小上限："),
     ("Browse inside like a folder", "像資料夾一樣進入瀏覽"),
@@ -1535,6 +1535,12 @@ pub const ENTRIES: &[(&str, &str)] = &[
         "Preview not available for this file.",
         "此檔案不支援預覽模式。",
     ),
+    ("Open in browser", "用瀏覽器開啟"),
+    (
+        "Open with the default application. The browser runs scripts and loads external content.",
+        "以預設程式開啟。瀏覽器會執行腳本並載入外部內容。",
+    ),
+    ("Cannot open: {}", "無法開啟：{}"),
     ("Markdown | {} | {} line(s)", "Markdown | {} | 共 {} 行"),
     ("{} line(s)", "共 {} 行"),
     ("Hex | {}", "十六進位 | {}"),
