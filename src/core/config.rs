@@ -22,6 +22,13 @@ pub struct TabConfig {
     pub locked: bool,
 }
 
+/// 使用者自訂的工具列按鈕；命令列的代號見 [`super::platform::expand_command`]。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolbarCommand {
+    pub title: String,
+    pub command: String,
+}
+
 /// 目錄熱清單（Directory Hotlist）中的單一書籤項目。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HotlistItem {
@@ -778,6 +785,8 @@ pub struct Config {
     pub shortcuts: Vec<(String, String)>,
     /// 目錄熱清單（常用資料夾書籤）。
     pub hotlist: Vec<HotlistItem>,
+    /// 自訂工具列按鈕。
+    pub toolbar_commands: Vec<ToolbarCommand>,
     /// 遠端連線設定清單（FTP / FTPS / SFTP；絕不包含密碼）。
     pub remote_profiles: Vec<RemoteProfile>,
 }
@@ -885,6 +894,7 @@ impl Default for Config {
             keymap_preset: KeymapPreset::default(),
             shortcuts: Vec::new(),
             hotlist: Vec::new(),
+            toolbar_commands: Vec::new(),
             remote_profiles: Vec::new(),
         }
     }
@@ -1211,6 +1221,15 @@ impl Config {
                         cfg.command_history.push(value);
                     }
                 }
+                "toolbar_command_title" => cfg.toolbar_commands.push(ToolbarCommand {
+                    title: value,
+                    command: String::new(),
+                }),
+                "toolbar_command_line" => {
+                    if let Some(item) = cfg.toolbar_commands.last_mut() {
+                        item.command = value;
+                    }
+                }
                 "hotlist_title" => {
                     cfg.hotlist.push(HotlistItem {
                         title: value,
@@ -1334,6 +1353,8 @@ impl Config {
         cfg.right_tabs = right_tabs;
         // 移除缺少有效路徑的殘缺熱清單項目。
         cfg.hotlist.retain(|item| !item.path.trim().is_empty());
+        cfg.toolbar_commands
+            .retain(|item| !item.command.trim().is_empty());
         // 移除缺少主機名稱的殘缺遠端連線設定。
         cfg.remote_profiles
             .retain(|profile| !profile.host.trim().is_empty());
@@ -1511,6 +1532,19 @@ impl Config {
         out.push_str(&format!("keymap_preset={}\n", self.keymap_preset.code()));
         for (id, keys) in &self.shortcuts {
             out.push_str(&format!("shortcut.{id}={}\n", encode_value(keys)));
+        }
+        for item in &self.toolbar_commands {
+            if item.command.trim().is_empty() {
+                continue;
+            }
+            out.push_str(&format!(
+                "toolbar_command_title={}\n",
+                encode_value(&item.title)
+            ));
+            out.push_str(&format!(
+                "toolbar_command_line={}\n",
+                encode_value(&item.command)
+            ));
         }
         for item in &self.hotlist {
             if item.path.trim().is_empty() {
@@ -1732,6 +1766,20 @@ mod tests {
             right_view_mode: ViewMode::Thumbnails,
             panel_split_ratio: 0.65,
             hidden_toolbar_buttons: vec![ToolbarButton::Help, ToolbarButton::Split],
+            toolbar_commands: vec![
+                ToolbarCommand {
+                    title: "壓縮 = 100%".to_string(),
+                    command: r#""C:\My Tools\a.exe" --x=1 %s"#.to_string(),
+                },
+                ToolbarCommand {
+                    title: String::new(),
+                    command: "git status".to_string(),
+                },
+                ToolbarCommand {
+                    title: "no command".to_string(),
+                    command: " ".to_string(),
+                },
+            ],
             row_density: RowDensity::Comfortable,
             font_italic: true,
             marked_color: "cc2200".to_string(),
@@ -1815,6 +1863,8 @@ mod tests {
             parsed.hidden_toolbar_buttons,
             vec![ToolbarButton::Help, ToolbarButton::Split]
         );
+        // 沒有命令的按鈕不保存；其餘順序與特殊字元不變。
+        assert_eq!(parsed.toolbar_commands, cfg.toolbar_commands[..2]);
         assert!(parsed.font_italic);
         assert_eq!(parsed.row_density, RowDensity::Comfortable);
         assert_eq!(parsed.marked_color, "cc2200");
