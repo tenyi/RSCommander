@@ -6,6 +6,7 @@ pub mod checksum;
 mod clipboard_linux;
 pub mod compare;
 pub mod config;
+pub mod duplicates;
 pub mod entry;
 pub mod fonts;
 pub mod format;

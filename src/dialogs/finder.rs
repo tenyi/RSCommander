@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Align, Align2, Layout, RichText, TextStyle, Vec2};
 
 use crate::app::{Outcome, error_red, resolve_typed_path, text_gray};
-use crate::core::format::{display_path, format_size};
+use crate::core::duplicates::{find_duplicates, reclaimable_bytes};
+use crate::core::format::{display_path, format_size, format_size_short};
 use crate::core::search::{
     AgeUnit, AttrFilter, AttrState, SearchMatch, SearchProgress, SearchQuery, SearchResult,
     SizeUnit, compile_regex, is_match_all_mask, parse_date_range, search_files,
@@ -82,6 +83,9 @@ pub(crate) struct FinderDialog {
     pub(crate) contains: String,
     pub(crate) mask_regex: bool,
     pub(crate) contains_regex: bool,
+    pub(crate) duplicates: bool,
+    /// 目前結果中讀不到內容的檔案數。
+    pub(crate) unreadable: u64,
     pub(crate) case_sensitive: bool,
     pub(crate) include_subdirs: bool,
     pub(crate) advanced: FinderAdvanced,
@@ -253,6 +257,7 @@ fn start_finder_search(ctx: &egui::Context, dialog: &mut FinderDialog) {
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_worker = cancel.clone();
+    let duplicates = dialog.duplicates;
     let ctx_worker = ctx.clone();
     dialog.running = Some(FinderRunning {
         receiver: rx,
@@ -276,8 +281,12 @@ fn start_finder_search(ctx: &egui::Context, dialog: &mut FinderDialog) {
                 repaint.request_repaint();
             }
         };
-        let result =
-            search_files(&query, &cancel_worker, &mut callback).map_err(|err| err.to_string());
+        let search = if duplicates {
+            find_duplicates
+        } else {
+            search_files
+        };
+        let result = search(&query, &cancel_worker, &mut callback).map_err(|err| err.to_string());
         let _ = tx.send(FinderEvent::Finished(result));
         ctx_worker.request_repaint();
     });
@@ -309,11 +318,12 @@ pub(crate) fn render_finder_dialog(ctx: &egui::Context, dialog: &mut FinderDialo
                 dialog.results = result.matches;
                 dialog.truncated = result.truncated;
                 dialog.cancelled = result.cancelled;
+                dialog.unreadable = result.unreadable;
                 dialog.stats = SearchProgress {
                     dirs_scanned: result.dirs_scanned,
                     files_scanned: result.files_scanned,
                     matches: dialog.results.len() as u64,
-                    current_dir: String::new(),
+                    ..SearchProgress::default()
                 };
                 dialog.selected = if dialog.results.is_empty() {
                     None
@@ -434,6 +444,11 @@ pub(crate) fn render_finder_dialog(ctx: &egui::Context, dialog: &mut FinderDialo
                                     ui,
                                     &mut dialog.include_subdirs,
                                     tr!("Include subfolders"),
+                                );
+                                skin::checkbox(
+                                    ui,
+                                    &mut dialog.duplicates,
+                                    tr!("Find duplicate files (same content)"),
                                 );
                             });
                             ui.end_row();
@@ -606,12 +621,20 @@ pub(crate) fn render_finder_dialog(ctx: &egui::Context, dialog: &mut FinderDialo
             if dialog.running.is_some() {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(tr!(
-                        "Searching: {} folder(s), {} file(s), {} match(es)",
-                        dialog.stats.dirs_scanned,
-                        dialog.stats.files_scanned,
-                        dialog.stats.matches
-                    ));
+                    if dialog.stats.compare_total > 0 {
+                        ui.label(tr!(
+                            "Comparing contents: {} / {}",
+                            format_size_short(dialog.stats.compared),
+                            format_size_short(dialog.stats.compare_total)
+                        ));
+                    } else {
+                        ui.label(tr!(
+                            "Searching: {} folder(s), {} file(s), {} match(es)",
+                            dialog.stats.dirs_scanned,
+                            dialog.stats.files_scanned,
+                            dialog.stats.matches
+                        ));
+                    }
                 });
                 if !dialog.stats.current_dir.is_empty() {
                     ui.add(
@@ -624,15 +647,31 @@ pub(crate) fn render_finder_dialog(ctx: &egui::Context, dialog: &mut FinderDialo
                     );
                 }
             } else if dialog.finished && dialog.error.is_none() {
-                ui.label(tr!(
-                    "Found {} match(es){}",
-                    dialog.results.len(),
-                    if dialog.truncated {
-                        tr!(" (result limit reached)")
-                    } else {
-                        ""
-                    }
-                ));
+                // 依實際結果判斷，搜尋後切換選項不影響已有的結果。
+                if let Some(groups) = dialog.results.last().and_then(|m| m.group) {
+                    ui.label(tr!(
+                        "Found {} duplicate group(s), {} file(s), up to {} can be freed",
+                        groups,
+                        dialog.results.len(),
+                        format_size_short(reclaimable_bytes(&dialog.results))
+                    ));
+                } else {
+                    ui.label(tr!(
+                        "Found {} match(es){}",
+                        dialog.results.len(),
+                        if dialog.truncated {
+                            tr!(" (result limit reached)")
+                        } else {
+                            ""
+                        }
+                    ));
+                }
+                if dialog.unreadable > 0 {
+                    ui.colored_label(
+                        error_red(),
+                        tr!("{} file(s) could not be read.", dialog.unreadable),
+                    );
+                }
                 if dialog.cancelled {
                     ui.colored_label(error_red(), tr!("Search cancelled - partial results."));
                 }
@@ -668,7 +707,15 @@ pub(crate) fn render_finder_dialog(ctx: &egui::Context, dialog: &mut FinderDialo
                                 item.line_preview.as_deref().unwrap_or("")
                             )
                         } else {
-                            format!("{}  ({})", display_path(&item.path), format_size(item.size))
+                            let text = format!(
+                                "{}  ({})",
+                                display_path(&item.path),
+                                format_size(item.size)
+                            );
+                            match item.group {
+                                Some(group) => format!("#{group}  {text}"),
+                                None => text,
+                            }
                         };
                         let response =
                             skin::selectable_row(ui, dialog.selected == Some(idx), &label);
