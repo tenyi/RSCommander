@@ -81,8 +81,8 @@ A **Rust** dual-pane file manager (clean-room implementation; supports Windows, 
 
 ### Menu bar and system tray (cross-platform native menus)
 
-- **Unified menu tree (`src/menu.rs`)**: six top-level menus (File / Edit / View / Select / Tools / Options) covering all 85 commands, sharing the same `Command` set and i18n strings with the toolbar and shortcuts.
-- **In-window menu bar (Linux / Windows)**: drawn with the egui `MenuBar`, shows shortcut hints, automatically disables commands that need a selection depending on pane state, and checks the current view mode.
+- **Unified menu tree (`src/menu.rs`)**: six top-level menus (File / Edit / View / Select / Tools / Options) covering all 94 commands, sharing the same `Command` set and i18n strings with the toolbar and shortcuts.
+- **In-window menu bar (Linux / Windows)**: drawn with the egui `MenuBar`, shows shortcut hints, runs commands on the item under the cursor when nothing is selected, and checks the current view mode.
 - **macOS native menu bar**: `muda` builds an `NSMenu` attached to `NSApp`, so the system menu bar appears at the top of the screen (with the Apple application menu, ⌘, for Settings and ⌘Q to quit). All other shortcuts are still handled by egui, which prevents AppKit from swallowing keys and breaking copy / paste in text fields.
 - **Linux global menu (D-Bus, experimental)**: exports `com.canonical.dbusmenu` (`/MenuBar`), `org.gtk.Menus` (`/org/rscommander/MenuBar`) and `org.gtk.Actions` (`/org/rscommander`) on the session bus as `org.rscommander.RSCommander`; menu clicks return to the main loop to run the existing commands.
   - **X11 (including XWayland)**: registers with the desktop environment automatically at startup by writing window properties (`_KDE_NET_WM_APPMENU_*` for KDE, `_GTK_*` read by the GNOME global menu extension) and calling `com.canonical.AppMenu.Registrar.RegisterWindow`. The desktop needs a component that supports global menus (such as KDE's "Global Menu" widget or a GNOME AppMenu extension).
@@ -201,7 +201,7 @@ src/
   settings_ui.rs    macOS-style seven-tab settings UI and AppPrefs
   context_menu.rs   context menus for file rows, path bar, tab bar and empty areas
   keymap.rs         Command enum, Total Commander / macOS shortcut schemes and overrides
-  menu.rs           unified menu tree (six top-level menus covering all 85 commands) and compact tray menu
+  menu.rs           unified menu tree (six top-level menus covering all 94 commands) and compact tray menu
   menubar.rs        in-window menu bar (egui MenuBar; Linux / Windows)
   menu_macos.rs     macOS native menu bar (muda NSMenu, with ⌘Q quit and ⌘, Settings)
   menu_dbus.rs      Linux global menu export (dbusmenu + org.gtk.Menus / org.gtk.Actions) and AppMenu registration
