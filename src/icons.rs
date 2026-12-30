@@ -27,6 +27,8 @@ pub enum Icon {
     Drive,
     LinkBadge,
     // 工具列 / 功能鍵列
+    Back,
+    Forward,
     Help,
     Settings,
     Filter,
@@ -63,7 +65,7 @@ pub enum Icon {
 }
 
 impl Icon {
-    pub const ALL: [Icon; 48] = [
+    pub const ALL: [Icon; 50] = [
         Icon::Parent,
         Icon::Folder,
         Icon::File,
@@ -79,6 +81,8 @@ impl Icon {
         Icon::Executable,
         Icon::Drive,
         Icon::LinkBadge,
+        Icon::Back,
+        Icon::Forward,
         Icon::Help,
         Icon::Settings,
         Icon::Filter,
@@ -633,7 +637,9 @@ pub fn render_icon(icon: Icon, size: usize) -> Canvas {
         Icon::Folder => draw_folder(&mut c),
         Icon::Drive => draw_drive(&mut c),
         Icon::LinkBadge => draw_link_badge(&mut c),
-        Icon::Help
+        Icon::Back
+        | Icon::Forward
+        | Icon::Help
         | Icon::Settings
         | Icon::Filter
         | Icon::SelectMask
@@ -1254,6 +1260,27 @@ fn check_row(c: &mut Canvas, y: f32, checked: bool) {
 
 fn draw_tool_icon(c: &mut Canvas, icon: Icon) {
     match icon {
+        Icon::Back | Icon::Forward => {
+            glossy_ball(c, 32.0, 32.0, 27.0, 0x86CBFF, 0x145DC2, 0x0B3F86);
+            // 箭頭以向左為準，「下一頁」左右鏡射。
+            let arrow = |x: f32, y: f32| {
+                let x = if icon == Icon::Forward { 64.0 - x } else { x };
+                polygon(
+                    x,
+                    y,
+                    &[
+                        (13.0, 32.0),
+                        (30.0, 17.0),
+                        (30.0, 26.5),
+                        (49.0, 26.5),
+                        (49.0, 37.5),
+                        (30.0, 37.5),
+                        (30.0, 47.0),
+                    ],
+                ) - 0.5
+            };
+            c.fill(arrow, |_, _| WHITE);
+        }
         Icon::Help => {
             glossy_ball(c, 32.0, 32.0, 27.0, 0x86CBFF, 0x145DC2, 0x0B3F86);
             let arc =

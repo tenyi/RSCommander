@@ -122,6 +122,7 @@ pub(crate) struct AppPrefs {
     pub(crate) show_command_line: bool,
     pub(crate) show_function_bar: bool,
     pub(crate) hide_single_tab: bool,
+    pub(crate) show_tab_close: bool,
     pub(crate) hidden_toolbar_buttons: Vec<ToolbarButton>,
     pub(crate) toolbar_commands: Vec<ToolbarCommand>,
     pub(crate) name_colors: Vec<NameColor>,
@@ -200,6 +201,7 @@ impl AppPrefs {
             show_command_line: cfg.show_command_line,
             show_function_bar: cfg.show_function_bar,
             hide_single_tab: cfg.hide_single_tab,
+            show_tab_close: cfg.show_tab_close,
             hidden_toolbar_buttons: cfg.hidden_toolbar_buttons.clone(),
             toolbar_commands: cfg.toolbar_commands.clone(),
             name_colors: cfg.name_colors.clone(),
@@ -633,6 +635,7 @@ fn restore_tab_defaults(dialog: &mut SettingsDialog) {
             dialog.settings.prefs.show_command_line = def.show_command_line;
             dialog.settings.prefs.show_function_bar = def.show_function_bar;
             dialog.settings.prefs.hide_single_tab = def.hide_single_tab;
+            dialog.settings.prefs.show_tab_close = def.show_tab_close;
             dialog.settings.prefs.hidden_toolbar_buttons = def.hidden_toolbar_buttons;
             dialog.clear_history = false;
         }
@@ -1086,7 +1089,11 @@ fn render_settings_general_tab(
             settings_checkbox_row(ui, &mut prefs.show_tray_icon, tr!("Show tray icon"));
             settings_row_separator(ui, palette);
         }
-        settings_checkbox_row(ui, &mut prefs.show_drive_bar, tr!("Show drive buttons"));
+        settings_checkbox_row(
+            ui,
+            &mut prefs.show_drive_bar,
+            tr!("Show a button for every drive (off: drop-down)"),
+        );
         settings_row_separator(ui, palette);
         settings_checkbox_row(
             ui,
@@ -1100,6 +1107,12 @@ fn render_settings_general_tab(
             ui,
             &mut prefs.hide_single_tab,
             tr!("Hide tab bar when only one tab is open"),
+        );
+        settings_row_separator(ui, palette);
+        settings_checkbox_row(
+            ui,
+            &mut prefs.show_tab_close,
+            tr!("Show close button on tabs"),
         );
     });
 
@@ -1127,6 +1140,8 @@ fn render_settings_general_tab(
 
 fn toolbar_button_label(btn: ToolbarButton) -> &'static str {
     match btn {
+        ToolbarButton::Back => tr!("Back"),
+        ToolbarButton::Forward => tr!("Forward"),
         ToolbarButton::Help => tr!("Help"),
         ToolbarButton::Settings => tr!("Settings"),
         ToolbarButton::Filter => tr!("Filter"),
@@ -2424,10 +2439,11 @@ mod tests {
                 show_toolbar: false,
                 show_menubar: false,
                 show_tray_icon: false,
-                show_drive_bar: false,
+                show_drive_bar: true,
                 show_command_line: false,
                 show_function_bar: false,
                 hide_single_tab: true,
+                show_tab_close: true,
                 hidden_toolbar_buttons: vec![ToolbarButton::Help],
                 toolbar_commands: vec![ToolbarCommand::default()],
                 dirs_sort_by_name: !AppPrefs::default().dirs_sort_by_name,
