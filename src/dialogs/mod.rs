@@ -3,7 +3,6 @@
 pub(crate) mod archive;
 pub(crate) mod attrs;
 pub(crate) mod checksum;
-pub(crate) mod compare;
 pub(crate) mod differences;
 pub(crate) mod file_ops;
 pub(crate) mod finder;

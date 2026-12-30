@@ -67,6 +67,10 @@ roxmltree = "0.21"
 msoffice-crypto = { version = "0.1.1", features = ["legacy-binary"] }
 # 內建編輯器的語法上色；只用內建的語法與配色，不讀取外部定義檔。
 syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "default-themes", "regex-onig"] }
+# 比對視窗的逐行與行內差異。
+similar = "3.3"
+# 比對視窗的系統選檔對話框；Linux 走 xdg-desktop-portal，不連結 GTK。
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "wayland"] }
 # 線上檢查更新用輕量級 HTTP 用戶端（隨 `update-check` feature 開關）。
 ureq = { version = "3", default-features = false, features = ["rustls"], optional = true }
 

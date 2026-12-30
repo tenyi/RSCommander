@@ -68,7 +68,12 @@ A **Rust** dual-pane file manager (clean-room implementation; supports Windows, 
 - **Find Files (`Alt+F7`)**: name masks, content search (both accept regular expressions), advanced conditions (date range / not older than / file size limits / attribute filters), background cancel, **Feed to listbox** to send results to a panel list, and viewing results directly in a standalone Lister window.
 - **Duplicate files**: tick "Find duplicate files" in Find Files to group files by size and SHA-256 content; send the groups to a panel list and handle them yourself. Empty files and hard links are left out, and nothing is deleted automatically.
 - **Custom toolbar buttons**: add external commands in "Settings > Tools & Viewer" with `%1` (file under the cursor), `%s` (selected items), `%d` (current folder) and `%t` (folder of the other pane). Programs are started directly, without a shell.
-- **Compare by content (`Alt+C`)**: full support for four selection pairing rules, side-by-side line diff with difference navigation, line-ending / encoding difference notices, and the offset of the first binary difference. Whitespace can be ignored, and files inside archives can be compared.
+- **Compare by content (`Alt+C`)**: full support for four selection pairing rules; files inside archives can be compared read-only. Opens in its own window, also available as `rscommander --compare <left> <right>`:
+  - **Differences**: changed text within a line is shown in red, `F8` / `F7` jump to the next / previous difference, and the current row is repeated at the bottom with both sides stacked. Side-by-side or one-above-the-other layout, with adjustable font and size.
+  - **Options**: match case, ignore repeated spaces (a run of spaces counts as one; leading and trailing spaces do not count), ignore frequently occurring lines (blank lines, lone brackets and the like are not used to line up the files; different content is still a difference). Options are kept in `rscommander-compare.ini`.
+  - **Editing**: edit mode, copy a difference to either side, undo, find, and choose the encoding of each side. Saving follows the same rules as the built-in editor and keeps the encoding and line endings.
+  - **Binary**: byte-by-byte hex comparison with no size limit; used automatically for files that are not text.
+  - **Using an external tool instead**: clear "Compare files with the built-in compare tool" in Settings > Tools & Viewer, then pick an installed tool such as WinMerge, Beyond Compare, DiffMerge, KDiff3 or Meld, or enter a command (`%1` = left file, `%2` = right file).
 - **Synchronize directories (`Alt+S`)**: background scan and execution (subfolders and content comparison supported), action cycling and mtime preservation. One-sided empty folders can be created or deleted, and deletions go to the Recycle Bin / Trash by default.
 - **Compare file lists (`Shift+F2`)**, **with subfolders (`Alt+Shift+F2`, scans in the background and marks folders that differ)** and **Mark newer, hide same (`Ctrl+Shift+F2`)**.
 - **SHA-256 / MD5 checksum files (`Ctrl+Shift+H` / `Alt+Shift+H`)**: create a single file or one per file (recursive folders); verify GNU / BSD checksum files with an error-filtered report.
@@ -187,7 +192,7 @@ src/
   app.rs            egui dual-pane UI, view modes and thumbnail cache, dialogs, background jobs, directory hotlist, in-place rename
   panel.rs          tab and panel state (archive browsing, history, scroll / cursor memory, compare and search result lists)
   lister.rs         standalone Lister / Quick View windows (text search, Hex, image thumbnails and Markdown preview)
-  editor/           built-in editor (`--edit`): text buffer, file I/O, syntax highlighting, find and replace
+  editor/           built-in editor (`--edit`) and compare window (`--compare`): text buffer, file I/O, syntax highlighting, find and replace
   docview/          PDF, spreadsheet, Word / PowerPoint document preview (background loading)
   transfer_queue.rs background job queue (FIFO, pause / resume, reorder, cancel, retry, history)
   viewer.rs         safe file reading, line index, Unicode-safe search and Hex loading
@@ -239,7 +244,7 @@ src/
 - Find Files does not search inside archives and does not follow symlinks. Content regular expressions match line by line, never across lines.
 - A compressed tar has no index: viewing (F3) a file inside a large one decodes from the start. This runs in the background and the viewer shows a loading message until it finishes.
 - When verifying after a copy, the operating system may return cached data, so not every disk write error can be detected.
-- Compare by content: text line diff is capped at 4 MiB; comparisons involving an archive entry are limited to 64 MiB per file. Compare file lists checks only size and modification time and skips symlinks; with subfolders it marks whole folders, so review the conflict list when copying. Synchronize directories skips symlinks, and deletion is permanent with no undo when the Recycle Bin / Trash option is off.
+- Compare by content: text comparison is limited to 100 MB per file (larger files are compared as binary) and archive entries to 64 MiB; binary mode has no find or editing. Compare file lists checks only size and modification time and skips symlinks; with subfolders it marks whole folders, so review the conflict list when copying. Synchronize directories skips symlinks, and deletion is permanent with no undo when the Recycle Bin / Trash option is off.
 - The HTML view is for reading only: it does not reproduce the page design, run scripts or load images and other external resources, and only web and mail links open, in the default browser or mail program (the same applies to the Markdown view); relative paths, in-page anchors and `file:` links are not supported. For the full page, use "Open in browser" in the F3 viewer.
 - The built-in editor has no Save As or word wrap, searches cannot span lines, and files are limited to 100 MB. Lines over 2 KB are not highlighted. It has been tried by hand on macOS only so far.
 - Not yet implemented: importing other `wincmd.ini` settings (only the directory hotlist is supported, via Directory Hotlist > Manage). WLX / WCX / WFX / WDX plugins and native shell icons are not supported.

@@ -1,6 +1,7 @@
 //! 文字內容、游標、選取與復原紀錄；不依賴 UI。
 
 use std::ops::Range;
+use std::time::Instant;
 
 /// 游標位置；`col` 是行內的位元組位置，一定落在字元邊界。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -35,6 +36,8 @@ struct Edit {
     before: Selection,
     after: Selection,
     typing: bool,
+    /// 編輯的時間；比對視窗據此決定先復原哪一側。
+    at: Instant,
     /// 套用前與套用後的內容編號，用來判斷是否與存檔時相同。
     serial_before: u64,
     serial_after: u64,
@@ -76,6 +79,11 @@ impl Buffer {
 
     pub(crate) fn is_modified(&self) -> bool {
         self.serial != self.saved_serial
+    }
+
+    /// 內容編號；內容改變時不同，復原後回到原編號。
+    pub(crate) fn serial(&self) -> u64 {
+        self.serial
     }
 
     pub(crate) fn mark_saved(&mut self) {
@@ -156,6 +164,7 @@ impl Buffer {
         {
             last.new.push_str(&new);
             last.after = self.sel;
+            last.at = Instant::now();
             last.serial_after = self.next_serial;
             self.serial = self.next_serial;
             self.next_serial += 1;
@@ -164,6 +173,7 @@ impl Buffer {
         self.undo.push(Edit {
             start: range.start,
             typing: typing && new != "\n",
+            at: Instant::now(),
             old,
             new,
             before,
@@ -232,6 +242,38 @@ impl Buffer {
         self.serial = edit.serial_after;
         self.undo.push(edit);
         true
+    }
+
+    /// 下一筆可復原與可重做的編輯發生的時間。
+    pub(crate) fn undo_redo_times(&self) -> (Option<Instant>, Option<Instant>) {
+        let at = |list: &[Edit]| list.last().map(|edit| edit.at);
+        (at(&self.undo), at(&self.redo))
+    }
+
+    /// 以單一編輯把 `range` 內的行換成 `lines`；空範圍表示插在該行之前。
+    pub(crate) fn replace_lines(&mut self, range: Range<usize>, lines: &[String]) {
+        let Range { start, end } = range;
+        let total = self.lines.len();
+        let eol = |line: usize| Pos::new(line, self.lines[line].len());
+        let text = lines.join("\n");
+        let (range, text) = if start < end && !lines.is_empty() {
+            (Pos::new(start, 0)..eol(end - 1), text)
+        } else if start == end {
+            if lines.is_empty() {
+                return;
+            } else if start < total {
+                (Pos::new(start, 0)..Pos::new(start, 0), text + "\n")
+            } else {
+                (self.end()..self.end(), format!("\n{text}"))
+            }
+        } else if end < total {
+            (Pos::new(start, 0)..Pos::new(end, 0), text)
+        } else if start > 0 {
+            (eol(start - 1)..eol(end - 1), text)
+        } else {
+            (Pos::default()..self.end(), text)
+        };
+        self.replace(range, &text);
     }
 
     pub(crate) fn can_undo(&self) -> bool {
@@ -474,6 +516,28 @@ mod tests {
 
     fn at(line: usize, col: usize) -> Pos {
         Pos::new(line, col)
+    }
+
+    #[test]
+    fn replace_lines_handles_insert_delete_and_file_ends() {
+        let check = |range: Range<usize>, new: &[&str], expected: &str| {
+            let mut buffer = Buffer::new("a\nb\nc");
+            let new: Vec<String> = new.iter().map(|s| s.to_string()).collect();
+            buffer.replace_lines(range, &new);
+            assert_eq!(buffer.text("\n"), expected);
+            if expected != "a\nb\nc" {
+                assert!(buffer.undo() && !buffer.can_undo());
+                assert_eq!(buffer.text("\n"), "a\nb\nc");
+            }
+        };
+        check(1..2, &["x", "y"], "a\nx\ny\nc");
+        check(0..0, &["x"], "x\na\nb\nc");
+        check(3..3, &["x", ""], "a\nb\nc\nx\n");
+        check(1..2, &[], "a\nc");
+        check(1..3, &[], "a");
+        check(0..3, &[], "");
+        check(1..1, &[], "a\nb\nc");
+        check(1..2, &[""], "a\n\nc");
     }
 
     #[test]
