@@ -160,6 +160,8 @@ pub(crate) struct AppPrefs {
     // --- Tools & Viewer ---
     pub(crate) builtin_editor: bool,
     pub(crate) external_editor: String,
+    pub(crate) builtin_compare: bool,
+    pub(crate) external_compare: String,
     pub(crate) external_terminal: String,
     pub(crate) viewer_word_wrap: bool,
     pub(crate) viewer_font_size: f32,
@@ -237,6 +239,8 @@ impl AppPrefs {
             left_click_clears_selection: cfg.left_click_clears_selection,
             builtin_editor: cfg.builtin_editor,
             external_editor: cfg.external_editor.clone(),
+            builtin_compare: cfg.builtin_compare,
+            external_compare: cfg.external_compare.clone(),
             external_terminal: cfg.external_terminal.clone(),
             viewer_word_wrap: cfg.viewer_word_wrap,
             viewer_font_size: cfg.viewer_font_size,
@@ -688,6 +692,8 @@ fn restore_tab_defaults(dialog: &mut SettingsDialog) {
         SettingsTab::Tools => {
             dialog.settings.prefs.builtin_editor = def.builtin_editor;
             dialog.settings.prefs.external_editor = def.external_editor;
+            dialog.settings.prefs.builtin_compare = def.builtin_compare;
+            dialog.settings.prefs.external_compare = def.external_compare;
             dialog.settings.prefs.toolbar_commands = def.toolbar_commands;
             dialog.settings.prefs.external_terminal = def.external_terminal;
             dialog.settings.prefs.viewer_word_wrap = def.viewer_word_wrap;
@@ -1874,6 +1880,43 @@ fn render_settings_tools_tab(
             });
         });
         settings_row_separator(ui, palette);
+        settings_checkbox_row(
+            ui,
+            &mut prefs.builtin_compare,
+            tr!("Compare files with the built-in compare tool"),
+        );
+        settings_row_separator(ui, palette);
+        ui.add_enabled_ui(!prefs.builtin_compare, |ui| {
+            let command = &mut prefs.external_compare;
+            settings_row(ui, tr!("External compare tool:"), |ui| {
+                let selected = if command.trim().is_empty() {
+                    tr!("(not set)")
+                } else {
+                    platform::compare_tool_name(command).unwrap_or(tr!("(custom command)"))
+                };
+                egui::ComboBox::from_id_salt("settings_compare_tool")
+                    .width(240.0)
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        let tools = platform::installed_compare_tools();
+                        if tools.is_empty() {
+                            ui.label(tr!("No known compare tool found. Enter its command below."));
+                        }
+                        for (name, preset) in tools {
+                            ui.selectable_value(command, preset, name);
+                        }
+                    });
+            });
+            settings_row(ui, tr!("Compare command:"), |ui| {
+                skin::field(
+                    ui,
+                    egui::TextEdit::singleline(command)
+                        .desired_width(240.0)
+                        .hint_text(tr!("%1 = left file, %2 = right file")),
+                );
+            });
+        });
+        settings_row_separator(ui, palette);
         settings_row(ui, tr!("Default terminal:"), |ui| {
             let command = &mut prefs.external_terminal;
             let selected = if command.trim().is_empty() {
@@ -2485,6 +2528,8 @@ mod tests {
                 left_click_clears_selection: true,
                 builtin_editor: false,
                 external_editor: "editor".to_string(),
+                builtin_compare: false,
+                external_compare: "compare".to_string(),
                 external_terminal: "terminal".to_string(),
                 viewer_word_wrap: true,
                 viewer_font_size: 17.0,

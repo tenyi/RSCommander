@@ -7,7 +7,15 @@ use rscommander::core::config::Config;
 
 fn main() -> eframe::Result {
     let mut args = std::env::args_os().skip(1);
-    if args.next().is_some_and(|arg| arg == "--edit") {
+    let mode = args.next();
+    if mode.as_ref().is_some_and(|arg| arg == "--compare") {
+        let (Some(left), Some(right)) = (args.next(), args.next()) else {
+            eprintln!("usage: rscommander --compare <left file> <right file>");
+            std::process::exit(2);
+        };
+        return rscommander::editor::run_compare(left.as_ref(), right.as_ref());
+    }
+    if mode.is_some_and(|arg| arg == "--edit") {
         let Some(path) = args.next() else {
             eprintln!("usage: rscommander --edit <file>");
             std::process::exit(2);

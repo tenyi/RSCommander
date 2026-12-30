@@ -790,6 +790,10 @@ pub struct Config {
     pub builtin_editor: bool,
     /// 自訂外部編輯器命令列（空字串＝系統預設，可用 `%1` 代表檔案路徑）。
     pub external_editor: String,
+    /// Compare by content 使用內建比對視窗；關閉時改用 `external_compare`。
+    pub builtin_compare: bool,
+    /// 外部比對工具命令列（`%1` 代表左側檔案、`%2` 代表右側檔案）。
+    pub external_compare: String,
     /// 自訂外部終端機命令列（空字串＝系統預設，可用 `%d` 代表目錄路徑）。
     pub external_terminal: String,
     /// F3 檢視器與 Quick View 是否預設自動換行。
@@ -922,6 +926,8 @@ impl Default for Config {
             left_click_clears_selection: false,
             builtin_editor: true,
             external_editor: String::new(),
+            builtin_compare: true,
+            external_compare: String::new(),
             external_terminal: String::new(),
             viewer_word_wrap: false,
             viewer_font_size: 0.0,
@@ -1224,6 +1230,8 @@ impl Config {
                 "right_click_select" => cfg.right_click_select = flag,
                 "left_click_clears_selection" => cfg.left_click_clears_selection = flag,
                 "builtin_editor" => builtin_editor = Some(flag),
+                "builtin_compare" => cfg.builtin_compare = flag,
+                "external_compare" => cfg.external_compare = value.trim().to_string(),
                 "external_editor" => cfg.external_editor = value.trim().to_string(),
                 "external_terminal" => cfg.external_terminal = value.trim().to_string(),
                 "viewer_word_wrap" => cfg.viewer_word_wrap = flag,
@@ -1571,6 +1579,11 @@ impl Config {
             "external_editor={}\n",
             encode_value(self.external_editor.trim())
         ));
+        bool_line(&mut out, "builtin_compare", self.builtin_compare);
+        out.push_str(&format!(
+            "external_compare={}\n",
+            encode_value(self.external_compare.trim())
+        ));
         out.push_str(&format!(
             "external_terminal={}\n",
             encode_value(self.external_terminal.trim())
@@ -1913,6 +1926,8 @@ mod tests {
             left_click_clears_selection: true,
             builtin_editor: true,
             external_editor: "code -g \"%1\"".to_string(),
+            builtin_compare: false,
+            external_compare: "meld \"%1\" \"%2\"".to_string(),
             external_terminal: "open -a iTerm \"%d\"".to_string(),
             viewer_word_wrap: true,
             viewer_font_size: 15.0,
@@ -2005,6 +2020,9 @@ mod tests {
         assert!(parsed.right_click_select);
         assert!(parsed.left_click_clears_selection);
         assert_eq!(parsed.external_editor, "code -g \"%1\"");
+        assert!(!parsed.builtin_compare);
+        assert_eq!(parsed.external_compare, "meld \"%1\" \"%2\"");
+        assert!(Config::parse("").builtin_compare);
         assert!(parsed.builtin_editor);
         assert!(!Config::parse("external_editor=vim\n").builtin_editor);
         assert!(Config::parse("external_editor=\n").builtin_editor);

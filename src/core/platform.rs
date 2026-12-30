@@ -1542,6 +1542,153 @@ pub fn edit_file_with(path: &Path, custom_cmd: &str) -> std::io::Result<()> {
     spawn_detached(std::process::Command::new(prog).args(&args))
 }
 
+/// 用內建比對視窗比對兩個檔案，與內建編輯器一樣在另一個行程執行。
+pub fn compare_files_builtin(left: &Path, right: &Path) -> std::io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let mut command = std::process::Command::new(exe);
+    spawn_detached(command.arg("--compare").arg(left).arg(right))
+}
+
+/// 用外部工具比對兩個檔案；直接啟動程式而不經過 shell。
+pub fn compare_files_with(left: &Path, right: &Path, command: &str) -> std::io::Result<()> {
+    let args = compare_args(left, right, command).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            tr!("Set the compare command in Settings > Tools & Viewer first."),
+        )
+    })?;
+    spawn_detached(std::process::Command::new(&args[0]).args(&args[1..]))
+}
+
+/// 拆開命令列並代入 `%1`（左）與 `%2`（右）；都沒寫時附加在最後。沒有命令時回傳 `None`。
+fn compare_args(left: &Path, right: &Path, command: &str) -> Option<Vec<OsString>> {
+    let command = command.trim();
+    // 直接貼上含空白的程式路徑時不必加引號。
+    let tokens = if Path::new(command).is_file() {
+        vec![command.to_string()]
+    } else {
+        split_command_tokens(command)
+    };
+    tokens.first().filter(|program| !program.is_empty())?;
+    let mut replaced = false;
+    let mut args = Vec::with_capacity(tokens.len() + 2);
+    for token in &tokens {
+        let mut arg = OsString::new();
+        let mut rest = token.as_str();
+        // 只代入一次，檔名中的 `%1` 不會再被解讀。
+        while let Some(at) = rest.find("%1").into_iter().chain(rest.find("%2")).min() {
+            arg.push(&rest[..at]);
+            arg.push(if rest[at..].starts_with("%1") {
+                left
+            } else {
+                right
+            });
+            rest = &rest[at + 2..];
+            replaced = true;
+        }
+        arg.push(rest);
+        args.push(arg);
+    }
+    if !replaced {
+        args.extend([left, right].map(|path| path.as_os_str().to_owned()));
+    }
+    Some(args)
+}
+
+/// 設定畫面可選的常見比對工具：（名稱, 執行檔, 檔案之前的參數）。
+///
+/// Windows 的執行檔是相對於 Program Files 的路徑。
+#[cfg(windows)]
+const KNOWN_COMPARE_TOOLS: &[(&str, &str, &str)] = &[
+    ("WinMerge", r"WinMerge\WinMergeU.exe", ""),
+    ("Beyond Compare 5", r"Beyond Compare 5\BCompare.exe", ""),
+    ("Beyond Compare 4", r"Beyond Compare 4\BCompare.exe", ""),
+    ("DiffMerge", r"SourceGear\Common\DiffMerge\sgdm.exe", ""),
+    ("KDiff3", r"KDiff3\bin\kdiff3.exe", ""),
+    ("KDiff3", r"KDiff3\kdiff3.exe", ""),
+    ("Meld", r"Meld\Meld.exe", ""),
+    ("P4Merge", r"Perforce\p4merge.exe", ""),
+    (
+        "Visual Studio Code",
+        r"Microsoft VS Code\Code.exe",
+        "--diff ",
+    ),
+];
+#[cfg(target_os = "macos")]
+const KNOWN_COMPARE_TOOLS: &[(&str, &str, &str)] = &[
+    ("FileMerge", "/usr/bin/opendiff", ""),
+    (
+        "Beyond Compare",
+        "/Applications/Beyond Compare.app/Contents/MacOS/bcomp",
+        "",
+    ),
+    (
+        "DiffMerge",
+        "/Applications/DiffMerge.app/Contents/MacOS/DiffMerge",
+        "",
+    ),
+    (
+        "KDiff3",
+        "/Applications/kdiff3.app/Contents/MacOS/kdiff3",
+        "",
+    ),
+    ("Meld", "/Applications/Meld.app/Contents/MacOS/Meld", ""),
+    (
+        "Visual Studio Code",
+        "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code",
+        "--diff ",
+    ),
+];
+#[cfg(not(any(windows, target_os = "macos")))]
+const KNOWN_COMPARE_TOOLS: &[(&str, &str, &str)] = &[
+    ("Meld", "meld", ""),
+    ("KDiff3", "kdiff3", ""),
+    ("Kompare", "kompare", ""),
+    ("Beyond Compare", "bcompare", ""),
+    ("DiffMerge", "diffmerge", ""),
+    ("Visual Studio Code", "code", "--diff "),
+];
+
+/// 這台電腦已安裝的常見比對工具：（名稱, 命令列）。
+pub fn installed_compare_tools() -> Vec<(&'static str, String)> {
+    KNOWN_COMPARE_TOOLS
+        .iter()
+        .filter_map(|&(name, program, options)| {
+            let path = compare_tool_path(program)?;
+            let command = format!(r#""{}" {options}"%1" "%2""#, path.display());
+            Some((name, command))
+        })
+        .collect()
+}
+
+/// 命令列對應的常見比對工具名稱；自訂命令回傳 `None`。
+pub fn compare_tool_name(command: &str) -> Option<&'static str> {
+    KNOWN_COMPARE_TOOLS
+        .iter()
+        .find(|(_, program, options)| {
+            command
+                .trim()
+                .ends_with(&format!(r#"{program}" {options}"%1" "%2""#))
+        })
+        .map(|&(name, _, _)| name)
+}
+
+#[cfg(windows)]
+fn compare_tool_path(program: &str) -> Option<PathBuf> {
+    let user = std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("Programs"));
+    ["ProgramFiles", "ProgramFiles(x86)"]
+        .into_iter()
+        .filter_map(|name| std::env::var_os(name).map(PathBuf::from))
+        .chain(user)
+        .map(|dir| dir.join(program))
+        .find(|path| path.is_file())
+}
+
+#[cfg(not(windows))]
+fn compare_tool_path(program: &str) -> Option<PathBuf> {
+    super::archive_ext::resolve_executable(program)
+}
+
 /// 以自訂命令列或系統預設終端機在指定目錄開啟；`custom_cmd` 支援 `%d` 代表目標目錄路徑。
 pub fn open_terminal_with(dir: &Path, custom_cmd: &str) -> std::io::Result<()> {
     let trimmed = custom_cmd.trim();
@@ -2850,6 +2997,38 @@ mod tests {
         assert_eq!(std::fs::read(&copied).unwrap(), b"content");
         assert!(!dir.join("hacked").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compare_args_substitutes_both_files_once() {
+        let (left, right) = (Path::new("a %2 b.txt"), Path::new("c&d.txt"));
+        let args = |command: &str| compare_args(left, right, command);
+        let expect = |list: &[&str]| Some(list.iter().map(OsString::from).collect::<Vec<_>>());
+        assert_eq!(args("meld"), expect(&["meld", "a %2 b.txt", "c&d.txt"]));
+        assert_eq!(
+            args(r#""my tool" /r:"%2" --l=%1 100%"#),
+            expect(&["my tool", "/r:c&d.txt", "--l=a %2 b.txt", "100%"])
+        );
+        assert_eq!(args("  "), None);
+        assert_eq!(args("\"\""), None);
+        // 含空白的程式路徑可以不加引號。
+        let dir = std::env::temp_dir().join(format!("rsc compare {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tool = dir.join("tool.exe");
+        std::fs::write(&tool, "").unwrap();
+        assert_eq!(args(tool.to_str().unwrap()).unwrap()[0], tool.as_os_str());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(compare_files_with(left, right, "").is_err());
+        assert!(compare_files_with(left, right, "rscommander-no-such-program").is_err());
+    }
+
+    #[test]
+    fn compare_presets_are_recognized_by_name() {
+        for (name, program, options) in KNOWN_COMPARE_TOOLS {
+            let command = format!(r#""{program}" {options}"%1" "%2""#);
+            assert_eq!(compare_tool_name(&command), Some(*name));
+        }
+        assert_eq!(compare_tool_name("mytool"), None);
     }
 
     #[test]

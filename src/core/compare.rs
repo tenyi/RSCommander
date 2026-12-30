@@ -1,83 +1,33 @@
-//! Compare two files by content: byte equality, text line diff and binary /
-//! large-file summaries. Pure filesystem code shared by the UI compare dialog.
+//! 比對兩個檔案的內容（逐行、行內與二進位差異），以及比對兩個資料夾的檔案清單。
+//! 不依賴 UI。
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Read};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
+
+use similar::{Algorithm, DiffOp, capture_diff_slices_deadline};
 
 use super::archive::read_archive_entry;
 use super::sync::MTIME_TOLERANCE;
 
-/// Files up to this size are loaded for a line-oriented text diff.
-pub const MAX_DIFF_BYTES: u64 = 4 * 1024 * 1024;
-/// 封存檔內項目需整個載入記憶體才能比較，超過此大小（任一側）即拒絕。
+/// 封存檔內項目需整個載入記憶體才能比較，超過此大小即拒絕。
 const MAX_ARCHIVE_COMPARE_BYTES: u64 = 64 * 1024 * 1024;
-/// Cap on the LCS table size when running the full alignment; larger inputs
-/// use a simple line-by-line fallback.
-const MAX_LCS_CELLS: usize = 4_000_000;
 const COMPARE_CHUNK: usize = 64 * 1024;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RowKind {
-    Equal,
-    Changed,
-    LeftOnly,
-    RightOnly,
-}
-
-#[derive(Clone, Debug)]
-pub struct DiffRow {
-    /// 1-based line number on the left side.
-    pub left_no: Option<usize>,
-    /// 1-based line number on the right side.
-    pub right_no: Option<usize>,
-    pub left: String,
-    pub right: String,
-    pub kind: RowKind,
-}
-
-#[derive(Clone, Debug)]
-pub enum CompareKind {
-    Identical,
-    Text {
-        left_encoding: String,
-        right_encoding: String,
-        rows: Vec<DiffRow>,
-        /// Number of unequal rows (Changed + LeftOnly + RightOnly).
-        diff_count: usize,
-        /// True when all lines match and only BOM/line endings (or ignored whitespace) differ.
-        format_only: bool,
-        left_line_count: usize,
-        right_line_count: usize,
-    },
-    Binary {
-        first_diff_offset: Option<u64>,
-        left_size: u64,
-        right_size: u64,
-    },
-    TooLarge {
-        left_size: u64,
-        right_size: u64,
-    },
-}
-
-#[derive(Clone, Debug)]
-pub struct CompareResult {
-    pub left_size: u64,
-    pub right_size: u64,
-    pub kind: CompareKind,
-}
-
-impl CompareResult {
-    pub fn is_identical(&self) -> bool {
-        matches!(self.kind, CompareKind::Identical)
-    }
-}
+/// 逐行比對的時間上限；超過後改用較粗略但仍正確的結果。
+const LINE_DIFF_TIME: Duration = Duration::from_millis(500);
+/// 超過這個字元數的行只標出頭尾相同部分以外的範圍。
+const MAX_INLINE_CHARS: usize = 2000;
+/// 二進位比對每列的位元組數。
+pub const HEX_ROW: u64 = 16;
+/// 二進位比對最多記錄的差異區塊數。
+const MAX_BINARY_BLOCKS: usize = 100_000;
 
 /// Compare by content 的一側來源：磁碟檔案或封存檔內的項目。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,175 +36,360 @@ pub enum CompareSource {
     ArchiveEntry { archive: PathBuf, inner: String },
 }
 
-impl CompareSource {
-    fn load(&self) -> io::Result<Vec<u8>> {
-        let (bytes, truncated) = match self {
-            CompareSource::File(path) => {
-                let bytes = read_at_most(path, MAX_ARCHIVE_COMPARE_BYTES + 1)?;
-                let truncated = bytes.len() as u64 > MAX_ARCHIVE_COMPARE_BYTES;
-                (bytes, truncated)
-            }
-            CompareSource::ArchiveEntry { archive, inner } => {
-                let data = read_archive_entry(archive, inner, Some(MAX_ARCHIVE_COMPARE_BYTES))?;
-                (data.bytes, data.truncated)
-            }
+/// 比對封存檔內項目時解出的唯讀暫存檔；捨棄時一併刪除。
+#[derive(Default)]
+pub struct CompareTemp {
+    dirs: Vec<PathBuf>,
+}
+
+impl CompareTemp {
+    /// 取得可直接開啟的檔案路徑；封存檔內的項目會先解到暫存資料夾。
+    pub fn local_path(&mut self, source: &CompareSource) -> io::Result<PathBuf> {
+        let (archive, inner) = match source {
+            CompareSource::File(path) => return Ok(path.clone()),
+            CompareSource::ArchiveEntry { archive, inner } => (archive, inner),
         };
-        if truncated {
+        let data = read_archive_entry(archive, inner, Some(MAX_ARCHIVE_COMPARE_BYTES))?;
+        if data.truncated {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 tr!(
-                    "File is too large to compare with an archive entry (limit: {} MiB).",
+                    "The file inside the archive is too large to compare (limit: {} MiB).",
                     MAX_ARCHIVE_COMPARE_BYTES / (1024 * 1024)
                 ),
             ));
         }
-        Ok(bytes)
+        let dir = self.new_dir()?;
+        let path = dir.join(temp_name(inner));
+        std::fs::write(&path, &data.bytes)?;
+        // 改了也不會寫回封存檔，所以設成唯讀，避免誤以為已存檔。
+        let mut permissions = std::fs::metadata(&path)?.permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions)?;
+        Ok(path)
+    }
+
+    fn new_dir(&mut self) -> io::Result<PathBuf> {
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        let mut number = self.dirs.len();
+        loop {
+            let name = format!("rscommander-compare-{}-{number}", std::process::id());
+            let dir = std::env::temp_dir().join(name);
+            match builder.create(&dir) {
+                Ok(()) => {
+                    self.dirs.push(dir.clone());
+                    return Ok(dir);
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => number += 1,
+                Err(err) => return Err(err),
+            }
+        }
     }
 }
 
-/// 比較兩個來源；兩側都是磁碟檔案時沿用串流比較，不受封存項目大小上限限制。
-pub fn compare_sources(
-    left: &CompareSource,
-    right: &CompareSource,
-    ignore_whitespace: bool,
-) -> io::Result<CompareResult> {
-    if let (CompareSource::File(left), CompareSource::File(right)) = (left, right) {
-        return compare_files(left, right, ignore_whitespace);
-    }
-    let left_bytes = left.load()?;
-    let right_bytes = right.load()?;
-    let left_size = left_bytes.len() as u64;
-    let right_size = right_bytes.len() as u64;
-    if left_size <= MAX_DIFF_BYTES && right_size <= MAX_DIFF_BYTES {
-        return Ok(compare_bytes(
-            &left_bytes,
-            &right_bytes,
-            left_size,
-            right_size,
-            ignore_whitespace,
-        ));
-    }
-    Ok(CompareResult {
-        left_size,
-        right_size,
-        kind: if left_bytes == right_bytes {
-            CompareKind::Identical
-        } else {
-            CompareKind::TooLarge {
-                left_size,
-                right_size,
+impl Drop for CompareTemp {
+    fn drop(&mut self) {
+        for dir in &self.dirs {
+            // Windows 不能刪除唯讀檔。
+            #[cfg(windows)]
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                if let Ok(meta) = entry.metadata() {
+                    let mut permissions = meta.permissions();
+                    #[allow(clippy::permissions_set_readonly_false)] // 只在 Windows 編譯
+                    permissions.set_readonly(false);
+                    let _ = std::fs::set_permissions(entry.path(), permissions);
+                }
             }
-        },
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// 暫存檔沿用原檔名，外部工具才能依副檔名判斷類型；不能當檔名的字元換成底線。
+fn temp_name(inner: &str) -> String {
+    let name: String = inner
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .map(|c| {
+            if c.is_control() || r#"<>:"|?*"#.contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if name.trim_matches(['.', ' ']).is_empty() {
+        "entry".to_string()
+    } else {
+        name
+    }
+}
+
+/// 文字比對選項。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextOptions {
+    pub match_case: bool,
+    /// 連續空白視為一個，行首與行尾的空白不計。
+    pub ignore_spaces: bool,
+    /// 對齊時不以重複出現的行（空行、單獨的括號等）當依據；內容不同的行仍算差異。
+    pub ignore_frequent: bool,
+}
+
+impl Default for TextOptions {
+    fn default() -> Self {
+        Self {
+            match_case: true,
+            ignore_spaces: false,
+            ignore_frequent: false,
+        }
+    }
+}
+
+/// 一段連續的差異。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Block {
+    pub rows: Range<usize>,
+    /// 左右兩側的行範圍；空範圍的起點是另一側內容應插入的位置。
+    pub lines: [Range<usize>; 2],
+}
+
+/// 逐行比對結果；陣列索引 0 為左、1 為右。
+#[derive(Clone, Debug, Default)]
+pub struct TextDiff {
+    /// 每一列對應的行；`None` 表示該側沒有對應的行。
+    pub lines: [Vec<Option<usize>>; 2],
+    /// 每一行所在的列。
+    pub row_of: [Vec<usize>; 2],
+    pub equal: Vec<bool>,
+    pub blocks: Vec<Block>,
+}
+
+impl TextDiff {
+    pub fn block_at(&self, row: usize) -> Option<usize> {
+        let index = self.blocks.partition_point(|b| b.rows.end <= row);
+        (self.blocks.get(index)?.rows.start <= row).then_some(index)
+    }
+
+    fn push(&mut self, left: Option<usize>, right: Option<usize>, equal: bool) {
+        for (side, line) in [left, right].into_iter().enumerate() {
+            if line.is_some() {
+                self.row_of[side].push(self.equal.len());
+            }
+            self.lines[side].push(line);
+        }
+        self.equal.push(equal);
+    }
+}
+
+fn line_key(line: &str, options: TextOptions) -> Cow<'_, str> {
+    let mut key = Cow::Borrowed(line);
+    if options.ignore_spaces {
+        key = Cow::Owned(line.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
+    if !options.match_case {
+        key = Cow::Owned(key.to_lowercase());
+    }
+    key
+}
+
+pub fn diff_lines(left: &[String], right: &[String], options: TextOptions) -> TextDiff {
+    let keys = |lines: &'_ [String]| -> Vec<String> {
+        lines
+            .iter()
+            .map(|line| line_key(line, options).into_owned())
+            .collect()
+    };
+    let algorithm = if options.ignore_frequent {
+        // 優先以少見的行對齊。
+        Algorithm::Histogram
+    } else {
+        Algorithm::Myers
+    };
+    let deadline = Some(Instant::now() + LINE_DIFF_TIME);
+    let ops = if options.match_case && !options.ignore_spaces {
+        capture_diff_slices_deadline(algorithm, left, right, deadline)
+    } else {
+        capture_diff_slices_deadline(algorithm, &keys(left), &keys(right), deadline)
+    };
+    let mut diff = TextDiff::default();
+    for op in ops {
+        let (old, new) = (op.old_range(), op.new_range());
+        let start = diff.equal.len();
+        if matches!(op, DiffOp::Equal { .. }) {
+            for (l, r) in old.zip(new) {
+                diff.push(Some(l), Some(r), true);
+            }
+            continue;
+        }
+        for k in 0..old.len().max(new.len()) {
+            diff.push(old.clone().nth(k), new.clone().nth(k), false);
+        }
+        let end = diff.equal.len();
+        match diff.blocks.last_mut() {
+            Some(last) if last.rows.end == start => {
+                last.rows.end = end;
+                last.lines[0].end = old.end;
+                last.lines[1].end = new.end;
+            }
+            _ => diff.blocks.push(Block {
+                rows: start..end,
+                lines: [old, new],
+            }),
+        }
+    }
+    diff
+}
+
+/// 一對不同的行中，左右各自不同的位元組範圍。
+pub fn diff_chars(left: &str, right: &str, options: TextOptions) -> [Vec<Range<usize>>; 2] {
+    let fold = |c: char| {
+        if options.match_case {
+            c
+        } else {
+            c.to_lowercase().next().unwrap_or(c)
+        }
+    };
+    let texts = [left, right];
+    let chars = texts.map(|text| text.chars().map(fold).collect::<Vec<char>>());
+    let [a, b] = &chars;
+    let head = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let tail = a[head..]
+        .iter()
+        .rev()
+        .zip(b[head..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let middle = [head..a.len() - tail, head..b.len() - tail];
+    let mut marks: [Vec<Range<usize>>; 2] = Default::default();
+    if middle.iter().all(|m| m.len() <= MAX_INLINE_CHARS) {
+        let (x, y) = (&a[middle[0].clone()], &b[middle[1].clone()]);
+        let ops = capture_diff_slices_deadline(Algorithm::Myers, x, y, None);
+        let same: usize = ops
+            .iter()
+            .filter(|op| matches!(op, DiffOp::Equal { .. }))
+            .map(|op| op.old_range().len())
+            .sum();
+        // 幾乎沒有共同字元時逐字標示只會變成雜訊，整段標示較清楚。
+        if same * 3 >= x.len().min(y.len()) {
+            for op in ops.iter().filter(|op| !matches!(op, DiffOp::Equal { .. })) {
+                for (side, range) in [op.old_range(), op.new_range()].into_iter().enumerate() {
+                    if range.is_empty() {
+                        continue;
+                    }
+                    let range = head + range.start..head + range.end;
+                    match marks[side].last_mut() {
+                        // 只隔一個字元的差異連成一段。
+                        Some(last) if range.start <= last.end + 1 => last.end = range.end,
+                        _ => marks[side].push(range),
+                    }
+                }
+            }
+        }
+    }
+    if marks.iter().all(Vec::is_empty) {
+        for (side, range) in middle.into_iter().enumerate() {
+            if !range.is_empty() {
+                marks[side].push(range);
+            }
+        }
+    }
+    if options.ignore_spaces {
+        let trimmed = [0, 1].map(|side: usize| -> Vec<Range<usize>> {
+            marks[side]
+                .iter()
+                .filter_map(|mark| {
+                    let solid = |i: &usize| !chars[side][*i].is_whitespace();
+                    let start = mark.clone().find(solid)?;
+                    Some(start..mark.clone().rfind(solid)? + 1)
+                })
+                .collect()
+        });
+        // 差異只在空白的有無（例如 `ab` 與 `a b`）時仍要標出來。
+        if trimmed.iter().any(|list| !list.is_empty()) {
+            marks = trimmed;
+        }
+    }
+    let mut side = 0;
+    marks.map(|list| {
+        let offsets: Vec<usize> = texts[side]
+            .char_indices()
+            .map(|(byte, _)| byte)
+            .chain([texts[side].len()])
+            .collect();
+        side += 1;
+        list.into_iter()
+            .map(|m| offsets[m.start]..offsets[m.end])
+            .collect()
     })
 }
 
-/// Compare two regular files by content.
-pub fn compare_files(
-    left: &Path,
-    right: &Path,
-    ignore_whitespace: bool,
-) -> io::Result<CompareResult> {
-    let left_meta = std::fs::metadata(left)?;
-    let right_meta = std::fs::metadata(right)?;
-    if !left_meta.is_file() || !right_meta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            tr!("Compare by content requires two files."),
-        ));
-    }
-    let left_size = left_meta.len();
-    let right_size = right_meta.len();
+/// 二進位比對的進度與結果。
+#[derive(Debug, Default)]
+pub struct BinaryScan {
+    /// 連續不同的列（每列 `HEX_ROW` 個位元組）。
+    pub blocks: Vec<Range<u64>>,
+    pub scanned: u64,
+    pub done: bool,
+    /// 差異太多，後面的沒有記錄。
+    pub truncated: bool,
+    pub error: Option<String>,
+}
 
-    if left_size <= MAX_DIFF_BYTES && right_size <= MAX_DIFF_BYTES {
-        // 大小可能在檢查後改變：讀取時仍以上限截斷，避免無上限配置。
-        let left_bytes = read_at_most(left, MAX_DIFF_BYTES)?;
-        let right_bytes = read_at_most(right, MAX_DIFF_BYTES)?;
-        return Ok(compare_bytes(
-            &left_bytes,
-            &right_bytes,
-            left_size,
-            right_size,
-            ignore_whitespace,
-        ));
-    }
-
-    // Large files: stream both to detect equality and the first difference.
-    let identical = compare_large_files(left, right)?;
-    if identical {
-        Ok(CompareResult {
-            left_size,
-            right_size,
-            kind: CompareKind::Identical,
-        })
-    } else {
-        Ok(CompareResult {
-            left_size,
-            right_size,
-            kind: CompareKind::TooLarge {
-                left_size,
-                right_size,
-            },
-        })
+impl BinaryScan {
+    fn add(&mut self, rows: Range<u64>) {
+        let full = self.blocks.len() >= MAX_BINARY_BLOCKS;
+        match self.blocks.last_mut() {
+            Some(last) if rows.start <= last.end => last.end = last.end.max(rows.end),
+            _ if full => self.truncated = true,
+            _ => self.blocks.push(rows),
+        }
     }
 }
 
-/// 比較已載入記憶體的內容：相同、逐行文字差異或二進位差異。
-fn compare_bytes(
-    left_bytes: &[u8],
-    right_bytes: &[u8],
-    left_size: u64,
-    right_size: u64,
-    ignore_whitespace: bool,
-) -> CompareResult {
-    let kind = if left_bytes == right_bytes {
-        CompareKind::Identical
-    } else if let (Some((left_text, left_encoding)), Some((right_text, right_encoding))) =
-        (decode_text(left_bytes), decode_text(right_bytes))
-    {
-        let left_lines = split_lines(&left_text);
-        let right_lines = split_lines(&right_text);
-        let (rows, diff_count) = build_diff_rows(&left_lines, &right_lines, ignore_whitespace);
-        CompareKind::Text {
-            left_encoding,
-            right_encoding,
-            rows,
-            diff_count,
-            format_only: diff_count == 0,
-            left_line_count: left_lines.len(),
-            right_line_count: right_lines.len(),
+/// 依位置逐位元組比對，邊掃描邊把結果放進 `scan`；`cancel` 為 `true` 時停止。
+pub fn scan_binary(left: &Path, right: &Path, scan: &Mutex<BinaryScan>, cancel: &AtomicBool) {
+    let result = (|| -> io::Result<()> {
+        let mut files = [File::open(left)?, File::open(right)?];
+        let sizes = [files[0].metadata()?.len(), files[1].metadata()?.len()];
+        let mut buffers = [vec![0u8; COMPARE_CHUNK], vec![0u8; COMPARE_CHUNK]];
+        let mut offset = 0u64;
+        while !cancel.load(AtomicOrdering::Relaxed) {
+            let mut read = [0; 2];
+            for side in 0..2 {
+                read[side] = read_chunk(&mut files[side], &mut buffers[side])?;
+            }
+            let common = read[0].min(read[1]);
+            let (a, b) = (&buffers[0][..common], &buffers[1][..common]);
+            let mut scan = scan.lock().unwrap();
+            if a != b {
+                let row = HEX_ROW as usize;
+                for (index, (x, y)) in a.chunks(row).zip(b.chunks(row)).enumerate() {
+                    if x != y {
+                        let at = offset / HEX_ROW + index as u64;
+                        scan.add(at..at + 1);
+                    }
+                }
+            }
+            offset += common as u64;
+            scan.scanned = offset;
+            if read[0] != read[1] {
+                let end = sizes[0].max(sizes[1]).max(offset + 1);
+                scan.add(offset / HEX_ROW..end.div_ceil(HEX_ROW));
+            }
+            if read[0] != read[1] || common < COMPARE_CHUNK {
+                break;
+            }
         }
-    } else {
-        CompareKind::Binary {
-            first_diff_offset: first_diff_offset(left_bytes, right_bytes),
-            left_size,
-            right_size,
-        }
-    };
-    CompareResult {
-        left_size,
-        right_size,
-        kind,
-    }
-}
-
-fn read_at_most(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    File::open(path)?.take(limit).read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
-fn first_diff_offset(a: &[u8], b: &[u8]) -> Option<u64> {
-    let common = a.len().min(b.len());
-    for idx in 0..common {
-        if a[idx] != b[idx] {
-            return Some(idx as u64);
-        }
-    }
-    if a.len() != b.len() {
-        Some(common as u64)
-    } else {
-        None
-    }
+        Ok(())
+    })();
+    let mut scan = scan.lock().unwrap();
+    scan.done = true;
+    scan.error = result.err().map(|err| err.to_string());
 }
 
 fn read_chunk(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
@@ -267,242 +402,6 @@ fn read_chunk(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
         total += n;
     }
     Ok(total)
-}
-
-fn compare_large_files(left: &Path, right: &Path) -> io::Result<bool> {
-    let mut left_file = File::open(left)?;
-    let mut right_file = File::open(right)?;
-    let mut left_buf = vec![0u8; COMPARE_CHUNK];
-    let mut right_buf = vec![0u8; COMPARE_CHUNK];
-    loop {
-        let left_n = read_chunk(&mut left_file, &mut left_buf)?;
-        let right_n = read_chunk(&mut right_file, &mut right_buf)?;
-        if left_n != right_n || left_buf[..left_n] != right_buf[..right_n] {
-            return Ok(false);
-        }
-        if left_n == 0 {
-            return Ok(true);
-        }
-    }
-}
-
-fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
-    let units: Vec<u16> = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| {
-            if little_endian {
-                u16::from_le_bytes([pair[0], pair[1]])
-            } else {
-                u16::from_be_bytes([pair[0], pair[1]])
-            }
-        })
-        .collect();
-    let mut text = String::from_utf16_lossy(&units);
-    if bytes.len() % 2 == 1 {
-        // 奇數長度的尾端位元組不能丟掉，否則差異會被忽略。
-        text.push(char::REPLACEMENT_CHARACTER);
-    }
-    text
-}
-
-/// Decode bytes that look like text. Returns `None` for binary data (a NUL
-/// byte in the first 8 KiB without a UTF-16 BOM).
-fn decode_text(bytes: &[u8]) -> Option<(String, String)> {
-    if bytes.is_empty() {
-        return Some((String::new(), "UTF-8".to_string()));
-    }
-    if bytes.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
-        // UTF-32 LE BOM：不當成 UTF-16 解碼，改以二進位比較。
-        return None;
-    }
-    if bytes.starts_with(&[0xFF, 0xFE]) {
-        return Some((decode_utf16(&bytes[2..], true), "UTF-16 LE".to_string()));
-    }
-    if bytes.starts_with(&[0xFE, 0xFF]) {
-        return Some((decode_utf16(&bytes[2..], false), "UTF-16 BE".to_string()));
-    }
-    let (body, encoding) = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        (&bytes[3..], "UTF-8 (BOM)")
-    } else {
-        (bytes, tr!("UTF-8 / ANSI (lossy)"))
-    };
-    let probe = &body[..body.len().min(8192)];
-    if probe.contains(&0) {
-        return None;
-    }
-    Some((
-        String::from_utf8_lossy(body).into_owned(),
-        encoding.to_string(),
-    ))
-}
-
-/// Split text into lines for side-by-side comparison. Line endings (`\r\n` vs
-/// `\n`) are normalised away; a trailing newline therefore creates a trailing
-/// empty line, which is shown as a difference when only one side has it.
-fn split_lines(text: &str) -> Vec<String> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-    text.split('\n')
-        .map(|line| line.strip_suffix('\r').unwrap_or(line).to_string())
-        .collect()
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Op {
-    Equal(usize, usize),
-    Delete(usize),
-    Insert(usize),
-}
-
-/// 逐行比對用的鍵值；忽略空白時移除行內所有空白字元，顯示仍使用原始內容。
-fn line_keys(lines: &[String], ignore_whitespace: bool) -> Vec<Cow<'_, str>> {
-    lines
-        .iter()
-        .map(|line| {
-            if ignore_whitespace {
-                Cow::Owned(line.split_whitespace().collect())
-            } else {
-                Cow::Borrowed(line.as_str())
-            }
-        })
-        .collect()
-}
-
-fn lcs_ops(left: &[Cow<'_, str>], right: &[Cow<'_, str>]) -> Option<Vec<Op>> {
-    let n = left.len();
-    let m = right.len();
-    if n.saturating_mul(m) > MAX_LCS_CELLS {
-        return None;
-    }
-    let width = m + 1;
-    let mut table = vec![0u32; (n + 1) * width];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            let value = if left[i] == right[j] {
-                table[(i + 1) * width + j + 1] + 1
-            } else {
-                table[(i + 1) * width + j].max(table[i * width + j + 1])
-            };
-            table[i * width + j] = value;
-        }
-    }
-    let mut ops = Vec::with_capacity(n + m);
-    let mut i = 0usize;
-    let mut j = 0usize;
-    while i < n && j < m {
-        if left[i] == right[j] {
-            ops.push(Op::Equal(i, j));
-            i += 1;
-            j += 1;
-        } else if table[(i + 1) * width + j] >= table[i * width + j + 1] {
-            ops.push(Op::Delete(i));
-            i += 1;
-        } else {
-            ops.push(Op::Insert(j));
-            j += 1;
-        }
-    }
-    while i < n {
-        ops.push(Op::Delete(i));
-        i += 1;
-    }
-    while j < m {
-        ops.push(Op::Insert(j));
-        j += 1;
-    }
-    Some(ops)
-}
-
-fn build_diff_rows(
-    left: &[String],
-    right: &[String],
-    ignore_whitespace: bool,
-) -> (Vec<DiffRow>, usize) {
-    let left_keys = line_keys(left, ignore_whitespace);
-    let right_keys = line_keys(right, ignore_whitespace);
-    let ops = match lcs_ops(&left_keys, &right_keys) {
-        Some(ops) => ops,
-        None => {
-            // Fallback for very large line counts: pair lines by index.
-            let mut ops = Vec::with_capacity(left.len().max(right.len()));
-            let common = left.len().min(right.len());
-            for i in 0..common {
-                if left_keys[i] == right_keys[i] {
-                    ops.push(Op::Equal(i, i));
-                } else {
-                    ops.push(Op::Delete(i));
-                    ops.push(Op::Insert(i));
-                }
-            }
-            for i in common..left.len() {
-                ops.push(Op::Delete(i));
-            }
-            for j in common..right.len() {
-                ops.push(Op::Insert(j));
-            }
-            ops
-        }
-    };
-    let mut rows = Vec::new();
-    let mut idx = 0usize;
-    while idx < ops.len() {
-        match ops[idx] {
-            Op::Equal(i, j) => {
-                rows.push(DiffRow {
-                    left_no: Some(i + 1),
-                    right_no: Some(j + 1),
-                    left: left[i].clone(),
-                    right: right[j].clone(),
-                    kind: RowKind::Equal,
-                });
-                idx += 1;
-            }
-            _ => {
-                let mut deletes: Vec<usize> = Vec::new();
-                let mut inserts: Vec<usize> = Vec::new();
-                while idx < ops.len() {
-                    match ops[idx] {
-                        Op::Equal(_, _) => break,
-                        Op::Delete(i) => deletes.push(i),
-                        Op::Insert(j) => inserts.push(j),
-                    }
-                    idx += 1;
-                }
-                let pair_count = deletes.len().max(inserts.len());
-                for k in 0..pair_count {
-                    match (deletes.get(k), inserts.get(k)) {
-                        (Some(&i), Some(&j)) => rows.push(DiffRow {
-                            left_no: Some(i + 1),
-                            right_no: Some(j + 1),
-                            left: left[i].clone(),
-                            right: right[j].clone(),
-                            kind: RowKind::Changed,
-                        }),
-                        (Some(&i), None) => rows.push(DiffRow {
-                            left_no: Some(i + 1),
-                            right_no: None,
-                            left: left[i].clone(),
-                            right: String::new(),
-                            kind: RowKind::LeftOnly,
-                        }),
-                        (None, Some(&j)) => rows.push(DiffRow {
-                            left_no: None,
-                            right_no: Some(j + 1),
-                            left: String::new(),
-                            right: right[j].clone(),
-                            kind: RowKind::RightOnly,
-                        }),
-                        (None, None) => unreachable!(),
-                    }
-                }
-            }
-        }
-    }
-    let diff_count = rows.iter().filter(|r| r.kind != RowKind::Equal).count();
-    (rows, diff_count)
 }
 
 /// 目錄中參與「Compare file lists」的檔案資訊（只用檔名、大小與修改時間）。
@@ -1011,181 +910,168 @@ mod tests {
         dir
     }
 
-    #[test]
-    fn identical_text_diff_and_line_endings() {
-        let root = temp_dir("text");
-        let a = root.join("a.txt");
-        let b = root.join("b.txt");
-
-        std::fs::write(&a, b"one\ntwo\nthree\n").unwrap();
-        std::fs::write(&b, b"one\ntwo\nthree\n").unwrap();
-        let same = compare_files(&a, &b, false).unwrap();
-        assert!(same.is_identical());
-
-        std::fs::write(&b, b"one\nTWO\nthree\nfour\n").unwrap();
-        let diff = compare_files(&a, &b, false).unwrap();
-        match &diff.kind {
-            CompareKind::Text {
-                rows, diff_count, ..
-            } => {
-                assert!(!diff.is_identical());
-                assert!(*diff_count >= 2);
-                assert!(
-                    rows.iter()
-                        .any(|row| row.kind == RowKind::Changed && row.right == "TWO")
-                );
-                assert!(
-                    rows.iter()
-                        .any(|row| row.kind == RowKind::RightOnly && row.right == "four")
-                );
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-
-        std::fs::write(&a, b"one\r\ntwo\r\n").unwrap();
-        std::fs::write(&b, b"one\ntwo\n").unwrap();
-        match compare_files(&a, &b, false).unwrap().kind {
-            CompareKind::Text {
-                format_only,
-                diff_count,
-                ..
-            } => {
-                assert!(format_only);
-                assert_eq!(diff_count, 0);
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-        let _ = std::fs::remove_dir_all(&root);
+    fn lines(text: &str) -> Vec<String> {
+        text.split('\n').map(str::to_string).collect()
     }
 
     #[test]
-    fn ignoring_whitespace_only_reports_real_changes() {
-        let root = temp_dir("whitespace");
-        let a = root.join("a.txt");
-        let b = root.join("b.txt");
-        std::fs::write(&a, b"if (x) {\n\treturn 1;\n}\n").unwrap();
-        std::fs::write(&b, b"if(x)  {\n    return 1; \n}\n").unwrap();
-        let diffs = |ignore| match compare_files(&a, &b, ignore).unwrap().kind {
-            CompareKind::Text {
-                diff_count, rows, ..
-            } => (diff_count, rows),
-            other => panic!("unexpected {other:?}"),
-        };
-        assert_eq!(diffs(false).0, 2);
-        let (count, rows) = diffs(true);
-        assert_eq!(count, 0);
-        // 顯示內容必須保留各側原始空白。
-        assert_eq!(rows[1].left, "\treturn 1;");
-        assert_eq!(rows[1].right, "    return 1; ");
-
-        std::fs::write(&b, b"if (x) {\n    return 2;\n}\n").unwrap();
-        assert_eq!(diffs(true).0, 1);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn compares_archive_entry_with_file_and_rejects_oversized() {
-        use std::io::Write;
-        let root = temp_dir("archive");
-        let zip_path = root.join("a.zip");
-        let mut writer = zip::ZipWriter::new(File::create(&zip_path).unwrap());
-        let opts = zip::write::SimpleFileOptions::default();
-        writer.start_file("sub/note.txt", opts).unwrap();
-        writer.write_all(b"one\ntwo\n").unwrap();
-        writer.finish().unwrap();
-        let entry = CompareSource::ArchiveEntry {
-            archive: zip_path,
-            inner: "sub/note.txt".to_string(),
-        };
-        let path = root.join("note.txt");
-        let file = CompareSource::File(path.clone());
-
-        std::fs::write(&path, b"one\ntwo\n").unwrap();
-        assert!(
-            compare_sources(&entry, &file, false)
-                .unwrap()
-                .is_identical()
+    fn diff_lines_aligns_rows_and_groups_blocks() {
+        let left = lines("alpha\nbeta\ngamma\ndelta\nend");
+        let right = lines("alpha\nBETA\nextra\ngamma\nend");
+        let diff = diff_lines(&left, &right, TextOptions::default());
+        assert_eq!(
+            diff.lines[0],
+            [Some(0), Some(1), None, Some(2), Some(3), Some(4)]
         );
-        std::fs::write(&path, b"one\nTWO\n").unwrap();
-        assert!(matches!(
-            compare_sources(&file, &entry, false).unwrap().kind,
-            CompareKind::Text { diff_count: 1, .. }
-        ));
-        // 稀疏檔：不實際寫入 64 MiB。
-        File::create(&path)
-            .unwrap()
-            .set_len(MAX_ARCHIVE_COMPARE_BYTES + 1)
+        assert_eq!(
+            diff.lines[1],
+            [Some(0), Some(1), Some(2), Some(3), None, Some(4)]
+        );
+        assert_eq!(diff.row_of[1], [0, 1, 2, 3, 5]);
+        let blocks: Vec<_> = diff.blocks.iter().map(|b| b.lines.clone()).collect();
+        assert_eq!(blocks, [[1..2, 1..3], [3..4, 4..4]]);
+        assert_eq!(diff.block_at(0), None);
+        assert_eq!(diff.block_at(2), Some(0));
+        assert_eq!(diff.block_at(4), Some(1));
+        assert_eq!(diff.block_at(5), None);
+    }
+
+    #[test]
+    fn options_control_what_counts_as_a_difference() {
+        let left = lines("  Alpha  one\nab\n");
+        let right = lines("alpha one\na b\n");
+        let count = |match_case, ignore_spaces| {
+            let options = TextOptions {
+                match_case,
+                ignore_spaces,
+                ..Default::default()
+            };
+            let diff = diff_lines(&left, &right, options);
+            diff.equal.iter().filter(|equal| !**equal).count()
+        };
+        assert_eq!(count(true, false), 2);
+        assert_eq!(count(true, true), 2);
+        // 空白的有無仍是差異，只忽略重複的空白。
+        assert_eq!(count(false, true), 1);
+    }
+
+    #[test]
+    fn ignoring_frequent_lines_never_hides_a_difference() {
+        let left = lines("{\n}\n\nfn a\n{\n}\n");
+        let right = lines("{\n}\n\nfn b\n{\n}\n\nfn a\n{\n}\n");
+        for ignore_frequent in [false, true] {
+            let options = TextOptions {
+                ignore_frequent,
+                ..Default::default()
+            };
+            let diff = diff_lines(&left, &right, options);
+            for (row, equal) in diff.equal.iter().enumerate() {
+                let pair = (
+                    diff.lines[0][row].map(|l| &left[l]),
+                    diff.lines[1][row].map(|r| &right[r]),
+                );
+                assert_eq!(*equal, pair.0 == pair.1, "{pair:?}");
+            }
+            assert_eq!(diff.row_of[0].len(), left.len());
+            assert_eq!(diff.row_of[1].len(), right.len());
+        }
+    }
+
+    #[test]
+    fn diff_chars_marks_changed_text_on_char_boundaries() {
+        let mark = |left: &str, right: &str, options| {
+            let [a, b] = diff_chars(left, right, options);
+            let pick = |text: &str, ranges: Vec<Range<usize>>| -> Vec<String> {
+                ranges.into_iter().map(|r| text[r].to_string()).collect()
+            };
+            (pick(left, a), pick(right, b))
+        };
+        let strict = TextOptions::default();
+        assert_eq!(
+            mark("<r>最早與最晚</r>", "<r></r>", strict),
+            (vec!["最早與最晚".to_string()], vec![])
+        );
+        let (a, b) = mark("used預產期9天", "used預產期60天", strict);
+        assert_eq!((a, b), (vec!["9".to_string()], vec!["60".to_string()]));
+        let loose = TextOptions {
+            match_case: false,
+            ignore_spaces: true,
+            ..strict
+        };
+        assert_eq!(
+            mark("  Value = 1", "value =  2", loose),
+            (vec!["1".to_string()], vec!["2".to_string()])
+        );
+        assert_eq!(mark("ab", "a b", loose).1, [" "]);
+        let long = "x".repeat(MAX_INLINE_CHARS * 2);
+        let (_, b) = mark("=", &format!("={long}"), strict);
+        assert_eq!(b, [long]);
+    }
+
+    #[test]
+    fn binary_scan_reports_rows_and_size_difference() {
+        let dir = temp_dir("binary");
+        let scan = |left: &[u8], right: &[u8]| {
+            std::fs::write(dir.join("l"), left).unwrap();
+            std::fs::write(dir.join("r"), right).unwrap();
+            let scan = Mutex::new(BinaryScan::default());
+            scan_binary(
+                &dir.join("l"),
+                &dir.join("r"),
+                &scan,
+                &AtomicBool::new(false),
+            );
+            let scan = scan.into_inner().unwrap();
+            assert!(scan.done && scan.error.is_none());
+            let rows = scan.blocks.iter().map(|b| (b.start, b.end));
+            rows.collect::<Vec<_>>()
+        };
+        let base = vec![7u8; COMPARE_CHUNK * 2 + 5];
+        assert!(scan(&base, &base).is_empty());
+        assert!(scan(b"", b"").is_empty());
+        let mut changed = base.clone();
+        changed[0] = 0;
+        changed[16] = 0;
+        changed[COMPARE_CHUNK + 40] = 0;
+        let far = COMPARE_CHUNK as u64 / HEX_ROW + 2;
+        assert_eq!(scan(&base, &changed), [(0, 2), (far, far + 1)]);
+        assert_eq!(scan(&[1; 16], &[1; 40]), [(1, 3)]);
+        assert_eq!(scan(&[1; 20], &[1; 21]), [(1, 2)]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn archive_entry_becomes_a_read_only_file_until_dropped() {
+        use std::io::Write;
+        let dir = temp_dir("archive_entry");
+        let archive = dir.join("bundle.zip");
+        let mut writer = zip::ZipWriter::new(File::create(&archive).unwrap());
+        writer
+            .start_file("sub/a.txt", zip::write::SimpleFileOptions::default())
             .unwrap();
-        assert!(compare_sources(&entry, &file, false).is_err());
-        let _ = std::fs::remove_dir_all(&root);
+        writer.write_all(b"alpha\n").unwrap();
+        writer.finish().unwrap();
+        let mut temp = CompareTemp::default();
+        let source = CompareSource::ArchiveEntry {
+            archive,
+            inner: "sub/a.txt".to_string(),
+        };
+        let first = temp.local_path(&source).unwrap();
+        let second = temp.local_path(&source).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(first.file_name().unwrap(), "a.txt");
+        assert_eq!(std::fs::read(&first).unwrap(), b"alpha\n");
+        assert!(std::fs::metadata(&first).unwrap().permissions().readonly());
+        let file = CompareSource::File(dir.join("x"));
+        assert_eq!(temp.local_path(&file).unwrap(), dir.join("x"));
+        drop(temp);
+        assert!(!first.parent().unwrap().exists());
+        assert!(!second.parent().unwrap().exists());
+        assert_eq!(temp_name("a/.."), "entry");
+        assert_eq!(temp_name("a/b:c?.txt"), "b_c_.txt");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[test]
-    fn binary_and_large_files_are_classified() {
-        let root = temp_dir("bin");
-        let a = root.join("a.bin");
-        let b = root.join("b.bin");
-        std::fs::write(&a, [0u8, 1, 2, 3, 4]).unwrap();
-        std::fs::write(&b, [0u8, 1, 9, 3, 4, 5]).unwrap();
-        match compare_files(&a, &b, false).unwrap().kind {
-            CompareKind::Binary {
-                first_diff_offset,
-                left_size,
-                right_size,
-            } => {
-                assert_eq!(first_diff_offset, Some(2));
-                assert_eq!(left_size, 5);
-                assert_eq!(right_size, 6);
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-
-        let big = (MAX_DIFF_BYTES + 16) as usize;
-        std::fs::write(&a, vec![1u8; big]).unwrap();
-        std::fs::write(&b, vec![1u8; big]).unwrap();
-        assert!(compare_files(&a, &b, false).unwrap().is_identical());
-        let mut changed = vec![1u8; big];
-        changed[big - 1] = 2;
-        std::fs::write(&b, changed).unwrap();
-        assert!(matches!(
-            compare_files(&a, &b, false).unwrap().kind,
-            CompareKind::TooLarge { .. }
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn decodes_utf16_text() {
-        let root = temp_dir("utf16");
-        let a = root.join("a.txt");
-        let b = root.join("b.txt");
-        let mut left = vec![0xFF, 0xFE];
-        for unit in "alpha\r\nbeta\r\n".encode_utf16() {
-            left.extend_from_slice(&unit.to_le_bytes());
-        }
-        let mut right = vec![0xFF, 0xFE];
-        for unit in "alpha\nbeta\n".encode_utf16() {
-            right.extend_from_slice(&unit.to_le_bytes());
-        }
-        std::fs::write(&a, left).unwrap();
-        std::fs::write(&b, right).unwrap();
-        match compare_files(&a, &b, false).unwrap().kind {
-            CompareKind::Text {
-                left_encoding,
-                right_encoding,
-                format_only,
-                ..
-            } => {
-                assert_eq!(left_encoding, "UTF-16 LE");
-                assert_eq!(right_encoding, "UTF-16 LE");
-                assert!(format_only);
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// 設定檔案修改時間（以 UNIX epoch 起的秒數表示）。
     fn set_modified(path: &Path, secs: u64) {
         let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
         file.set_times(
