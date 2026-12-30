@@ -442,9 +442,9 @@ fn render_path_bar(
                     .on_hover_text(format!("{} ({})", drive.root, drive.kind))
                     .clicked()
                 {
-                    actions.push(Action::NavigatePath {
+                    actions.push(Action::SwitchDrive {
                         panel: panel_idx,
-                        path: PathBuf::from(&drive.root),
+                        root: PathBuf::from(&drive.root),
                     });
                 }
             }

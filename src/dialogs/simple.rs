@@ -100,9 +100,9 @@ pub(crate) fn render_drives_dialog(ctx: &egui::Context, dialog: &mut DrivesDialo
                     .add(egui::Button::new(RichText::new(text).monospace()).frame(false))
                     .clicked()
                 {
-                    outcome = Outcome::Navigate {
+                    outcome = Outcome::SwitchDrive {
                         panel: dialog.panel,
-                        path: PathBuf::from(&drive.root),
+                        root: PathBuf::from(&drive.root),
                     };
                 }
             }
