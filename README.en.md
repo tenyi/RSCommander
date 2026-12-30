@@ -10,7 +10,7 @@ A **Rust** dual-pane file manager (clean-room implementation; supports Windows, 
 
 ### Core browsing and view modes
 - **Dual panes**: left / right panes, draggable divider, adjustable split ratio in Settings (20%–80%), highlighted active pane, `Tab` to switch.
-- **Directory browsing and Directory Hotlist**: drive buttons, path input (`Enter` to go, `Esc` to revert), up / back / forward history, `..` entry, refresh (`F2` / `Ctrl+R`), and the **Directory Hotlist (`Ctrl+D` / macOS `Cmd+B`, toolbar bookmark button or `*` in the path bar)** with live filtering, keyboard jumping, one-click add for the current pane or both panes, editing, sorting and persistence.
+- **Directory browsing and Directory Hotlist**: drive drop-down (or a button per drive, in Settings), path input (`Enter` to go, `Esc` to revert), up / back / forward history, `..` entry, refresh (`F2` / `Ctrl+R`), and the **Directory Hotlist (`Ctrl+D` / macOS `Cmd+B`, toolbar bookmark button or `*` in the path bar)** with live filtering, keyboard jumping, one-click add for the current pane or both panes, editing, sorting and persistence.
 - **Three panel view modes (switched and remembered per pane)**:
   - **Full (`Ctrl+F2`)**: customizable columns (visibility, order and width of Ext / Size / Date / Attr), drag header edges to resize, click a header to sort.
   - **Brief (`Ctrl+F1`)**: icon and file name only, maximizing list width.
@@ -18,7 +18,7 @@ A **Rust** dual-pane file manager (clean-room implementation; supports Windows, 
 - **Directory memory**: leaving a folder or switching tabs remembers the cursor item, the selection set and the exact scroll position, and restores them on return.
 - **Save / restore selection (`Alt+Shift+M` / `Alt+Shift+R`)**: remembers the selected names so they can be selected again in the same or another folder; not kept after the program exits.
 - **Selection and in-place rename**: `Insert` / `Space`, `Ctrl/Cmd` + click for non-contiguous selection, `Ctrl+A`, `+` / `-` by mask, `Alt+Plus` / `Alt+Minus` by same extension, context menu and the Total Commander right-click selection mode. **Slow double-click on a file name to rename in place** (files preselect the base name; can be toggled in Settings).
-- **Quick search / quick filter / tabs**: type a prefix to jump, `Ctrl+S` for a mask filter; `Ctrl+T` / `Ctrl+Shift+T` / `Ctrl+W` / `Ctrl+Tab` / `Ctrl+Up` for multi-tab management, plus a tab context menu. The close button is embedded in each tab, and middle-click closes a tab.
+- **Quick search / quick filter / tabs**: type a prefix to jump, `Ctrl+S` for a mask filter; `Ctrl+T` / `Ctrl+Shift+T` / `Ctrl+W` / `Ctrl+Tab` / `Ctrl+Up` for multi-tab management, plus a tab context menu. Middle-click closes a tab; the close button on tabs is hidden by default and can be enabled in Settings.
 
 ### Background file operations
 - **Background threads + progress window + cancel + quit confirmation**: copy, move, delete (including per-item progress and cancel for Recycle Bin / Trash), archive extract / pack, checksum create / verify, and split / merge all run in the background. If operations are still running when the window is closed, a confirmation prompt appears first.

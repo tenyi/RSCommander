@@ -190,6 +190,8 @@ impl ColumnKind {
 /// 頂部工具列可自訂顯示／隱藏的按鈕識別。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ToolbarButton {
+    Back,
+    Forward,
     Help,
     Settings,
     Filter,
@@ -210,7 +212,9 @@ pub enum ToolbarButton {
 }
 
 impl ToolbarButton {
-    pub const ALL: [ToolbarButton; 17] = [
+    pub const ALL: [ToolbarButton; 19] = [
+        ToolbarButton::Back,
+        ToolbarButton::Forward,
         ToolbarButton::Help,
         ToolbarButton::Settings,
         ToolbarButton::Filter,
@@ -232,6 +236,8 @@ impl ToolbarButton {
 
     pub fn code(self) -> &'static str {
         match self {
+            Self::Back => "back",
+            Self::Forward => "forward",
             Self::Help => "help",
             Self::Settings => "settings",
             Self::Filter => "filter",
@@ -688,7 +694,7 @@ pub struct Config {
     pub show_menubar: bool,
     /// 是否在系統匣（macOS 選單列圖示 / Linux 狀態列圖示）顯示圖示。
     pub show_tray_icon: bool,
-    /// 是否顯示各面板磁碟機列按鈕。
+    /// 各面板是否列出所有磁碟機按鈕；否則只顯示一顆下拉按鈕。
     pub show_drive_bar: bool,
     /// 是否顯示底部命令列。
     pub show_command_line: bool,
@@ -696,6 +702,8 @@ pub struct Config {
     pub show_function_bar: bool,
     /// 僅單一分頁時是否隱藏分頁列。
     pub hide_single_tab: bool,
+    /// 是否在分頁右側顯示 × 關閉鈕。
+    pub show_tab_close: bool,
     /// 檔案大小顯示格式。
     pub size_format: SizeFormat,
     /// 日期時間顯示格式。
@@ -864,10 +872,11 @@ impl Default for Config {
             show_toolbar: true,
             show_menubar: true,
             show_tray_icon: true,
-            show_drive_bar: true,
+            show_drive_bar: false,
             show_command_line: true,
             show_function_bar: true,
             hide_single_tab: false,
+            show_tab_close: false,
             size_format: SizeFormat::default(),
             date_format: DateFormat::default(),
             show_col_ext: true,
@@ -1125,6 +1134,7 @@ impl Config {
                 "show_command_line" => cfg.show_command_line = flag,
                 "show_function_bar" => cfg.show_function_bar = flag,
                 "hide_single_tab" => cfg.hide_single_tab = flag,
+                "show_tab_close" => cfg.show_tab_close = flag,
                 "size_format" => cfg.size_format = SizeFormat::from_code(&value),
                 "date_format" => cfg.date_format = DateFormat::from_code(&value),
                 "show_col_ext" => cfg.show_col_ext = flag,
@@ -1467,6 +1477,7 @@ impl Config {
         bool_line(&mut out, "show_command_line", self.show_command_line);
         bool_line(&mut out, "show_function_bar", self.show_function_bar);
         bool_line(&mut out, "hide_single_tab", self.hide_single_tab);
+        bool_line(&mut out, "show_tab_close", self.show_tab_close);
         out.push_str(&format!("size_format={}\n", self.size_format.code()));
         out.push_str(&format!("date_format={}\n", self.date_format.code()));
         bool_line(&mut out, "show_col_ext", self.show_col_ext);
@@ -1816,10 +1827,11 @@ mod tests {
             save_on_exit: false,
             command_history_limit: 120,
             show_toolbar: false,
-            show_drive_bar: false,
+            show_drive_bar: true,
             show_command_line: false,
             show_function_bar: false,
             hide_single_tab: true,
+            show_tab_close: true,
             size_format: SizeFormat::Auto,
             date_format: DateFormat::WithSeconds,
             show_col_ext: false,
@@ -1939,10 +1951,11 @@ mod tests {
         assert!(!parsed.save_on_exit);
         assert_eq!(parsed.command_history_limit, 120);
         assert!(!parsed.show_toolbar);
-        assert!(!parsed.show_drive_bar);
+        assert!(parsed.show_drive_bar);
         assert!(!parsed.show_command_line);
         assert!(!parsed.show_function_bar);
         assert!(parsed.hide_single_tab);
+        assert!(parsed.show_tab_close);
         assert_eq!(parsed.size_format, SizeFormat::Auto);
         assert_eq!(parsed.date_format, DateFormat::WithSeconds);
         assert!(!parsed.show_col_ext);

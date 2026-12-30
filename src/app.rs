@@ -1223,6 +1223,7 @@ impl App {
             show_command_line: self.prefs.show_command_line,
             show_function_bar: self.prefs.show_function_bar,
             hide_single_tab: self.prefs.hide_single_tab,
+            show_tab_close: self.prefs.show_tab_close,
             size_format: self.prefs.size_format,
             date_format: self.prefs.date_format,
             show_col_ext: self.prefs.show_col_ext,
@@ -6916,14 +6917,6 @@ impl App {
                 self.active = panel;
                 self.go_up_panel(panel);
             }
-            Action::Back { panel } => {
-                self.active = panel;
-                self.go_back_panel(panel);
-            }
-            Action::Forward { panel } => {
-                self.active = panel;
-                self.go_forward_panel(panel);
-            }
             Action::SwitchDrive { panel, root } => self.switch_drive(panel, &root),
             Action::OpenHotlist(panel) => {
                 self.start_hotlist(panel);
@@ -8238,7 +8231,10 @@ impl App {
         let mut clicked_command: Option<String> = None;
         let commands = self.effective_prefs().toolbar_commands.clone();
         // 封存檔、遠端與結果清單的項目沒有共同的本機資料夾。
-        let is_local = self.panels[self.active].active_tab().is_local_folder();
+        let active_tab = self.panels[self.active].active_tab();
+        let is_local = active_tab.is_local_folder();
+        let can_go_back = active_tab.can_go_back();
+        let can_go_forward = active_tab.can_go_forward();
         skin::with_toolbar_background(ui, 4.0, false, |ui| {
             let layout = Layout::left_to_right(Align::Min).with_main_wrap(true);
             ui.with_layout(layout, |ui| {
@@ -8255,11 +8251,25 @@ impl App {
                 // (設定識別, 圖示, 顯示文字, 無障礙標籤 / 提示, 分組編號)
                 let items = [
                     (
+                        ToolbarButton::Back,
+                        Icon::Back,
+                        tr!("Back"),
+                        keymap.hint(Command::Back),
+                        3u8,
+                    ),
+                    (
+                        ToolbarButton::Forward,
+                        Icon::Forward,
+                        tr!("Forward"),
+                        keymap.hint(Command::Forward),
+                        3,
+                    ),
+                    (
                         ToolbarButton::Help,
                         Icon::Help,
                         tr!("Help"),
                         keymap.hint(Command::Help),
-                        0u8,
+                        0,
                     ),
                     (
                         ToolbarButton::Settings,
@@ -8385,8 +8395,18 @@ impl App {
                         skin::separator(ui, 44.0);
                     }
                     prev_group = Some(group);
-                    if skin::tool_item(ui, icons, icon, label, &tip)
-                        .on_hover_text(tip)
+                    let enabled = match btn {
+                        ToolbarButton::Back => can_go_back,
+                        ToolbarButton::Forward => can_go_forward,
+                        _ => true,
+                    };
+                    // 直接 `add`：包在子 `Ui` 裡的按鈕放不下時不會換行。
+                    if ui
+                        .add_enabled(enabled, |ui: &mut egui::Ui| {
+                            skin::tool_item(ui, icons, icon, label, &tip)
+                        })
+                        .on_hover_text(&tip)
+                        .on_disabled_hover_text(&tip)
                         .clicked()
                     {
                         clicked = Some(icon);
@@ -8417,26 +8437,14 @@ impl App {
                         clicked_command = Some(command.to_string());
                     }
                 }
-                // 不使用巢狀 right_to_left layout：在換行 layout 中它會取得整塊剩餘高度，
-                // 視窗變窄時會把工具列撐滿。直接併入同一個換行流程。
-                // 不換行：放不下時整段移到下一列，避免文字逐字折行讓工具列逐幀長高。
-                // 壓縮檔與遠端目錄沒有剩餘空間資訊，此時不顯示。
-                if let Some(free) = self.panels[self.active].active_tab().free_bytes {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(tr!("{} free on active drive", format_size_short(free)))
-                                .small()
-                                .color(text_gray()),
-                        )
-                        .extend(),
-                    );
-                }
             });
         });
         if let Some(command) = clicked_command {
             self.run_toolbar_command(&command);
         }
         match clicked {
+            Some(Icon::Back) => self.go_back_panel(self.active),
+            Some(Icon::Forward) => self.go_forward_panel(self.active),
             Some(Icon::Help) => self.show_help(),
             Some(Icon::Settings) => self.start_settings(),
             Some(Icon::Filter) => self.start_quick_filter(),
@@ -9707,12 +9715,6 @@ enum Action {
         activate: bool,
     },
     GoUp {
-        panel: usize,
-    },
-    Back {
-        panel: usize,
-    },
-    Forward {
         panel: usize,
     },
     SwitchDrive {
@@ -12362,11 +12364,8 @@ mod tests {
 
         let mut harness = build_harness(&root, &left, &right);
         harness.step();
-        assert!(
-            harness
-                .query_by_label_contains("free on active drive")
-                .is_some()
-        );
+        // 兩個面板的狀態列都顯示剩餘空間。
+        assert_eq!(harness.query_all_by_label_contains(" free").count(), 2);
         {
             let tab = harness.state_mut().panels[LEFT].active_tab_mut();
             let idx = tab
@@ -12386,12 +12385,8 @@ mod tests {
             let names: Vec<&str> = tab.entries.iter().map(|e| e.name.as_str()).collect();
             assert_eq!(names, vec!["..", "folder"]);
         }
-        // 壓縮檔內沒有剩餘空間資訊，工具列不顯示該欄。
-        assert!(
-            harness
-                .query_by_label_contains("free on active drive")
-                .is_none()
-        );
+        // 壓縮檔內沒有剩餘空間資訊，只剩右面板顯示。
+        assert_eq!(harness.query_all_by_label_contains(" free").count(), 1);
         {
             let tab = harness.state_mut().panels[LEFT].active_tab_mut();
             let idx = tab.entries.iter().position(|e| e.name == "folder").unwrap();
@@ -13809,6 +13804,7 @@ mod tests {
     fn drive_bar_follows_mounted_volumes() {
         let root = temp_root("drivebar");
         let mut harness = build_harness(&root, &root, &root);
+        harness.state_mut().prefs.show_drive_bar = true;
         harness.step();
         let (tx, rx) = std::sync::mpsc::channel();
         harness.state_mut().drive_watcher = Some(rx);
@@ -13860,6 +13856,7 @@ mod tests {
             (&fake_root, &outside, &outside, &drive),
         ] {
             let mut harness = build_harness(&root, from, other);
+            harness.state_mut().prefs.show_drive_bar = true;
             harness.step();
             let (tx, rx) = mpsc::channel();
             harness.state_mut().drive_watcher = Some(rx);
@@ -17734,6 +17731,68 @@ mod tests {
     }
 
     #[test]
+    fn toolbar_back_and_forward_follow_active_panel() {
+        use egui_kittest::kittest::NodeT as _;
+
+        let root = temp_root("toolbar_history");
+        let left = root.join("lefttab");
+        let right = root.join("righttab");
+        let left_sub = left.join("sub");
+        let right_sub = right.join("sub");
+        std::fs::create_dir_all(&left_sub).unwrap();
+        std::fs::create_dir_all(&right_sub).unwrap();
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+
+        let back = harness.state().keymap.hint(Command::Back);
+        let forward = harness.state().keymap.hint(Command::Forward);
+        let path = |harness: &egui_kittest::Harness<'static, App>, panel: usize| {
+            harness.state().panels[panel].active_tab().path.clone()
+        };
+        let disabled = |harness: &egui_kittest::Harness<'static, App>, label: &str| {
+            harness
+                .get_by_role_and_label(egui::Role::Button, label)
+                .accesskit_node()
+                .is_disabled()
+        };
+        let click = |harness: &mut egui_kittest::Harness<'static, App>, label: &str| {
+            harness
+                .get_by_role_and_label(egui::Role::Button, label)
+                .click();
+            harness.step();
+            harness.step();
+        };
+
+        // 沒有歷程時兩顆都停用。
+        assert!(disabled(&harness, &back));
+        assert!(disabled(&harness, &forward));
+
+        // 只有右面板有歷程：啟用狀態與動作都跟著作用中面板。
+        harness.state_mut().navigate_panel(RIGHT, &right_sub);
+        harness.state_mut().active = LEFT;
+        harness.step();
+        assert!(disabled(&harness, &back));
+        harness.state_mut().active = RIGHT;
+        harness.step();
+        assert!(!disabled(&harness, &back));
+
+        harness.state_mut().navigate_panel(LEFT, &left_sub);
+        harness.state_mut().active = RIGHT;
+        harness.step();
+        click(&mut harness, &back);
+        assert_eq!(path(&harness, RIGHT), right);
+        assert_eq!(path(&harness, LEFT), left_sub);
+        assert!(disabled(&harness, &back));
+
+        click(&mut harness, &forward);
+        assert_eq!(path(&harness, RIGHT), right_sub);
+        assert!(disabled(&harness, &forward));
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn tab_inline_close_button_and_middle_click_close_tab() {
         let root = temp_root("tab_close");
         let left = root.join("lefttab");
@@ -17778,7 +17837,24 @@ mod tests {
         assert_eq!(tab_count(&harness), 2);
         assert_eq!(harness.state().panels[LEFT].active, 0);
 
-        // 點分頁內的 × 關閉該分頁。
+        // 預設不顯示 ×：點同一位置只切換分頁。
+        let rect = first_tab_rect(&harness);
+        click(
+            &mut harness,
+            egui::pos2(rect.right() - 16.0, rect.center().y),
+            egui::PointerButton::Primary,
+        );
+        assert_eq!(tab_count(&harness), 2);
+
+        // 不顯示 × 時中鍵仍可關閉。
+        click(&mut harness, rect.center(), egui::PointerButton::Middle);
+        assert_eq!(tab_count(&harness), 1);
+
+        // 開啟設定後，點分頁內的 × 關閉該分頁。
+        harness.state_mut().prefs.show_tab_close = true;
+        harness.state_mut().new_tab_panel(LEFT, true, None);
+        harness.step();
+        assert_eq!(tab_count(&harness), 2);
         let rect = first_tab_rect(&harness);
         click(
             &mut harness,
@@ -18052,9 +18128,69 @@ mod tests {
     }
 
     #[test]
+    fn drive_menu_switches_drive_of_its_own_panel() {
+        let root = temp_root("drive_menu");
+        let first = root.join("first");
+        let nested = first.join("nested");
+        let second = root.join("second");
+        std::fs::create_dir_all(nested.join("sub")).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let mut harness = build_harness(&root, &nested.join("sub"), &nested.join("sub"));
+        harness.state_mut().drives = [&first, &nested, &second]
+            .map(|dir| DriveInfo {
+                root: dir.to_string_lossy().into_owned(),
+                kind: "Fixed",
+                free_bytes: None,
+                total_bytes: None,
+            })
+            .into();
+        harness.step();
+
+        // 巢狀掛載點取最內層的磁碟機。
+        let app = harness.state();
+        let current = panel_ui::current_drive(&app.drives, &nested.join("sub")).unwrap();
+        assert_eq!(Path::new(&current.root), nested);
+
+        // 沒有整排按鈕，作用中為左面板時也能直接操作右面板。
+        assert_eq!(harness.state().active, LEFT);
+        let hint = harness.state().keymap.hint(Command::DrivesRight);
+        let item = |dir: &Path| format!("{} (Fixed)", dir.display());
+        // 寬度足夠時路徑接在下拉按鈕右側，不另占一列。
+        let button = harness.get_by_label(&hint).rect();
+        let path = harness.state().panels[RIGHT].active_tab().display_path();
+        let on_same_row = harness.query_all_by_label(&path).any(|n| {
+            n.rect().left() > button.right() && n.rect().y_range().contains(button.center().y)
+        });
+        assert!(on_same_row);
+        assert!(harness.query_by_label(&item(&second)).is_none());
+        harness
+            .get_by_role_and_label(egui::Role::Button, &hint)
+            .click();
+        harness.step();
+        harness.step();
+        // 選單列出所有磁碟機。
+        for dir in [&first, &nested, &second] {
+            harness.get_by_label(&item(dir));
+        }
+        harness.get_by_label(&item(&second)).click();
+        harness.step();
+        harness.step();
+        let app = harness.state();
+        assert_eq!(app.panels[RIGHT].active_tab().path, second);
+        assert_eq!(app.panels[LEFT].active_tab().path, nested.join("sub"));
+        assert_eq!(app.active, RIGHT);
+        // 選完後選單關閉。
+        assert!(harness.query_by_label(&item(&first)).is_none());
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn drive_bar_formats_gvfs_smb_mount_with_short_server_share_label() {
         let root = temp_root("gvfs_drive_label");
         let mut harness = build_harness(&root, &root, &root);
+        harness.state_mut().prefs.show_drive_bar = true;
         harness.step();
         let (tx, rx) = mpsc::channel();
         harness.state_mut().drive_watcher = Some(rx);
