@@ -15027,6 +15027,90 @@ mod tests {
     }
 
     #[test]
+    fn clicking_non_file_areas_activates_panel() {
+        let root = temp_root("click_blank_activates");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(right.join("only.txt"), b"x").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        let below_row = harness.get_by_label("only").rect().center() + egui::vec2(0.0, 120.0);
+        let rightmost = |h: &egui_kittest::Harness<'static, App>, label: &str| {
+            h.query_all_by_label_contains(label)
+                .map(|n| n.rect())
+                .max_by(|a, b| a.min.x.total_cmp(&b.min.x))
+                .unwrap()
+                .center()
+        };
+        let attr_header = rightmost(&harness, "Attr");
+        let status_strip = rightmost(&harness, "item(s)");
+        // 「+」分頁按鈕右側的分頁列空白處。
+        let tab_bar = harness
+            .query_all_by_label("+")
+            .map(|n| n.rect().center())
+            .max_by(|a, b| a.x.total_cmp(&b.x))
+            .unwrap()
+            + egui::vec2(100.0, 0.0);
+        let click = |h: &mut egui_kittest::Harness<'static, App>, pos: egui::Pos2| {
+            h.event(egui::Event::PointerMoved(pos));
+            h.step();
+            for pressed in [true, false] {
+                h.event(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                h.step();
+            }
+        };
+
+        for (name, pos) in [
+            ("below rows", below_row),
+            ("attr header", attr_header),
+            ("status strip", status_strip),
+            ("tab bar", tab_bar),
+        ] {
+            harness.state_mut().active = LEFT;
+            click(&mut harness, pos);
+            assert_eq!(harness.state().active, RIGHT, "{name} {pos:?}");
+        }
+
+        // 縮圖檢視的空白處，以及反方向點回左面板。
+        harness.state_mut().panel_view_modes[RIGHT] = ViewMode::Thumbnails;
+        harness.state_mut().active = LEFT;
+        harness.step();
+        click(&mut harness, below_row + egui::vec2(0.0, 200.0));
+        assert_eq!(harness.state().active, RIGHT, "thumbnails");
+        click(&mut harness, egui::pos2(200.0, below_row.y));
+        assert_eq!(harness.state().active, LEFT, "left panel");
+
+        // 對話框蓋在另一個面板上時，點對話框不切換面板。
+        harness.state_mut().start_hotlist(LEFT);
+        for _ in 0..3 {
+            harness.step();
+        }
+        harness.state_mut().active = RIGHT;
+        let title = harness
+            .query_all_by_label("Directory Hotlist")
+            .map(|n| n.rect().center())
+            .find(|p| (200.0..700.0).contains(&p.y))
+            .expect("hotlist dialog");
+        for dx in [-60.0, 60.0] {
+            let before = 1 - usize::from(title.x + dx > 600.0);
+            harness.state_mut().active = before;
+            click(&mut harness, title + egui::vec2(dx, 0.0));
+            assert_eq!(harness.state().active, before, "dialog");
+        }
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn context_menu_on_background_and_path_bar_targets_clicked_panel() {
         use egui_kittest::kittest::NodeT;
 

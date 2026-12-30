@@ -2063,6 +2063,12 @@ impl App {
         for action in actions {
             self.apply_action(action);
         }
+        // 點擊面板內任何位置（空白處、表頭、狀態列等）都切換為作用中面板。
+        // 必須在列點擊之後直接設定：慢點改名要靠點擊前的作用中面板判斷，
+        // 而 `ActivatePanel` 會取消剛排定的改名。
+        if ui.input(|i| i.pointer.primary_clicked()) && ui.rect_contains_pointer(ui.clip_rect()) {
+            self.active = panel_idx;
+        }
         if let Some(event) = inline_event {
             self.handle_inline_rename_event(event);
         }
