@@ -104,6 +104,7 @@ pub enum Command {
     DeselectSameExt,
     QuickFilter,
     ToggleShowHidden,
+    ToggleDirsFirst,
     SortName,
     SortExt,
     SortDate,
@@ -129,6 +130,10 @@ pub enum Command {
     Copy,
     CopyInPlace,
     Pack,
+    ExtractToOtherPanel,
+    ExtractHere,
+    OpenWithDefaultApp,
+    RevealInFileManager,
     Move,
     RenameInPlace,
     NewFolder,
@@ -140,6 +145,10 @@ pub enum Command {
     CutFiles,
     PasteFiles,
     Undo,
+    CopyFileName,
+    CopyFullPath,
+    CopyParentPath,
+    CopySelectedPaths,
     Properties,
     ChangeAttributes,
     CreateLink,
@@ -190,7 +199,7 @@ impl Category {
 
 impl Command {
     /// 所有指令（說明畫面依此順序列出）。
-    pub const ALL: [Command; 85] = [
+    pub const ALL: [Command; 94] = [
         Command::DrivesLeft,
         Command::DrivesRight,
         Command::Back,
@@ -223,6 +232,7 @@ impl Command {
         Command::DeselectSameExt,
         Command::QuickFilter,
         Command::ToggleShowHidden,
+        Command::ToggleDirsFirst,
         Command::SortName,
         Command::SortExt,
         Command::SortDate,
@@ -247,6 +257,10 @@ impl Command {
         Command::Copy,
         Command::CopyInPlace,
         Command::Pack,
+        Command::ExtractToOtherPanel,
+        Command::ExtractHere,
+        Command::OpenWithDefaultApp,
+        Command::RevealInFileManager,
         Command::Move,
         Command::RenameInPlace,
         Command::NewFolder,
@@ -258,6 +272,10 @@ impl Command {
         Command::CutFiles,
         Command::PasteFiles,
         Command::Undo,
+        Command::CopyFileName,
+        Command::CopyFullPath,
+        Command::CopyParentPath,
+        Command::CopySelectedPaths,
         Command::Properties,
         Command::ChangeAttributes,
         Command::CreateLink,
@@ -313,6 +331,7 @@ impl Command {
             Command::DeselectSameExt => tr!("Deselect same extension"),
             Command::QuickFilter => tr!("Quick filter"),
             Command::ToggleShowHidden => tr!("Show hidden files"),
+            Command::ToggleDirsFirst => tr!("Folders first"),
             Command::SortName => tr!("Sort by name"),
             Command::SortExt => tr!("Sort by extension"),
             Command::SortDate => tr!("Sort by date"),
@@ -337,6 +356,16 @@ impl Command {
             Command::Copy => tr!("Copy"),
             Command::CopyInPlace => tr!("Copy with a new name"),
             Command::Pack => tr!("Pack ZIP"),
+            Command::ExtractToOtherPanel => tr!("Extract to other panel..."),
+            Command::ExtractHere => tr!("Extract here (folder)"),
+            Command::OpenWithDefaultApp => tr!("Open with default app"),
+            Command::RevealInFileManager => {
+                if cfg!(target_os = "macos") {
+                    tr!("Reveal in Finder")
+                } else {
+                    tr!("Show in File Manager")
+                }
+            }
             Command::Move => tr!("Move"),
             Command::RenameInPlace => tr!("Rename in place"),
             Command::NewFolder => tr!("New Folder"),
@@ -348,6 +377,10 @@ impl Command {
             Command::CutFiles => tr!("Cut Files"),
             Command::PasteFiles => tr!("Paste"),
             Command::Undo => tr!("Undo last operation"),
+            Command::CopyFileName => tr!("Copy file name"),
+            Command::CopyFullPath => tr!("Copy full path"),
+            Command::CopyParentPath => tr!("Copy parent folder path"),
+            Command::CopySelectedPaths => tr!("Copy all selected paths"),
             Command::Properties => tr!("Properties"),
             Command::ChangeAttributes => tr!("Change Attributes"),
             Command::CreateLink => tr!("Create Link"),
@@ -396,6 +429,7 @@ impl Command {
             | DeselectSameExt
             | QuickFilter
             | ToggleShowHidden
+            | ToggleDirsFirst
             | SortName
             | SortExt
             | SortDate
@@ -420,6 +454,10 @@ impl Command {
             | Copy
             | CopyInPlace
             | Pack
+            | ExtractToOtherPanel
+            | ExtractHere
+            | OpenWithDefaultApp
+            | RevealInFileManager
             | Move
             | RenameInPlace
             | NewFolder
@@ -431,6 +469,10 @@ impl Command {
             | CutFiles
             | PasteFiles
             | Undo
+            | CopyFileName
+            | CopyFullPath
+            | CopyParentPath
+            | CopySelectedPaths
             | Properties
             | ChangeAttributes
             | CreateLink => Category::Files,
@@ -1119,6 +1161,19 @@ Command line
 mod tests {
     use super::*;
 
+    /// 只放進選單、刻意不占用預設按鍵的指令；使用者可在設定畫面自行綁定。
+    const UNBOUND: [Command; 9] = [
+        Command::ToggleDirsFirst,
+        Command::ExtractToOtherPanel,
+        Command::ExtractHere,
+        Command::OpenWithDefaultApp,
+        Command::RevealInFileManager,
+        Command::CopyFileName,
+        Command::CopyFullPath,
+        Command::CopyParentPath,
+        Command::CopySelectedPaths,
+    ];
+
     #[test]
     fn every_command_listed_once_and_bound_in_all_presets() {
         for preset in KeymapPreset::ALL {
@@ -1128,9 +1183,10 @@ mod tests {
                     !Command::ALL[..i].contains(command),
                     "{command:?} listed twice"
                 );
-                assert!(
-                    keymap.shortcuts(*command).next().is_some(),
-                    "{command:?} has no default shortcut in {preset:?}"
+                assert_eq!(
+                    keymap.shortcuts(*command).next().is_none(),
+                    UNBOUND.contains(command),
+                    "{command:?} default shortcut mismatch in {preset:?}"
                 );
             }
         }

@@ -17,21 +17,8 @@ pub struct MenubarState<'a> {
     pub active_view_mode: ViewMode,
     /// 是否顯示隱藏檔（用於「顯示隱藏檔」打勾記號）。
     pub show_hidden: bool,
-    /// 作用中面板是否選取了檔案（部分指令需要選取才能執行）。
-    pub has_selection: bool,
-}
-
-/// 需要先選取檔案才能執行的指令。
-fn requires_selection(cmd: Command) -> bool {
-    matches!(
-        cmd,
-        Command::Delete
-            | Command::DeletePermanently
-            | Command::Properties
-            | Command::MultiRename
-            | Command::CopyFiles
-            | Command::CutFiles
-    )
+    /// 是否資料夾優先排序（用於「資料夾優先」打勾記號）。
+    pub dirs_first: bool,
 }
 
 /// 該指令在目前檢視模式下是否為作用中的狀態（顯示打勾記號）。
@@ -45,6 +32,9 @@ fn is_active(cmd: Command, mode: ViewMode) -> bool {
 }
 
 /// 繪製選單列，回傳被點選的項目（沒有人點選時回傳 None）。
+///
+/// 項目一律可點選，與快速鍵、按鈕及原生選單一致：沒有勾選檔案時，
+/// 指令會作用於游標所在項目；真的沒有對象時由指令本身顯示原因。
 pub fn draw(ui: &mut egui::Ui, state: &MenubarState<'_>) -> Option<MenuEntry> {
     let mut picked = None;
     egui::MenuBar::new().ui(ui, |ui| {
@@ -57,17 +47,17 @@ pub fn draw(ui: &mut egui::Ui, state: &MenubarState<'_>) -> Option<MenuEntry> {
                         }
                         MenuEntry::Command(cmd) => {
                             let shortcut = state.keymap.label(cmd);
-                            let enabled = !requires_selection(cmd) || state.has_selection;
                             let active = is_active(cmd, state.active_view_mode)
-                                || (cmd == Command::ToggleShowHidden && state.show_hidden);
-                            let response = item_row(ui, cmd.name(), &shortcut, enabled, active);
-                            if response.clicked() && enabled {
+                                || (cmd == Command::ToggleShowHidden && state.show_hidden)
+                                || (cmd == Command::ToggleDirsFirst && state.dirs_first);
+                            let response = item_row(ui, cmd.name(), &shortcut, active);
+                            if response.clicked() {
                                 picked = Some(MenuEntry::Command(cmd));
                                 ui.close();
                             }
                         }
                         MenuEntry::Action(action) => {
-                            let response = item_row(ui, action.label(), "", true, false);
+                            let response = item_row(ui, action.label(), "", false);
                             if response.clicked() {
                                 picked = Some(MenuEntry::Action(action));
                                 ui.close();
@@ -86,23 +76,12 @@ pub fn draw(ui: &mut egui::Ui, state: &MenubarState<'_>) -> Option<MenuEntry> {
 /// 快捷鍵交給 `Button::shortcut_text` 在同一列右側繪製；若另外用 layout 放，
 /// 會在垂直選單中獨佔一列，把每個項目的高度撐成兩倍。
 /// 打勾狀態也不手畫「✓」字元：內建字型沒有該字形，缺字時 egui 會 panic。
-fn item_row(
-    ui: &mut egui::Ui,
-    label: &str,
-    shortcut: &str,
-    enabled: bool,
-    active: bool,
-) -> egui::Response {
+fn item_row(ui: &mut egui::Ui, label: &str, shortcut: &str, active: bool) -> egui::Response {
     let mut button = egui::Button::selectable(active, label).min_size(egui::vec2(160.0, 0.0));
     if !shortcut.is_empty() {
         button = button.shortcut_text(RichText::new(shortcut).weak().small());
     }
-    let response = ui.add_enabled(enabled, button);
-    if enabled {
-        response
-    } else {
-        response.on_disabled_hover_text(crate::i18n::tr("This command needs a selection."))
-    }
+    ui.add(button)
 }
 
 #[cfg(test)]
@@ -116,7 +95,7 @@ mod tests {
 
     type Picked = Rc<RefCell<Option<MenuEntry>>>;
 
-    fn harness(mode: ViewMode, has_selection: bool) -> (Harness<'static>, Picked) {
+    fn harness(mode: ViewMode) -> (Harness<'static>, Picked) {
         let picked: Picked = Rc::new(RefCell::new(None));
         let sink = picked.clone();
         let harness = Harness::new_ui(move |ui| {
@@ -124,7 +103,7 @@ mod tests {
                 keymap: &Keymap::default(),
                 active_view_mode: mode,
                 show_hidden: false,
-                has_selection,
+                dirs_first: true,
             };
             if let Some(entry) = draw(ui, &state) {
                 *sink.borrow_mut() = Some(entry);
@@ -154,14 +133,14 @@ mod tests {
 
     #[test]
     fn menu_bar_opens_top_menu_with_command_items() {
-        let (mut harness, _) = harness(ViewMode::Full, false);
+        let (mut harness, _) = harness(ViewMode::Full);
         open_menu(&mut harness, 0);
         harness.get_by_role_and_label(egui::Role::Button, &item_label(Command::OpenCursor));
     }
 
     #[test]
     fn every_top_menu_is_on_the_bar() {
-        let (mut harness, _) = harness(ViewMode::Full, false);
+        let (mut harness, _) = harness(ViewMode::Full);
         harness.run();
         for menu in TOP_MENUS {
             harness.get_by_role_and_label(egui::Role::Button, menu.label());
@@ -170,7 +149,7 @@ mod tests {
 
     #[test]
     fn clicking_enabled_command_reports_it() {
-        let (mut harness, picked) = harness(ViewMode::Full, false);
+        let (mut harness, picked) = harness(ViewMode::Full);
         open_menu(&mut harness, 0);
         harness
             .get_by_role_and_label(egui::Role::Button, &item_label(Command::NewFolder))
@@ -183,20 +162,8 @@ mod tests {
     }
 
     #[test]
-    fn selection_commands_are_disabled_without_selection() {
-        let (mut harness, picked) = harness(ViewMode::Full, false);
-        open_menu(&mut harness, 0);
-        let label = item_label(Command::Delete);
-        let delete = harness.get_by_role_and_label(egui::Role::Button, &label);
-        assert!(delete.accesskit_node().is_disabled());
-        delete.click();
-        harness.run();
-        assert_eq!(*picked.borrow(), None, "停用的項目不應送出指令");
-    }
-
-    #[test]
-    fn selection_commands_are_enabled_with_selection() {
-        let (mut harness, picked) = harness(ViewMode::Full, true);
+    fn delete_is_clickable_without_marking_files() {
+        let (mut harness, picked) = harness(ViewMode::Full);
         open_menu(&mut harness, 0);
         let label = item_label(Command::Delete);
         let delete = harness.get_by_role_and_label(egui::Role::Button, &label);
@@ -208,7 +175,7 @@ mod tests {
 
     #[test]
     fn current_view_mode_is_selected() {
-        let (mut harness, _) = harness(ViewMode::Brief, false);
+        let (mut harness, _) = harness(ViewMode::Brief);
         open_menu(&mut harness, 2);
         let selected = |harness: &Harness<'static>, cmd: Command| {
             harness
@@ -227,9 +194,22 @@ mod tests {
     }
 
     #[test]
+    fn folders_first_shows_its_state() {
+        let (mut harness, _) = harness(ViewMode::Full);
+        open_menu(&mut harness, 2);
+        assert_eq!(
+            harness
+                .get_by_role_and_label(egui::Role::Button, &item_label(Command::ToggleDirsFirst))
+                .accesskit_node()
+                .toggled(),
+            Some(egui::accesskit::Toggled::True)
+        );
+    }
+
+    #[test]
     fn menu_items_stack_without_extra_rows_for_shortcuts() {
         // 快捷鍵必須與項目同列；若獨佔一列，相鄰項目的間距會被撐大。
-        let (mut harness, _) = harness(ViewMode::Full, true);
+        let (mut harness, _) = harness(ViewMode::Full);
         open_menu(&mut harness, 0);
         let a = harness
             .get_by_role_and_label(egui::Role::Button, &item_label(Command::Copy))
@@ -243,23 +223,6 @@ mod tests {
             "相鄰項目間距 {pitch} 過大（項目高 {}），快捷鍵疑似另起一列",
             a.height()
         );
-    }
-
-    #[test]
-    fn requires_selection_commands_exist_in_menu() {
-        let listed = crate::menu::commands();
-        for cmd in [
-            Command::Delete,
-            Command::DeletePermanently,
-            Command::Properties,
-            Command::MultiRename,
-            Command::CopyFiles,
-            Command::CutFiles,
-        ] {
-            assert!(requires_selection(cmd));
-            assert!(listed.contains(&cmd), "{cmd:?} 不在選單中");
-        }
-        assert!(!requires_selection(Command::Refresh));
     }
 
     #[test]
