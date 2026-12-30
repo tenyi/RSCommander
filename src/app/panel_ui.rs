@@ -1454,7 +1454,13 @@ fn render_file_row(
     row.col(|ui| {
         name_col_rect = ui.max_rect();
         let editing = inline_rename.as_mut().filter(|_| is_editing_this_row);
-        render_name_cell(ui, list, entry, is_cursor, color, editing, out);
+        // 副檔名另有專欄時，檔名欄只顯示主檔名。
+        let name = if active_cols.contains(&ColumnKind::Ext) {
+            entry.split_name().0
+        } else {
+            entry.name.as_str()
+        };
+        render_name_cell(ui, list, entry, name, is_cursor, color, editing, out);
     });
     for &col in active_cols {
         match col {
@@ -1465,11 +1471,7 @@ fn render_file_row(
                             ui.max_rect().expand2(Vec2::new(3.0, 0.0)),
                         ));
                     }
-                    let ext = if entry.is_dir() {
-                        ""
-                    } else {
-                        entry.extension.as_str()
-                    };
+                    let ext = entry.split_name().1;
                     ui.add(egui::Label::new(RichText::new(ext).color(color)));
                 });
             }
@@ -1659,10 +1661,12 @@ fn render_file_row(
 }
 
 /// 檔名欄：圖示與檔名；`editing` 有值時改畫就地改名輸入框。
+#[allow(clippy::too_many_arguments)]
 fn render_name_cell(
     ui: &mut egui::Ui,
     list: &FileListView<'_>,
     entry: &FileEntry,
+    name: &str,
     is_cursor: bool,
     color: Color32,
     editing: Option<&mut InlineRenameState>,
@@ -1734,7 +1738,7 @@ fn render_name_cell(
             });
         }
     } else {
-        ui.add(egui::Label::new(RichText::new(&entry.name).color(color)).truncate());
+        ui.add(egui::Label::new(RichText::new(name).color(color)).truncate());
     }
 }
 
