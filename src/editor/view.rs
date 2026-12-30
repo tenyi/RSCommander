@@ -6,11 +6,11 @@ use std::sync::Arc;
 use eframe::egui::text::{CCursor, LayoutJob, TextFormat};
 use eframe::egui::{
     self, Align2, Color32, Event, EventFilter, FontId, Galley, Id, ImeEvent, Key, Pos2, Rect, Role,
-    Sense, Stroke, TextStyle, Vec2, WidgetInfo,
+    Sense, Stroke, Vec2, WidgetInfo,
 };
 
 use super::buffer::{Buffer, Pos, byte_col};
-use super::highlight::Highlight;
+use super::highlight::{Highlight, Span};
 
 /// 超過這個長度的行只排版看得到的片段。
 const WHOLE_LINE_BYTES: usize = 512;
@@ -19,10 +19,15 @@ const SEGMENT_CHARS: usize = 64;
 const SCROLLBAR_WIDTH: f32 = 12.0;
 
 pub(crate) struct View {
-    /// 畫面最上方的行，含小數。
-    top: f32,
+    id: Id,
+    /// 畫面最上方的列，含小數。
+    pub(super) top: f32,
     /// 水平捲動的點數。
-    left: f32,
+    pub(super) left: f32,
+    /// 上一幀一頁的列數。
+    pub(super) page: f32,
+    /// 這一幀滑鼠點到的列。
+    pub(super) clicked: Option<usize>,
     reveal: bool,
     focus: bool,
     /// 輸入法組字中的文字。
@@ -32,10 +37,91 @@ pub(crate) struct View {
 impl Default for View {
     fn default() -> Self {
         Self {
+            focus: true,
+            ..Self::new(Id::unique("editor_view"))
+        }
+    }
+}
+
+/// 比對視窗用的列對照：兩側的行對齊到共同的列。
+pub(super) struct Rows<'a> {
+    pub(super) lines: &'a [Option<usize>],
+    pub(super) row_of: &'a [usize],
+    pub(super) equal: &'a [bool],
+    /// 目前差異所在的列。
+    pub(super) current: Range<usize>,
+    /// 某一列中不同的位元組範圍。
+    pub(super) marks: &'a dyn Fn(usize) -> Vec<Range<usize>>,
+    pub(super) mark_color: Color32,
+}
+
+impl Rows<'_> {
+    /// 整行分成一般與標示的片段。
+    pub(super) fn spans(&self, row: usize, len: usize, color: Color32) -> Vec<Span> {
+        let mut spans = Vec::new();
+        let mut push = |range: Range<usize>, color: Color32| {
+            if !range.is_empty() {
+                spans.push(Span {
+                    range,
+                    rgb: [color.r(), color.g(), color.b()],
+                    italic: false,
+                });
+            }
+        };
+        let mut at = 0;
+        for mark in (self.marks)(row) {
+            push(at..mark.start, color);
+            at = mark.end;
+            push(mark, self.mark_color);
+        }
+        push(at..len, color);
+        spans
+    }
+}
+
+/// 編輯區的外觀與行為。
+pub(super) struct Look<'a> {
+    pub(super) highlight: Option<&'a mut Highlight>,
+    pub(super) rows: Option<Rows<'a>>,
+    pub(super) font: FontId,
+    pub(super) color: Color32,
+    pub(super) enabled: bool,
+    pub(super) label: &'a str,
+}
+
+impl Look<'_> {
+    fn row_count(&self, buffer: &Buffer) -> usize {
+        self.rows
+            .as_ref()
+            .map_or(buffer.lines.len(), |rows| rows.lines.len())
+    }
+
+    fn row_of(&self, line: usize) -> usize {
+        self.rows.as_ref().map_or(line, |rows| rows.row_of[line])
+    }
+
+    fn line_of(&self, row: usize) -> Option<usize> {
+        self.rows.as_ref().map_or(Some(row), |rows| rows.lines[row])
+    }
+
+    /// 最靠近某一列的行；空白列取下一行。
+    fn nearest_line(&self, row: usize, buffer: &Buffer) -> usize {
+        (row..self.row_count(buffer))
+            .find_map(|row| self.line_of(row))
+            .unwrap_or(buffer.lines.len() - 1)
+    }
+}
+
+impl View {
+    pub(super) fn new(id: Id) -> Self {
+        Self {
+            id,
             top: 0.0,
             left: 0.0,
+            page: 1.0,
+            clicked: None,
             reveal: false,
-            focus: true,
+            focus: false,
             preedit: String::new(),
         }
     }
@@ -64,8 +150,8 @@ impl Segment {
 }
 
 impl View {
-    pub(crate) fn id() -> Id {
-        Id::unique("editor_view")
+    pub(crate) fn has_focus(&self, ctx: &egui::Context) -> bool {
+        ctx.memory(|m| m.has_focus(self.id))
     }
 
     /// 下一幀捲動到游標處。
@@ -78,15 +164,29 @@ impl View {
         self.focus = true;
     }
 
-    pub(crate) fn show(
-        &mut self,
-        ui: &mut egui::Ui,
-        buffer: &mut Buffer,
-        highlight: &mut Highlight,
-        color: Color32,
-        enabled: bool,
-    ) {
-        let font = TextStyle::Monospace.resolve(ui.style());
+    /// 處理鍵盤輸入，要在 `show` 之前呼叫。唯讀時只接受移動、選取與複製。
+    pub(super) fn keys(&mut self, ui: &egui::Ui, buffer: &mut Buffer, editable: bool) {
+        if !self.has_focus(ui) {
+            return;
+        }
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                self.id,
+                EventFilter {
+                    tab: editable,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: false,
+                },
+            );
+        });
+        self.keyboard(ui, buffer, self.page as isize - 1, editable);
+    }
+
+    /// `look.rows` 必須對應 `buffer` 目前的內容。
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, buffer: &mut Buffer, mut look: Look<'_>) {
+        let font = look.font.clone();
+        let enabled = look.enabled;
         let (row, digit) =
             ui.fonts_mut(|f| (f.row_height(&font).ceil(), f.glyph_width(&font, '0')));
         let (outer, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
@@ -97,7 +197,7 @@ impl View {
         let mut text_area = area;
         text_area.min.x += gutter;
 
-        let id = Self::id();
+        let id = self.id;
         let sense = if enabled {
             Sense::click_and_drag()
         } else {
@@ -110,21 +210,10 @@ impl View {
             response.request_focus();
         }
         let page = (area.height() / row).floor().max(1.0);
-        if enabled && response.has_focus() {
-            ui.memory_mut(|m| {
-                m.set_focus_lock_filter(
-                    id,
-                    EventFilter {
-                        tab: true,
-                        horizontal_arrows: true,
-                        vertical_arrows: true,
-                        escape: false,
-                    },
-                );
-            });
-            self.keyboard(ui, buffer, page as isize - 1);
-        }
-        if let Some(line) = buffer.take_dirty() {
+        self.page = page;
+        if let Some(line) = buffer.take_dirty()
+            && let Some(highlight) = &mut look.highlight
+        {
             highlight.invalidate(line);
         }
 
@@ -133,50 +222,55 @@ impl View {
             self.top -= delta.y / row;
             self.left -= delta.x;
         }
-        self.drag(ui, buffer, &response, text_area, row, &font);
+        self.clicked = None;
+        self.drag(ui, buffer, &response, text_area, row, &look);
         if std::mem::take(&mut self.reveal) {
             let head = buffer.sel.head;
-            let line = head.line as f32;
+            let line = look.row_of(head.line) as f32;
             self.top = self.top.clamp((line + 1.0 - page).min(line), line);
             let x = text_width(ui, &font, &buffer.lines[head.line][..head.col]);
             let room = (text_area.width() - digit * 4.0).max(digit);
             self.left = self.left.clamp((x - room).max(0.0), x);
         }
         // 最後一頁停在檔尾，不捲出空白。
-        let max_top = (buffer.lines.len() as f32 - page).max(0.0);
-        self.scrollbar(ui, outer, buffer.lines.len(), page, max_top);
+        let total = look.row_count(buffer);
+        let max_top = (total as f32 - page).max(0.0);
+        self.scrollbar(ui, outer, total, page, max_top);
         self.top = self.top.clamp(0.0, max_top);
         self.left = self.left.max(0.0);
 
         let first = self.top as usize;
-        let last = (first + page as usize + 2).min(buffer.lines.len());
-        if !highlight.update(&buffer.lines, first..last, ui.visuals().dark_mode) {
+        let last = (first + page as usize + 2).min(total);
+        if let Some(highlight) = &mut look.highlight
+            && !highlight.update(&buffer.lines, first..last, ui.visuals().dark_mode)
+        {
             ui.ctx().request_repaint();
         }
-        self.paint(
-            ui,
-            buffer,
-            highlight,
-            (area, text_area),
-            row,
-            &font,
-            color,
-            first..last,
-        );
+        self.paint(ui, buffer, &look, (area, text_area), row, first..last);
         let line = &buffer.lines[buffer.sel.head.line];
         response.widget_info(|| {
-            let mut info =
-                WidgetInfo::labeled(Role::MultilineTextInput, enabled, tr!("Text editor"));
+            let mut info = WidgetInfo::labeled(Role::MultilineTextInput, enabled, look.label);
             // 只提供目前這一行，避免每幀複製整份文件。
             info.current_text_value = Some(line.clone());
             info
         });
     }
 
-    fn keyboard(&mut self, ui: &egui::Ui, buffer: &mut Buffer, page: isize) {
+    fn keyboard(&mut self, ui: &egui::Ui, buffer: &mut Buffer, page: isize, editable: bool) {
         let events = ui.input(|i| i.events.clone());
         let mac = cfg!(target_os = "macos");
         for event in events {
+            let edits = match &event {
+                Event::Copy => false,
+                Event::Key { key, .. } => matches!(
+                    key,
+                    Key::Backspace | Key::Delete | Key::Enter | Key::Tab | Key::Z | Key::Y
+                ),
+                _ => true,
+            };
+            if edits && !editable {
+                continue;
+            }
             let mut used = true;
             match event {
                 Event::Ime(ImeEvent::Preedit { text, .. }) => self.preedit = text,
@@ -266,7 +360,7 @@ impl View {
         response: &egui::Response,
         area: Rect,
         row: f32,
-        font: &FontId,
+        look: &Look<'_>,
     ) {
         let down = response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
         let double = response.double_clicked();
@@ -280,9 +374,11 @@ impl View {
             ui.ctx().request_repaint();
         }
         let y = pointer.y.clamp(area.top(), area.bottom() - 1.0) - area.top();
-        let line = ((self.top + y / row).max(0.0) as usize).min(buffer.lines.len() - 1);
+        let at = ((self.top + y / row).max(0.0) as usize).min(look.row_count(buffer) - 1);
+        self.clicked = Some(at);
+        let line = look.nearest_line(at, buffer);
         let text = &buffer.lines[line];
-        let segment = self.layout(ui, text, &[], font, Color32::WHITE, area.width());
+        let segment = self.layout(ui, text, &[], &look.font, Color32::WHITE, area.width());
         let pos = Pos::new(
             line,
             segment.col_at(text, pointer.x - area.left() + self.left),
@@ -304,7 +400,7 @@ impl View {
         track.min.x = track.max.x - SCROLLBAR_WIDTH;
         let height = (track.height() * page / lines as f32).clamp(24.0, track.height());
         let travel = (track.height() - height).max(1.0);
-        let response = ui.interact(track, Self::id().with("scrollbar"), Sense::click_and_drag());
+        let response = ui.interact(track, self.id.with("scrollbar"), Sense::click_and_drag());
         if let Some(pointer) = response.interact_pointer_pos() {
             let at = (pointer.y - track.top() - height / 2.0) / travel;
             self.top = at.clamp(0.0, 1.0) * max_top;
@@ -324,7 +420,7 @@ impl View {
         &self,
         ui: &egui::Ui,
         line: &str,
-        spans: &[super::highlight::Span],
+        spans: &[Span],
         font: &FontId,
         color: Color32,
         width: f32,
@@ -378,42 +474,55 @@ impl View {
         }
     }
 
-    #[allow(clippy::too_many_arguments)] // 都是同一幀已算好的版面資料，只有這裡使用
     fn paint(
         &self,
         ui: &egui::Ui,
         buffer: &Buffer,
-        highlight: &Highlight,
+        look: &Look<'_>,
         (area, text_area): (Rect, Rect),
         row: f32,
-        font: &FontId,
-        color: Color32,
-        lines: Range<usize>,
+        shown: Range<usize>,
     ) {
+        let (font, color) = (&look.font, look.color);
         let visuals = ui.visuals();
         let painter = ui.painter_at(area);
         painter.rect_filled(area, 0.0, visuals.extreme_bg_color);
         let clipped = painter.with_clip_rect(text_area);
         let Range { start, end } = buffer.sel.range();
         let head = buffer.sel.head;
-        for index in lines {
-            let y = area.top() + (index as f32 - self.top) * row;
+        for at in shown {
+            let y = area.top() + (at as f32 - self.top) * row;
+            let mut number_color = visuals.weak_text_color();
+            if let Some(rows) = &look.rows
+                && !rows.equal[at]
+            {
+                number_color = rows.mark_color;
+                let strong = rows.current.contains(&at);
+                let tint = color.gamma_multiply(if strong { 0.2 } else { 0.09 });
+                let size = Vec2::new(area.width(), row);
+                painter.rect_filled(
+                    Rect::from_min_size(Pos2::new(area.left(), y), size),
+                    0.0,
+                    tint,
+                );
+            }
+            let Some(index) = look.line_of(at) else {
+                continue;
+            };
             let line = &buffer.lines[index];
             painter.text(
                 Pos2::new(text_area.left() - 8.0, y),
                 Align2::RIGHT_TOP,
                 index + 1,
                 font.clone(),
-                visuals.weak_text_color(),
+                number_color,
             );
-            let segment = self.layout(
-                ui,
-                line,
-                &highlight.spans(index),
-                font,
-                color,
-                text_area.width(),
-            );
+            let spans = match (&look.highlight, &look.rows) {
+                (Some(highlight), _) => highlight.spans(index),
+                (None, Some(rows)) if !rows.equal[at] => rows.spans(at, line.len(), color).into(),
+                _ => Default::default(),
+            };
+            let segment = self.layout(ui, line, &spans, font, color, text_area.width());
             let origin = Pos2::new(text_area.left() - self.left, y);
             if start != end && (start.line..=end.line).contains(&index) {
                 let from = if index == start.line {
@@ -457,7 +566,7 @@ impl View {
         color: Color32,
         area: Rect,
     ) {
-        if !ui.memory(|m| m.has_focus(Self::id())) {
+        if !self.has_focus(ui) {
             return;
         }
         if !self.preedit.is_empty() {

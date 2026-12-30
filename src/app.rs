@@ -30,8 +30,8 @@ use crate::core::checksum::{
     verify_checksum_file_controlled,
 };
 use crate::core::compare::{
-    CompareSource, FileListComparison, compare_file_lists, compare_file_lists_recursive,
-    compare_sources, name_key, pick_compare_pair,
+    CompareSource, CompareTemp, FileListComparison, compare_file_lists,
+    compare_file_lists_recursive, name_key, pick_compare_pair,
 };
 use crate::core::config::{
     AppIconStyle, ArchiveOpenAction, Config, DefaultConflictPolicy, HotlistItem, IconTheme,
@@ -79,7 +79,6 @@ use crate::dialogs::checksum::{
     CreateChecksumDialog, VerifyChecksumDialog, render_create_checksum_dialog,
     render_verify_checksum_dialog,
 };
-use crate::dialogs::compare::{CompareDialog, render_compare_dialog};
 use crate::dialogs::differences::{DifferencesDialog, render_differences_dialog};
 use crate::dialogs::file_ops::{
     DeleteDialog, MkdirDialog, NewFileDialog, render_delete_dialog, render_mkdir_dialog,
@@ -218,12 +217,6 @@ fn panel_bg(active: bool, base: Color32) -> Color32 {
 /// 依目前外觀選色：(淺色, 深色)。
 fn by_theme(light: Color32, dark: Color32) -> Color32 {
     if skin::is_dark() { dark } else { light }
-}
-pub(crate) fn text_black() -> Color32 {
-    by_theme(
-        Color32::from_rgb(20, 20, 20),
-        Color32::from_rgb(228, 230, 233),
-    )
 }
 pub(crate) fn text_gray() -> Color32 {
     by_theme(
@@ -761,6 +754,8 @@ pub struct App {
     closing_listers: Vec<ListerHandle>,
     /// 獨立 Lister 視窗遞增 ID，確保每個 ViewportId 唯一。
     next_lister_id: u64,
+    /// 比對封存檔內項目時解出的暫存檔，結束程式時刪除。
+    compare_temp: CompareTemp,
     /// 使用者選擇的字型家族名稱；空字串代表使用內建字型。
     font_family: String,
     /// 字型大小（點）。
@@ -1121,6 +1116,7 @@ impl App {
             lister_windows: Vec::new(),
             closing_listers: Vec::new(),
             next_lister_id: 1,
+            compare_temp: CompareTemp::default(),
             font_family,
             font_size,
             font_bold,
@@ -1271,6 +1267,8 @@ impl App {
             left_click_clears_selection: self.prefs.left_click_clears_selection,
             builtin_editor: self.prefs.builtin_editor,
             external_editor: self.prefs.external_editor.clone(),
+            builtin_compare: self.prefs.builtin_compare,
+            external_compare: self.prefs.external_compare.clone(),
             external_terminal: self.prefs.external_terminal.clone(),
             viewer_word_wrap: self.prefs.viewer_word_wrap,
             viewer_font_size: self.prefs.viewer_font_size,
@@ -4093,15 +4091,39 @@ impl App {
     }
 
     fn start_compare(&mut self) {
-        if !self.ensure_not_busy() {
+        let Some((left, right)) = self.pick_compare_files() else {
             return;
+        };
+        let started = if self.prefs.builtin_compare {
+            platform::compare_files_builtin(&left, &right)
+        } else {
+            platform::compare_files_with(&left, &right, &self.prefs.external_compare)
+        };
+        match started {
+            Ok(()) => {
+                let name = |path: &Path| {
+                    path.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                self.set_status(tr!("Comparing: {} <-> {}", name(&left), name(&right)));
+            }
+            Err(err) => self.set_error(tr!("Cannot start the compare tool: {}", err)),
+        }
+    }
+
+    /// 要比對的左右檔案；封存檔內的項目會先解到暫存檔。無法比對時顯示原因並回傳 `None`。
+    fn pick_compare_files(&mut self) -> Option<(PathBuf, PathBuf)> {
+        if !self.ensure_not_busy() {
+            return None;
         }
         if self.panels[LEFT].active_tab().is_remote() || self.panels[RIGHT].active_tab().is_remote()
         {
             self.set_error(tr!(
                 "Compare by content is not available for remote panels."
             ));
-            return;
+            return None;
         }
         // 依原版 Compare by content 規則解析要比對的兩個檔案：
         // 1. 作用中面板多選 → 前兩個被選取的檔案；
@@ -4114,7 +4136,7 @@ impl App {
             Ok(pair) => pair,
             Err(err) => {
                 self.set_error(err.to_string());
-                return;
+                return None;
             }
         };
         let (left_path, right_path) = (pair.left.path, pair.right.path);
@@ -4128,32 +4150,24 @@ impl App {
                 Ok(meta) if meta.is_file() => {}
                 Ok(_) => {
                     self.set_error(tr!("Not a regular file: {}", display_path(path)));
-                    return;
+                    return None;
                 }
                 Err(err) => {
                     self.set_error(tr!("Cannot open {}: {}", display_path(path), err));
-                    return;
+                    return None;
                 }
             }
         }
-        match compare_sources(&left_source, &right_source, false) {
-            Ok(result) => {
-                let mut dialog = CompareDialog {
-                    left_path,
-                    right_path,
-                    left_source,
-                    right_source,
-                    ignore_whitespace: false,
-                    error: None,
-                    result,
-                    diff_rows: Vec::new(),
-                    current_diff: 0,
-                    scroll_to: None,
-                };
-                dialog.refresh_diff_rows();
-                self.modal = Some(Modal::Compare(dialog));
+        let result = self
+            .compare_temp
+            .local_path(&left_source)
+            .and_then(|left| Ok((left, self.compare_temp.local_path(&right_source)?)));
+        match result {
+            Ok(pair) => Some(pair),
+            Err(err) => {
+                self.set_error(tr!("Compare failed: {}", err));
+                None
             }
-            Err(err) => self.set_error(tr!("Compare failed: {}", err)),
         }
     }
 
@@ -9592,6 +9606,24 @@ fn install_user_font(ctx: &egui::Context, size: f32, data: Arc<egui::FontData>) 
     set_text_styles(ctx, size);
 }
 
+/// 把等寬字型換成指定字型；`None` 還原成內建等寬字型。只能在畫面更新期間呼叫。
+pub(crate) fn set_monospace_font(ctx: &egui::Context, data: Option<Vec<u8>>) {
+    const KEY: &str = "compare_font";
+    let mut defs = ctx.fonts(|fonts| fonts.definitions().clone());
+    defs.font_data.remove(KEY);
+    let family = defs
+        .families
+        .entry(egui::FontFamily::Monospace)
+        .or_default();
+    family.retain(|name| name != KEY);
+    if let Some(data) = data {
+        family.insert(0, KEY.to_string());
+        let data = Arc::new(egui::FontData::from_owned(data));
+        defs.font_data.insert(KEY.to_string(), data);
+    }
+    ctx.set_fonts(defs);
+}
+
 /// 依字型大小更新文字樣式；等寬字型維持 egui 內建的等寬家族。
 fn set_text_styles(ctx: &egui::Context, size: f32) {
     ctx.all_styles_mut(|style| {
@@ -10028,7 +10060,6 @@ enum Modal {
     Split(SplitDialog),
     Combine(CombineDialog),
     Finder(FinderDialog),
-    Compare(CompareDialog),
     Differences(DifferencesDialog),
     Sync(SyncDialog),
     Settings(Box<SettingsDialog>),
@@ -10607,7 +10638,6 @@ fn render_modal(
         Modal::Split(dialog) => render_split_dialog(ctx, dialog),
         Modal::Combine(dialog) => render_combine_dialog(ctx, dialog),
         Modal::Finder(dialog) => render_finder_dialog(ctx, dialog),
-        Modal::Compare(dialog) => render_compare_dialog(ctx, dialog),
         Modal::Differences(dialog) => render_differences_dialog(ctx, dialog),
         Modal::Sync(dialog) => render_sync_dialog(ctx, dialog),
         Modal::Settings(dialog) => render_settings_dialog(ctx, dialog, icons),
@@ -10896,7 +10926,6 @@ mod fake_clipboard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::compare::{CompareKind, RowKind};
     use crate::core::config::{ColumnKind, DEFAULT_FONT_SIZE};
     use crate::core::remote::RemoteProtocol;
     use crate::core::rename::CaseMode;
@@ -13361,74 +13390,7 @@ mod tests {
     }
 
     #[test]
-    fn compare_by_content_dialog_shows_diff_and_navigates() {
-        let root = temp_root("compareui");
-        let left = root.join("left");
-        let right = root.join("right");
-        std::fs::create_dir_all(&left).unwrap();
-        std::fs::create_dir_all(&right).unwrap();
-        std::fs::write(left.join("a.txt"), b"alpha\nbeta\ngamma\ndelta\n").unwrap();
-        std::fs::write(right.join("a.txt"), b"alpha\nBETA\ngamma\nDELTA\n").unwrap();
-
-        let mut harness = build_harness(&root, &left, &right);
-        harness.step();
-        for panel in [LEFT, RIGHT] {
-            let tab = harness.state_mut().panels[panel].active_tab_mut();
-            let idx = tab.entries.iter().position(|e| e.name == "a.txt").unwrap();
-            tab.set_cursor(idx);
-        }
-        harness.step();
-        let compare_hint = harness.state().keymap.hint(Command::Compare);
-        harness
-            .get_by_role_and_label(egui::Role::Button, &compare_hint)
-            .click();
-        harness.step();
-        harness.step();
-        {
-            let app = harness.state();
-            match &app.modal {
-                Some(Modal::Compare(dialog)) => {
-                    assert!(!dialog.result.is_identical());
-                    match &dialog.result.kind {
-                        CompareKind::Text {
-                            diff_count, rows, ..
-                        } => {
-                            assert_eq!(*diff_count, 2);
-                            assert_eq!(dialog.diff_rows.len(), 2);
-                            assert!(
-                                rows.iter()
-                                    .any(|row| row.kind == RowKind::Changed && row.right == "BETA")
-                            );
-                        }
-                        other => panic!("expected text comparison, got {other:?}"),
-                    }
-                    assert_eq!(dialog.current_diff, 0);
-                }
-                _ => panic!("expected compare dialog"),
-            }
-        }
-        harness.step();
-        harness
-            .get_by_role_and_label(egui::Role::Button, "Next difference")
-            .click();
-        harness.step();
-        harness.step();
-        match &harness.state().modal {
-            Some(Modal::Compare(dialog)) => assert_eq!(dialog.current_diff, 1),
-            _ => panic!("compare dialog closed unexpectedly"),
-        }
-        harness
-            .get_by_role_and_label(egui::Role::Button, "Close")
-            .click();
-        harness.step();
-        harness.step();
-        assert!(harness.state().modal.is_none());
-        drop(harness);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn compare_by_content_reads_archive_entry_and_ignores_whitespace() {
+    fn compare_by_content_extracts_archive_entry_to_temp_file() {
         use std::io::Write;
 
         let root = temp_root("compare_zip");
@@ -13441,9 +13403,9 @@ mod tests {
         writer
             .start_file("a.txt", zip::write::SimpleFileOptions::default())
             .unwrap();
-        writer.write_all(b"alpha\n  beta\n").unwrap();
+        writer.write_all(b"alpha\n").unwrap();
         writer.finish().unwrap();
-        std::fs::write(right.join("a.txt"), b"alpha\nbeta\n").unwrap();
+        std::fs::write(right.join("a.txt"), b"beta\n").unwrap();
 
         let mut harness = build_harness(&root, &left, &right);
         harness.step();
@@ -13453,20 +13415,80 @@ mod tests {
         let idx = tab.entries.iter().position(|e| e.name == "a.txt").unwrap();
         tab.set_cursor(idx);
         harness.state_mut().active = LEFT;
-        harness.state_mut().start_compare();
+        let (temp, other) = harness.state_mut().pick_compare_files().unwrap();
+        assert_eq!(std::fs::read(&temp).unwrap(), b"alpha\n");
+        assert_eq!(other, right.join("a.txt"));
+        drop(harness);
+        assert!(!temp.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn external_compare_tool_is_set_in_settings() {
+        use egui_kittest::kittest::NodeT;
+
+        let root = temp_root("compare_settings");
+        let left = root.join("left");
+        std::fs::create_dir_all(&left).unwrap();
+        let mut harness = build_harness(&root, &left, &left);
         harness.step();
-        harness.step();
-        let diff_rows = |app: &App| match &app.modal {
-            Some(Modal::Compare(dialog)) => dialog.diff_rows.len(),
-            _ => panic!("expected compare dialog"),
+        harness.state_mut().start_settings();
+        if let Some(Modal::Settings(dialog)) = harness.state_mut().modal.as_mut() {
+            dialog.tab = SettingsTab::Tools;
+        }
+        harness.run_steps(3);
+        let field = |h: &egui_kittest::Harness<'static, App>| {
+            h.query_all_by_role(egui::Role::TextInput)
+                .filter(|n| {
+                    n.accesskit_node().placeholder() == Some("%1 = left file, %2 = right file")
+                })
+                .map(|n| n.accesskit_node().is_disabled())
+                .next()
         };
-        assert_eq!(diff_rows(harness.state()), 1);
+        assert_eq!(field(&harness), Some(true));
         harness
-            .get_by_role_and_label(egui::Role::CheckBox, "Ignore whitespace")
+            .get_by_label("Compare files with the built-in compare tool")
+            .click();
+        harness.run_steps(3);
+        assert_eq!(field(&harness), Some(false));
+        if let Some(Modal::Settings(dialog)) = harness.state_mut().modal.as_mut() {
+            dialog.settings.prefs.external_compare = "meld".to_string();
+        }
+        harness
+            .get_by_role_and_label(egui::Role::Button, "OK")
+            .click();
+        harness.run_steps(3);
+        let ini = std::fs::read_to_string(root.join("test.ini")).unwrap();
+        assert!(ini.contains("builtin_compare=0"), "{ini}");
+        assert!(ini.contains("external_compare=meld"), "{ini}");
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn external_compare_without_a_command_reports_an_error() {
+        let root = temp_root("compare_external");
+        let left = root.join("left");
+        let right = root.join("right");
+        for dir in [&left, &right] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("a.txt"), b"x").unwrap();
+        }
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        let tab = harness.state_mut().panels[LEFT].active_tab_mut();
+        let idx = tab.entries.iter().position(|e| e.name == "a.txt").unwrap();
+        tab.set_cursor(idx);
+        harness.state_mut().prefs.builtin_compare = false;
+        harness.step();
+        let compare_hint = harness.state().keymap.hint(Command::Compare);
+        harness
+            .get_by_role_and_label(egui::Role::Button, &compare_hint)
             .click();
         harness.step();
         harness.step();
-        assert_eq!(diff_rows(harness.state()), 0);
+        let status = &harness.state().status;
+        assert!(status.contains("Set the compare command"), "{status}");
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -13496,24 +13518,9 @@ mod tests {
         }
         assert_eq!(harness.state().active, LEFT);
         harness.step();
-        let compare_hint = harness.state().keymap.hint(Command::Compare);
-        harness
-            .get_by_role_and_label(egui::Role::Button, &compare_hint)
-            .click();
-        harness.step();
-        harness.step();
-        match &harness.state().modal {
-            Some(Modal::Compare(dialog)) => {
-                // 同側多選：前兩個選取檔互相比較（都在左面板）。
-                assert_eq!(dialog.left_path, left.join("a.txt"));
-                assert_eq!(dialog.right_path, left.join("b.txt"));
-                match &dialog.result.kind {
-                    CompareKind::Text { diff_count, .. } => assert_eq!(*diff_count, 1),
-                    other => panic!("expected text comparison, got {other:?}"),
-                }
-            }
-            _ => panic!("expected compare dialog"),
-        }
+        // 同側多選：前兩個選取檔互相比較（都在左面板）。
+        let pair = harness.state_mut().pick_compare_files();
+        assert_eq!(pair, Some((left.join("a.txt"), left.join("b.txt"))));
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -13552,22 +13559,9 @@ mod tests {
         }
         assert_eq!(harness.state().active, LEFT);
         harness.step();
-        let compare_hint = harness.state().keymap.hint(Command::Compare);
-        harness
-            .get_by_role_and_label(egui::Role::Button, &compare_hint)
-            .click();
-        harness.step();
-        harness.step();
-        match &harness.state().modal {
-            Some(Modal::Compare(dialog)) => {
-                assert_eq!(dialog.left_path, left.join("only.txt"));
-                // 目標視窗多選時取第一個選取檔（first.txt），不是同名檔 only.txt。
-                assert_eq!(dialog.right_path, right.join("first.txt"));
-                assert_eq!(dialog.result.left_size, 5); // "left\n"
-                assert_eq!(dialog.result.right_size, 13); // "left\nchanged\n"
-            }
-            _ => panic!("expected compare dialog"),
-        }
+        // 目標視窗多選時取第一個選取檔（first.txt），不是同名檔 only.txt。
+        let pair = harness.state_mut().pick_compare_files();
+        assert_eq!(pair, Some((left.join("only.txt"), right.join("first.txt"))));
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
     }
