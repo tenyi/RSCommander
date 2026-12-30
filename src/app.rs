@@ -6672,6 +6672,10 @@ impl App {
                 .select_same_extension(false),
             Command::QuickFilter => self.start_quick_filter(),
             Command::ToggleShowHidden => self.toggle_show_hidden(),
+            Command::ToggleDirsFirst => {
+                self.dirs_first = !self.dirs_first;
+                self.refresh_both_active_panels();
+            }
             Command::SortName => self.sort_active(SortColumn::Name),
             Command::SortExt => self.sort_active(SortColumn::Ext),
             Command::SortDate => self.sort_active(SortColumn::Date),
@@ -6699,6 +6703,10 @@ impl App {
             Command::Copy => self.start_copy(),
             Command::CopyInPlace => self.start_copy_in_place(),
             Command::Pack => self.start_pack(),
+            Command::ExtractToOtherPanel => self.start_extract_zip_file(false),
+            Command::ExtractHere => self.start_extract_zip_file(true),
+            Command::OpenWithDefaultApp => self.open_cursor_with_default_app(),
+            Command::RevealInFileManager => self.reveal_cursor(),
             Command::Move => self.start_move(false),
             Command::RenameInPlace => self.start_move(true),
             Command::NewFolder => self.start_mkdir(false),
@@ -6710,6 +6718,10 @@ impl App {
             Command::CutFiles => self.copy_selection_to_clipboard(true),
             Command::PasteFiles => self.paste_clipboard(),
             Command::Undo => self.perform_undo(),
+            Command::CopyFileName => self.copy_cursor_name(ctx),
+            Command::CopyFullPath => self.copy_cursor_path(ctx),
+            Command::CopyParentPath => self.copy_parent_path(ctx),
+            Command::CopySelectedPaths => self.copy_selected_paths(ctx),
             Command::Properties => self.show_properties(),
             Command::ChangeAttributes => self.start_change_attributes(),
             Command::CreateLink => self.start_create_link(),
@@ -7167,12 +7179,7 @@ impl App {
             }
             ContextMenuAction::OpenWithSystem { panel } => {
                 self.active = panel;
-                if let Some(entry) = self.panels[panel].active_tab().cursor_entry().cloned() {
-                    match platform::open_file(&entry.path) {
-                        Ok(()) => self.set_status(tr!("Opened: {}", entry.name)),
-                        Err(err) => self.set_error(tr!("Cannot open {}: {}", entry.name, err)),
-                    }
-                }
+                self.open_cursor_with_default_app();
             }
             ContextMenuAction::OpenInNewTab { panel } => {
                 self.active = panel;
@@ -7184,12 +7191,7 @@ impl App {
             }
             ContextMenuAction::RevealInFileManager { panel } => {
                 self.active = panel;
-                if let Some(entry) = self.panels[panel].active_tab().cursor_entry().cloned() {
-                    match platform::reveal_in_file_manager(&entry.path) {
-                        Ok(()) => self.set_status(tr!("Revealed: {}", entry.name)),
-                        Err(err) => self.set_error(tr!("Cannot reveal {}: {}", entry.name, err)),
-                    }
-                }
+                self.reveal_cursor();
             }
             ContextMenuAction::OpenTerminal { panel } => {
                 self.active = panel;
@@ -7239,55 +7241,19 @@ impl App {
             }
             ContextMenuAction::CopyName { panel } => {
                 self.active = panel;
-                if let Some(entry) = self.panels[panel].active_tab().cursor_entry().cloned() {
-                    self.copy_text_to_clipboard(
-                        ctx,
-                        entry.name.clone(),
-                        tr!("Copied name: {}", entry.name),
-                    );
-                }
+                self.copy_cursor_name(ctx);
             }
             ContextMenuAction::CopyFullPath { panel } => {
                 self.active = panel;
-                if let Some(entry) = self.panels[panel].active_tab().cursor_entry().cloned() {
-                    let path_text = display_path(&entry.path);
-                    self.copy_text_to_clipboard(
-                        ctx,
-                        path_text.clone(),
-                        tr!("Copied path: {}", path_text),
-                    );
-                }
+                self.copy_cursor_path(ctx);
             }
             ContextMenuAction::CopyParentDir { panel } => {
                 self.active = panel;
-                let dir = self.panels[panel]
-                    .active_tab()
-                    .cursor_entry()
-                    .and_then(|e| e.path.parent().map(Path::to_path_buf))
-                    .unwrap_or_else(|| self.panels[panel].active_tab().path.clone());
-                let path_text = display_path(&dir);
-                self.copy_text_to_clipboard(
-                    ctx,
-                    path_text.clone(),
-                    tr!("Copied folder path: {}", path_text),
-                );
+                self.copy_parent_path(ctx);
             }
             ContextMenuAction::CopySelectedPaths { panel } => {
                 self.active = panel;
-                let paths: Vec<String> = self.panels[panel]
-                    .active_tab()
-                    .target_paths()
-                    .iter()
-                    .map(|p| display_path(p))
-                    .collect();
-                if !paths.is_empty() {
-                    let count = paths.len();
-                    self.copy_text_to_clipboard(
-                        ctx,
-                        paths.join("\n"),
-                        tr!("Copied {} path(s) to clipboard", count),
-                    );
-                }
+                self.copy_selected_paths(ctx);
             }
             ContextMenuAction::CopyPathToCommandLine { panel } => {
                 self.active = panel;
@@ -7541,6 +7507,106 @@ impl App {
         }
     }
 
+    /// 游標所在的檔案或資料夾；游標在 `..` 或清單為空時顯示原因並回傳 `None`。
+    fn cursor_item(&mut self) -> Option<FileEntry> {
+        let entry = self.panels[self.active]
+            .active_tab()
+            .cursor_entry()
+            .filter(|entry| entry.is_selectable())
+            .cloned();
+        if entry.is_none() {
+            self.set_error(tr!("No file or folder selected."));
+        }
+        entry
+    }
+
+    /// 作用中面板的項目是否為真實的本機檔案；封存檔與遠端項目顯示原因並回傳 `false`。
+    fn ensure_local_files(&mut self) -> bool {
+        let tab = self.panels[self.active].active_tab();
+        let local = !tab.is_archive() && !tab.is_remote();
+        if !local {
+            self.set_error(tr!("Only available for local files."));
+        }
+        local
+    }
+
+    /// 以系統預設程式開啟游標所在項目。
+    fn open_cursor_with_default_app(&mut self) {
+        if !self.ensure_local_files() {
+            return;
+        }
+        let Some(entry) = self.cursor_item() else {
+            return;
+        };
+        match platform::open_file(&entry.path) {
+            Ok(()) => self.set_status(tr!("Opened: {}", entry.name)),
+            Err(err) => self.set_error(tr!("Cannot open {}: {}", entry.name, err)),
+        }
+    }
+
+    /// 在系統檔案管理器中顯示游標所在項目。
+    fn reveal_cursor(&mut self) {
+        if !self.ensure_local_files() {
+            return;
+        }
+        let Some(entry) = self.cursor_item() else {
+            return;
+        };
+        match platform::reveal_in_file_manager(&entry.path) {
+            Ok(()) => self.set_status(tr!("Revealed: {}", entry.name)),
+            Err(err) => self.set_error(tr!("Cannot reveal {}: {}", entry.name, err)),
+        }
+    }
+
+    /// 複製游標所在項目的名稱。
+    fn copy_cursor_name(&mut self, ctx: &egui::Context) {
+        if let Some(entry) = self.cursor_item() {
+            let status = tr!("Copied name: {}", entry.name);
+            self.copy_text_to_clipboard(ctx, entry.name, status);
+        }
+    }
+
+    /// 複製游標所在項目的完整路徑。
+    fn copy_cursor_path(&mut self, ctx: &egui::Context) {
+        if let Some(entry) = self.cursor_item() {
+            let path_text = display_path(&entry.path);
+            let status = tr!("Copied path: {}", path_text);
+            self.copy_text_to_clipboard(ctx, path_text, status);
+        }
+    }
+
+    /// 複製游標所在項目的上層資料夾路徑；游標在 `..` 或清單為空時複製目前資料夾。
+    fn copy_parent_path(&mut self, ctx: &egui::Context) {
+        if !self.ensure_local_files() {
+            return;
+        }
+        let tab = self.panels[self.active].active_tab();
+        let dir = tab
+            .cursor_entry()
+            .filter(|entry| entry.is_selectable())
+            .and_then(|entry| entry.path.parent())
+            .unwrap_or(&tab.path);
+        let path_text = display_path(dir);
+        let status = tr!("Copied folder path: {}", path_text);
+        self.copy_text_to_clipboard(ctx, path_text, status);
+    }
+
+    /// 複製所有已選項目的路徑（每行一個）；沒有勾選時複製游標所在項目。
+    fn copy_selected_paths(&mut self, ctx: &egui::Context) {
+        let paths: Vec<String> = self.panels[self.active]
+            .active_tab()
+            .target_paths()
+            .iter()
+            .map(|path| display_path(path))
+            .collect();
+        if paths.is_empty() {
+            self.set_error(tr!("No file or folder selected."));
+            return;
+        }
+        let status = tr!("Copied {} path(s) to clipboard", paths.len());
+        self.copy_text_to_clipboard(ctx, paths.join("\n"), status);
+    }
+
     fn copy_text_to_clipboard(&mut self, ctx: &egui::Context, text: String, status: String) {
         ctx.copy_text(text);
         self.set_status(status);
@@ -7748,12 +7814,16 @@ impl App {
             return;
         }
         let active = self.active;
-        let Some(entry) = self.panels[active].active_tab().cursor_entry().cloned() else {
-            return;
+        let tab = self.panels[active].active_tab();
+        let entry = match tab.targets().as_slice() {
+            [entry] if !tab.is_archive() && !tab.is_remote() && is_archive_file(&entry.path) => {
+                entry.clone()
+            }
+            _ => {
+                self.set_error(tr!("Select one archive to extract."));
+                return;
+            }
         };
-        if !is_archive_file(&entry.path) {
-            return;
-        }
         let next = AfterPassword::Extract { into_subfolder };
         if self.defer_slow_archive(active, &entry.path, &next) {
             return;
@@ -7904,7 +7974,7 @@ impl App {
                 keymap: &self.keymap,
                 active_view_mode: self.effective_view_mode(active),
                 show_hidden: self.show_hidden,
-                has_selection: self.panels[active].active_tab().selected_count() > 0,
+                dirs_first: self.dirs_first,
             };
             menubar::draw(ui, &state)
         };
@@ -14859,6 +14929,84 @@ mod tests {
 
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 選單新增的指令沒有右鍵選單的前置條件把關，必須自行處理不適用的項目。
+    #[test]
+    fn menu_only_commands_act_on_cursor_and_report_invalid_targets() {
+        use std::io::Write as _;
+
+        let root = temp_root("menu_only_commands");
+        let (left, right) = (root.join("left"), root.join("right"));
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("a.txt"), "a").unwrap();
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(left.join("b.zip")).unwrap());
+        zip.start_file("inner.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"inner").unwrap();
+        zip.finish().unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        let ctx = harness.ctx.clone();
+        let app = harness.state_mut();
+        app.active = LEFT;
+        let run = |app: &mut App, name: &str, command: Command| {
+            app.panels[LEFT].active_tab_mut().focus_name(name);
+            app.status.clear();
+            app.run_command(&ctx, command);
+        };
+
+        // 資料夾優先會切換狀態。
+        let before = app.dirs_first;
+        run(app, "a.txt", Command::ToggleDirsFirst);
+        assert_ne!(app.dirs_first, before);
+
+        // 沒有勾選時，複製類指令作用於游標項目。
+        run(app, "a.txt", Command::CopyFileName);
+        assert_eq!(app.status, "Copied name: a.txt");
+        run(app, "a.txt", Command::CopySelectedPaths);
+        assert_eq!(app.status, "Copied 1 path(s) to clipboard");
+
+        // 一般檔案不能解壓縮，要說明原因且不開對話框。
+        run(app, "a.txt", Command::ExtractHere);
+        assert_eq!(app.status, "Select one archive to extract.");
+        assert!(app.modal.is_none());
+
+        // 封存檔會開啟解壓縮對話框，目的地依指令而定。
+        for (command, dest) in [
+            (Command::ExtractHere, left.join("b")),
+            (Command::ExtractToOtherPanel, right.clone()),
+        ] {
+            run(app, "b.zip", command);
+            let Some(Modal::Extract(dialog)) = app.modal.take() else {
+                panic!("{command:?} 應開啟解壓縮對話框：{}", app.status);
+            };
+            assert!(
+                dialog
+                    .dest_dir
+                    .ends_with(&display_path(Path::new(dest.file_name().unwrap())))
+            );
+        }
+
+        // 游標在 `..` 時沒有可用對象；複製所在資料夾則取目前資料夾。
+        app.panels[LEFT].active_tab_mut().set_cursor(0);
+        for command in [
+            Command::OpenWithDefaultApp,
+            Command::RevealInFileManager,
+            Command::CopyFileName,
+            Command::CopyFullPath,
+            Command::CopySelectedPaths,
+        ] {
+            app.status.clear();
+            app.run_command(&ctx, command);
+            assert_eq!(app.status, "No file or folder selected.", "{command:?}");
+        }
+        app.run_command(&ctx, Command::CopyParentPath);
+        let current = display_path(&app.panels[LEFT].active_tab().path);
+        assert_eq!(app.status, format!("Copied folder path: {current}"));
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
