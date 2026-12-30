@@ -619,42 +619,13 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("Right:", "右："),
     ("Files are identical.", "檔案完全相同。"),
     (
-        "Both files have exactly the same bytes.",
-        "兩個檔案的位元組完全一致。",
-    ),
-    (
         "Text content is the same; files differ only in encoding or line endings.",
         "文字內容相同，只有編碼或換行字元不同。",
     ),
-    (
-        "Text content is the same; files differ only in whitespace, encoding or line endings.",
-        "文字內容相同，只有空白、編碼或換行字元不同。",
-    ),
-    ("Ignore whitespace", "忽略空白"),
-    (
-        "File is too large to compare with an archive entry (limit: {} MiB).",
-        "檔案太大，無法與封存檔內項目比對（上限 {} MiB）。",
-    ),
-    (
-        "{} differing row(s) | left {} line(s), right {} line(s) | {} / {}",
-        "{} 列不同 | 左 {} 行、右 {} 行 | {} / {}",
-    ),
-    ("Ln", "行"),
     ("Left", "左"),
     ("Right", "右"),
-    ("offset {} ({})", "位移 {}（{}）"),
-    ("unknown", "不明"),
-    (
-        "Binary files differ.\n\nLeft size:  {} bytes\nRight size: {} bytes\nFirst difference: {}",
-        "二進位檔案不同。\n\n左側大小：{} 位元組\n右側大小：{} 位元組\n第一個差異：{}",
-    ),
-    (
-        "Files differ, but they are too large for a line diff.\n\nLeft size:  {} bytes\nRight size: {} bytes\nLine diff limit: {} per file.\nOnly byte equality was checked.",
-        "檔案不同，但太大而無法逐行比對。\n\n左側大小：{} 位元組\n右側大小：{} 位元組\n逐行比對上限：每個檔案 {}。\n只檢查了位元組是否相同。",
-    ),
     ("Previous difference", "上一個差異"),
     ("Next difference", "下一個差異"),
-    ("Difference {} / {}", "差異 {} / {}"),
     ("Scanning", "掃描中"),
     (
         "Sync scan worker ended unexpectedly",
@@ -773,10 +744,6 @@ pub const ENTRIES: &[(&str, &str)] = &[
         "無法在要壓縮的資料夾內建立壓縮檔。",
     ),
     ("Compressing", "壓縮中"),
-    (
-        "Compare by content requires two files.",
-        "比對內容需要兩個檔案。",
-    ),
     ("UTF-8 / ANSI (lossy)", "UTF-8 / ANSI（可能失真）"),
     (
         "No file under the cursor to compare.",
@@ -2420,6 +2387,70 @@ pub const ENTRIES: &[(&str, &str)] = &[
         "Edit files with the built-in editor (F4)",
         "用內建編輯器編輯檔案（F4）",
     ),
+    (
+        "The file inside the archive is too large to compare (limit: {} MiB).",
+        "封存檔內的檔案太大，無法比對（上限 {} MiB）。",
+    ),
+    (
+        "Set the compare command in Settings > Tools & Viewer first.",
+        "請先在「設定 > 工具與檢視」設定比對命令列。",
+    ),
+    ("Comparing: {} <-> {}", "正在比對：{} <-> {}"),
+    ("Cannot start the compare tool: {}", "無法啟動比對工具：{}"),
+    (
+        "Compare files with the built-in compare tool",
+        "用內建比對工具比對檔案",
+    ),
+    ("External compare tool:", "外部比對工具："),
+    ("(not set)", "（未設定）"),
+    (
+        "No known compare tool found. Enter its command below.",
+        "找不到常見的比對工具，請在下方輸入命令列。",
+    ),
+    ("Compare command:", "比對命令列："),
+    (
+        "%1 = left file, %2 = right file",
+        "%1＝左側檔案，%2＝右側檔案",
+    ),
+    ("Choose left file", "選擇左側檔案"),
+    ("Choose right file", "選擇右側檔案"),
+    ("Size: {}", "大小：{}"),
+    ("Font family", "字型名稱"),
+    ("Built-in monospace", "內建等寬字型"),
+    ("Binary", "二進位"),
+    ("Ignore repeated spaces", "忽略重複的空白字元"),
+    ("Ignore frequently occurring lines", "忽略頻繁出現的行"),
+    (
+        "Blank lines, lone brackets and other repeated lines are not used to line up the two files.",
+        "對齊兩個檔案時，不以空行、單獨的括號等重複出現的行為依據。",
+    ),
+    ("Edit mode", "編輯模式"),
+    ("Copy to right ->", "複製到右邊 ->"),
+    ("Copy to left <-", "複製到左邊 <-"),
+    ("Side by side", "左右排列"),
+    ("One above the other", "上下排列"),
+    ("Detect automatically", "自動偵測"),
+    ("Save or undo your changes first.", "請先儲存或復原修改。"),
+    ("Compared as binary: {}", "改以二進位比對：{}"),
+    (
+        "Some bytes could not be decoded. Choose another encoding before saving.",
+        "有些位元組無法解碼，儲存前請先改用其他編碼。",
+    ),
+    (
+        "Comparing {}%: {} difference(s) so far",
+        "比對中 {}%：目前 {} 處差異",
+    ),
+    ("More than {} differences found", "找到超過 {} 處差異"),
+    ("{} difference(s) found", "找到 {} 處差異"),
+    (
+        "No differences with the current options.",
+        "依目前選項沒有差異。",
+    ),
+    ("{}: read-only", "{}：唯讀"),
+    ("Left text", "左側文字"),
+    ("Right text", "右側文字"),
+    ("Right file", "右側檔案"),
+    ("Left file", "左側檔案"),
 ];
 
 const FIXED_KEYS_HELP: &str = "\

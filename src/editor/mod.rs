@@ -4,6 +4,7 @@
 //! 編輯器當掉也不影響進行中的檔案作業。文件的儲存方式參考 MadEdit 的核心設計。
 
 pub(crate) mod buffer;
+mod compare;
 pub(crate) mod file;
 pub(crate) mod find;
 pub(crate) mod highlight;
@@ -20,11 +21,13 @@ use self::buffer::Buffer;
 use self::file::{Format, Newline, Stamp};
 use self::find::{Find, select_next};
 use self::highlight::Highlight;
-use self::view::View;
+use self::view::{Look, View};
 use crate::core::config::Config;
 use crate::icons;
 use crate::skin::{self, Tone};
 use crate::viewer::TEXT_ENCODINGS;
+
+pub use self::compare::run as run_compare;
 
 /// 編輯器行程的進入點。
 pub fn run(path: &Path) -> eframe::Result {
@@ -90,6 +93,32 @@ impl Document {
     fn is_modified(&self) -> bool {
         self.buffer.is_modified() || self.format != self.saved_format
     }
+
+    /// 存檔；`overwrite` 為 `false` 時不蓋掉其他程式的變更。
+    fn save(&mut self, path: &Path, overwrite: bool) -> Result<(), SaveError> {
+        if self.decode_errors {
+            return Err(SaveError::Failed(
+                tr!("Not saved: some bytes could not be decoded, so saving would lose data.")
+                    .to_string(),
+            ));
+        }
+        let now = file::stamp(path);
+        // 檔案已被刪除時直接重建；內容只剩在編輯器裡。
+        if !overwrite && now.is_some() && now != self.stamp {
+            return Err(SaveError::ChangedOnDisk);
+        }
+        let text = self.buffer.text(self.format.newline.as_str());
+        self.stamp = file::save(path, &text, self.format).map_err(SaveError::Failed)?;
+        self.saved_format = self.format;
+        self.buffer.mark_saved();
+        Ok(())
+    }
+}
+
+enum SaveError {
+    /// 檔案開啟後被其他程式改過。
+    ChangedOnDisk,
+    Failed(String),
 }
 
 pub(crate) struct EditorApp {
@@ -150,33 +179,16 @@ impl EditorApp {
 
     fn save(&mut self, ctx: &egui::Context, overwrite: bool, close: bool) {
         let Ok(doc) = &mut self.doc else { return };
-        if doc.decode_errors {
-            self.status = (
-                tr!("Not saved: some bytes could not be decoded, so saving would lose data.")
-                    .to_string(),
-                true,
-            );
-            return;
-        }
-        let now = file::stamp(&self.path);
-        // 檔案已被刪除時直接重建；內容只剩在編輯器裡。
-        if !overwrite && now.is_some() && now != doc.stamp {
-            self.prompt = Some(Prompt::Overwrite { close });
-            return;
-        }
-        let text = doc.buffer.text(doc.format.newline.as_str());
-        match file::save(&self.path, &text, doc.format) {
-            Ok(stamp) => {
-                doc.stamp = stamp;
-                doc.saved_format = doc.format;
-                doc.buffer.mark_saved();
+        match doc.save(&self.path, overwrite) {
+            Ok(()) => {
                 self.status = (tr!("Saved.").to_string(), false);
                 if close {
                     self.allow_close = true;
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
             }
-            Err(err) => self.status = (err, true),
+            Err(SaveError::ChangedOnDisk) => self.prompt = Some(Prompt::Overwrite { close }),
+            Err(SaveError::Failed(err)) => self.status = (err, true),
         }
     }
 
@@ -476,14 +488,19 @@ impl eframe::App for EditorApp {
             .frame(egui::Frame::NONE)
             .show(ui, |ui| match &mut self.doc {
                 Ok(doc) => {
-                    let base = ui.visuals().text_color();
-                    self.view.show(
-                        ui,
-                        &mut doc.buffer,
-                        &mut doc.highlight,
-                        base,
-                        self.prompt.is_none(),
-                    );
+                    let enabled = self.prompt.is_none();
+                    if enabled {
+                        self.view.keys(ui, &mut doc.buffer, true);
+                    }
+                    let look = Look {
+                        highlight: Some(&mut doc.highlight),
+                        rows: None,
+                        font: egui::TextStyle::Monospace.resolve(ui.style()),
+                        color: ui.visuals().text_color(),
+                        enabled,
+                        label: tr!("Text editor"),
+                    };
+                    self.view.show(ui, &mut doc.buffer, look);
                 }
                 Err(err) => {
                     ui.centered_and_justified(|ui| ui.label(err.as_str()));

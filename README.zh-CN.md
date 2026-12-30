@@ -68,7 +68,12 @@
 - **Find Files（`Alt+F7`）**：名称掩码、内容搜索（两者均可用正则表达式）、高级条件（日期区间 / 不早于 / 文件大小上下限 / 属性筛选）、后台取消、**Feed to listbox** 送至面板列表，并支持在搜索结果中直接用独立 Lister 窗口查看。
 - **查找重复文件**：在 Find Files 勾选查找重复文件，按大小与 SHA-256 内容比较并分组列出，可送至面板列表后自行处理；空文件与硬链接不列入，不会自动删除。
 - **自定义工具栏按钮**：在设置的 Tools & Viewer 添加外部命令，可用 `%1`（光标文件）、`%s`（选择项目）、`%d`（当前文件夹）、`%t`（另一面板文件夹）；直接运行程序，不经过 shell。
-- **Compare by content（`Alt+C`）**：完整支持四条选择配对规则、并排逐行文本 diff 与差异跳转、换行／编码差异提示与二进制首个差异 offset；可忽略空白，也可比较压缩包内的文件。
+- **Compare by content（`Alt+C`）**：完整支持四条选择配对规则，也可比较压缩包内的文件（只读）。在独立窗口并排显示，也可执行 `rscommander --compare <左> <右>`：
+  - **差异**：行内差异标红、`F8`／`F7` 跳到下一个／上一个差异、下方并列当前行的左右内容；可左右或上下排列，字体与大小可调。
+  - **选项**：Match case、Ignore repeated spaces（连续空白视为一个，不计行首行尾空白）、Ignore frequently occurring lines（空行、单独的括号等不作为对齐依据，内容不同仍算差异）。选项存于 `rscommander-compare.ini`。
+  - **编辑**：编辑模式、把差异复制到左边或右边、撤销、搜索、切换两侧编码；保存规则与内置编辑器相同，保留编码与换行格式。
+  - **二进制**：以十六进制逐字节比较，不限文件大小；非文本文件会自动切换。
+  - **改用外部工具**：在「设置 > Tools & Viewer」取消勾选「Compare files with the built-in compare tool」，再选择 WinMerge、Beyond Compare、DiffMerge、KDiff3、Meld 等已安装的工具，或自行输入命令行（`%1` 为左侧文件、`%2` 为右侧文件）。
 - **Synchronize directories（`Alt+S`）**：后台扫描与执行（支持子文件夹与内容比较），动作循环切换并保留 mtime；可创建／删除单侧空文件夹，删除默认移至回收站／废纸篓。
 - **Compare file lists（`Shift+F2`）**、**含子文件夹（`Alt+Shift+F2`，后台扫描并标记有差异的文件夹）** 与 **Mark newer, hide same（`Ctrl+Shift+F2`）**。
 - **SHA-256 / MD5 校验文件（`Ctrl+Shift+H` / `Alt+Shift+H`）**：单个或每个文件独立创建（递归文件夹）、兼容 GNU / BSD 校验文件验证与错误筛选报告。
@@ -239,7 +244,7 @@ src/
 - Find Files 不搜索压缩包内部、不跟随 symlink；内容的正则表达式逐行匹配，无法跨行。
 - 大型压缩 tar 没有索引，查看（F3）其中的文件时须从头解码；解码在后台进行，完成前显示加载提示。
 - 复制后验证时操作系统可能从缓存读回数据，无法保证检测到所有磁盘写入错误。
-- Compare by content 文本逐行 diff 上限 4 MiB，与压缩包内项目比较时单文件上限 64 MiB；Compare file lists 只看文件大小与修改时间并跳过 symlink，含子文件夹时标记整个文件夹，复制时请留意冲突列表；Synchronize directories 跳过 symlink 并显示跳过数量，取消「移至回收站／废纸篓」选项时为永久删除且无 undo。
+- Compare by content 的文本比较每个文件上限 100 MB（更大的文件改用二进制比较），压缩包内项目上限 64 MiB；二进制模式不能搜索或编辑；Compare file lists 只看文件大小与修改时间并跳过 symlink，含子文件夹时标记整个文件夹，复制时请留意冲突列表；Synchronize directories 跳过 symlink 并显示跳过数量，取消「移至回收站／废纸篓」选项时为永久删除且无 undo。
 - HTML 查看只供阅读内容：不还原网页外观，不执行脚本，也不加载图片等外部资源；Markdown 与 HTML 查看的网页与邮件链接会用系统默认程序打开，相对路径、页内锚点与 `file:` 等链接不支持。需要完整画面时，在 F3 查看器点击「Open in browser」。
 - 内置编辑器没有另存为与自动换行，搜索无法跨行，文件上限 100 MB；超过 2 KB 的长行不高亮。目前只在 macOS 实际操作过。
 - 尚未实现：`wincmd.ini` 其他设置导入（目前仅支持目录热列表，位于「管理」）。不支持 WLX / WCX / WFX / WDX 插件与原生 Shell 图标。
