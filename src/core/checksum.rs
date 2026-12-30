@@ -535,13 +535,9 @@ pub fn create_checksums_controlled(
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
-            let parent = fs::canonicalize(parent)
+            // 與面板用同一種正規化，否則與選取檔案的路徑比對 strip_prefix 會失敗。
+            let parent = crate::core::platform::normalize_path(parent)
                 .map_err(|e| ChecksumError::Message(format!("{}: {e}", parent.display())))?;
-            // 去掉 Windows 的 `\\?\` 前綴，否則與選取檔案的路徑比對 strip_prefix 會失敗。
-            #[cfg(windows)]
-            let parent = PathBuf::from(crate::core::platform::strip_extended_prefix(
-                &parent.to_string_lossy(),
-            ));
             let name = dest.file_name().ok_or_else(|| {
                 ChecksumError::Message(format!("Invalid output file: {}", dest.display()))
             })?;
@@ -1284,6 +1280,27 @@ mod tests {
         );
         assert!(matches!(res, Err(ChecksumError::Message(_))));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn creates_single_file_on_mapped_drive() {
+        let dir = temp_dir("mapped");
+        fs::write(dir.join("a.txt"), b"alpha").unwrap();
+        let drive = crate::core::platform::TestSubstDrive::new(&dir);
+        let report = create_checksums_controlled(
+            &[drive.root().join("a.txt")],
+            drive.root(),
+            ChecksumAlgo::Sha256,
+            ChecksumOutput::SingleFile(drive.root().join("all.sha256")),
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(report.entries[0].rel_path, "a.txt");
+
+        drop(drive);
         let _ = fs::remove_dir_all(&dir);
     }
 

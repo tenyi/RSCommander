@@ -1467,6 +1467,36 @@ impl App {
         }
     }
 
+    /// 切換磁碟。Windows 比照 Total Commander：另一側面板在該磁碟時切到它的資料夾；
+    /// 否則目前面板已在該磁碟時留在原處，不在時才切到根目錄。
+    fn switch_drive(&mut self, panel: usize, root: &Path) {
+        self.active = panel;
+        if cfg!(windows) {
+            // 面板可能停在網路磁碟機的 UNC 路徑（例如先前存下的分頁），解析後的根目錄也要比對。
+            let mut root_keys = vec![path_key(root)];
+            root_keys.extend(
+                std::fs::canonicalize(root)
+                    .ok()
+                    .map(|p| path_key(&p))
+                    .filter(|key| key.starts_with(r"\\")),
+            );
+            let path_on_drive = |idx: usize| {
+                let tab = self.panels[idx].active_tab();
+                let key = path_key(&tab.path);
+                (!tab.is_remote() && root_keys.iter().any(|r| Path::new(&key).starts_with(r)))
+                    .then(|| tab.path.clone())
+            };
+            if let Some(path) = path_on_drive(1 - panel) {
+                self.navigate_panel(panel, &path);
+                return;
+            }
+            if path_on_drive(panel).is_some() {
+                return;
+            }
+        }
+        self.navigate_panel(panel, root);
+    }
+
     fn go_up_panel(&mut self, panel: usize) {
         if let Some(remote) = self.panels[panel].active_tab().remote_location().cloned() {
             if let Some(parent) = parent_remote_path(&remote.remote_dir) {
@@ -6894,10 +6924,7 @@ impl App {
                 self.active = panel;
                 self.go_forward_panel(panel);
             }
-            Action::NavigatePath { panel, path } => {
-                self.active = panel;
-                self.navigate_panel(panel, &path);
-            }
+            Action::SwitchDrive { panel, root } => self.switch_drive(panel, &root),
             Action::OpenHotlist(panel) => {
                 self.start_hotlist(panel);
             }
@@ -8884,10 +8911,7 @@ impl App {
             } => {
                 self.spawn_remote_rename(panel, location, old_name, new_name);
             }
-            Outcome::Navigate { panel, path } => {
-                self.active = panel;
-                self.navigate_panel(panel, &path);
-            }
+            Outcome::SwitchDrive { panel, root } => self.switch_drive(panel, &root),
             Outcome::SelectMask {
                 panel,
                 mask,
@@ -9691,9 +9715,9 @@ enum Action {
     Forward {
         panel: usize,
     },
-    NavigatePath {
+    SwitchDrive {
         panel: usize,
-        path: PathBuf,
+        root: PathBuf,
     },
     OpenHotlist(usize),
     DisconnectRemote(usize),
@@ -10082,9 +10106,9 @@ pub(crate) enum Outcome {
         old_name: String,
         new_name: String,
     },
-    Navigate {
+    SwitchDrive {
         panel: usize,
-        path: PathBuf,
+        root: PathBuf,
     },
     SelectMask {
         panel: usize,
@@ -13809,6 +13833,113 @@ mod tests {
         harness.step();
         assert_eq!(harness.query_all_by_label("RSCUSB").count(), 0);
         drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drive_button_follows_other_panel_then_stays_then_opens_root() {
+        let root = temp_root("driveswitch");
+        let drive = root.join("drive");
+        let left = drive.join("left");
+        let right = drive.join("right");
+        // 名稱以磁碟根目錄開頭但不在其下，不可誤判。
+        let outside = root.join("drive2");
+        for dir in [&left, &right, &outside] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let fake_root = format!("{}\\", drive.display());
+        // 真正的磁碟根目錄，例如 `C:\`。
+        let real_root = root.ancestors().last().unwrap().display().to_string();
+        // (磁碟, 左側起點, 右側起點, 按下左側按鈕後的位置)
+        for (drive_root, from, other, expected) in [
+            (&real_root, &outside, &right, &right),
+            (&fake_root, &outside, &right, &right),
+            (&fake_root, &left, &right, &right),
+            (&fake_root, &left, &outside, &left),
+            (&fake_root, &outside, &outside, &drive),
+        ] {
+            let mut harness = build_harness(&root, from, other);
+            harness.step();
+            let (tx, rx) = mpsc::channel();
+            harness.state_mut().drive_watcher = Some(rx);
+            tx.send(vec![DriveInfo {
+                root: drive_root.clone(),
+                kind: "Fixed",
+                free_bytes: None,
+                total_bytes: None,
+            }])
+            .unwrap();
+            harness.step();
+            harness.state_mut().active = RIGHT;
+            // 麵包屑也有同名區段；磁碟按鈕在它上方，取最上排最左邊的。
+            harness
+                .query_all_by_label(
+                    drive_root
+                        .trim_end_matches('\\')
+                        .rsplit('\\')
+                        .next()
+                        .unwrap(),
+                )
+                .min_by(|a, b| {
+                    let (a, b) = (a.rect().min, b.rect().min);
+                    a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x))
+                })
+                .unwrap()
+                .click();
+            for i in 0..200 {
+                harness.step();
+                // 至少等一段時間，否則「留在原處」的案例看不出背景切換。
+                if i >= 40 && harness.state().panels[LEFT].active_tab().path == *expected {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let app = harness.state();
+            assert_eq!(app.panels[LEFT].active_tab().path, *expected);
+            assert_eq!(app.panels[RIGHT].active_tab().path, *other);
+            assert_eq!(app.active, LEFT);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 模擬 DFS：磁碟機的子資料夾實際位於別處，仍要認得它屬於該磁碟機。
+    #[cfg(windows)]
+    #[test]
+    fn switching_to_mapped_drive_follows_folder_that_resolves_elsewhere() {
+        let root = temp_root("mappeddrive");
+        let share = root.join("share");
+        let elsewhere = root.join("elsewhere");
+        let sub = elsewhere.join("sub");
+        std::fs::create_dir_all(&share).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        platform::create_test_dir_junction(&elsewhere, &share.join("link"));
+        let drive = platform::TestSubstDrive::new(&share);
+        let on_drive = drive.root().join("link").join("sub");
+
+        // (左側起點, 右側起點, 切換後的位置)
+        let drive_root = drive.root().to_path_buf();
+        for (from, other, expected) in [
+            (&root, &on_drive, &on_drive),
+            (&on_drive, &root, &on_drive),
+            // 停在 subst 對應的實際資料夾，不算在該磁碟機上。
+            (&root, &share, &drive_root),
+        ] {
+            let mut harness = build_harness(&root, from, other);
+            harness.step();
+            assert_eq!(harness.state().panels[LEFT].active_tab().path, *from);
+            harness.state_mut().switch_drive(LEFT, drive.root());
+            for i in 0..200 {
+                harness.step();
+                if i >= 40 && harness.state().panels[LEFT].active_tab().path == *expected {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(harness.state().panels[LEFT].active_tab().path, *expected);
+        }
+        drop(drive);
+        let _ = std::fs::remove_dir(share.join("link"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
