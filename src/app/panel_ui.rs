@@ -23,7 +23,7 @@ use crate::core::format::{
     format_attributes, format_datetime_with, format_size, format_size_short, format_size_with,
 };
 use crate::core::listing::{SortColumn, SortOrder};
-use crate::core::platform::{DriveInfo, strip_extended_prefix};
+use crate::core::platform::{DriveInfo, path_key, strip_extended_prefix};
 use crate::core::split::is_combinable_file;
 use crate::icons::{Icon, IconSet, icon_for_extension};
 use crate::keymap::{Command, Keymap};
@@ -209,6 +209,7 @@ fn render_tab_bar(ui: &mut egui::Ui, view: PanelView<'_>, panel: &Panel, out: &m
         active_index,
         icons,
         keymap,
+        prefs,
         ..
     } = view;
     let PanelOutput {
@@ -245,7 +246,7 @@ fn render_tab_bar(ui: &mut egui::Ui, view: PanelView<'_>, panel: &Panel, out: &m
                 tab_icon,
                 &title,
                 tone,
-                tab_count > 1 && !tab.locked,
+                prefs.show_tab_close && tab_count > 1 && !tab.locked,
                 &close_tab_hint,
             );
             let tab_resp = tab_resp.interact(egui::Sense::drag());
@@ -357,7 +358,86 @@ fn render_tab_bar(ui: &mut egui::Ui, view: PanelView<'_>, panel: &Panel, out: &m
     }
 }
 
-/// 路徑列：上一層、歷程、磁碟機按鈕、麵包屑／路徑輸入框與檢視模式。
+/// 磁碟機按鈕的圖示與短名稱。
+fn drive_label(drive: &DriveInfo) -> (Icon, String) {
+    if std::env::home_dir().as_deref() == Some(Path::new(&drive.root)) {
+        return (Icon::Folder, tr!("Home").to_string());
+    }
+    let trimmed = drive.root.trim_end_matches(['\\', '/']);
+    let fallback = if trimmed.is_empty() { "/" } else { trimmed };
+    // 掛載點只顯示最後一段名稱（例如 /Volumes/USB -> USB）；
+    // Linux GVFS SMB 掛載則精簡為 `server/share`。
+    let last = fallback
+        .rsplit(['/', '\\'])
+        .find(|s| !s.is_empty())
+        .unwrap_or(fallback);
+    let label = crate::core::smb_native::parse_gvfs_smb_dirname(last)
+        .map_or_else(|| last.to_string(), |g| format!("{}/{}", g.server, g.share));
+    (Icon::Drive, label)
+}
+
+/// `path` 所在的磁碟機；掛載點可能巢狀，取最長的根目錄。
+pub(super) fn current_drive<'a>(drives: &'a [DriveInfo], path: &Path) -> Option<&'a DriveInfo> {
+    let key = path_key(path);
+    drives
+        .iter()
+        .filter(|d| Path::new(&key).starts_with(path_key(Path::new(&d.root))))
+        .max_by_key(|d| d.root.len())
+}
+
+/// 顯示目前磁碟機的下拉按鈕；回傳選取的根目錄。
+fn render_drive_menu(
+    ui: &mut egui::Ui,
+    view: PanelView<'_>,
+    tab: &Tab,
+    drives: &[DriveInfo],
+) -> Option<PathBuf> {
+    let current = if tab.is_remote() {
+        None
+    } else {
+        current_drive(drives, &tab.path)
+    };
+    let (icon, label) =
+        current.map_or_else(|| (Icon::Drive, tr!("Drives").to_string()), drive_label);
+    let hint = view.keymap.hint(if view.panel_idx == LEFT {
+        Command::DrivesLeft
+    } else {
+        Command::DrivesRight
+    });
+    // 結尾空白留給下拉箭頭。
+    let text = format!("{label}    ");
+    let button = skin::bar_button(ui, view.icons, Some(icon), &text, Tone::Silver, &hint)
+        .on_hover_text(&hint);
+    let center = button.rect.right_center() - Vec2::new(13.0, 0.0);
+    ui.painter().add(egui::Shape::convex_polygon(
+        vec![
+            center + Vec2::new(-4.0, -2.0),
+            center + Vec2::new(4.0, -2.0),
+            center + Vec2::new(0.0, 3.0),
+        ],
+        ui.visuals().text_color(),
+        Stroke::NONE,
+    ));
+    let mut picked = None;
+    egui::Popup::menu(&button).show(|ui| {
+        if drives.is_empty() {
+            ui.label(tr!("No drives were found."));
+        }
+        for drive in drives {
+            let (icon, _) = drive_label(drive);
+            let text = format!("{} ({})", drive.root, drive.kind);
+            let item = egui::Button::image_and_text(view.icons.image(icon, 16.0), text)
+                .selected(current.is_some_and(|c| c.root == drive.root));
+            if ui.add(item).clicked() {
+                picked = Some(PathBuf::from(&drive.root));
+                ui.close();
+            }
+        }
+    });
+    picked
+}
+
+/// 路徑列：上一層、磁碟機按鈕或下拉選單、麵包屑／路徑輸入框與檢視模式。
 #[allow(clippy::too_many_arguments)]
 fn render_path_bar(
     ui: &mut egui::Ui,
@@ -381,8 +461,6 @@ fn render_path_bar(
         menu_actions,
         ..
     } = out;
-    let back_hint = keymap.hint(Command::Back);
-    let forward_hint = keymap.hint(Command::Forward);
     let hotlist_hint = keymap.hint(Command::DirectoryHotlist);
     let view_mode_tip = match view_mode {
         ViewMode::Full => tr!("View mode: Full (click to switch)"),
@@ -403,42 +481,10 @@ fn render_path_bar(
         {
             actions.push(Action::GoUp { panel: panel_idx });
         }
-        let back = ui.add_enabled_ui(tab.can_go_back(), |ui| {
-            skin::bar_button(ui, icons, None, "<", Tone::Silver, tr!("Back"))
-                .on_hover_text(&back_hint)
-        });
-        if back.inner.clicked() {
-            actions.push(Action::Back { panel: panel_idx });
-        }
-        let forward = ui.add_enabled_ui(tab.can_go_forward(), |ui| {
-            skin::bar_button(ui, icons, None, ">", Tone::Silver, tr!("Forward"))
-                .on_hover_text(&forward_hint)
-        });
-        if forward.inner.clicked() {
-            actions.push(Action::Forward { panel: panel_idx });
-        }
         if prefs.show_drive_bar {
-            let home = std::env::home_dir();
             for drive in drives {
-                let trimmed = drive.root.trim_end_matches(['\\', '/']);
-                let fallback = if trimmed.is_empty() { "/" } else { trimmed };
-                // 掛載點只顯示最後一段名稱（例如 /Volumes/USB -> USB）；
-                // Linux GVFS SMB 掛載則精簡為 `server/share`。
-                let last = fallback
-                    .rsplit(['/', '\\'])
-                    .find(|s| !s.is_empty())
-                    .unwrap_or(fallback);
-                let gvfs_label = crate::core::smb_native::parse_gvfs_smb_dirname(last)
-                    .map(|g| format!("{}/{}", g.server, g.share));
-                let (icon, label): (Icon, &str) = if home.as_deref() == Some(Path::new(&drive.root))
-                {
-                    (Icon::Folder, tr!("Home"))
-                } else if let Some(short) = gvfs_label.as_deref() {
-                    (Icon::Drive, short)
-                } else {
-                    (Icon::Drive, last)
-                };
-                if skin::bar_button(ui, icons, Some(icon), label, Tone::Silver, label)
+                let (icon, label) = drive_label(drive);
+                if skin::bar_button(ui, icons, Some(icon), &label, Tone::Silver, &label)
                     .on_hover_text(format!("{} ({})", drive.root, drive.kind))
                     .clicked()
                 {
@@ -448,6 +494,11 @@ fn render_path_bar(
                     });
                 }
             }
+        } else if let Some(root) = render_drive_menu(ui, view, tab, drives) {
+            actions.push(Action::SwitchDrive {
+                panel: panel_idx,
+                root,
+            });
         }
         if tab.in_comparison() {
             ui.label(
@@ -459,10 +510,11 @@ fn render_path_bar(
         }
         let is_remote_tab = tab.is_remote();
         let reserve = if is_remote_tab { 152.0 } else { 66.0 };
-        if ui.available_width() - reserve < 120.0 {
+        // 換行 layout 的 `available_width` 是整列寬度，不是這一列剩下的寬度。
+        if ui.available_size_before_wrap().x - reserve < 120.0 {
             ui.end_row();
         }
-        let avail = (ui.available_width() - reserve).max(90.0);
+        let avail = (ui.available_size_before_wrap().x - reserve).max(90.0);
         let in_archive_path = tab.is_archive();
         if editing_this_path {
             let path_edit_id = ui.make_persistent_id(("path_bar_edit", panel_idx));
