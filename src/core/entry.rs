@@ -44,6 +44,14 @@ impl FileEntry {
         }
     }
 
+    /// Splits the name into stem and extension for display, keeping the original case.
+    pub fn split_name(&self) -> (&str, &str) {
+        if self.extension.is_empty() {
+            return (&self.name, "");
+        }
+        self.name.rsplit_once('.').unwrap_or((&self.name, ""))
+    }
+
     pub fn is_hidden(&self) -> bool {
         self.attributes & FILE_ATTRIBUTE_HIDDEN != 0
     }
