@@ -10925,7 +10925,7 @@ mod tests {
         let mut harness = build_harness(&root, &left, &right);
         harness.step();
         harness.step();
-        harness.get_by_label("b.txt").click();
+        harness.get_by_label("b").click();
         harness.step();
         let tab = harness.state().panels[LEFT].active_tab();
         assert_eq!(tab.entries[tab.cursor].name, "b.txt");
@@ -10956,7 +10956,11 @@ mod tests {
         // 取可視範圍上、下緣附近的列，置中捲動時一定會位移。
         let visible: Vec<String> = (0..200)
             .map(|i| format!("f{i:03}.txt"))
-            .filter(|name| harness.query_by_label(name).is_some())
+            .filter(|name| {
+                harness
+                    .query_by_label(name.trim_end_matches(".txt"))
+                    .is_some()
+            })
             .collect();
         let top = visible[3].clone();
         let bottom = visible[visible.len() - 4].clone();
@@ -10966,15 +10970,17 @@ mod tests {
             assert_eq!(offset(h), before, "點擊 {name} 不應捲動清單");
         };
 
-        harness.get_by_label(&top).click();
+        harness.get_by_label(top.trim_end_matches(".txt")).click();
         harness.run();
         check(&harness, &top);
         harness
-            .get_by_label(&bottom)
+            .get_by_label(bottom.trim_end_matches(".txt"))
             .click_modifiers(egui::Modifiers::COMMAND);
         harness.run();
         check(&harness, &bottom);
-        harness.get_by_label(&top).click_secondary();
+        harness
+            .get_by_label(top.trim_end_matches(".txt"))
+            .click_secondary();
         harness.run();
         check(&harness, &top);
 
@@ -11135,6 +11141,11 @@ mod tests {
             h.state().panels[LEFT].active_tab().scroll_offset_y
         };
         for (mode, start) in [(ViewMode::Full, 1000.0), (ViewMode::Thumbnails, 1050.0)] {
+            // 完整模式有副檔名欄，檔名欄只顯示主檔名；縮圖模式顯示完整檔名。
+            let label = |name: &str| match mode {
+                ViewMode::Full => name.trim_end_matches(".txt").to_string(),
+                _ => name.to_string(),
+            };
             let mut harness = build_harness(&root, &left, &right);
             harness.state_mut().set_panel_view_mode(LEFT, mode);
             harness.run();
@@ -11148,9 +11159,11 @@ mod tests {
             // 點可視範圍上緣附近的列，再按向下鍵：下一個項目仍可見，不應捲動。
             let visible: Vec<String> = (0..200)
                 .map(|i| format!("f{i:03}.txt"))
-                .filter(|name| harness.query_by_label(name).is_some())
+                .filter(|name| harness.query_by_label(&label(name)).is_some())
                 .collect();
-            harness.get_by_label(&visible[visible.len() / 3]).click();
+            harness
+                .get_by_label(&label(&visible[visible.len() / 3]))
+                .click();
             harness.run();
             let step = harness.state().panel_grid_cols[LEFT];
             harness.key_press(Key::ArrowDown);
@@ -11170,7 +11183,10 @@ mod tests {
                 last = offset(&harness);
                 let tab = harness.state().panels[LEFT].active_tab();
                 let name = tab.entries[tab.cursor].name.clone();
-                assert!(harness.query_by_label(&name).is_some(), "{mode:?} {name}");
+                assert!(
+                    harness.query_by_label(&label(&name)).is_some(),
+                    "{mode:?} {name}"
+                );
             }
             assert!(last > before, "{mode:?}");
             assert!(max_step < 220.0, "{mode:?} 一次捲動 {max_step}");
@@ -11209,7 +11225,7 @@ mod tests {
         // 最後一列也要點得到（空白區背景感應範圍不可蓋住檔案列）。
         for name in ["a.txt", "c.txt"] {
             harness
-                .get_by_label(name)
+                .get_by_label(name.trim_end_matches(".txt"))
                 .click_modifiers(egui::Modifiers::COMMAND);
             harness.run();
         }
@@ -11219,7 +11235,7 @@ mod tests {
 
         // 再次 Ctrl／Cmd 點擊取消選取。
         harness
-            .get_by_label("a.txt")
+            .get_by_label("a")
             .click_modifiers(egui::Modifiers::COMMAND);
         harness.run();
         assert_eq!(
@@ -11228,7 +11244,7 @@ mod tests {
         );
 
         // 此時游標停在 a.txt，單擊 a.txt 觸發慢點預約後，Ctrl／Cmd 點擊必須立即取消預約。
-        harness.get_by_label("a.txt").click();
+        harness.get_by_label("a").click();
         harness.step();
         assert!(harness.state().pending_inline_rename.is_some());
         // 延後到期時間：機器忙碌時，不可在下一次點擊前就真的進入改名。
@@ -11236,7 +11252,7 @@ mod tests {
             pending.trigger_at += std::time::Duration::from_secs(600);
         }
         harness
-            .get_by_label("b.txt")
+            .get_by_label("b")
             .click_modifiers(egui::Modifiers::COMMAND);
         harness.run();
         assert!(harness.state().pending_inline_rename.is_none());
@@ -14024,7 +14040,7 @@ mod tests {
         harness.step();
 
         // 在檔案 hello.txt 上按右鍵 → 應彈出檔案選單並可點選 Rename 開啟就地更名視窗。
-        harness.get_by_label("hello.txt").click_secondary();
+        harness.get_by_label("hello").click_secondary();
         harness.step();
         harness.step();
         harness
@@ -14086,7 +14102,9 @@ mod tests {
             harness.step();
         };
         let pick = |harness: &mut egui_kittest::Harness<'static, App>, file: &str, item: String| {
-            harness.get_by_label(file).click_secondary();
+            harness
+                .get_by_label(file.trim_end_matches(".txt"))
+                .click_secondary();
             harness.step();
             harness.step();
             harness
@@ -14193,7 +14211,7 @@ mod tests {
         };
 
         // 右面板檔案列下方的空白處 → New → New Folder：對話框要建在右面板。
-        let row = harness.get_by_label("only.txt").rect();
+        let row = harness.get_by_label("only").rect();
         right_click(&mut harness, row.center() + egui::vec2(0.0, 120.0));
         assert_eq!(harness.state().active, RIGHT);
         harness
@@ -15179,6 +15197,42 @@ mod tests {
         let saved = Config::try_load(&root.join("test.ini")).unwrap();
         assert_eq!(saved.hotlist.len(), 2);
         assert_eq!(saved.hotlist[0].title, "Right");
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn name_column_hides_extension_only_when_ext_column_is_visible() {
+        let root = temp_root("name_without_ext");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(left.join("folder.d")).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        for name in ["Photo.JPG", "pack.tar.gz", ".hidden", ".conf.json", "noext"] {
+            std::fs::write(left.join(name), b"x").unwrap();
+        }
+        let mut harness = build_harness(&root, &left, &right);
+        harness.state_mut().show_hidden = true;
+        harness.state_mut().refresh_panel(LEFT);
+        harness.run();
+        for label in [
+            "Photo", "JPG", "pack.tar", "gz", ".hidden", ".conf", "json", "noext", "folder.d",
+        ] {
+            assert!(harness.query_by_label(label).is_some(), "{label}");
+        }
+        assert!(harness.query_by_label("Photo.JPG").is_none());
+
+        // 沒有副檔名欄時（隱藏該欄或精簡模式）仍顯示完整檔名。
+        harness.state_mut().prefs.show_col_ext = false;
+        harness.run();
+        assert!(harness.query_by_label("Photo.JPG").is_some());
+        harness.state_mut().prefs.show_col_ext = true;
+        harness
+            .state_mut()
+            .set_panel_view_mode(LEFT, ViewMode::Brief);
+        harness.run();
+        assert!(harness.query_by_label("Photo.JPG").is_some());
+
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -16301,7 +16355,7 @@ mod tests {
         harness.step();
         harness.step();
 
-        let file_top = harness.get_by_label("a.txt").rect().top();
+        let file_top = harness.get_by_label("a").rect().top();
         assert!(
             file_top < height * 0.4,
             "檔案列從 y={file_top} 才開始，工具列佔用過多高度"
@@ -17468,7 +17522,7 @@ mod tests {
         harness.step();
 
         // 1. 應用程式內拖曳：從左面板 `drag_a.txt` 拖到右面板區域，無修飾鍵為複製。
-        let from = harness.get_by_label("drag_a.txt").rect().center();
+        let from = harness.get_by_label("drag_a").rect().center();
         let to = egui::pos2(950.0, 320.0);
         harness.event(egui::Event::PointerMoved(from));
         harness.step();
