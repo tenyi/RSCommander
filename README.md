@@ -82,9 +82,9 @@
 ### 選單列與系統匣（跨平台原生選單）
 
 - **統一選單樹（`src/menu.rs`）**：檔案 / 編輯 / 檢視 / 選取 / 工具 / 選項 六個頂層選單，
-  涵蓋全部 85 個指令，與工具列、快速鍵共用同一套 `Command` 與 i18n 文案。
+  涵蓋全部 94 個指令，與工具列、快速鍵共用同一套 `Command` 與 i18n 文案。
 - **視窗內選單列（Linux / Windows）**：以 egui `MenuBar` 繪製，顯示快捷鍵提示、
-  依面板狀態自動停用需要選取的指令，並為目前的檢視模式打勾。
+  未勾選檔案時指令作用於游標所在項目，並為目前的檢視模式打勾。
 - **macOS 原生選單列**：`muda` 建立 `NSMenu` 掛到 `NSApp`，螢幕最上方即出現系統選單列
   （含 Apple 應用程式選單、⌘, 設定、⌘Q 結束）；其餘快捷鍵仍由 egui 處理，
   避免 AppKit 吃掉按鍵後文字框無法複製貼上。
@@ -213,7 +213,7 @@ src/
   settings_ui.rs    macOS 風格七大分頁設定介面與 AppPrefs
   context_menu.rs   檔案列、路徑列、分頁列與空白區域右鍵選單
   keymap.rs         Command 列舉、Total Commander / macOS 快速鍵配置方案與覆寫
-  menu.rs           統一選單樹（六個頂層選單、涵蓋全部 85 個指令）與系統匣精簡選單
+  menu.rs           統一選單樹（六個頂層選單、涵蓋全部 94 個指令）與系統匣精簡選單
   menubar.rs        視窗內選單列（egui MenuBar；Linux / Windows）
   menu_macos.rs     macOS 原生選單列（muda NSMenu，含 ⌘Q 結束與 ⌘, 設定）
   menu_dbus.rs      Linux 全域選單匯出（dbusmenu + org.gtk.Menus / org.gtk.Actions）與 AppMenu 註冊
