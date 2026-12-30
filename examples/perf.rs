@@ -498,7 +498,7 @@ impl eframe::App for Bench {
             }
             Input::Wheel => {
                 // 每 50 幀換方向，避免小目錄停在底部。
-                let down = self.frame_in_step / 50 % 2 == 0;
+                let down = (self.frame_in_step / 50).is_multiple_of(2);
                 raw.events
                     .push(Event::PointerMoved(egui::pos2(300.0, 400.0)));
                 raw.events.push(Event::MouseWheel {
