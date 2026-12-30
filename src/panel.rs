@@ -15,7 +15,7 @@ use crate::core::compare::{CompareFile, CompareSide, CursorTarget};
 use crate::core::config::TabConfig;
 use crate::core::entry::{EntryKind, FILE_ATTRIBUTE_DIRECTORY, FileEntry};
 use crate::core::listing::{ListOptions, SortColumn, SortOrder, list_directory, sort_entries};
-use crate::core::platform::{free_space, path_key, strip_extended_prefix};
+use crate::core::platform::{free_space, normalize_path, path_key, strip_extended_prefix};
 use crate::core::remote::{
     RemoteProtocol, normalize_remote_path, parent_remote_path, remote_file_name,
 };
@@ -1953,15 +1953,11 @@ impl Panel {
 }
 
 pub fn normalize_dir(path: &Path) -> io::Result<PathBuf> {
-    let canonical = std::fs::canonicalize(path)?;
-    let text = strip_extended_prefix(&canonical.to_string_lossy());
-    Ok(PathBuf::from(text))
+    normalize_path(path)
 }
 
 pub fn normalize_file(path: &Path) -> io::Result<PathBuf> {
-    let canonical = std::fs::canonicalize(path)?;
-    let text = strip_extended_prefix(&canonical.to_string_lossy());
-    Ok(PathBuf::from(text))
+    normalize_path(path)
 }
 
 pub fn fallback_dir() -> PathBuf {

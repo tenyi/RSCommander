@@ -27,6 +27,46 @@ pub fn strip_extended_prefix(path: &str) -> String {
     }
 }
 
+/// 解析成實際路徑並去掉 `\\?\` 前綴；路徑不存在時回傳錯誤。
+/// Windows 的網路與 subst 磁碟機保留磁碟代號：解析後是伺服器或別處的路徑，
+/// DFS 的子資料夾還會落在不同伺服器，無法再辨認屬於哪個磁碟。
+pub fn normalize_path(path: &Path) -> std::io::Result<PathBuf> {
+    let canonical = std::fs::canonicalize(path)?;
+    let resolved = PathBuf::from(strip_extended_prefix(&canonical.to_string_lossy()));
+    #[cfg(windows)]
+    if let Some(kept) = path_on_mapped_drive(path, &resolved) {
+        return Ok(kept);
+    }
+    Ok(resolved)
+}
+
+/// `path` 位於根目錄會解析到別處的磁碟機（網路、subst）時，回傳保留磁碟代號的絕對路徑。
+#[cfg(windows)]
+fn path_on_mapped_drive(path: &Path, resolved: &Path) -> Option<PathBuf> {
+    use std::path::{Component, Prefix};
+    let drive_letter = |p: &Path| match p.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(letter) => Some(letter.to_ascii_uppercase()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let plain = PathBuf::from(strip_extended_prefix(&path.to_string_lossy()));
+    let absolute = std::path::absolute(plain).ok()?;
+    let letter = drive_letter(&absolute)?;
+    // 解析後仍在同一個磁碟機：一般本機路徑，不必再查根目錄。
+    if drive_letter(resolved) == Some(letter) {
+        return None;
+    }
+    let root = PathBuf::from(format!("{}:\\", letter as char));
+    // 根目錄沒有變，表示是 junction 或符號連結指到別處，照舊解析。
+    if same_path(&std::fs::canonicalize(&root).ok()?, &root) {
+        return None;
+    }
+    // 重組以統一代號大小寫並去掉結尾分隔符號。
+    Some(root.join(absolute.components().skip(2).collect::<PathBuf>()))
+}
+
 /// 檔名是否不分大小寫：Windows 與 macOS（APFS 預設）是，其他 Unix 區分大小寫。
 pub const CASE_INSENSITIVE_FS: bool = cfg!(any(windows, target_os = "macos"));
 
@@ -125,6 +165,45 @@ fn resolve_existing(path: &Path) -> std::path::PathBuf {
             }
             _ => return path.to_path_buf(),
         }
+    }
+}
+
+/// 測試用的 subst 磁碟機；捨棄時移除。
+#[cfg(all(test, windows))]
+pub(crate) struct TestSubstDrive(PathBuf);
+
+#[cfg(all(test, windows))]
+impl TestSubstDrive {
+    pub(crate) fn new(target: &Path) -> Self {
+        let used = drive_roots();
+        for letter in (b'G'..=b'Z').rev().map(char::from) {
+            let root = format!("{letter}:\\");
+            // 代號可能同時被另一個測試取走，此時 subst 會失敗，改試下一個。
+            if !used.contains(&root)
+                && std::process::Command::new("subst")
+                    .arg(format!("{letter}:"))
+                    .arg(target)
+                    .output()
+                    .is_ok_and(|output| output.status.success())
+            {
+                return Self(PathBuf::from(root));
+            }
+        }
+        panic!("no free drive letter for subst");
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[cfg(all(test, windows))]
+impl Drop for TestSubstDrive {
+    fn drop(&mut self) {
+        let letter = self.0.to_string_lossy().trim_end_matches('\\').to_string();
+        let _ = std::process::Command::new("subst")
+            .args([letter.as_str(), "/D"])
+            .output();
     }
 }
 
@@ -2819,6 +2898,43 @@ mod tests {
         assert!(is_same_or_inside(&parent, &link));
         assert!(is_same_or_inside(&parent, &link.join("not_yet")));
         assert!(!is_same_or_inside(&parent.join("child"), &root));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normalize_path_keeps_letter_of_mapped_drive_only() {
+        let root = std::env::temp_dir().join(format!("rscommander_mapped_{}", std::process::id()));
+        let real = root.join("real");
+        let share = root.join("share");
+        std::fs::create_dir_all(real.join("sub")).unwrap();
+        std::fs::create_dir_all(&share).unwrap();
+        let link = share.join("link");
+        create_test_dir_junction(&real, &link);
+        let drive = TestSubstDrive::new(&share);
+        let text = |p: &Path| normalize_path(p).unwrap().to_string_lossy().into_owned();
+        let letter = drive.root().to_string_lossy().into_owned();
+
+        assert_eq!(text(drive.root()), letter);
+        assert_eq!(text(&drive.root().join("link")), format!("{letter}link"));
+        // 統一代號大小寫、分隔符號、`..` 與結尾分隔符號。
+        let messy = format!("{}link/sub/../sub/", letter.to_lowercase());
+        assert_eq!(text(Path::new(&messy)), format!("{letter}link\\sub"));
+        assert!(normalize_path(&drive.root().join("missing")).is_err());
+        // 實際路徑相同時仍視為同一個項目，複製與搬移的保護不受影響。
+        assert!(is_same_entry(
+            &drive.root().join("link").join("sub"),
+            &real.join("sub")
+        ));
+        assert!(is_same_or_inside(
+            &real,
+            &drive.root().join("link").join("sub")
+        ));
+        // 本機磁碟上的 junction 照舊解析。
+        assert_eq!(text(&link), text(&real));
+
+        drop(drive);
+        let _ = std::fs::remove_dir(&link);
         let _ = std::fs::remove_dir_all(&root);
     }
 
