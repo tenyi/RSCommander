@@ -1689,6 +1689,29 @@ impl Tab {
         }
     }
 
+    /// 檢視與編輯的對象：只勾選一項時是該項，否則是游標所在項目；
+    /// 勾選多項而游標不在檔案上時，改用第一個勾選的檔案。
+    pub fn view_target(&self) -> Option<&FileEntry> {
+        let mut marked = self
+            .entries
+            .iter()
+            .filter(|e| e.is_selectable() && self.selected.contains(&e.path));
+        let cursor = self.cursor_entry();
+        match (marked.next(), marked.next()) {
+            (None, _) => cursor,
+            (Some(only), None) => Some(only),
+            (Some(first), Some(second)) => cursor
+                .filter(|e| !e.is_dir_like())
+                .or_else(|| {
+                    [first, second]
+                        .into_iter()
+                        .chain(marked)
+                        .find(|e| !e.is_dir_like())
+                })
+                .or(cursor),
+        }
+    }
+
     pub fn target_paths(&self) -> Vec<PathBuf> {
         self.targets().into_iter().map(|e| e.path).collect()
     }

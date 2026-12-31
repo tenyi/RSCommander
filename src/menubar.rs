@@ -19,6 +19,8 @@ pub struct MenubarState<'a> {
     pub show_hidden: bool,
     /// 是否資料夾優先排序（用於「資料夾優先」打勾記號）。
     pub dirs_first: bool,
+    /// 指令目前不能執行的原因；可以執行時回傳 `None`。
+    pub disabled_reason: &'a dyn Fn(Command) -> Option<String>,
 }
 
 /// 該指令在目前檢視模式下是否為作用中的狀態（顯示打勾記號）。
@@ -33,8 +35,7 @@ fn is_active(cmd: Command, mode: ViewMode) -> bool {
 
 /// 繪製選單列，回傳被點選的項目（沒有人點選時回傳 None）。
 ///
-/// 項目一律可點選，與快速鍵、按鈕及原生選單一致：沒有勾選檔案時，
-/// 指令會作用於游標所在項目；真的沒有對象時由指令本身顯示原因。
+/// 目前不能執行的項目會變灰，滑鼠停留時顯示原因。
 pub fn draw(ui: &mut egui::Ui, state: &MenubarState<'_>) -> Option<MenuEntry> {
     let mut picked = None;
     egui::MenuBar::new().ui(ui, |ui| {
@@ -50,14 +51,16 @@ pub fn draw(ui: &mut egui::Ui, state: &MenubarState<'_>) -> Option<MenuEntry> {
                             let active = is_active(cmd, state.active_view_mode)
                                 || (cmd == Command::ToggleShowHidden && state.show_hidden)
                                 || (cmd == Command::ToggleDirsFirst && state.dirs_first);
-                            let response = item_row(ui, cmd.name(), &shortcut, active);
+                            let disabled = (state.disabled_reason)(cmd);
+                            let response =
+                                item_row(ui, cmd.name(), &shortcut, active, disabled.as_deref());
                             if response.clicked() {
                                 picked = Some(MenuEntry::Command(cmd));
                                 ui.close();
                             }
                         }
                         MenuEntry::Action(action) => {
-                            let response = item_row(ui, action.label(), "", false);
+                            let response = item_row(ui, action.label(), "", false, None);
                             if response.clicked() {
                                 picked = Some(MenuEntry::Action(action));
                                 ui.close();
@@ -76,12 +79,22 @@ pub fn draw(ui: &mut egui::Ui, state: &MenubarState<'_>) -> Option<MenuEntry> {
 /// 快捷鍵交給 `Button::shortcut_text` 在同一列右側繪製；若另外用 layout 放，
 /// 會在垂直選單中獨佔一列，把每個項目的高度撐成兩倍。
 /// 打勾狀態也不手畫「✓」字元：內建字型沒有該字形，缺字時 egui 會 panic。
-fn item_row(ui: &mut egui::Ui, label: &str, shortcut: &str, active: bool) -> egui::Response {
+fn item_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    shortcut: &str,
+    active: bool,
+    disabled: Option<&str>,
+) -> egui::Response {
     let mut button = egui::Button::selectable(active, label).min_size(egui::vec2(160.0, 0.0));
     if !shortcut.is_empty() {
         button = button.shortcut_text(RichText::new(shortcut).weak().small());
     }
-    ui.add(button)
+    let response = ui.add_enabled(disabled.is_none(), button);
+    match disabled {
+        Some(reason) => response.on_disabled_hover_text(reason),
+        None => response,
+    }
 }
 
 #[cfg(test)]
@@ -96,6 +109,13 @@ mod tests {
     type Picked = Rc<RefCell<Option<MenuEntry>>>;
 
     fn harness(mode: ViewMode) -> (Harness<'static>, Picked) {
+        harness_with(mode, |_| None)
+    }
+
+    fn harness_with(
+        mode: ViewMode,
+        disabled_reason: fn(Command) -> Option<String>,
+    ) -> (Harness<'static>, Picked) {
         let picked: Picked = Rc::new(RefCell::new(None));
         let sink = picked.clone();
         let harness = Harness::new_ui(move |ui| {
@@ -104,6 +124,7 @@ mod tests {
                 active_view_mode: mode,
                 show_hidden: false,
                 dirs_first: true,
+                disabled_reason: &disabled_reason,
             };
             if let Some(entry) = draw(ui, &state) {
                 *sink.borrow_mut() = Some(entry);
@@ -162,7 +183,27 @@ mod tests {
     }
 
     #[test]
-    fn delete_is_clickable_without_marking_files() {
+    fn disabled_command_cannot_be_picked_and_explains_why() {
+        let (mut harness, picked) = harness_with(ViewMode::Full, |cmd| {
+            (cmd == Command::Delete).then(|| "No target".to_string())
+        });
+        open_menu(&mut harness, 0);
+        let label = item_label(Command::Delete);
+        let delete = harness.get_by_role_and_label(egui::Role::Button, &label);
+        assert!(delete.accesskit_node().is_disabled());
+        delete.hover();
+        // 提示要停留一段時間才會出現。
+        harness.run_steps(60);
+        harness.get_by_label("No target");
+        harness
+            .get_by_role_and_label(egui::Role::Button, &label)
+            .click();
+        harness.run();
+        assert_eq!(*picked.borrow(), None);
+    }
+
+    #[test]
+    fn available_command_is_clickable() {
         let (mut harness, picked) = harness(ViewMode::Full);
         open_menu(&mut harness, 0);
         let label = item_label(Command::Delete);

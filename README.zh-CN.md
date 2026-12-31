@@ -82,7 +82,7 @@
 ### 菜单栏与系统托盘（跨平台原生菜单）
 
 - **统一菜单树（`src/menu.rs`）**：文件 / 编辑 / 查看 / 选择 / 工具 / 选项 六个顶层菜单，涵盖全部 94 个命令，与工具栏、快捷键共用同一套 `Command` 与 i18n 文案。
-- **窗口内菜单栏（Linux / Windows）**：以 egui `MenuBar` 绘制，显示快捷键提示，未选择文件时命令作用于光标所在项目，并为当前查看模式打勾。
+- **窗口内菜单栏（Linux / Windows）**：以 egui `MenuBar` 绘制，显示快捷键提示，未选择文件时命令作用于光标所在项目，当前无法执行的命令会变灰并提示原因，并为当前查看模式打勾。
 - **macOS 原生菜单栏**：`muda` 创建 `NSMenu` 挂到 `NSApp`，屏幕最上方即出现系统菜单栏（含 Apple 应用程序菜单、⌘, 设置、⌘Q 退出）；其余快捷键仍由 egui 处理，避免 AppKit 吃掉按键后文本框无法复制粘贴。
 - **Linux 全局菜单（D-Bus，实验性）**：在 session bus 上以 `org.rscommander.RSCommander` 导出 `com.canonical.dbusmenu`（`/MenuBar`）、`org.gtk.Menus`（`/org/rscommander/MenuBar`）与 `org.gtk.Actions`（`/org/rscommander`）；菜单点击会回到主循环执行已有命令。
   - **X11（含 XWayland）**：启动后自动向桌面环境注册——写入窗口属性（KDE 的 `_KDE_NET_WM_APPMENU_*`、GNOME 全局菜单扩展读取的 `_GTK_*`），并调用 `com.canonical.AppMenu.Registrar.RegisterWindow`。桌面端需要有支持全局菜单的组件（如 KDE 的「全局菜单」小部件，或 GNOME 的 AppMenu 扩展）。

@@ -1260,6 +1260,31 @@ pub const ENTRIES: &[(&str, &str)] = &[
         "請選取一個要解壓縮的封存檔。",
     ),
     ("Only available for local files.", "僅適用於本機檔案。"),
+    (
+        "Not available inside an archive. Extract first.",
+        "封存檔內無法使用，請先解壓縮。",
+    ),
+    (
+        "Not available for remote connections.",
+        "遠端連線無法使用。",
+    ),
+    ("Select a file first.", "請先選取檔案。"),
+    (
+        "Select only one item to rename.",
+        "請只選取一個要更名的項目。",
+    ),
+    (
+        "The item under the cursor has no extension.",
+        "游標所在項目沒有副檔名。",
+    ),
+    ("No previous folder.", "沒有上一個資料夾。"),
+    ("No next folder.", "沒有下一個資料夾。"),
+    ("Files: {}\n", "檔案：{}\n"),
+    ("Folders: {}\n", "資料夾：{}\n"),
+    (
+        "Size of files: {} bytes ({})\n",
+        "檔案大小合計：{} 位元組（{}）\n",
+    ),
     ("Archive is OK: {} file(s), {}", "封存檔完好：{} 個檔案，{}"),
     ("The archive is damaged", "封存檔已損壞"),
     ("Verifying", "驗證中"),
