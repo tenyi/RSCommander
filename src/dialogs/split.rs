@@ -9,6 +9,7 @@ use crate::core::format::{display_path, format_size};
 use crate::core::split::{
     CombinePlan, SPLIT_PRESETS, SizeUnit as SplitSizeUnit, SplitMode, compute_part_plan,
 };
+use crate::dialogs::focus::{autofocus, enter_pressed, name_part, whole};
 use crate::skin::{self, Tone};
 
 /// 分割檔案對話框狀態。
@@ -93,15 +94,15 @@ pub(crate) fn render_split_dialog(ctx: &egui::Context, dialog: &mut SplitDialog)
 
             ui.horizontal(|ui| {
                 let lbl = ui.label(tr!("Output folder:"));
-                if skin::field(
+                let field = skin::field(
                     ui,
                     egui::TextEdit::singleline(&mut dialog.dest_dir)
                         .desired_width(420.0)
                         .font(TextStyle::Monospace),
                 )
-                .labelled_by(lbl.id)
-                .changed()
-                {
+                .labelled_by(lbl.id);
+                autofocus(ui, &field, || whole(&dialog.dest_dir));
+                if field.changed() {
                     dialog.error = None;
                 }
             });
@@ -237,7 +238,7 @@ pub(crate) fn render_split_dialog(ctx: &egui::Context, dialog: &mut SplitDialog)
 
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if skin::button_tone(ui, tr!("Split"), Tone::Blue).clicked() {
+                if skin::button_tone(ui, tr!("Split"), Tone::Blue).clicked() || enter_pressed(ctx) {
                     let trimmed_dir = dialog.dest_dir.trim();
                     if trimmed_dir.is_empty() {
                         dialog.error = Some(tr!("Output folder cannot be empty.").to_string());
@@ -313,15 +314,15 @@ pub(crate) fn render_combine_dialog(ctx: &egui::Context, dialog: &mut CombineDia
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let lbl = ui.label(tr!("Output file:"));
-                if skin::field(
+                let field = skin::field(
                     ui,
                     egui::TextEdit::singleline(&mut dialog.dest_file)
                         .desired_width(420.0)
                         .font(TextStyle::Monospace),
                 )
-                .labelled_by(lbl.id)
-                .changed()
-                {
+                .labelled_by(lbl.id);
+                autofocus(ui, &field, || name_part(&dialog.dest_file, false));
+                if field.changed() {
                     dialog.error = None;
                     dialog.target_exists =
                         resolve_typed_path(&dialog.base_dir, &dialog.dest_file).exists();
@@ -348,7 +349,8 @@ pub(crate) fn render_combine_dialog(ctx: &egui::Context, dialog: &mut CombineDia
 
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if skin::button_tone(ui, tr!("Combine"), Tone::Blue).clicked() {
+                if skin::button_tone(ui, tr!("Combine"), Tone::Blue).clicked() || enter_pressed(ctx)
+                {
                     let trimmed = dialog.dest_file.trim();
                     if trimmed.is_empty() {
                         dialog.error = Some(tr!("Output file path cannot be empty.").to_string());

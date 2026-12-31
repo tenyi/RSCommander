@@ -23,6 +23,7 @@ use self::find::{Find, select_next};
 use self::highlight::Highlight;
 use self::view::{Look, View};
 use crate::core::config::Config;
+use crate::dialogs::focus::focus_buttons;
 use crate::icons;
 use crate::skin::{self, Tone};
 use crate::viewer::TEXT_ENCODINGS;
@@ -421,16 +422,22 @@ impl EditorApp {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let tone = if no.is_some() { Tone::Blue } else { Tone::Red };
-                    if skin::button_tone(ui, yes, tone).clicked() {
+                    let yes = skin::button_tone(ui, yes, tone);
+                    let no = no.map(|no| skin::button_tone(ui, no, Tone::Red));
+                    let cancel = skin::button(ui, tr!("Cancel"));
+                    if yes.clicked() {
                         answer = Some(1);
                     }
-                    if let Some(no) = no
-                        && skin::button_tone(ui, no, Tone::Red).clicked()
-                    {
+                    if no.as_ref().is_some_and(|no| no.clicked()) {
                         answer = Some(2);
                     }
-                    if skin::button(ui, tr!("Cancel")).clicked() {
+                    if cancel.clicked() {
                         answer = Some(0);
+                    }
+                    // 未存檔時預設儲存；覆寫別人的變更則預設取消。
+                    match &no {
+                        Some(no) => focus_buttons(ui, &[&yes, no, &cancel], 0),
+                        None => focus_buttons(ui, &[&yes, &cancel], 1),
                     }
                 });
             });
@@ -623,6 +630,16 @@ mod tests {
         harness.run_steps(3);
         assert!(harness.state().prompt == Some(Prompt::Overwrite { close: true }));
         assert_eq!(std::fs::read(&path).unwrap(), b"changed elsewhere");
+        // 覆寫提示按 Enter 預設取消；未存檔提示按 Enter 預設儲存。
+        harness.key_press(Key::Enter);
+        harness.run_steps(3);
+        assert!(harness.state().prompt.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), b"changed elsewhere");
+        assert_eq!(buffer(&harness).lines[0], "new old");
+        close(&mut harness);
+        harness.key_press(Key::Enter);
+        harness.run_steps(3);
+        assert!(harness.state().prompt == Some(Prompt::Overwrite { close: true }));
         click(&mut harness, "Overwrite");
         assert!(harness.state().allow_close);
         assert_eq!(std::fs::read(&path).unwrap(), b"new old");

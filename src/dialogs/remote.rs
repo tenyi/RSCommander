@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use eframe::egui::{self, Align2, Key, RichText, TextStyle};
+use eframe::egui::{self, Align2, RichText, TextStyle};
 
 use crate::app::{
     Outcome, accent_blue, error_red, is_plain_f2_pressed, resolve_typed_path, text_gray,
@@ -13,6 +13,7 @@ use crate::core::remote::{
     self, RemoteConnectionSpec, RemoteCredentials, RemoteItem, RemoteProfile, RemoteProtocol,
     normalize_remote_path, validate_remote_segment,
 };
+use crate::dialogs::focus::{autofocus, enter_pressed, focus_buttons, name_part, whole};
 use crate::panel::RemoteLocation;
 use crate::skin::{self, Tone};
 use crate::transfer_queue::TransferSpec;
@@ -106,10 +107,11 @@ fn render_host_key_prompt(ui: &mut egui::Ui, dialog: &mut RemoteManagerDialog) -
     ui.add_space(8.0);
     let (trust, cancel) = ui
         .horizontal(|ui| {
-            (
-                skin::button_tone(ui, tr!("Trust and Connect"), Tone::Blue).clicked(),
-                skin::button(ui, tr!("Cancel")).clicked(),
-            )
+            let trust = skin::button_tone(ui, tr!("Trust and Connect"), Tone::Blue);
+            let cancel = skin::button(ui, tr!("Cancel"));
+            // 信任金鑰必須是刻意的選擇，預設焦點放在取消。
+            focus_buttons(ui, &[&trust, &cancel], 1);
+            (trust.clicked(), cancel.clicked())
         })
         .inner;
     if cancel {
@@ -388,8 +390,7 @@ pub(crate) fn render_remote_manager_dialog(
                     skin::enabled_button(ui, !dialog.busy(), tr!("Save"), Tone::Silver).clicked();
                 let connect_clicked =
                     skin::enabled_button(ui, !dialog.busy(), tr!("Connect"), Tone::Blue).clicked()
-                        || (!dialog.busy()
-                            && ctx.input(|i| i.key_pressed(Key::Enter) && i.modifiers.is_none()));
+                        || (!dialog.busy() && enter_pressed(ctx));
                 let close_clicked =
                     skin::enabled_button(ui, !dialog.busy(), tr!("Close"), Tone::Silver).clicked();
 
@@ -495,12 +496,13 @@ pub(crate) fn render_remote_transfer_dialog(
                 }
             }
             ui.add_space(6.0);
-            skin::field(
+            let field = skin::field(
                 ui,
                 egui::TextEdit::singleline(&mut dialog.target_input)
                     .desired_width(460.0)
                     .font(TextStyle::Monospace),
             );
+            autofocus(ui, &field, || whole(&dialog.target_input));
             ui.add_space(4.0);
             skin::checkbox(
                 ui,
@@ -523,7 +525,7 @@ pub(crate) fn render_remote_transfer_dialog(
                     tr!("Upload")
                 };
                 let go_fg = skin::button_tone(ui, primary_label, Tone::Blue).clicked()
-                    || ctx.input(|i| i.key_pressed(Key::Enter) && i.modifiers.is_none());
+                    || enter_pressed(ctx);
                 let go_bg =
                     skin::button(ui, tr!("Queue (F2)")).clicked() || is_plain_f2_pressed(ctx);
                 if go_fg || go_bg {
@@ -594,12 +596,13 @@ pub(crate) fn render_remote_rename_dialog(
         .show(ctx, |ui| {
             ui.label(tr!("Rename '{}' to:", dialog.original_name));
             ui.add_space(4.0);
-            skin::field(
+            let field = skin::field(
                 ui,
                 egui::TextEdit::singleline(&mut dialog.new_name)
                     .desired_width(380.0)
                     .font(TextStyle::Monospace),
             );
+            autofocus(ui, &field, || name_part(&dialog.new_name, false));
             if let Some(err) = &dialog.error {
                 ui.add_space(4.0);
                 ui.colored_label(error_red(), err);
@@ -607,7 +610,7 @@ pub(crate) fn render_remote_rename_dialog(
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let go = skin::button_tone(ui, tr!("Rename"), Tone::Blue).clicked()
-                    || ctx.input(|i| i.key_pressed(Key::Enter) && i.modifiers.is_none());
+                    || enter_pressed(ctx);
                 if go {
                     match validate_remote_segment(&dialog.new_name) {
                         Err(err) => dialog.error = Some(err.to_string()),

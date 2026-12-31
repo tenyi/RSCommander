@@ -11,6 +11,7 @@ use crate::core::checksum::{
 };
 use crate::core::format::display_path;
 use crate::core::platform::same_path;
+use crate::dialogs::focus::{autofocus, enter_pressed, name_part};
 use crate::skin::{self, Tone};
 
 /// 建立校驗檔（SHA-256 / MD5）對話框狀態。
@@ -83,15 +84,15 @@ pub(crate) fn render_create_checksum_dialog(
             ui.add_enabled_ui(!dialog.separate_per_file, |ui| {
                 ui.horizontal(|ui| {
                     let lbl = ui.label(tr!("Checksum file:"));
-                    if skin::field(
+                    let field = skin::field(
                         ui,
                         egui::TextEdit::singleline(&mut dialog.output_path)
                             .desired_width(390.0)
                             .font(TextStyle::Monospace),
                     )
-                    .labelled_by(lbl.id)
-                    .changed()
-                    {
+                    .labelled_by(lbl.id);
+                    autofocus(ui, &field, || name_part(&dialog.output_path, false));
+                    if field.changed() {
                         dialog.error = None;
                     }
                 });
@@ -115,7 +116,7 @@ pub(crate) fn render_create_checksum_dialog(
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if skin::button_tone(ui, tr!("Create"), Tone::Blue).clicked() {
+                if skin::button_tone(ui, tr!("Create"), Tone::Blue).clicked() || enter_pressed(ctx) {
                     if dialog.separate_per_file {
                         outcome = Outcome::CreateChecksum {
                             panel: dialog.panel,
@@ -325,7 +326,7 @@ pub(crate) fn render_verify_checksum_dialog(
 
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if skin::button_tone(ui, tr!("Close"), Tone::Blue).clicked() {
+                if skin::button_tone(ui, tr!("Close"), Tone::Blue).clicked() || enter_pressed(ctx) {
                     outcome = Outcome::Close;
                 }
             });
