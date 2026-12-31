@@ -22,7 +22,7 @@ A **Rust** dual-pane file manager (clean-room implementation; supports Windows, 
 
 ### Background file operations
 - **Background threads + progress window + cancel + quit confirmation**: copy, move, delete (including per-item progress and cancel for Recycle Bin / Trash), archive extract / pack, checksum create / verify, and split / merge all run in the background. If operations are still running when the window is closed, a confirmation prompt appears first.
-- **F5 copy / extract** and **Shift+F5 copy-and-rename in the same directory**: the conflict list supports per-item checkboxes, Overwrite all, Skip all and Cancel.
+- **F5 copy / extract** and **Shift+F5 copy-and-rename in the same directory**: when copying a single file, edit the name in the target path to rename the copy; the conflict list supports per-item checkboxes, Overwrite all, Skip all and Cancel.
 - **Verify after copying (Settings > Operation, off by default)**: reads the target back and compares CRC-32; on a mismatch an error is reported and any existing file is kept.
 - **F6 move / rename**, **Shift+F6 rename in the same directory**, **F7 / Shift+F7 new folder**, **Shift+F4 new text file**, **F8 / Delete move to Trash / Recycle Bin**, **Shift+F8 delete permanently**.
 - **Multi-Rename Tool (`Ctrl+M`)**: `[N]` / `[E]` / `[C]` and modification time `[YYYY]` `[MM]` `[DD]` `[hh]` `[nn]` `[ss]` rules, search and replace (with optional regular expressions and `$1` groups), prefix / suffix, case conversion, live preview, two-phase swap rename, and rules that can be saved as presets.

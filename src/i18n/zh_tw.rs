@@ -408,6 +408,10 @@ pub const ENTRIES: &[(&str, &str)] = &[
         "Copy 1 item in the same folder with a new name:",
         "在同一資料夾中以新名稱複製 1 個項目：",
     ),
+    (
+        "Copy 1 file to (edit the name to rename the copy):",
+        "複製 1 個檔案到（修改檔名即可順便改名）：",
+    ),
     ("{} {} item(s) to folder:", "{} {} 個項目到資料夾："),
     ("  ... and {} more", "  ... 還有 {} 個"),
     ("New name:", "新名稱："),
