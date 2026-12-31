@@ -6,6 +6,7 @@ use eframe::egui::{self, Align2, RichText, TextStyle};
 
 use crate::app::{Outcome, error_red, text_gray};
 use crate::core::rename::{CaseMode, RenamePreset, RenameRules, build_rename_plan};
+use crate::dialogs::focus::{autofocus, enter_pressed, whole};
 use crate::skin::{self, Tone};
 
 pub(crate) struct MultiRenameDialog {
@@ -46,12 +47,16 @@ fn render_presets(ui: &mut egui::Ui, dialog: &mut MultiRenameDialog) -> bool {
                     }
                 });
         });
-        skin::field(
+        let field = skin::field(
             ui,
             egui::TextEdit::singleline(&mut dialog.preset_name)
                 .desired_width(150.0)
                 .hint_text(tr!("Preset name")),
         );
+        // 在預設組名稱按 Enter 不應執行重新命名，焦點留在原處。
+        if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            field.request_focus();
+        }
         let name = dialog.preset_name.trim().to_string();
         if skin::enabled_button(ui, !name.is_empty(), tr!("Save preset"), Tone::Silver).clicked() {
             let preset = RenamePreset {
@@ -97,13 +102,14 @@ pub(crate) fn render_multi_rename_dialog(
                 .spacing([8.0, 4.0])
                 .show(ui, |ui| {
                     ui.label(tr!("Name pattern"));
-                    changed |= skin::field(
+                    let field = skin::field(
                         ui,
                         egui::TextEdit::singleline(&mut dialog.rules.pattern)
                             .desired_width(460.0)
                             .font(TextStyle::Monospace),
-                    )
-                    .changed();
+                    );
+                    autofocus(ui, &field, || whole(&dialog.rules.pattern));
+                    changed |= field.changed();
                     ui.end_row();
                     ui.label(tr!("Tokens"));
                     ui.label(
@@ -251,6 +257,7 @@ pub(crate) fn render_multi_rename_dialog(
                     ui.horizontal(|ui| {
                         if skin::enabled_button(ui, changes > 0, tr!("Rename"), Tone::Blue)
                             .clicked()
+                            || (changes > 0 && enter_pressed(ctx))
                         {
                             outcome = Outcome::MultiRename {
                                 panel: dialog.panel,

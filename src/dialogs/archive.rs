@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use eframe::egui::{self, Align2, Color32, Key, RichText, TextStyle};
+use eframe::egui::{self, Align2, Color32, RichText, TextStyle};
 
 use crate::app::{
     AfterPassword, Outcome, error_red, is_plain_f2_pressed, policy_from_flags, resolve_typed_path,
@@ -15,6 +15,7 @@ use crate::core::archive::{
 use crate::core::format::display_path;
 use crate::core::ops::ConflictPolicy;
 use crate::core::platform::{is_same_or_inside, same_path};
+use crate::dialogs::focus::{autofocus, enter_pressed, name_part, whole};
 use crate::skin::{self, Tone};
 
 pub(crate) struct ExtractDialog {
@@ -39,8 +40,6 @@ pub(crate) struct ArchivePasswordDialog {
     pub(crate) next: AfterPassword,
     pub(crate) password: String,
     pub(crate) error: Option<String>,
-    /// 首次顯示時讓密碼欄位取得焦點。
-    pub(crate) focus: bool,
 }
 
 pub(crate) struct PackDialog {
@@ -102,17 +101,15 @@ pub(crate) fn render_archive_password_dialog(
                         .password(true)
                         .desired_width(260.0),
                 );
-                if std::mem::take(&mut dialog.focus) {
-                    field.request_focus();
-                }
+                autofocus(ui, &field, || whole(&dialog.password));
             });
             if let Some(err) = &dialog.error {
                 ui.colored_label(error_red(), err);
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                let go = skin::button_tone(ui, tr!("OK"), Tone::Blue).clicked()
-                    || ctx.input(|i| i.key_pressed(Key::Enter) && i.modifiers.is_none());
+                let go =
+                    skin::button_tone(ui, tr!("OK"), Tone::Blue).clicked() || enter_pressed(ctx);
                 if skin::button(ui, tr!("Cancel")).clicked() {
                     outcome = Outcome::Close;
                 } else if go {
@@ -172,19 +169,22 @@ pub(crate) fn render_extract_dialog(ctx: &egui::Context, dialog: &mut ExtractDia
             }
             ui.add_space(6.0);
             let dest_before = dialog.dest_dir.clone();
+            let password_first = dialog.ask_password && dialog.conflicts.is_none();
             ui.horizontal(|ui| {
                 ui.label(tr!("Target folder:"));
-                skin::field(ui, egui::TextEdit::singleline(&mut dialog.dest_dir)
+                let field = skin::field(ui, egui::TextEdit::singleline(&mut dialog.dest_dir)
                         .desired_width(360.0)
                         .font(TextStyle::Monospace),
                 );
+                if !password_first {
+                    autofocus(ui, &field, || whole(&dialog.dest_dir));
+                }
             });
             if dialog.dest_dir != dest_before {
                 dialog.conflicts = None;
                 dialog.error = None;
             }
-            let mut password_enter = false;
-            if dialog.ask_password && dialog.conflicts.is_none() {
+            if password_first {
                 ui.horizontal(|ui| {
                     ui.label(tr!("Password:"));
                     let field = skin::field(
@@ -193,8 +193,7 @@ pub(crate) fn render_extract_dialog(ctx: &egui::Context, dialog: &mut ExtractDia
                             .password(true)
                             .desired_width(260.0),
                     );
-                    password_enter =
-                        field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    autofocus(ui, &field, || whole(&dialog.password));
                 });
             }
             if let Some(err) = &dialog.error {
@@ -230,7 +229,9 @@ pub(crate) fn render_extract_dialog(ctx: &egui::Context, dialog: &mut ExtractDia
                 }
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    if skin::button_tone(ui, tr!("Apply choices"), Tone::Blue).clicked() {
+                    if skin::button_tone(ui, tr!("Apply choices"), Tone::Blue).clicked()
+                        || enter_pressed(ctx)
+                    {
                         match validate_extract_target(dialog) {
                             Err(err) => dialog.error = Some(err),
                             Ok(dest) => {
@@ -278,7 +279,7 @@ pub(crate) fn render_extract_dialog(ctx: &egui::Context, dialog: &mut ExtractDia
                 let queue_hotkey = is_plain_f2_pressed(ctx);
                 ui.horizontal(|ui| {
                     let fg_clicked = skin::button_tone(ui, tr!("Extract"), Tone::Blue).clicked()
-                        || password_enter;
+                        || enter_pressed(ctx);
                     let queue_clicked =
                         skin::button(ui, tr!("Queue (F2)")).clicked() || queue_hotkey;
                     if fg_clicked || queue_clicked {
@@ -406,12 +407,13 @@ pub(crate) fn render_pack_dialog(ctx: &egui::Context, dialog: &mut PackDialog) -
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(tr!("Archive file:"));
-                skin::field(
+                let field = skin::field(
                     ui,
                     egui::TextEdit::singleline(&mut dialog.zip_path)
                         .desired_width(400.0)
                         .font(TextStyle::Monospace),
                 );
+                autofocus(ui, &field, || name_part(&dialog.zip_path, false));
             });
             skin::checkbox(
                 ui,
@@ -453,7 +455,8 @@ pub(crate) fn render_pack_dialog(ctx: &egui::Context, dialog: &mut PackDialog) -
             ui.add_space(6.0);
             let queue_hotkey = is_plain_f2_pressed(ctx);
             ui.horizontal(|ui| {
-                let fg_clicked = skin::button_tone(ui, tr!("Pack"), Tone::Blue).clicked();
+                let fg_clicked =
+                    skin::button_tone(ui, tr!("Pack"), Tone::Blue).clicked() || enter_pressed(ctx);
                 let queue_clicked = skin::button(ui, tr!("Queue (F2)")).clicked() || queue_hotkey;
                 if fg_clicked || queue_clicked {
                     let enqueue = queue_clicked && !fg_clicked;

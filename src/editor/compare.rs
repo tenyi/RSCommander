@@ -32,6 +32,7 @@ use crate::core::compare::{
 };
 use crate::core::config::Config;
 use crate::core::fonts::{self, FontEntry};
+use crate::dialogs::focus::focus_buttons;
 use crate::icons;
 use crate::skin::{self, Tone};
 use crate::viewer::TEXT_ENCODINGS;
@@ -1323,16 +1324,22 @@ impl CompareApp {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let tone = if no.is_some() { Tone::Blue } else { Tone::Red };
-                    if skin::button_tone(ui, yes, tone).clicked() {
+                    let yes = skin::button_tone(ui, yes, tone);
+                    let no = no.map(|no| skin::button_tone(ui, no, Tone::Red));
+                    let cancel = skin::button(ui, tr!("Cancel"));
+                    if yes.clicked() {
                         answer = Some(1);
                     }
-                    if let Some(no) = no
-                        && skin::button_tone(ui, no, Tone::Red).clicked()
-                    {
+                    if no.as_ref().is_some_and(|no| no.clicked()) {
                         answer = Some(2);
                     }
-                    if skin::button(ui, tr!("Cancel")).clicked() {
+                    if cancel.clicked() {
                         answer = Some(0);
+                    }
+                    // 未存檔時預設儲存；覆寫別人的變更則預設取消。
+                    match &no {
+                        Some(no) => focus_buttons(ui, &[&yes, no, &cancel], 0),
+                        None => focus_buttons(ui, &[&yes, &cancel], 1),
                     }
                 });
             });

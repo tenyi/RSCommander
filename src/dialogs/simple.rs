@@ -2,11 +2,12 @@
 
 use std::path::PathBuf;
 
-use eframe::egui::{self, Align2, Key, RichText, TextStyle};
+use eframe::egui::{self, Align2, RichText, TextStyle};
 
 use crate::app::{LEFT, Outcome};
 use crate::core::format::format_size_short;
 use crate::core::platform::DriveInfo;
+use crate::dialogs::focus::{autofocus, enter_pressed, focus_buttons, whole};
 use crate::skin::{self, Tone};
 
 pub(crate) struct SelectMaskDialog {
@@ -42,15 +43,16 @@ pub(crate) fn render_select_mask_dialog(
         .default_width(400.0)
         .show(ctx, |ui| {
             ui.label(tr!("File mask (wildcards * and ?, separate with ;):"));
-            skin::field(
+            let field = skin::field(
                 ui,
                 egui::TextEdit::singleline(&mut dialog.mask)
                     .desired_width(360.0)
                     .font(TextStyle::Monospace),
             );
+            autofocus(ui, &field, || whole(&dialog.mask));
             ui.add_space(6.0);
             let tone = |primary: bool| if primary { Tone::Blue } else { Tone::Silver };
-            let enter = ui.input(|i| i.key_pressed(Key::Enter));
+            let enter = enter_pressed(ctx);
             ui.horizontal(|ui| {
                 let select_clicked =
                     skin::button_tone(ui, tr!("Select matching"), tone(dialog.select)).clicked();
@@ -91,27 +93,29 @@ pub(crate) fn render_drives_dialog(ctx: &egui::Context, dialog: &mut DrivesDialo
             if dialog.drives.is_empty() {
                 ui.label(tr!("No drives were found."));
             }
+            let mut buttons = Vec::new();
             for drive in &dialog.drives {
                 let mut text = format!("{}  ({})", drive.root, drive.kind);
                 if let Some(free) = drive.free_bytes {
                     text.push_str(&tr!("  - {} free", format_size_short(free)));
                 }
-                if ui
-                    .add(egui::Button::new(RichText::new(text).monospace()).frame(false))
-                    .clicked()
-                {
+                let button =
+                    ui.add(egui::Button::new(RichText::new(text).monospace()).frame(false));
+                if button.clicked() {
                     outcome = Outcome::SwitchDrive {
                         panel: dialog.panel,
                         root: PathBuf::from(&drive.root),
                     };
                 }
+                buttons.push(button);
             }
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if skin::button(ui, tr!("Cancel")).clicked() {
-                    outcome = Outcome::Close;
-                }
-            });
+            let cancel = ui.horizontal(|ui| skin::button(ui, tr!("Cancel"))).inner;
+            if cancel.clicked() {
+                outcome = Outcome::Close;
+            }
+            buttons.push(cancel);
+            focus_buttons(ui, &buttons.iter().collect::<Vec<_>>(), 0);
         });
     outcome
 }
@@ -131,10 +135,20 @@ pub(crate) fn render_command_history_dialog(
                 .max_height(300.0)
                 .show(ui, |ui| {
                     for command in dialog.history.iter().rev() {
-                        if ui
-                            .add(egui::Button::new(RichText::new(command).monospace()).frame(false))
-                            .clicked()
-                        {
+                        let button = ui.add(
+                            egui::Button::new(RichText::new(command).monospace()).frame(false),
+                        );
+                        // 沒有焦點時由最新的命令取得，方向鍵可再移動。
+                        if ui.memory(|m| m.focused().is_none()) && !button.lost_focus() {
+                            button.request_focus();
+                        }
+                        if button.has_focus() {
+                            focus_buttons(ui, &[&button], 0);
+                        }
+                        if button.gained_focus() {
+                            button.scroll_to_me(None);
+                        }
+                        if button.clicked() {
                             outcome = Outcome::SetCommandLine(command.clone());
                         }
                     }
@@ -171,7 +185,7 @@ pub(crate) fn render_message_dialog(ctx: &egui::Context, dialog: &mut MessageDia
                 }
             });
         });
-    if ctx.input(|i| i.key_pressed(Key::Enter)) {
+    if enter_pressed(ctx) {
         return Outcome::Close;
     }
     outcome

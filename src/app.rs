@@ -154,7 +154,7 @@ const SLOW_CLICK_RENAME_DELAY: Duration = Duration::from_millis(400);
 
 /// 計算進入就地編輯檔名時的預設選取字元數（以 Unicode 字元計，供 `egui::text::CCursor` 使用）。
 /// 檔案僅預選主檔名（不含最後一個 `.ext` 副檔名）；資料夾、無副檔名檔案、或 `.gitignore` 類隱藏檔則全選。
-fn inline_rename_select_len(name: &str, is_dir: bool) -> usize {
+pub(crate) fn inline_rename_select_len(name: &str, is_dir: bool) -> usize {
     let total_chars = name.chars().count();
     if is_dir {
         return total_chars;
@@ -837,6 +837,8 @@ pub struct App {
     pending_move_undo: Option<UndoEntry>,
     /// 跳過確認對話框時（例如關閉刪除／複製確認），暫存待下一幀執行的動作。
     pending_outcome: Option<Outcome>,
+    /// 上一幀是否已顯示對話框，用來判斷剛開啟的時機。
+    modal_shown: bool,
     /// 等待雙擊視窗結束後觸發就地編輯檔名的預約。
     pending_inline_rename: Option<PendingInlineRename>,
     /// 目前進行中的就地編輯檔名狀態。
@@ -1174,6 +1176,7 @@ impl App {
             undo_stack: UndoStack::new(),
             pending_move_undo: None,
             pending_outcome: None,
+            modal_shown: false,
             pending_inline_rename: None,
             inline_rename: None,
             #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -1921,7 +1924,6 @@ impl App {
             next,
             password: String::new(),
             error: None,
-            focus: true,
         }));
     }
 
@@ -6356,16 +6358,19 @@ impl App {
                 ui.label(prompt);
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if skin::button(ui, tr!("Continue running")).clicked() {
+                    let keep = skin::button(ui, tr!("Continue running"));
+                    if keep.clicked() {
                         keep_running = true;
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if skin::button_tone(ui, tr!("Cancel job and exit"), skin::Tone::Red)
-                            .clicked()
-                        {
-                            cancel_and_exit = true;
-                        }
-                    });
+                    let exit = ui
+                        .with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            skin::button_tone(ui, tr!("Cancel job and exit"), skin::Tone::Red)
+                        })
+                        .inner;
+                    if exit.clicked() {
+                        cancel_and_exit = true;
+                    }
+                    crate::dialogs::focus::focus_buttons(ui, &[&keep, &exit], 0);
                 });
             });
         if cancel_and_exit {
@@ -6487,7 +6492,11 @@ impl App {
     // ------------------------------------------------------------------
 
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
-        if self.modal.is_some() || self.job.is_some() || self.inline_rename.is_some() {
+        if self.modal.is_some()
+            || self.job.is_some()
+            || self.inline_rename.is_some()
+            || self.confirm_close_job
+        {
             return;
         }
         let events = ctx.input(|i| i.events.clone());
@@ -9521,8 +9530,16 @@ impl eframe::App for App {
         self.poll_updates(ui.ctx());
         self.thumbnails.poll(ui.ctx());
         self.handle_keyboard(ui.ctx());
-        if self.job.is_none() {
+        // 關閉確認視窗優先，避免兩個視窗互搶焦點與 Esc。
+        if self.job.is_none() && !self.confirm_close_job {
+            if self.modal.is_some() && !self.modal_shown {
+                crate::dialogs::focus::dialog_opened(ui.ctx());
+            }
             self.modal_ui(ui.ctx());
+            if self.modal_shown && self.modal.is_none() {
+                crate::dialogs::focus::clear_focus(ui.ctx());
+            }
+            self.modal_shown = self.modal.is_some();
         }
         self.job_ui(ui.ctx());
         self.transfer_queue_ui(ui.ctx());
@@ -15679,6 +15696,335 @@ mod tests {
     }
 
     #[test]
+    fn new_item_dialogs_focus_name_and_accept_enter() {
+        let root = temp_root("new_item_enter");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(left.join("taken")).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("used.txt"), b"x").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        harness.state_mut().active = LEFT;
+        let type_enter = |harness: &mut egui_kittest::Harness<'static, App>, text: &str| {
+            harness.event(egui::Event::Text(text.to_owned()));
+            harness.run_steps(2);
+            harness.key_press(Key::Enter);
+            harness.run_steps(3);
+        };
+
+        // 直接輸入會取代預設名稱；名稱重複時留在對話框，可立刻改名重試。
+        harness.key_press(Key::F7);
+        harness.run_steps(3);
+        type_enter(&mut harness, "taken");
+        match &harness.state().modal {
+            Some(Modal::Mkdir(dialog)) => {
+                assert_eq!(dialog.name, "taken");
+                assert!(dialog.error.is_some());
+            }
+            _ => panic!("expected mkdir modal"),
+        }
+        type_enter(&mut harness, "fresh");
+        assert!(harness.state().modal.is_none());
+        assert!(left.join("fresh").is_dir());
+
+        // Tab 到取消再按 Enter：不建立。
+        harness.key_press(Key::F7);
+        harness.run_steps(3);
+        harness.event(egui::Event::Text("nope".to_owned()));
+        harness.key_press(Key::Tab);
+        harness.run_steps(2);
+        harness.key_press(Key::Tab);
+        harness.run_steps(2);
+        harness.key_press(Key::Enter);
+        harness.run_steps(3);
+        assert!(harness.state().modal.is_none());
+        assert!(!left.join("nope").exists());
+
+        // 新增文字檔只選取主檔名。用重複名稱驗證 Enter，避免真的啟動編輯器。
+        harness.key_press_modifiers(egui::Modifiers::SHIFT, Key::F4);
+        harness.run_steps(3);
+        type_enter(&mut harness, "used");
+        match &harness.state().modal {
+            Some(Modal::NewFile(dialog)) => {
+                assert_eq!(dialog.name, "used.txt");
+                assert!(dialog.error.is_some());
+            }
+            _ => panic!("expected new file modal"),
+        }
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn transfer_dialog_enter_copies_and_confirms_overwrite() {
+        let root = temp_root("transfer_enter");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("a.txt"), b"new").unwrap();
+        std::fs::write(right.join("a.txt"), b"old").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        let app = harness.state_mut();
+        app.active = LEFT;
+        let tab = app.panels[LEFT].active_tab_mut();
+        let index = tab.entries.iter().position(|e| e.name == "a.txt").unwrap();
+        tab.set_cursor(index);
+        harness.key_press(Key::F5);
+        harness.run_steps(3);
+        assert!(matches!(harness.state().modal, Some(Modal::Transfer(_))));
+
+        // egui 依按鍵是否已放開判斷 repeat，所以只在最後送出放開事件。
+        let enter = |pressed: bool| egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        harness.event(enter(true));
+        harness.run_steps(2);
+        // 按住 Enter 的重複事件不會一路確認到覆寫。
+        for _ in 0..3 {
+            harness.event(enter(true));
+            harness.run_steps(2);
+        }
+        match &harness.state().modal {
+            Some(Modal::Transfer(dialog)) => assert!(dialog.conflicts.is_some()),
+            _ => panic!("expected conflict prompt"),
+        }
+        assert_eq!(std::fs::read(right.join("a.txt")).unwrap(), b"old");
+
+        harness.event(enter(false));
+        harness.run_steps(2);
+        harness.event(enter(true));
+        harness.run_steps(2);
+        assert!(harness.state().modal.is_none());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && harness.state().job.is_some() {
+            harness.step();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(std::fs::read(right.join("a.txt")).unwrap(), b"new");
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dialog_enter_belongs_to_focused_button() {
+        let root = temp_root("enter_focused_button");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("a.txt"), b"x").unwrap();
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        let press = |harness: &mut egui_kittest::Harness<'static, App>, label: &str| {
+            harness
+                .get_by_role_and_label(egui::Role::Button, label)
+                .focus();
+            harness.run_steps(2);
+            harness.key_press(Key::Enter);
+            harness.run_steps(3);
+        };
+
+        // 遠端連線管理員：刪除只刪除，不會接著連線；關閉就是關閉。
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::F);
+        harness.run_steps(3);
+        match &mut harness.state_mut().modal {
+            Some(Modal::RemoteManager(dialog)) => {
+                let profile = |name: &str| crate::core::remote::RemoteProfile {
+                    name: name.to_string(),
+                    host: "127.0.0.1".to_string(),
+                    port: 1,
+                    username: "u".to_string(),
+                    ..Default::default()
+                };
+                dialog.profiles = vec![profile("one"), profile("two")];
+                dialog.selected = Some(0);
+                dialog.draft = dialog.profiles[0].clone();
+                dialog.port_input = "1".to_string();
+            }
+            _ => panic!("remote manager expected"),
+        }
+        harness.run_steps(2);
+        press(&mut harness, "Delete");
+        match &harness.state().modal {
+            Some(Modal::RemoteManager(dialog)) => {
+                assert_eq!(dialog.profiles.len(), 1);
+                assert!(!dialog.connecting && dialog.error.is_none());
+            }
+            _ => panic!("remote manager expected"),
+        }
+        press(&mut harness, "Close");
+        assert!(harness.state().modal.is_none());
+
+        // 建立連結：Enter 切換類型，不會直接建立。
+        harness.state_mut().modal = Some(Modal::CreateLink(CreateLinkDialog {
+            panel: LEFT,
+            target: left.join("a.txt"),
+            target_is_dir: false,
+            link_path: display_path(&left.join("b.txt")),
+            kind: LinkKind::Symlink,
+            error: None,
+        }));
+        harness.run_steps(3);
+        press(&mut harness, "Hard link");
+        match &harness.state().modal {
+            Some(Modal::CreateLink(dialog)) => assert!(dialog.kind == LinkKind::Hardlink),
+            _ => panic!("create link expected"),
+        }
+        assert!(!left.join("b.txt").exists());
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dialogs_accept_enter_right_after_opening() {
+        let root = temp_root("enter_after_open");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("a.txt"), b"x").unwrap();
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        let app = harness.state_mut();
+        app.active = LEFT;
+        let tab = app.panels[LEFT].active_tab_mut();
+        let index = tab.entries.iter().position(|e| e.name == "a.txt").unwrap();
+        tab.set_cursor(index);
+        let enter = |harness: &mut egui_kittest::Harness<'static, App>| {
+            harness.run_steps(3);
+            assert!(harness.state().modal.is_some());
+            harness.key_press(Key::Enter);
+            harness.run_steps(2);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline && harness.state().job.is_some() {
+                harness.step();
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        harness.state_mut().start_pack();
+        enter(&mut harness);
+        assert!(!matches!(harness.state().modal, Some(Modal::Pack(_))));
+        assert!(
+            std::fs::read_dir(&left)
+                .unwrap()
+                .chain(std::fs::read_dir(&right).unwrap())
+                .any(|e| e.unwrap().path().extension().is_some_and(|x| x == "zip"))
+        );
+
+        // 尋找檔案：Enter 開始搜尋，搜尋後對話框仍開著。
+        harness.state_mut().modal = None;
+        harness.run_steps(2);
+        harness.state_mut().start_finder();
+        enter(&mut harness);
+        match &harness.state().modal {
+            Some(Modal::Finder(dialog)) => assert!(dialog.running.is_some() || dialog.finished),
+            _ => panic!("finder expected"),
+        }
+
+        // 設定：Enter 等同確定；快速鍵分頁除外。
+        harness.state_mut().modal = None;
+        harness.run_steps(2);
+        harness.state_mut().start_settings();
+        harness.run_steps(2);
+        if let Some(Modal::Settings(dialog)) = &mut harness.state_mut().modal {
+            dialog.tab = SettingsTab::Shortcuts;
+        }
+        enter(&mut harness);
+        match &mut harness.state_mut().modal {
+            Some(Modal::Settings(dialog)) => dialog.tab = SettingsTab::General,
+            _ => panic!("settings expected"),
+        }
+        enter(&mut harness);
+        assert!(harness.state().modal.is_none());
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delete_dialog_enter_activates_focused_button() {
+        let root = temp_root("delete_dialog_enter");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let file = left.join("a.txt");
+        std::fs::write(&file, b"x").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        let open = |harness: &mut egui_kittest::Harness<'static, App>| {
+            let app = harness.state_mut();
+            app.active = LEFT;
+            let tab = app.panels[LEFT].active_tab_mut();
+            let index = tab.entries.iter().position(|e| e.name == "a.txt").unwrap();
+            tab.set_cursor(index);
+            // 用永久刪除測試，避免動到系統的資源回收筒。
+            harness.key_press_modifiers(egui::Modifiers::SHIFT, Key::Delete);
+            harness.run_steps(3);
+            assert!(matches!(harness.state().modal, Some(Modal::Delete(_))));
+        };
+
+        // Tab 移到取消後按 Enter：關閉對話框，不刪除。
+        open(&mut harness);
+        harness.key_press(Key::Tab);
+        harness.run_steps(2);
+        harness.key_press(Key::Enter);
+        harness.run_steps(2);
+        assert!(harness.state().modal.is_none());
+        assert!(harness.state().job.is_none());
+        assert!(file.exists());
+
+        // 焦點離開兩個按鈕後會回到刪除；直接按 Enter 即確認。
+        open(&mut harness);
+        harness.key_press(Key::Tab);
+        harness.run_steps(2);
+        harness.key_press(Key::Tab);
+        harness.run_steps(3);
+        harness.key_press(Key::Enter);
+        harness.run_steps(2);
+        assert!(harness.state().modal.is_none());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && (file.exists() || harness.state().job.is_some()) {
+            harness.step();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!file.exists());
+
+        // 開啟後不按其他鍵，直接 Enter。
+        std::fs::write(&file, b"x").unwrap();
+        harness.state_mut().panels[LEFT]
+            .active_tab_mut()
+            .reload(false, true)
+            .unwrap();
+        harness.run_steps(3);
+        open(&mut harness);
+        harness.key_press(Key::Enter);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && (file.exists() || harness.state().job.is_some()) {
+            harness.step();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!file.exists());
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn clicking_non_file_areas_activates_panel() {
         let root = temp_root("click_blank_activates");
         let left = root.join("left");
@@ -17825,12 +18171,23 @@ mod tests {
         wait_idle(&mut harness);
         harness.get_by_label_contains("SHA256:");
 
-        // Enter 不會信任；必須按下按鈕。
+        // Enter 不會信任（預設焦點在取消）；必須按下按鈕。
         harness.key_press(Key::Enter);
         harness.step();
         harness.step();
-        assert!(dialog(harness.state_mut()).host_key.is_some());
+        assert!(dialog(harness.state_mut()).host_key.is_none());
         assert!(!dialog(harness.state_mut()).connecting);
+
+        // 再次連線仍會詢問，表示金鑰沒有被記住。
+        for _ in 0..4 {
+            harness.step();
+        }
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Connect")
+            .click();
+        harness.step();
+        wait_idle(&mut harness);
+        assert!(dialog(harness.state_mut()).host_key.is_some());
 
         harness
             .get_by_role_and_label(egui::Role::Button, "Trust and Connect")
