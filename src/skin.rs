@@ -8,19 +8,22 @@ use eframe::egui::{
     StrokeKind, TextEdit, TextStyle, Ui, Vec2, Visuals, WidgetInfo, epaint::Mesh,
 };
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::cell::Cell;
 
 use crate::icons::{Icon, IconSet};
 
-/// 目前是否為深色外觀；由 App 依設定（跟隨系統 / 淺色 / 深色）切換。
-static DARK: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    /// 目前是否為深色外觀；由 App 依設定（跟隨系統 / 淺色 / 深色）切換。
+    /// 只在 UI 執行緒讀寫；每個執行緒各自一份，平行執行的測試才不會互相影響。
+    static DARK: Cell<bool> = const { Cell::new(false) };
+}
 
 pub fn set_dark(dark: bool) {
-    DARK.store(dark, Ordering::Relaxed);
+    DARK.set(dark);
 }
 
 pub fn is_dark() -> bool {
-    DARK.load(Ordering::Relaxed)
+    DARK.get()
 }
 
 /// 依外觀選色：(淺色, 深色)。
@@ -1006,6 +1009,19 @@ mod tests {
             .click();
         harness.run();
         assert_eq!(*harness.state(), (1, true));
+    }
+
+    /// 測試是平行執行的；共用旗標會讓其他測試重新套用外觀，多出重繪而隨機失敗。
+    #[test]
+    fn dark_flag_is_per_thread() {
+        set_dark(false);
+        std::thread::spawn(|| {
+            set_dark(true);
+            assert!(is_dark());
+        })
+        .join()
+        .unwrap();
+        assert!(!is_dark());
     }
 
     #[test]
