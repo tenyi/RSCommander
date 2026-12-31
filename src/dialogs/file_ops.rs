@@ -8,6 +8,7 @@ use crate::app::{Outcome, error_red};
 use crate::core::format::display_path;
 use crate::core::ops;
 use crate::core::remote::{RemoteConnectionSpec, RemoteItem, validate_remote_segment};
+use crate::dialogs::focus::{autofocus, enter_pressed, focus_buttons, name_part};
 use crate::panel::RemoteLocation;
 use crate::skin::{self, Tone};
 
@@ -44,18 +45,20 @@ pub(crate) fn render_mkdir_dialog(ctx: &egui::Context, dialog: &mut MkdirDialog)
         .show(ctx, |ui| {
             ui.label(tr!("Create folder in: {}", display_path(&dialog.parent)));
             ui.add_space(4.0);
-            skin::field(
+            let field = skin::field(
                 ui,
                 egui::TextEdit::singleline(&mut dialog.name)
                     .desired_width(380.0)
                     .font(TextStyle::Monospace),
             );
+            autofocus(ui, &field, || name_part(&dialog.name, true));
             if let Some(err) = &dialog.error {
                 ui.colored_label(error_red(), err);
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if skin::button_tone(ui, tr!("Create"), Tone::Blue).clicked() {
+                if skin::button_tone(ui, tr!("Create"), Tone::Blue).clicked() || enter_pressed(ctx)
+                {
                     if let Some(rem) = dialog.remote.clone() {
                         match validate_remote_segment(&dialog.name) {
                             Err(err) => dialog.error = Some(err.to_string()),
@@ -107,18 +110,21 @@ pub(crate) fn render_new_file_dialog(ctx: &egui::Context, dialog: &mut NewFileDi
         .show(ctx, |ui| {
             ui.label(tr!("Create file in: {}", display_path(&dialog.parent)));
             ui.add_space(4.0);
-            skin::field(
+            let field = skin::field(
                 ui,
                 egui::TextEdit::singleline(&mut dialog.name)
                     .desired_width(380.0)
                     .font(TextStyle::Monospace),
             );
+            autofocus(ui, &field, || name_part(&dialog.name, false));
             if let Some(err) = &dialog.error {
                 ui.colored_label(error_red(), err);
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if skin::button_tone(ui, tr!("Create and edit"), Tone::Blue).clicked() {
+                if skin::button_tone(ui, tr!("Create and edit"), Tone::Blue).clicked()
+                    || enter_pressed(ctx)
+                {
                     match ops::validate_item_name(&dialog.name) {
                         Err(err) => dialog.error = Some(err),
                         Ok(()) => {
@@ -184,16 +190,20 @@ pub(crate) fn render_delete_dialog(ctx: &egui::Context, dialog: &mut DeleteDialo
                 } else {
                     tr!("Delete")
                 };
-                if skin::button_tone(ui, button_text, Tone::Red).clicked() {
+                let delete = skin::button_tone(ui, button_text, Tone::Red);
+                if delete.clicked() {
                     outcome = Outcome::Delete {
                         targets: dialog.targets.clone(),
                         permanent: dialog.permanent,
                         remote: dialog.remote.clone(),
                     };
                 }
-                if skin::button(ui, tr!("Cancel")).clicked() {
+                let cancel = skin::button(ui, tr!("Cancel"));
+                if cancel.clicked() {
                     outcome = Outcome::Close;
                 }
+                // 預設焦點放在刪除按鈕，Enter 可直接確認；Tab 到取消後 Enter 則是取消。
+                focus_buttons(ui, &[&delete, &cancel], 0);
             });
         });
     outcome

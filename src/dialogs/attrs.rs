@@ -3,12 +3,13 @@
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-use eframe::egui::{self, Align2, Key, RichText, TextStyle};
+use eframe::egui::{self, Align2, RichText, TextStyle};
 
 use crate::app::{Outcome, error_red, text_gray};
 use crate::core::attrs::{AttrChange, parse_datetime_input, parse_unix_mode};
 use crate::core::format::{display_path, format_datetime};
 use crate::core::ops::LinkKind;
+use crate::dialogs::focus::{autofocus, enter_pressed, name_part};
 use crate::skin::{self, Tone};
 
 pub(crate) struct ChangeAttrsDialog {
@@ -160,9 +161,8 @@ pub(crate) fn render_change_attrs_dialog(
             }
 
             ui.add_space(8.0);
-            let enter = ui.input(|i| i.key_pressed(Key::Enter));
             ui.horizontal(|ui| {
-                if skin::button_tone(ui, tr!("Apply"), Tone::Blue).clicked() || enter {
+                if skin::button_tone(ui, tr!("Apply"), Tone::Blue).clicked() || enter_pressed(ctx) {
                     match build_attr_change(dialog) {
                         Ok(change) => {
                             outcome = Outcome::ChangeAttributes {
@@ -295,12 +295,15 @@ pub(crate) fn render_create_link_dialog(
 
             ui.add_space(4.0);
             ui.label(tr!("New link path:"));
-            skin::field(
+            let field = skin::field(
                 ui,
                 egui::TextEdit::singleline(&mut dialog.link_path)
                     .desired_width(440.0)
                     .font(TextStyle::Monospace),
             );
+            autofocus(ui, &field, || {
+                name_part(&dialog.link_path, dialog.target_is_dir)
+            });
 
             if let Some(err) = &dialog.error {
                 ui.add_space(4.0);
@@ -308,9 +311,9 @@ pub(crate) fn render_create_link_dialog(
             }
 
             ui.add_space(8.0);
-            let enter = ui.input(|i| i.key_pressed(Key::Enter));
             ui.horizontal(|ui| {
-                if skin::button_tone(ui, tr!("Create"), Tone::Blue).clicked() || enter {
+                if skin::button_tone(ui, tr!("Create"), Tone::Blue).clicked() || enter_pressed(ctx)
+                {
                     let trimmed = dialog.link_path.trim();
                     if trimmed.is_empty() {
                         dialog.error = Some(tr!("Enter a link path.").to_string());

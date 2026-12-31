@@ -11,6 +11,7 @@ use crate::core::config::DefaultConflictPolicy;
 use crate::core::format::display_path;
 use crate::core::ops::{self, ConflictPolicy};
 use crate::core::platform::same_path;
+use crate::dialogs::focus::{autofocus, enter_pressed, name_part, whole};
 use crate::skin::{self, Tone};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,12 +121,15 @@ pub(crate) fn render_transfer_dialog(
                 if let Some(name) = dialog.rename_to.as_mut() {
                     ui.horizontal(|ui| {
                         ui.label(tr!("New name:"));
-                        skin::field(
+                        let field = skin::field(
                             ui,
                             egui::TextEdit::singleline(name)
                                 .desired_width(360.0)
                                 .font(TextStyle::Monospace),
                         );
+                        autofocus(ui, &field, || {
+                            name_part(name, dialog.sources.iter().any(|s| s.is_dir()))
+                        });
                     });
                 }
                 ui.label(
@@ -135,21 +139,23 @@ pub(crate) fn render_transfer_dialog(
                 );
             } else if dialog.target_with_name {
                 ui.label(tr!("Target path:"));
-                skin::field(
+                let field = skin::field(
                     ui,
                     egui::TextEdit::singleline(&mut dialog.dest_dir)
                         .desired_width(480.0)
                         .font(TextStyle::Monospace),
                 );
+                autofocus(ui, &field, || name_part(&dialog.dest_dir, false));
             } else {
                 ui.horizontal(|ui| {
                     ui.label(tr!("Target folder:"));
-                    skin::field(
+                    let field = skin::field(
                         ui,
                         egui::TextEdit::singleline(&mut dialog.dest_dir)
                             .desired_width(360.0)
                             .font(TextStyle::Monospace),
                     );
+                    autofocus(ui, &field, || whole(&dialog.dest_dir));
                 });
             }
             if dialog.dest_dir != dest_before || dialog.rename_to != rename_before {
@@ -193,7 +199,9 @@ pub(crate) fn render_transfer_dialog(
                 }
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    if skin::button_tone(ui, tr!("Apply choices"), Tone::Blue).clicked() {
+                    if skin::button_tone(ui, tr!("Apply choices"), Tone::Blue).clicked()
+                        || enter_pressed(ctx)
+                    {
                         match validate_transfer_target(dialog) {
                             Err(err) => dialog.error = Some(err),
                             Ok((dest, rename_to)) => {
@@ -253,7 +261,8 @@ pub(crate) fn render_transfer_dialog(
                 ui.add_space(6.0);
                 let queue_hotkey = is_plain_f2_pressed(ctx);
                 ui.horizontal(|ui| {
-                    let fg_clicked = skin::button_tone(ui, title, Tone::Blue).clicked();
+                    let fg_clicked =
+                        skin::button_tone(ui, title, Tone::Blue).clicked() || enter_pressed(ctx);
                     let queue_clicked =
                         skin::button(ui, tr!("Queue (F2)")).clicked() || queue_hotkey;
                     if fg_clicked || queue_clicked {
@@ -382,12 +391,15 @@ pub(crate) fn render_move_dialog(ctx: &egui::Context, dialog: &mut MoveDialog) -
             ui.add_space(4.0);
             ui.label(tr!("Target path:"));
             let target_before = dialog.target.clone();
-            skin::field(
+            let field = skin::field(
                 ui,
                 egui::TextEdit::singleline(&mut dialog.target)
                     .desired_width(440.0)
                     .font(TextStyle::Monospace),
             );
+            autofocus(ui, &field, || {
+                name_part(&dialog.target, dialog.source.is_dir())
+            });
             if dialog.target != target_before {
                 dialog.confirm_overwrite = None;
                 dialog.error = None;
@@ -401,7 +413,9 @@ pub(crate) fn render_move_dialog(ctx: &egui::Context, dialog: &mut MoveDialog) -
                 // Overwrite 明確走前景，Queue (F2) 明確走背景佇列，避免隱藏狀態混淆。
                 let queue_hotkey = !dialog.rename_in_place && is_plain_f2_pressed(ctx);
                 ui.horizontal(|ui| {
-                    if skin::button_tone(ui, tr!("Overwrite"), Tone::Red).clicked() {
+                    if skin::button_tone(ui, tr!("Overwrite"), Tone::Red).clicked()
+                        || enter_pressed(ctx)
+                    {
                         outcome = Outcome::Move {
                             panel: dialog.panel,
                             source: dialog.source.clone(),
@@ -431,7 +445,8 @@ pub(crate) fn render_move_dialog(ctx: &egui::Context, dialog: &mut MoveDialog) -
             }
             let queue_hotkey = !dialog.rename_in_place && is_plain_f2_pressed(ctx);
             ui.horizontal(|ui| {
-                let fg_clicked = skin::button_tone(ui, title, Tone::Blue).clicked();
+                let fg_clicked =
+                    skin::button_tone(ui, title, Tone::Blue).clicked() || enter_pressed(ctx);
                 let queue_clicked = !dialog.rename_in_place
                     && (skin::button(ui, tr!("Queue (F2)")).clicked() || queue_hotkey);
                 if fg_clicked || queue_clicked {

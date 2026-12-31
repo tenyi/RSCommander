@@ -120,6 +120,8 @@ pub(crate) fn render_hotlist_dialog(ctx: &egui::Context, dialog: &mut HotlistDia
                 i.key_pressed(Key::Enter),
             )
         });
+        // 焦點在按鈕上時，Enter 屬於該按鈕。
+        let enter = enter && (ctx.text_edit_focused() || ctx.memory(|m| m.focused().is_none()));
         if down {
             dialog.selected = (dialog.selected + 1).min(filtered_indices.len() - 1);
         } else if up {

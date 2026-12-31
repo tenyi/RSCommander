@@ -16,6 +16,7 @@ use crate::core::search::{
     AgeUnit, AttrFilter, AttrState, SearchMatch, SearchProgress, SearchQuery, SearchResult,
     SizeUnit, compile_regex, is_match_all_mask, parse_date_range, search_files,
 };
+use crate::dialogs::focus::{autofocus, enter_pressed, whole};
 use crate::skin::{self, Tone};
 
 /// Find Files 對話框分頁。
@@ -409,12 +410,13 @@ pub(crate) fn render_finder_dialog(ctx: &egui::Context, dialog: &mut FinderDialo
                             ui.end_row();
                             ui.label(tr!("File mask"));
                             ui.horizontal(|ui| {
-                                skin::field(
+                                let field = skin::field(
                                     ui,
                                     egui::TextEdit::singleline(&mut dialog.mask)
                                         .desired_width(300.0)
                                         .font(TextStyle::Monospace),
                                 );
+                                autofocus(ui, &field, || whole(&dialog.mask));
                                 ui.push_id("mask_regex", |ui| {
                                     skin::checkbox(ui, &mut dialog.mask_regex, tr!("Regex"));
                                 });
@@ -596,6 +598,7 @@ pub(crate) fn render_finder_dialog(ctx: &egui::Context, dialog: &mut FinderDialo
                 if skin::enabled_button(ui, !running, tr!("Search"), Tone::Blue)
                     .on_hover_text(tr!("Finds at most 5000 matches"))
                     .clicked()
+                    || (!running && enter_pressed(ctx))
                 {
                     start_requested = true;
                 }
