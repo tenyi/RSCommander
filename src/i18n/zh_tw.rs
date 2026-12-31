@@ -2260,6 +2260,7 @@ pub const ENTRIES: &[(&str, &str)] = &[
         "Drop files here to copy (hold Shift to move)",
         "拖放檔案至此處複製（按住 Shift 移動）",
     ),
+    ("Cannot start dragging: {}", "無法開始拖放：{}"),
     (
         "Cannot drop files into an archive or remote folder.",
         "無法直接將檔案拖放到封存檔或遠端資料夾。",
