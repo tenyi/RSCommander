@@ -14,6 +14,7 @@ pub mod context_menu;
 pub mod core;
 pub(crate) mod dialogs;
 pub(crate) mod docview;
+mod drag_out;
 pub mod editor;
 pub(crate) mod htmlview;
 pub mod icons;

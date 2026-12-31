@@ -106,6 +106,7 @@ use crate::dialogs::transfer::{
     render_transfer_dialog,
 };
 use crate::docview::{DocView, is_document_extension};
+use crate::drag_out;
 use crate::i18n::{self, Language};
 use crate::icons::{self, Icon, IconSet};
 use crate::keymap::{Command, Keymap, Shortcut};
@@ -756,6 +757,10 @@ pub struct App {
     lister_windows: Vec<ListerHandle>,
     /// 已關閉、等待清除殘留的 Lister 視窗（見 `ListerHandle::release`）。
     closing_listers: Vec<ListerHandle>,
+    /// 已拖到其他程式上方、下一個畫面要交給作業系統拖放的檔案。
+    os_drag: Option<Vec<PathBuf>>,
+    /// 系統拖放會吃掉左鍵放開事件，下次輸入時要補給 egui。
+    release_pointer: bool,
     /// 獨立 Lister 視窗遞增 ID，確保每個 ViewportId 唯一。
     next_lister_id: u64,
     /// 比對封存檔內項目時解出的暫存檔，結束程式時刪除。
@@ -1124,6 +1129,8 @@ impl App {
             quick_view: None,
             lister_windows: Vec::new(),
             closing_listers: Vec::new(),
+            os_drag: None,
+            release_pointer: false,
             next_lister_id: 1,
             compare_temp: CompareTemp::default(),
             font_family,
@@ -2150,10 +2157,30 @@ impl App {
         }));
     }
 
+    /// 檔案拖到其他程式的視窗上方時，改由作業系統接手拖放。
+    fn drag_files_out(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        if let Some(paths) = self.os_drag.take() {
+            let result = drag_out::start(frame, &paths);
+            self.release_pointer = true;
+            ctx.request_repaint();
+            if let Err(err) = result {
+                self.set_error(tr!("Cannot start dragging: {}", err));
+            }
+        } else if egui::DragAndDrop::has_payload_of_type::<FileDragPayload>(ctx)
+            && drag_out::cursor(frame).is_some_and(|cursor| !cursor.over_window)
+            && let Some(payload) = egui::DragAndDrop::take_payload::<FileDragPayload>(ctx)
+        {
+            // Windows 拖放期間畫面不會更新；延到下一個畫面再開始，徽章才不會留在畫面上。
+            self.os_drag = Some(payload.paths.clone());
+            ctx.request_repaint();
+        }
+    }
+
     /// 繪製檔案拖曳中的跟隨徽章，以及處理外部作業系統拖入檔案事件。
     fn handle_drag_and_drop_overlay(
         &mut self,
         ctx: &egui::Context,
+        frame: &eframe::Frame,
         left_rect: egui::Rect,
         right_rect: egui::Rect,
     ) {
@@ -2180,13 +2207,28 @@ impl App {
 
         // 2. 外部作業系統拖曳檔案懸停視覺高亮。
         let hovered_external = ctx.input(|i| !i.raw.hovered_files.is_empty());
-        let pointer = ctx.pointer_latest_pos();
+        // 系統拖放期間 egui 的游標位置不會更新，改向作業系統查詢。
+        let os_drop = hovered_external || ctx.input(|i| !i.raw.dropped_files.is_empty());
+        let pointer = os_drop
+            .then(|| drag_out::cursor(frame))
+            .flatten()
+            .map(|cursor| {
+                let scale = if cfg!(target_os = "macos") {
+                    ctx.zoom_factor()
+                } else {
+                    ctx.pixels_per_point()
+                };
+                egui::pos2(cursor.pos.0, cursor.pos.1) / scale
+            })
+            .or_else(|| ctx.pointer_latest_pos());
         let target_panel = match pointer {
             Some(p) if left_rect.contains(p) => LEFT,
             Some(p) if right_rect.contains(p) => RIGHT,
             _ => self.active,
         };
         if hovered_external {
+            // 懸停期間沒有移動事件，定時重繪才能跟上游標所在的面板。
+            ctx.request_repaint_after(Duration::from_millis(50));
             let target_rect = if target_panel == LEFT {
                 left_rect
             } else {
@@ -9375,11 +9417,26 @@ impl eframe::App for App {
         self.poll_native_menu(ctx);
     }
 
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if raw_input.viewport_id == egui::ViewportId::ROOT
+            && std::mem::take(&mut self.release_pointer)
+        {
+            // 位置放在視窗外，避免被當成點擊；排在最前面，不蓋掉之後的游標移動。
+            let release = egui::Event::PointerButton {
+                pos: egui::pos2(-1.0, -1.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            raw_input
+                .events
+                .splice(0..0, [release, egui::Event::PointerGone]);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         #[cfg(target_os = "linux")]
         self.register_global_menu(frame);
-        #[cfg(not(target_os = "linux"))]
-        let _ = frame;
         self.repaint_ctx = Some(ui.ctx().clone());
         self.last_window_size = ui.max_rect().size();
         self.follow_system_theme(ui.ctx());
@@ -9523,8 +9580,10 @@ impl eframe::App for App {
                 }
             });
 
+        self.drag_files_out(ui.ctx(), frame);
         self.handle_drag_and_drop_overlay(
             ui.ctx(),
+            frame,
             left_response.response.rect,
             right_response.response.rect,
         );
@@ -19438,6 +19497,52 @@ mod tests {
         harness.key_press_modifiers(egui::Modifiers::CTRL, Key::B);
         harness.step();
         assert!(!harness.state().panels[LEFT].active_tab().in_branch_view());
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 系統拖放吃掉左鍵放開事件後，egui 不可停留在按住狀態，否則之後的點擊與拖曳都會失效。
+    #[test]
+    fn releases_pointer_after_os_drag() {
+        let root = temp_root("os_drag_release");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("drag_a.txt"), b"a").unwrap();
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+
+        let from = harness.get_by_label("drag_a").rect().center();
+        let ctx = harness.ctx.clone();
+        for _ in 0..2 {
+            harness.event(egui::Event::PointerMoved(from));
+            harness.step();
+            harness.event(egui::Event::PointerButton {
+                pos: from,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            harness.step();
+            harness.event(egui::Event::PointerMoved(from + egui::vec2(60.0, 0.0)));
+            harness.step();
+            assert!(egui::DragAndDrop::has_payload_of_type::<FileDragPayload>(
+                &ctx
+            ));
+
+            egui::DragAndDrop::clear_payload(&ctx);
+            harness.state_mut().release_pointer = true;
+            let mut input = egui::RawInput::default();
+            eframe::App::raw_input_hook(harness.state_mut(), &ctx, &mut input);
+            for event in input.events {
+                harness.event(event);
+            }
+            harness.step();
+            assert!(!ctx.input(|i| i.pointer.any_down()));
+            assert!(!harness.state().release_pointer);
+        }
 
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
