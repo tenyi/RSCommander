@@ -33,7 +33,10 @@ pub(crate) struct TransferDialog {
     pub(crate) panel: usize,
     pub(crate) sources: Vec<PathBuf>,
     pub(crate) base_dir: PathBuf,
+    /// 目標資料夾；`target_with_name` 為 true 時是含檔名的完整目標路徑。
     pub(crate) dest_dir: String,
+    /// 複製單一檔案：目標欄位含檔名，修改檔名即可順便改名。
+    pub(crate) target_with_name: bool,
     pub(crate) conflicts: Option<Vec<PathBuf>>,
     pub(crate) overwrite_flags: Vec<bool>,
     pub(crate) error: Option<String>,
@@ -43,6 +46,21 @@ pub(crate) struct TransferDialog {
     pub(crate) rename_to: Option<String>,
     /// 衝突確認後是否送入背景作業佇列而非前景執行。
     pub(crate) queue_in_background: bool,
+}
+
+/// 複製單一檔案時，目標欄位的預設文字（含檔名的完整路徑）。
+/// 多個項目、資料夾，或檔名無法從文字欄位原樣還原（例如 Unix 上非 UTF-8 或
+/// 結尾有空白的檔名）時回傳 None，目標欄位維持只填資料夾。
+pub(crate) fn named_copy_target(sources: &[PathBuf], dest_dir: &Path) -> Option<String> {
+    let [source] = sources else {
+        return None;
+    };
+    if source.is_dir() {
+        return None;
+    }
+    let name = source.file_name()?;
+    let text = display_path(&dest_dir.join(name));
+    (resolve_typed_path(dest_dir, &text).file_name() == Some(name)).then_some(text)
 }
 
 pub(crate) struct MoveDialog {
@@ -79,6 +97,8 @@ pub(crate) fn render_transfer_dialog(
         .show(ctx, |ui| {
             if same_dir_rename {
                 ui.label(tr!("Copy 1 item in the same folder with a new name:"));
+            } else if dialog.target_with_name {
+                ui.label(tr!("Copy 1 file to (edit the name to rename the copy):"));
             } else {
                 ui.label(tr!("{} {} item(s) to folder:", title, dialog.sources.len()));
             }
@@ -112,6 +132,14 @@ pub(crate) fn render_transfer_dialog(
                     RichText::new(tr!("Folder: {}", display_path(&dialog.base_dir)))
                         .small()
                         .color(text_gray()),
+                );
+            } else if dialog.target_with_name {
+                ui.label(tr!("Target path:"));
+                skin::field(
+                    ui,
+                    egui::TextEdit::singleline(&mut dialog.dest_dir)
+                        .desired_width(480.0)
+                        .font(TextStyle::Monospace),
                 );
             } else {
                 ui.horizontal(|ui| {
@@ -293,8 +321,8 @@ pub(crate) fn render_transfer_dialog(
 }
 
 /// 驗證對話框目前的輸入，回傳「實際目標資料夾」與「可選的新檔名」。
-/// 新檔名只在同目錄複製改名模式（`rename_to` 為 Some）時出現；
-/// 一般模式驗證目標資料夾並沿用來源檔名。
+/// 新檔名只在同目錄複製改名模式（`rename_to` 為 Some），或複製單一檔案且目標檔名
+/// 與來源不同時出現；其他情況驗證目標資料夾並沿用來源檔名。
 fn validate_transfer_target(dialog: &TransferDialog) -> Result<(PathBuf, Option<String>), String> {
     if let Some(name) = &dialog.rename_to {
         let trimmed = name.trim();
@@ -309,7 +337,26 @@ fn validate_transfer_target(dialog: &TransferDialog) -> Result<(PathBuf, Option<
         ops::validate_copy_to(source, &dest).map_err(|e| e.to_string())?;
         return Ok((dialog.base_dir.clone(), Some(trimmed.to_string())));
     }
-    let dest = resolve_typed_path(&dialog.base_dir, &dialog.dest_dir);
+    let mut dest = resolve_typed_path(&dialog.base_dir, &dialog.dest_dir);
+    // 既有資料夾或以路徑分隔符結尾時視為目標資料夾，否則最後一段是檔名。
+    if dialog.target_with_name
+        && let [source] = dialog.sources.as_slice()
+        && !dest.is_dir()
+        && !dialog
+            .dest_dir
+            .trim()
+            .trim_matches('"')
+            .ends_with(std::path::is_separator)
+        && let (Some(parent), Some(name)) = (dest.parent(), dest.file_name())
+    {
+        let parent = parent.to_path_buf();
+        if source.file_name() != Some(name) {
+            ops::validate_copy_to(source, &dest).map_err(|e| e.to_string())?;
+            return Ok((parent, Some(name.to_string_lossy().into_owned())));
+        }
+        // 檔名沒改：與一般複製相同。
+        dest = parent;
+    }
     let validated = match dialog.kind {
         TransferKind::Copy => ops::validate_copy(&dialog.sources, &dest),
         TransferKind::Move => ops::validate_move_to_dir(&dialog.sources, &dest),
