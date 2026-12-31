@@ -1096,8 +1096,10 @@ impl App {
             show_hidden,
             dirs_first,
             modal: None,
-            status: tr!("RSCommander 0.15.1 - F1 Help | Tab switch panel | Insert/Space select")
-                .to_string(),
+            status: tr!(
+                "RSCommander {} - F1 Help | Tab switch panel | Insert/Space select",
+                env!("CARGO_PKG_VERSION")
+            ),
             status_is_error: font_error.is_some(),
             config_path,
             config_fallback,
