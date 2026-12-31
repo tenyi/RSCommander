@@ -4,7 +4,7 @@
 
 以 **Rust** 制作双面板文件管理器（clean-room 实现，支持 Windows、macOS 与 Linux）。
 
-## 当前状态：0.17.3（Windows、macOS、Linux 都会自动编译并运行测试）
+## 当前状态：0.17.4（Windows、macOS、Linux 都会自动编译并运行测试）
 
 > 0.16.0 与 0.17.x 的多数新功能只在 macOS 实际操作过；Windows 与 Linux 只跑过自动测试。
 
