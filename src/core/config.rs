@@ -11,7 +11,7 @@ use super::listing::{SortColumn, SortOrder};
 use super::remote::{RemoteProfile, RemoteProtocol};
 use super::rename::{RenamePreset, RenameRules};
 use crate::i18n::Language;
-use crate::keymap::KeymapPreset;
+use crate::keymap::{Command, KeymapPreset};
 
 #[derive(Clone, Debug)]
 pub struct TabConfig {
@@ -280,6 +280,27 @@ impl ToolbarButton {
         list.iter().map(|b| b.code()).collect::<Vec<_>>().join(",")
     }
 }
+
+/// 底部功能鍵列可個別隱藏的項目，依畫面順序排列。
+pub const BOTTOM_BUTTONS: [Command; 17] = [
+    Command::Refresh,
+    Command::View,
+    Command::Edit,
+    Command::Copy,
+    Command::Move,
+    Command::NewFolder,
+    Command::Delete,
+    Command::SelectAll,
+    Command::DeselectAll,
+    Command::InvertSelection,
+    Command::CutFiles,
+    Command::CopyFiles,
+    Command::PasteFiles,
+    Command::MultiRename,
+    Command::Pack,
+    Command::ToggleShowHidden,
+    Command::ToggleDirsFirst,
+];
 
 /// 左右面板分割比例上下限與預設值。
 pub const MIN_PANEL_SPLIT_RATIO: f32 = 0.2;
@@ -730,6 +751,8 @@ pub struct Config {
     pub panel_split_ratio: f32,
     /// 使用者於頂部工具列中隱藏的按鈕清單（預設空＝全部顯示）。
     pub hidden_toolbar_buttons: Vec<ToolbarButton>,
+    /// 使用者於底部功能鍵列中隱藏的項目（預設空＝全部顯示）。
+    pub hidden_bottom_buttons: Vec<Command>,
     /// 檔案清單列高密度。
     pub row_density: RowDensity,
     /// 使用者選擇的字型家族名稱；空字串代表使用內建字型。
@@ -896,6 +919,7 @@ impl Default for Config {
             right_view_mode: ViewMode::default(),
             panel_split_ratio: DEFAULT_PANEL_SPLIT_RATIO,
             hidden_toolbar_buttons: Vec::new(),
+            hidden_bottom_buttons: Vec::new(),
             row_density: RowDensity::default(),
             font_family: String::new(),
             font_size: DEFAULT_FONT_SIZE,
@@ -1178,6 +1202,13 @@ impl Config {
                 }
                 "toolbar_hidden" => {
                     cfg.hidden_toolbar_buttons = ToolbarButton::parse_list(&value);
+                }
+                "bottom_hidden" => {
+                    let ids: Vec<&str> = value.split(',').map(str::trim).collect();
+                    cfg.hidden_bottom_buttons = BOTTOM_BUTTONS
+                        .into_iter()
+                        .filter(|c| ids.contains(&c.id().as_str()))
+                        .collect();
                 }
                 "row_density" => cfg.row_density = RowDensity::from_code(&value),
                 "window_width" => {
@@ -1528,6 +1559,10 @@ impl Config {
                 ToolbarButton::format_list(&self.hidden_toolbar_buttons)
             ));
         }
+        if !self.hidden_bottom_buttons.is_empty() {
+            let ids: Vec<String> = self.hidden_bottom_buttons.iter().map(|c| c.id()).collect();
+            out.push_str(&format!("bottom_hidden={}\n", ids.join(",")));
+        }
         out.push_str(&format!("row_density={}\n", self.row_density.code()));
         out.push_str(&format!("window_width={:.1}\n", self.window_width));
         out.push_str(&format!("window_height={:.1}\n", self.window_height));
@@ -1865,6 +1900,8 @@ mod tests {
             right_view_mode: ViewMode::Thumbnails,
             panel_split_ratio: 0.65,
             hidden_toolbar_buttons: vec![ToolbarButton::Help, ToolbarButton::Split],
+            // Undo 不在底部列，讀回時應忽略。
+            hidden_bottom_buttons: vec![Command::SelectAll, Command::Pack, Command::Undo],
             rename_presets: vec![
                 RenamePreset {
                     name: "照片 = 日期".to_string(),
@@ -1996,6 +2033,10 @@ mod tests {
         assert_eq!(
             parsed.hidden_toolbar_buttons,
             vec![ToolbarButton::Help, ToolbarButton::Split]
+        );
+        assert_eq!(
+            parsed.hidden_bottom_buttons,
+            [Command::SelectAll, Command::Pack]
         );
         // 沒有命令的按鈕不保存；其餘順序與特殊字元不變。
         assert_eq!(parsed.toolbar_commands, cfg.toolbar_commands[..2]);
