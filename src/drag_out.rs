@@ -269,8 +269,10 @@ mod tests {
     #[test]
     fn data_object_lists_files_from_different_folders() {
         let root = std::env::temp_dir().join(format!("rsc_drag_out_{}", std::process::id()));
+        std::fs::create_dir_all(root.join("子資料夾")).unwrap();
+        // 暫存路徑可能是 8.3 短檔名，Shell 回傳的則是長檔名。
+        let root = crate::panel::normalize_dir(&root).unwrap();
         let sub = root.join("子資料夾");
-        std::fs::create_dir_all(&sub).unwrap();
         let a = root.join("a b.txt");
         let b = sub.join("中文.txt");
         std::fs::write(&a, "a").unwrap();
