@@ -15,11 +15,12 @@ use eframe::egui::{
 
 use crate::core::archive::{ExternalArchiveTools, PackFormat, rar_tool_status_summary};
 use crate::core::config::{
-    AppIconStyle, ArchiveOpenAction, ColumnKind, Config, DEFAULT_FONT_SIZE, DEFAULT_HISTORY_LIMIT,
-    DEFAULT_PANEL_SPLIT_RATIO, DEFAULT_VIEWER_MAX_MB, DateFormat, DefaultConflictPolicy, IconTheme,
-    MAX_COL_WIDTH, MAX_FONT_SIZE, MAX_HISTORY_LIMIT, MAX_PANEL_SPLIT_RATIO, MAX_VIEWER_MAX_MB,
-    MIN_COL_WIDTH, MIN_FONT_SIZE, MIN_HISTORY_LIMIT, MIN_PANEL_SPLIT_RATIO, MIN_VIEWER_MAX_MB,
-    NameColor, RowDensity, SizeFormat, ThemeMode, ToolbarButton, ToolbarCommand, ViewMode,
+    AppIconStyle, ArchiveOpenAction, BOTTOM_BUTTONS, ColumnKind, Config, DEFAULT_FONT_SIZE,
+    DEFAULT_HISTORY_LIMIT, DEFAULT_PANEL_SPLIT_RATIO, DEFAULT_VIEWER_MAX_MB, DateFormat,
+    DefaultConflictPolicy, IconTheme, MAX_COL_WIDTH, MAX_FONT_SIZE, MAX_HISTORY_LIMIT,
+    MAX_PANEL_SPLIT_RATIO, MAX_VIEWER_MAX_MB, MIN_COL_WIDTH, MIN_FONT_SIZE, MIN_HISTORY_LIMIT,
+    MIN_PANEL_SPLIT_RATIO, MIN_VIEWER_MAX_MB, NameColor, RowDensity, SizeFormat, ThemeMode,
+    ToolbarButton, ToolbarCommand, ViewMode,
 };
 use crate::core::entry::FileEntry;
 use crate::core::fonts::{self, FontEntry};
@@ -124,6 +125,7 @@ pub(crate) struct AppPrefs {
     pub(crate) hide_single_tab: bool,
     pub(crate) show_tab_close: bool,
     pub(crate) hidden_toolbar_buttons: Vec<ToolbarButton>,
+    pub(crate) hidden_bottom_buttons: Vec<Command>,
     pub(crate) toolbar_commands: Vec<ToolbarCommand>,
     pub(crate) name_colors: Vec<NameColor>,
     // --- Display ---
@@ -205,6 +207,7 @@ impl AppPrefs {
             hide_single_tab: cfg.hide_single_tab,
             show_tab_close: cfg.show_tab_close,
             hidden_toolbar_buttons: cfg.hidden_toolbar_buttons.clone(),
+            hidden_bottom_buttons: cfg.hidden_bottom_buttons.clone(),
             toolbar_commands: cfg.toolbar_commands.clone(),
             name_colors: cfg.name_colors.clone(),
             dirs_sort_by_name: cfg.dirs_sort_by_name,
@@ -641,6 +644,7 @@ fn restore_tab_defaults(dialog: &mut SettingsDialog) {
             dialog.settings.prefs.hide_single_tab = def.hide_single_tab;
             dialog.settings.prefs.show_tab_close = def.show_tab_close;
             dialog.settings.prefs.hidden_toolbar_buttons = def.hidden_toolbar_buttons;
+            dialog.settings.prefs.hidden_bottom_buttons = def.hidden_bottom_buttons;
             dialog.clear_history = false;
         }
         SettingsTab::Display => {
@@ -1124,24 +1128,41 @@ fn render_settings_general_tab(
 
     if prefs.show_toolbar {
         settings_section_title(ui, palette, tr!("Toolbar Buttons"));
-        settings_card(ui, palette, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(12.0, 6.0);
-                for btn in ToolbarButton::ALL {
-                    let mut visible = !prefs.hidden_toolbar_buttons.contains(&btn);
-                    if skin::checkbox(ui, &mut visible, toolbar_button_label(btn)).changed() {
-                        if visible {
-                            prefs.hidden_toolbar_buttons.retain(|b| *b != btn);
-                        } else if !prefs.hidden_toolbar_buttons.contains(&btn) {
-                            prefs.hidden_toolbar_buttons.push(btn);
-                        }
+        let items = ToolbarButton::ALL.map(|btn| (btn, toolbar_button_label(btn)));
+        visible_buttons_card(ui, palette, &mut prefs.hidden_toolbar_buttons, &items);
+    }
+
+    if prefs.show_function_bar {
+        settings_section_title(ui, palette, tr!("Bottom Bar Buttons"));
+        let items = BOTTOM_BUTTONS.map(|command| (command, command.name()));
+        visible_buttons_card(ui, palette, &mut prefs.hidden_bottom_buttons, &items);
+    }
+}
+
+/// 逐一勾選要顯示的按鈕；取消勾選的項目記入 `hidden`。
+fn visible_buttons_card<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    palette: &SettingsPalette,
+    hidden: &mut Vec<T>,
+    items: &[(T, &'static str)],
+) {
+    settings_card(ui, palette, |ui| {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(12.0, 6.0);
+            for &(item, label) in items {
+                let mut visible = !hidden.contains(&item);
+                if skin::checkbox(ui, &mut visible, label).changed() {
+                    if visible {
+                        hidden.retain(|h| *h != item);
+                    } else {
+                        hidden.push(item);
                     }
                 }
-            });
-            ui.add_space(6.0);
+            }
         });
-    }
+        ui.add_space(6.0);
+    });
 }
 
 fn toolbar_button_label(btn: ToolbarButton) -> &'static str {
@@ -2488,6 +2509,7 @@ mod tests {
                 hide_single_tab: true,
                 show_tab_close: true,
                 hidden_toolbar_buttons: vec![ToolbarButton::Help],
+                hidden_bottom_buttons: vec![Command::Pack],
                 toolbar_commands: vec![ToolbarCommand::default()],
                 dirs_sort_by_name: !AppPrefs::default().dirs_sort_by_name,
                 natural_sort: !AppPrefs::default().natural_sort,
@@ -2863,6 +2885,17 @@ mod tests {
         click(&mut harness, Role::CheckBox, "Show top toolbar");
         assert!(!prefs(&harness).show_toolbar);
         assert_eq!(count(&harness, Role::CheckBox, "Hotlist"), 0);
+
+        click(&mut harness, Role::CheckBox, "Pack ZIP");
+        assert_eq!(prefs(&harness).hidden_bottom_buttons, [Command::Pack]);
+        click(&mut harness, Role::CheckBox, "Pack ZIP");
+        assert!(prefs(&harness).hidden_bottom_buttons.is_empty());
+        click(
+            &mut harness,
+            Role::CheckBox,
+            "Show function key bar (F2-F8)",
+        );
+        assert_eq!(count(&harness, Role::CheckBox, "Pack ZIP"), 0);
 
         // 選單列與系統匣只在有支援的平台提供開關。
         assert_eq!(

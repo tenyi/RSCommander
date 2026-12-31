@@ -93,7 +93,7 @@ A **Rust** dual-pane file manager (clean-room implementation; supports Windows, 
 ### Skeuomorphic look, Traditional Chinese i18n and seven settings tabs (Alt+O / Cmd+,)
 - **3D skeuomorphic style (iOS 5 style)**: light / dark / follow-system appearance, four toolbar icon styles and sixteen App Icon styles (high-resolution transparent embedded PNGs with a CPU SDF rasterizer as fallback; the default is the tabbed-folder TabsRust), metallic gradient toolbar / header / dialog title bars and glossy buttons.
 - **Seven-tab macOS-style settings window**:
-  1. **General**: restore on startup, default paths, command history limit, UI element toggles and **toolbar button customization**.
+  1. **General**: restore on startup, default paths, command history limit, UI element toggles and **top toolbar and bottom bar button customization**.
   2. **Display**: UI language (English / Traditional Chinese), font family / size / **bold / italic**, sort rules, size / date formats, row density, **custom columns (visibility / order / width)**, **per-pane view mode and split ratio**.
   3. **Appearance**: light / dark mode, separate color schemes for each, zebra stripes, icon style, App Icon and **file name colors by mask**.
   4. **Operation**: default delete and conflict policies, confirmation toggles, single-click open, slow double-click in-place rename, right-click selection mode, verify after copying.
