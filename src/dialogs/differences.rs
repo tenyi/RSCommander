@@ -7,6 +7,7 @@ use eframe::egui::{self, Align2, Key, RichText};
 use crate::app::{Outcome, text_gray};
 use crate::core::compare::{DifferenceKind, FileListComparison, ListDifference};
 use crate::core::format::display_path;
+use crate::dialogs::focus::enter_pressed;
 use crate::skin::{self, Tone};
 
 /// 差異清單對話框狀態。
@@ -167,7 +168,7 @@ pub(crate) fn render_differences_dialog(
                 };
             }
             ui.separator();
-            if skin::button_tone(ui, tr!("Close"), Tone::Blue).clicked() {
+            if skin::button_tone(ui, tr!("Close"), Tone::Blue).clicked() || enter_pressed(ctx) {
                 outcome = Outcome::Close;
             }
         });

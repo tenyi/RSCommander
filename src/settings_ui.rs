@@ -565,7 +565,11 @@ pub(crate) fn render_settings_dialog(
                                     restore_tab_defaults(dialog);
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if skin::button_tone(ui, tr!("OK"), Tone::Blue).clicked() {
+                                    // 快速鍵分頁的 Enter 用於篩選與擷取按鍵，不當成確定。
+                                    if skin::button_tone(ui, tr!("OK"), Tone::Blue).clicked()
+                                        || (dialog.tab != SettingsTab::Shortcuts
+                                            && crate::dialogs::focus::enter_pressed(ctx))
+                                    {
                                         let settings = dialog.settings.clone();
                                         if settings.family.trim().is_empty()
                                             || fonts::find_font_file(

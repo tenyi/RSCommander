@@ -6,6 +6,7 @@ pub(crate) mod checksum;
 pub(crate) mod differences;
 pub(crate) mod file_ops;
 pub(crate) mod finder;
+pub(crate) mod focus;
 pub(crate) mod hotlist;
 pub(crate) mod multi_rename;
 pub(crate) mod remote;
