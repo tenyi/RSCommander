@@ -1805,6 +1805,7 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("Move column right", "欄位右移"),
     // 設定畫面擴充（工具列自訂、斜體、每面板設定）
     ("Toolbar Buttons", "工具列按鈕自訂"),
+    ("Bottom Bar Buttons", "底部按鈕自訂"),
     (
         "Italic (use the italic face of this family)",
         "斜體（使用此字型家族的斜體字型）",

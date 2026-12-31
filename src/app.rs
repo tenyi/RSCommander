@@ -34,8 +34,8 @@ use crate::core::compare::{
     compare_file_lists_recursive, name_key, pick_compare_pair,
 };
 use crate::core::config::{
-    AppIconStyle, ArchiveOpenAction, Config, DefaultConflictPolicy, HotlistItem, IconTheme,
-    MAX_FONT_SIZE, MIN_FONT_SIZE, TabConfig, ThemeMode, ToolbarButton, ViewMode,
+    AppIconStyle, ArchiveOpenAction, BOTTOM_BUTTONS, Config, DefaultConflictPolicy, HotlistItem,
+    IconTheme, MAX_FONT_SIZE, MIN_FONT_SIZE, TabConfig, ThemeMode, ToolbarButton, ViewMode,
 };
 use crate::core::entry::FileEntry;
 use crate::core::fonts::{self, FontEntry};
@@ -1253,6 +1253,7 @@ impl App {
             right_view_mode: self.panel_view_modes[RIGHT],
             panel_split_ratio: self.prefs.panel_split_ratio,
             hidden_toolbar_buttons: self.prefs.hidden_toolbar_buttons.clone(),
+            hidden_bottom_buttons: self.prefs.hidden_bottom_buttons.clone(),
             toolbar_commands: self.prefs.toolbar_commands.clone(),
             name_colors: self.prefs.name_colors.clone(),
             row_density: self.prefs.row_density,
@@ -8676,7 +8677,9 @@ impl App {
         let show_command_line = self.effective_prefs().show_command_line;
 
         // Function key bar
-        if show_function_bar {
+        let hidden = self.effective_prefs().hidden_bottom_buttons.clone();
+        let visible = |command: Command| !hidden.contains(&command);
+        if show_function_bar && BOTTOM_BUTTONS.into_iter().any(visible) {
             let mut clicked: Option<Icon> = None;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
@@ -8693,32 +8696,70 @@ impl App {
                     (Icon::NewFolder, Command::NewFolder, Tone::Silver),
                     (Icon::Delete, Command::Delete, Tone::Red),
                 ];
+                // 目前最後一個按鈕的分組；換組時才畫分隔線，整組隱藏時不留多餘的線。
+                let mut last_group = None;
                 for (icon, command, tone) in keys {
+                    if !visible(command) {
+                        continue;
+                    }
+                    last_group = Some(0);
                     let label = format!("{} {}", keymap.label(command), command.name());
                     if skin::bar_button(ui, icons, Some(icon), &label, tone, &label).clicked() {
                         clicked = Some(icon);
                     }
                 }
-                skin::separator(ui, 22.0);
-                // (圖示, 顯示文字, 無障礙標籤 / 提示)；選取與剪貼簿類只顯示圖示，讓整列放得下。
+                // (分組, 指令, 圖示, 顯示文字, 無障礙標籤 / 提示)；選取與剪貼簿類只顯示圖示，讓整列放得下。
+                let hint = |command| keymap.hint(command);
+                let select_none = tr!("Select None").to_string();
+                let invert = tr!("Invert selection").to_string();
                 let extras = [
-                    (Icon::SelectAll, "", keymap.hint(Command::SelectAll)),
-                    (Icon::SelectNone, "", tr!("Select None").to_string()),
-                    (Icon::Invert, "", tr!("Invert selection").to_string()),
-                    (Icon::Cut, "", keymap.hint(Command::CutFiles)),
-                    (Icon::CopyClip, "", keymap.hint(Command::CopyFiles)),
-                    (Icon::Paste, "", keymap.hint(Command::PasteFiles)),
                     (
+                        1,
+                        Command::SelectAll,
+                        Icon::SelectAll,
+                        "",
+                        hint(Command::SelectAll),
+                    ),
+                    (1, Command::DeselectAll, Icon::SelectNone, "", select_none),
+                    (1, Command::InvertSelection, Icon::Invert, "", invert),
+                    (2, Command::CutFiles, Icon::Cut, "", hint(Command::CutFiles)),
+                    (
+                        2,
+                        Command::CopyFiles,
+                        Icon::CopyClip,
+                        "",
+                        hint(Command::CopyFiles),
+                    ),
+                    (
+                        2,
+                        Command::PasteFiles,
+                        Icon::Paste,
+                        "",
+                        hint(Command::PasteFiles),
+                    ),
+                    (
+                        3,
+                        Command::MultiRename,
                         Icon::Rename,
                         tr!("Rename"),
-                        keymap.hint(Command::MultiRename),
+                        hint(Command::MultiRename),
                     ),
-                    (Icon::Archive, tr!("Pack"), keymap.hint(Command::Pack)),
+                    (
+                        3,
+                        Command::Pack,
+                        Icon::Archive,
+                        tr!("Pack"),
+                        hint(Command::Pack),
+                    ),
                 ];
-                for (idx, (icon, label, tip)) in extras.into_iter().enumerate() {
-                    if idx == 3 || idx == 6 {
+                for (group, command, icon, label, tip) in extras {
+                    if !visible(command) {
+                        continue;
+                    }
+                    if last_group.is_some_and(|last| last != group) {
                         skin::separator(ui, 22.0);
                     }
+                    last_group = Some(group);
                     if skin::bar_button(ui, icons, Some(icon), label, Tone::Silver, &tip)
                         .on_hover_text(tip)
                         .clicked()
@@ -8726,20 +8767,33 @@ impl App {
                         clicked = Some(icon);
                     }
                 }
+                let show_dirs_first = visible(Command::ToggleDirsFirst);
+                let show_hidden = visible(Command::ToggleShowHidden);
+                if !show_dirs_first && !show_hidden {
+                    return;
+                }
                 // 靠右的版面不會自動換行；剩餘寬度不足時先換行，以免蓋住前面的按鈕。
-                let labels = [tr!("Folders first"), tr!("Hidden")];
+                let labels = [
+                    (show_dirs_first, tr!("Folders first")),
+                    (show_hidden, tr!("Hidden")),
+                ];
                 let needed: f32 = labels
                     .iter()
-                    .map(|text| skin::checkbox_width(ui, text) + ui.spacing().item_spacing.x)
+                    .filter(|(shown, _)| *shown)
+                    .map(|(_, text)| skin::checkbox_width(ui, text) + ui.spacing().item_spacing.x)
                     .sum();
                 if ui.available_size_before_wrap().x < needed {
                     ui.end_row();
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if skin::checkbox(ui, &mut self.dirs_first, tr!("Folders first")).changed() {
+                    if show_dirs_first
+                        && skin::checkbox(ui, &mut self.dirs_first, tr!("Folders first")).changed()
+                    {
                         self.refresh_both_active_panels();
                     }
-                    if skin::checkbox(ui, &mut self.show_hidden, tr!("Hidden")).changed() {
+                    if show_hidden
+                        && skin::checkbox(ui, &mut self.show_hidden, tr!("Hidden")).changed()
+                    {
                         self.refresh_both_active_panels();
                     }
                 });
@@ -17429,6 +17483,57 @@ mod tests {
         harness.step();
         assert!(harness.state().allow_close_with_job);
         assert!(!harness.state().transfer_queue.has_unfinished());
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bottom_buttons_can_be_hidden_individually() {
+        let root = temp_root("bottom_bar_hidden");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        let pack = harness.state().keymap.hint(Command::Pack);
+        let select_all = harness.state().keymap.hint(Command::SelectAll);
+        let shown = |harness: &egui_kittest::Harness<'static, App>, role, label: &str| {
+            harness.query_by_role_and_label(role, label).is_some()
+        };
+        assert!(shown(&harness, egui::Role::Button, &pack));
+
+        harness.state_mut().start_settings();
+        if let Some(Modal::Settings(dialog)) = &mut harness.state_mut().modal {
+            dialog.settings.prefs.hidden_bottom_buttons =
+                vec![Command::Pack, Command::ToggleShowHidden];
+        }
+        for _ in 0..4 {
+            harness.step();
+        }
+        harness
+            .get_by_role_and_label(egui::Role::Button, "OK")
+            .click();
+        harness.step();
+        harness.step();
+        assert!(harness.state().modal.is_none());
+        assert!(!shown(&harness, egui::Role::Button, &pack));
+        assert!(!shown(&harness, egui::Role::CheckBox, "Hidden"));
+        assert!(shown(&harness, egui::Role::Button, &select_all));
+        assert!(shown(&harness, egui::Role::CheckBox, "Folders first"));
+        let loaded = Config::try_load(&root.join("test.ini")).unwrap();
+        assert_eq!(
+            loaded.hidden_bottom_buttons,
+            [Command::Pack, Command::ToggleShowHidden]
+        );
+
+        // 全部隱藏時整列消失，不留空白列。
+        harness.state_mut().prefs.hidden_bottom_buttons = BOTTOM_BUTTONS.to_vec();
+        harness.step();
+        harness.step();
+        assert!(!shown(&harness, egui::Role::Button, &select_all));
+        assert!(!shown(&harness, egui::Role::CheckBox, "Folders first"));
 
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
