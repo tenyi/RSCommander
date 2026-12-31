@@ -817,6 +817,10 @@ impl Tab {
     }
 
     fn wait_grace(&mut self, ctx: &ListingContext) -> io::Result<bool> {
+        // 不等待時一律留給背景輪詢，結果不受讀取快慢影響。
+        if ctx.grace.is_zero() {
+            return Ok(false);
+        }
         match self.finish_listing(ctx.grace, ctx) {
             Some(done) => done.result.map(|()| true),
             None => Ok(false),
