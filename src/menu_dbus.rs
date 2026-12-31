@@ -9,12 +9,15 @@
 //!
 //! 選單內容與 `crate::menu` 共用同一份定義，點擊後由主迴圈執行既有指令。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, OnceLock};
 
+use tokio::sync::watch;
+use zbus::object_server::SignalEmitter;
 use zbus::{OwnedVariant, Variant};
 
+use crate::keymap::Command;
 use crate::menu::{MenuEntry, TOP_MENUS, visit_entries};
 
 /// dbusmenu 的屬性表。
@@ -25,6 +28,15 @@ type LayoutNode = (i32, PropMap, Vec<OwnedVariant>);
 type LayoutReply = (u32, LayoutNode);
 /// org.gtk.Menus `Start` 的回傳：(group, menu id, 項目屬性列表)。
 type GtkMenuGroup = (u32, u32, Vec<PropMap>);
+/// 目前不能執行的指令；由 UI 執行緒更新，兩種選單介面共同讀取。
+type Disabled = watch::Receiver<HashSet<Command>>;
+
+/// 選單項目目前是否啟用。
+fn is_enabled(disabled: &HashSet<Command>, entry: Option<MenuEntry>) -> bool {
+    !entry
+        .and_then(MenuEntry::command)
+        .is_some_and(|cmd| disabled.contains(&cmd))
+}
 
 /// 把選單事件送回主迴圈，並喚醒閒置中的 UI（否則要等下一次輸入才會處理）。
 #[derive(Clone)]
@@ -159,6 +171,7 @@ fn bool_value(flag: bool) -> OwnedVariant {
 pub struct DbusMenu {
     items: Vec<Item>,
     sink: EventSink,
+    disabled: Disabled,
 }
 
 impl DbusMenu {
@@ -212,7 +225,10 @@ impl DbusMenu {
         let mut entries: Vec<(&str, OwnedVariant)> = vec![
             ("label", str_value(item.label)),
             ("visible", bool_value(true)),
-            ("enabled", bool_value(true)),
+            (
+                "enabled",
+                bool_value(is_enabled(&self.disabled.borrow(), item.entry)),
+            ),
         ];
         match item.kind {
             ItemKind::Submenu => {
@@ -292,6 +308,14 @@ impl DbusMenu {
     fn about_to_show(&self, _id: i32) -> zbus::fdo::Result<bool> {
         Ok(false)
     }
+
+    /// 通知項目屬性已變更：(更新的屬性, 移除的屬性名稱)。
+    #[zbus(signal)]
+    async fn items_properties_updated(
+        emitter: &SignalEmitter<'_>,
+        updated: Vec<(i32, PropMap)>,
+        removed: Vec<(i32, Vec<String>)>,
+    ) -> zbus::Result<()>;
 }
 
 /// GMenuModel 中的一個項目。
@@ -424,17 +448,22 @@ type ActionDescription = (bool, zbus::Signature, Vec<OwnedVariant>);
 pub struct GtkActions {
     actions: Vec<(String, MenuEntry)>,
     sink: EventSink,
+    disabled: Disabled,
 }
 
 impl GtkActions {
-    fn new(sink: EventSink) -> Self {
+    fn new(sink: EventSink, disabled: Disabled) -> Self {
         let mut actions = Vec::new();
         visit_entries(|entry| {
             if let Some(name) = action_name(entry) {
                 actions.push((name, entry));
             }
         });
-        Self { actions, sink }
+        Self {
+            actions,
+            sink,
+            disabled,
+        }
     }
 
     fn find(&self, name: &str) -> Option<MenuEntry> {
@@ -443,10 +472,11 @@ impl GtkActions {
             .find(|(candidate, _)| candidate == name)
             .map(|(_, entry)| *entry)
     }
-}
 
-fn describe() -> ActionDescription {
-    (true, zbus::Signature::Unit, Vec::new())
+    fn description(&self, entry: MenuEntry) -> ActionDescription {
+        let enabled = is_enabled(&self.disabled.borrow(), Some(entry));
+        (enabled, zbus::Signature::Unit, Vec::new())
+    }
 }
 
 #[zbus::interface(name = "org.gtk.Actions")]
@@ -461,7 +491,7 @@ impl GtkActions {
     #[zbus(name = "Describe")]
     fn describe(&self, name: String) -> zbus::fdo::Result<ActionDescription> {
         self.find(&name)
-            .map(|_| describe())
+            .map(|entry| self.description(entry))
             .ok_or_else(|| zbus::fdo::Error::InvalidArgs(format!("未知的動作：{name}")))
     }
 
@@ -470,7 +500,7 @@ impl GtkActions {
     fn describe_all(&self) -> HashMap<String, ActionDescription> {
         self.actions
             .iter()
-            .map(|(name, _)| (name.clone(), describe()))
+            .map(|(name, entry)| (name.clone(), self.description(*entry)))
             .collect()
     }
 
@@ -494,6 +524,59 @@ impl GtkActions {
     /// 設定狀態：本選單沒有有狀態的動作，忽略。
     #[zbus(name = "SetState")]
     fn set_state(&self, _name: String, _value: OwnedVariant, _platform_data: PropMap) {}
+
+    /// 通知動作已變更：(移除, 啟用狀態, 狀態值, 新增)。
+    #[zbus(signal)]
+    async fn changed(
+        emitter: &SignalEmitter<'_>,
+        removed: Vec<String>,
+        enabled: HashMap<String, bool>,
+        states: PropMap,
+        added: HashMap<String, ActionDescription>,
+    ) -> zbus::Result<()>;
+}
+
+/// 可用指令變更時通知桌面環境；UI 結束（發送端關閉）後返回。
+async fn notify_enabled_changes(
+    connection: zbus::Connection,
+    mut disabled: Disabled,
+) -> zbus::Result<()> {
+    let menu = connection
+        .object_server()
+        .interface::<_, DbusMenu>(MENU_PATH)
+        .await?;
+    let actions = connection
+        .object_server()
+        .interface::<_, GtkActions>(APP_PATH)
+        .await?;
+    let items = build_items();
+    let mut previous = HashSet::new();
+    while disabled.changed().await.is_ok() {
+        let current = disabled.borrow_and_update().clone();
+        let mut updated = Vec::new();
+        let mut enabled = HashMap::new();
+        for cmd in current.symmetric_difference(&previous) {
+            let entry = MenuEntry::Command(*cmd);
+            let flag = !current.contains(cmd);
+            if let Some(item) = items.iter().find(|item| item.entry == Some(entry)) {
+                updated.push((item.id, props(vec![("enabled", bool_value(flag))])));
+            }
+            if let Some(name) = action_name(entry) {
+                enabled.insert(name, flag);
+            }
+        }
+        DbusMenu::items_properties_updated(menu.signal_emitter(), updated, Vec::new()).await?;
+        GtkActions::changed(
+            actions.signal_emitter(),
+            Vec::new(),
+            enabled,
+            PropMap::new(),
+            HashMap::new(),
+        )
+        .await?;
+        previous = current;
+    }
+    Ok(())
 }
 
 /// 已啟動的 D-Bus 選單服務。
@@ -501,6 +584,7 @@ pub struct DbusMenuHandle {
     register_tx: Option<Sender<u32>>,
     /// 選單服務連線的唯一名稱；連上 session bus 後由服務執行緒填入。
     bus_name: Arc<OnceLock<String>>,
+    disabled: watch::Sender<HashSet<Command>>,
     _thread: std::thread::JoinHandle<Result<(), String>>,
 }
 
@@ -515,6 +599,15 @@ impl DbusMenuHandle {
         if let Some(tx) = self.register_tx.take() {
             let _ = tx.send(window);
         }
+    }
+
+    /// 更新目前不能執行的指令；內容相同時不通知桌面環境。
+    pub fn set_disabled(&self, disabled: HashSet<Command>) {
+        self.disabled.send_if_modified(|current| {
+            let changed = *current != disabled;
+            *current = disabled;
+            changed
+        });
     }
 
     /// 服務連線的唯一名稱；尚未連上 session bus 時回傳 `None`。
@@ -554,6 +647,7 @@ pub fn start(sink: EventSink) -> DbusMenuHandle {
     let (register_tx, register_rx) = std::sync::mpsc::channel::<u32>();
     let bus_name = Arc::new(OnceLock::new());
     let thread_bus_name = bus_name.clone();
+    let (disabled_tx, disabled_rx) = watch::channel(HashSet::new());
     let thread = std::thread::Builder::new()
         .name("rscommander-dbus-menu".to_string())
         .spawn(move || {
@@ -569,10 +663,11 @@ pub fn start(sink: EventSink) -> DbusMenuHandle {
                         DbusMenu {
                             items: build_items(),
                             sink: sink.clone(),
+                            disabled: disabled_rx.clone(),
                         },
                     )
                     .serve_at(GMENU_PATH, GtkMenu::new())
-                    .serve_at(APP_PATH, GtkActions::new(sink.clone()))
+                    .serve_at(APP_PATH, GtkActions::new(sink.clone(), disabled_rx.clone()))
                     .build()
                     .await
                     .map_err(|err| err.to_string())?;
@@ -580,6 +675,7 @@ pub fn start(sink: EventSink) -> DbusMenuHandle {
                     .unique_name()
                     .map(|name| name.to_string())
                     .unwrap_or_default();
+                tokio::spawn(notify_enabled_changes(connection.clone(), disabled_rx));
                 // Wayland 的註冊在 UI 執行緒進行，要把服務名稱交回去並喚醒畫面。
                 let _ = thread_bus_name.set(unique.clone());
                 sink.wake();
@@ -607,6 +703,7 @@ pub fn start(sink: EventSink) -> DbusMenuHandle {
     DbusMenuHandle {
         register_tx: Some(register_tx),
         bus_name,
+        disabled: disabled_tx,
         _thread: thread,
     }
 }
@@ -620,7 +717,55 @@ mod tests {
         DbusMenu {
             items: build_items(),
             sink: EventSink::new(std::sync::mpsc::channel().0, None),
+            disabled: watch::channel(HashSet::new()).1,
         }
+    }
+
+    fn gtk_actions(sink: EventSink) -> GtkActions {
+        GtkActions::new(sink, watch::channel(HashSet::new()).1)
+    }
+
+    #[test]
+    fn disabled_commands_are_reported_by_both_menu_interfaces() {
+        let (tx, rx) = watch::channel(HashSet::new());
+        let sink = EventSink::new(std::sync::mpsc::channel().0, None);
+        let menu = DbusMenu {
+            items: build_items(),
+            sink: sink.clone(),
+            disabled: rx.clone(),
+        };
+        let actions = GtkActions::new(sink, rx);
+        tx.send(HashSet::from([Command::Delete])).unwrap();
+        for (cmd, expected) in [(Command::Delete, false), (Command::Refresh, true)] {
+            let entry = MenuEntry::Command(cmd);
+            let item = menu.items.iter().find(|i| i.entry == Some(entry)).unwrap();
+            let value = menu.get_property(item.id, "enabled".into()).unwrap();
+            assert_eq!(bool::try_from(value).unwrap(), expected, "{cmd:?}");
+            let name = action_name(entry).unwrap();
+            assert_eq!(actions.describe(name).unwrap().0, expected, "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn signals_match_protocol_signatures() {
+        // ItemsPropertiesUpdated(a(ia{sv}), a(ias))
+        assert_eq!(
+            <Vec<(i32, PropMap)> as Type>::SIGNATURE.to_string(),
+            "a(ia{sv})"
+        );
+        assert_eq!(
+            <Vec<(i32, Vec<String>)> as Type>::SIGNATURE.to_string(),
+            "a(ias)"
+        );
+        // Changed(as, a{sb}, a{sv}, a{s(bgav)})
+        assert_eq!(
+            <HashMap<String, bool> as Type>::SIGNATURE.to_string(),
+            "a{sb}"
+        );
+        assert_eq!(
+            <HashMap<String, ActionDescription> as Type>::SIGNATURE.to_string(),
+            "a{s(bgav)}"
+        );
     }
 
     #[test]
@@ -661,6 +806,7 @@ mod tests {
         let menu = DbusMenu {
             items: build_items(),
             sink: EventSink::new(tx, None),
+            disabled: watch::channel(HashSet::new()).1,
         };
         let leaf = menu
             .items
@@ -749,7 +895,7 @@ mod tests {
         });
         assert_eq!(leaves.len(), expected);
 
-        let actions = GtkActions::new(EventSink::new(std::sync::mpsc::channel().0, None)).list();
+        let actions = gtk_actions(EventSink::new(std::sync::mpsc::channel().0, None)).list();
         for action in leaves {
             let bare = action.strip_prefix("app.").expect("動作需以 app. 開頭");
             assert!(
@@ -761,7 +907,7 @@ mod tests {
 
     #[test]
     fn action_names_are_unique() {
-        let mut names = GtkActions::new(EventSink::new(std::sync::mpsc::channel().0, None)).list();
+        let mut names = gtk_actions(EventSink::new(std::sync::mpsc::channel().0, None)).list();
         let total = names.len();
         names.sort();
         names.dedup();
@@ -809,7 +955,7 @@ mod tests {
     #[test]
     fn activating_an_action_sends_its_entry() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let actions = GtkActions::new(EventSink::new(tx, None));
+        let actions = gtk_actions(EventSink::new(tx, None));
         let name = action_name(MenuEntry::Command(crate::keymap::Command::Refresh)).unwrap();
         actions.activate(name, vec![], PropMap::new()).unwrap();
         assert_eq!(
@@ -826,7 +972,7 @@ mod tests {
 
     #[test]
     fn describe_reports_enabled_parameterless_actions() {
-        let actions = GtkActions::new(EventSink::new(std::sync::mpsc::channel().0, None));
+        let actions = gtk_actions(EventSink::new(std::sync::mpsc::channel().0, None));
         let name = actions.list().remove(0);
         let (enabled, signature, state) = actions.describe(name).unwrap();
         assert!(enabled);
@@ -847,7 +993,7 @@ mod tests {
                 counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             })),
         );
-        let actions = GtkActions::new(sink);
+        let actions = gtk_actions(sink);
         let name = actions.list().remove(0);
         actions.activate(name, vec![], PropMap::new()).unwrap();
         assert!(rx.try_recv().is_ok());
@@ -861,6 +1007,7 @@ mod tests {
             DbusMenuHandle {
                 register_tx: Some(tx),
                 bus_name: Arc::default(),
+                disabled: watch::channel(HashSet::new()).0,
                 _thread: thread,
             },
             rx,

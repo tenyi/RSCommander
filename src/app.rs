@@ -133,7 +133,10 @@ use crate::viewer::{ViewerContent, content_from_bytes, load_file_prefix};
 #[cfg(test)]
 use fake_clipboard::{clipboard_clear, clipboard_read_paths, clipboard_write_paths};
 
+mod command_state;
 mod panel_ui;
+
+use command_state::CommandState;
 
 pub(crate) const LEFT: usize = 0;
 const RIGHT: usize = 1;
@@ -851,6 +854,9 @@ pub struct App {
     /// macOS 原生選單列（維護檢視模式的打勾狀態）。
     #[cfg(target_os = "macos")]
     native_menu: Option<crate::menu_macos::NativeMenu>,
+    /// 上次把可用指令同步到原生選單的時間。
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    native_menu_synced: Option<Instant>,
     /// Linux D-Bus 全域選單送回的選單事件。
     #[cfg(target_os = "linux")]
     dbus_menu_rx: Option<Receiver<MenuEntry>>,
@@ -1090,8 +1096,10 @@ impl App {
             show_hidden,
             dirs_first,
             modal: None,
-            status: tr!("RSCommander 0.15.1 - F1 Help | Tab switch panel | Insert/Space select")
-                .to_string(),
+            status: tr!(
+                "RSCommander {} - F1 Help | Tab switch panel | Insert/Space select",
+                env!("CARGO_PKG_VERSION")
+            ),
             status_is_error: font_error.is_some(),
             config_path,
             config_fallback,
@@ -1171,6 +1179,8 @@ impl App {
             tray_event_rx,
             #[cfg(target_os = "macos")]
             native_menu,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            native_menu_synced: None,
             #[cfg(target_os = "linux")]
             dbus_menu_rx,
             #[cfg(target_os = "linux")]
@@ -2580,7 +2590,7 @@ impl App {
 
     fn view_cursor(&mut self) {
         let active = self.active;
-        let entry = self.panels[active].active_tab().cursor_entry().cloned();
+        let entry = self.panels[active].active_tab().view_target().cloned();
         let Some(entry) = entry else { return };
         if entry.is_parent() {
             self.set_status(tr!(
@@ -2612,7 +2622,7 @@ impl App {
 
     fn edit_cursor(&mut self) {
         let active = self.active;
-        let entry = self.panels[active].active_tab().cursor_entry().cloned();
+        let entry = self.panels[active].active_tab().view_target().cloned();
         let Some(entry) = entry else { return };
         if entry.is_dir_like() {
             self.set_error(tr!("Folders cannot be edited."));
@@ -2641,9 +2651,25 @@ impl App {
         }
     }
 
+    /// 顯示作用對象的屬性；勾選多項時顯示合計，游標在 `..` 時顯示上層資料夾。
     fn show_properties(&mut self) {
-        let active = self.active;
-        let entry = self.panels[active].active_tab().cursor_entry().cloned();
+        let tab = self.panels[self.active].active_tab();
+        let mut targets = tab.targets();
+        if targets.len() > 1 {
+            let files = targets.iter().filter(|e| !e.is_dir_like());
+            let (count, bytes) = files.fold((0usize, 0u64), |(n, sum), e| (n + 1, sum + e.size));
+            let mut text = tr!("Files: {}\n", count);
+            text.push_str(&tr!("Folders: {}\n", targets.len() - count));
+            text.push_str(&tr!(
+                "Size of files: {} bytes ({})\n",
+                format_size(bytes),
+                format_size_short(bytes)
+            ));
+            let title = tr!("{} item(s)", targets.len());
+            self.show_message(tr!("Properties - {}", title), text);
+            return;
+        }
+        let entry = targets.pop().or_else(|| tab.cursor_entry().cloned());
         let Some(entry) = entry else { return };
         let mut text = String::new();
         text.push_str(&tr!("Name: {}\n", entry.name));
@@ -7970,11 +7996,18 @@ impl App {
     fn menubar_ui(&mut self, ui: &mut egui::Ui) {
         let picked = {
             let active = self.active;
+            // 選單展開時才需要計算，且每次繪製只算一次。
+            let commands = std::cell::OnceCell::new();
             let state = menubar::MenubarState {
                 keymap: &self.keymap,
                 active_view_mode: self.effective_view_mode(active),
                 show_hidden: self.show_hidden,
                 dirs_first: self.dirs_first,
+                disabled_reason: &|cmd| {
+                    commands
+                        .get_or_init(|| CommandState::new(self))
+                        .disabled_reason(cmd)
+                },
             };
             menubar::draw(ui, &state)
         };
@@ -8024,6 +8057,35 @@ impl App {
         if let Some(native) = &self.native_menu {
             native.set_view_mode(self.effective_view_mode(self.active));
         }
+    }
+
+    /// 把目前不能執行的指令同步到 macOS 原生選單與 Linux 全域選單。
+    ///
+    /// 「比對」要掃過兩側清單，因此限制頻率；間隔內的變更由稍後的重繪補上。
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn sync_native_menu(&mut self, ctx: &egui::Context) {
+        const INTERVAL: Duration = Duration::from_millis(200);
+        #[cfg(target_os = "macos")]
+        let menu = &self.native_menu;
+        #[cfg(target_os = "linux")]
+        let menu = &self.dbus_menu;
+        let Some(menu) = menu else {
+            return;
+        };
+        if let Some(elapsed) = self.native_menu_synced.map(|at| at.elapsed())
+            && elapsed < INTERVAL
+        {
+            ctx.request_repaint_after(INTERVAL - elapsed);
+            return;
+        }
+        let state = CommandState::new(self);
+        menu.set_disabled(
+            Command::ALL
+                .into_iter()
+                .filter(|cmd| state.disabled_reason(*cmd).is_some())
+                .collect(),
+        );
+        self.native_menu_synced = Some(Instant::now());
     }
 
     /// 設定儲存後同步系統匣顯示狀態、圖示樣式與選單語系。
@@ -9455,6 +9517,10 @@ impl eframe::App for App {
 
         // 在主視窗所有面板繪製完成後渲染獨立 Lister／Quick View 視窗。
         self.render_lister_windows(ui.ctx());
+
+        // 放在最後，本次畫面造成的選取變更才會反映到原生選單。
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        self.sync_native_menu(ui.ctx());
     }
 }
 
@@ -14929,6 +14995,228 @@ mod tests {
 
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 選單停用的指令；同時確認停用的指令執行後確實不會開始任何動作。
+    fn disabled_commands(app: &mut App, ctx: &egui::Context) -> HashSet<Command> {
+        let state = CommandState::new(app);
+        let disabled: HashSet<Command> = Command::ALL
+            .into_iter()
+            .filter(|cmd| state.disabled_reason(*cmd).is_some())
+            .collect();
+        for cmd in &disabled {
+            // 會啟動外部程式的指令不在測試中執行。
+            if matches!(
+                cmd,
+                Command::OpenWithDefaultApp
+                    | Command::RevealInFileManager
+                    | Command::OpenTerminal
+                    | Command::Edit
+                    | Command::Compare
+            ) {
+                continue;
+            }
+            app.modal = None;
+            app.run_command(ctx, *cmd);
+            assert!(
+                matches!(app.modal, None | Some(Modal::Message(_))),
+                "{cmd:?} 已停用卻開啟了對話框"
+            );
+            assert!(app.job.is_none(), "{cmd:?} 已停用卻開始了工作");
+            assert!(app.lister_windows.is_empty(), "{cmd:?} 已停用卻開啟了檢視");
+        }
+        app.modal = None;
+        disabled
+    }
+
+    #[test]
+    fn menu_commands_are_enabled_only_with_a_usable_target() {
+        use std::io::Write as _;
+
+        let root = temp_root("menu_enabled");
+        let (left, right) = (root.join("left"), root.join("right"));
+        std::fs::create_dir_all(left.join("dir")).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(left.join(name), name).unwrap();
+        }
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(left.join("c.zip")).unwrap());
+        zip.start_file("inner.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"inner").unwrap();
+        zip.finish().unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        let ctx = harness.ctx.clone();
+        let app = harness.state_mut();
+        app.active = LEFT;
+        // (勾選的項目, 游標, 可用的指令, 停用的指令)
+        let needs_target = [
+            Command::Copy,
+            Command::Move,
+            Command::Pack,
+            Command::Delete,
+            Command::DeletePermanently,
+            Command::Properties,
+            Command::ChangeAttributes,
+            Command::CopyFiles,
+            Command::CutFiles,
+            Command::MultiRename,
+            Command::CopySelectedPaths,
+            Command::CreateChecksum,
+        ];
+        let views = [Command::View, Command::Edit];
+        let extracts = [
+            Command::ExtractHere,
+            Command::ExtractToOtherPanel,
+            Command::TestArchive,
+        ];
+        let one = [Command::RenameInPlace];
+        let split = [Command::SplitFile];
+        let compare = [Command::Compare];
+        type Groups<'a> = &'a [&'a [Command]];
+        let cases: [(&[&str], &str, Groups, Groups); 8] = [
+            // 沒有勾選：游標在 `..`、檔案、資料夾、封存檔。
+            (
+                &[],
+                "..",
+                &[&[
+                    Command::NewFolder,
+                    Command::CopyParentPath,
+                    Command::PasteFiles,
+                ]],
+                &[&needs_target, &views, &extracts, &one, &split, &compare],
+            ),
+            (
+                &[],
+                "a.txt",
+                &[&needs_target, &views, &one, &split],
+                &[&extracts, &compare],
+            ),
+            (
+                &[],
+                "dir",
+                &[&needs_target, &one],
+                &[&views, &extracts, &split, &compare],
+            ),
+            (&[], "c.zip", &[&needs_target, &views, &extracts], &[]),
+            // 勾選一項時以該項為準，不看游標。
+            (
+                &["a.txt"],
+                "..",
+                &[&needs_target, &views, &one],
+                &[&extracts],
+            ),
+            (&["dir"], "a.txt", &[&needs_target, &one], &[&views, &split]),
+            // 勾選多項。
+            (
+                &["a.txt", "b.txt"],
+                "..",
+                &[&needs_target, &views, &compare],
+                &[&one, &split, &extracts],
+            ),
+            (
+                &["dir", "b.txt"],
+                "dir",
+                &[&needs_target, &views],
+                &[&one, &split],
+            ),
+        ];
+        for (marked, cursor, enabled, disabled) in cases {
+            let tab = app.panels[LEFT].active_tab_mut();
+            tab.deselect_all();
+            let names = marked.iter().map(|name| name.to_string()).collect();
+            tab.select_names(&names);
+            tab.focus_name(cursor);
+            let actual = disabled_commands(app, &ctx);
+            for cmd in enabled.concat() {
+                assert!(
+                    !actual.contains(&cmd),
+                    "{marked:?}/{cursor}：{cmd:?} 應可用"
+                );
+            }
+            for cmd in disabled.concat() {
+                assert!(actual.contains(&cmd), "{marked:?}/{cursor}：{cmd:?} 應停用");
+            }
+        }
+
+        // 封存檔內可檢視、解壓縮（複製）與測試，不能修改。
+        app.panels[LEFT].active_tab_mut().deselect_all();
+        app.open_archive_panel(LEFT, &left.join("c.zip"), "");
+        assert!(app.panels[LEFT].active_tab().is_archive());
+        app.panels[LEFT].active_tab_mut().focus_name("inner.txt");
+        let actual = disabled_commands(app, &ctx);
+        for cmd in [
+            Command::View,
+            Command::Copy,
+            Command::TestArchive,
+            Command::Properties,
+        ] {
+            assert!(!actual.contains(&cmd), "封存檔內 {cmd:?} 應可用");
+        }
+        for cmd in [
+            Command::Edit,
+            Command::Delete,
+            Command::Move,
+            Command::NewFile,
+            Command::NewFolder,
+            Command::PasteFiles,
+        ] {
+            assert!(actual.contains(&cmd), "封存檔內 {cmd:?} 應停用");
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn view_and_properties_follow_marked_items() {
+        let root = temp_root("marked_target");
+        let (left, right) = (root.join("left"), root.join("right"));
+        std::fs::create_dir_all(left.join("dir")).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        for (name, text) in [("a.txt", "1"), ("b.txt", "22"), ("c.txt", "333")] {
+            std::fs::write(left.join(name), text).unwrap();
+        }
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        let app = harness.state_mut();
+        app.active = LEFT;
+        for (marked, cursor, expected) in [
+            (&[][..], "b.txt", "b.txt"),
+            (&["a.txt"][..], "b.txt", "a.txt"),
+            (&["a.txt", "b.txt"][..], "c.txt", "c.txt"),
+            (&["dir", "b.txt"][..], "dir", "b.txt"),
+        ] {
+            let tab = app.panels[LEFT].active_tab_mut();
+            tab.deselect_all();
+            tab.select_names(&marked.iter().map(|name| name.to_string()).collect());
+            tab.focus_name(cursor);
+            assert_eq!(
+                tab.view_target().unwrap().name,
+                expected,
+                "{marked:?}/{cursor}"
+            );
+        }
+
+        let properties = |app: &mut App, marked: &[&str], cursor: &str| {
+            let tab = app.panels[LEFT].active_tab_mut();
+            tab.deselect_all();
+            tab.select_names(&marked.iter().map(|name| name.to_string()).collect());
+            tab.focus_name(cursor);
+            app.show_properties();
+            match app.modal.take() {
+                Some(Modal::Message(dialog)) => (dialog.title, dialog.text),
+                _ => panic!("應顯示屬性"),
+            }
+        };
+        let (title, _) = properties(app, &["a.txt"], "b.txt");
+        assert_eq!(title, "Properties - a.txt");
+        let (title, text) = properties(app, &["dir", "b.txt", "c.txt"], "a.txt");
+        assert_eq!(title, "Properties - 3 item(s)");
+        assert!(text.contains("Files: 2\n"), "{text}");
+        assert!(text.contains("Folders: 1\n"), "{text}");
+        assert!(text.contains("Size of files: 5 bytes"), "{text}");
+        std::fs::remove_dir_all(&root).ok();
     }
 
     /// 選單新增的指令沒有右鍵選單的前置條件把關，必須自行處理不適用的項目。

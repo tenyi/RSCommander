@@ -6,7 +6,7 @@
 //! 只有 App 層級的項目綁 ⌘ 等價鍵（⌘Q 結束、⌘, 設定）；其餘快捷鍵仍由
 //! egui 處理，避免 AppKit 吃掉按鍵後文字框無法複製貼上。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use muda::about_metadata::AboutMetadata;
 use muda::accelerator::{Accelerator, Code, Modifiers};
@@ -22,6 +22,8 @@ pub struct NativeMenu {
     _menu: Menu,
     /// 三種檢視模式的打勾項目。
     view_mode_items: HashMap<ViewMode, CheckMenuItem>,
+    /// 其餘指令項目，用來更新啟用狀態。
+    command_items: Vec<(Command, MenuItem)>,
 }
 
 impl NativeMenu {
@@ -29,6 +31,16 @@ impl NativeMenu {
     pub fn set_view_mode(&self, mode: ViewMode) {
         for (view_mode, item) in &self.view_mode_items {
             item.set_checked(*view_mode == mode);
+        }
+    }
+
+    /// 停用目前不能執行的指令，其餘啟用；檢視模式一律可用。
+    pub fn set_disabled(&self, disabled: HashSet<Command>) {
+        for (cmd, item) in &self.command_items {
+            let enabled = !disabled.contains(cmd);
+            if item.is_enabled() != enabled {
+                item.set_enabled(enabled);
+            }
         }
     }
 }
@@ -49,6 +61,7 @@ fn view_mode_of(cmd: Command) -> Option<ViewMode> {
 pub fn install(version: &str) -> Option<(NativeMenu, HashMap<String, MenuEntry>)> {
     let mut actions: HashMap<String, MenuEntry> = HashMap::new();
     let mut view_mode_items: HashMap<ViewMode, CheckMenuItem> = HashMap::new();
+    let mut command_items = Vec::new();
     let menu = Menu::new();
 
     // Apple 應用程式選單：關於 / 設定 / 結束。
@@ -105,6 +118,7 @@ pub fn install(version: &str) -> Option<(NativeMenu, HashMap<String, MenuEntry>)
                     } else {
                         let item = MenuItem::with_id(&id, cmd.name(), true, None);
                         let _ = submenu.append(&item);
+                        command_items.push((cmd, item));
                     }
                     actions.insert(id, MenuEntry::Command(cmd));
                 }
@@ -124,6 +138,7 @@ pub fn install(version: &str) -> Option<(NativeMenu, HashMap<String, MenuEntry>)
         NativeMenu {
             _menu: menu,
             view_mode_items,
+            command_items,
         },
         actions,
     ))
