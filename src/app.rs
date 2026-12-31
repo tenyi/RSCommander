@@ -102,7 +102,8 @@ use crate::dialogs::split::{
 };
 use crate::dialogs::sync::{SyncDialog, render_sync_dialog};
 use crate::dialogs::transfer::{
-    MoveDialog, TransferDialog, TransferKind, render_move_dialog, render_transfer_dialog,
+    MoveDialog, TransferDialog, TransferKind, named_copy_target, render_move_dialog,
+    render_transfer_dialog,
 };
 use crate::docview::{DocView, is_document_extension};
 use crate::i18n::{self, Language};
@@ -2130,12 +2131,16 @@ impl App {
                 return;
             }
         }
+        let named_target = (kind == TransferKind::Copy)
+            .then(|| named_copy_target(&sources, &dest_dir))
+            .flatten();
         self.modal = Some(Modal::Transfer(TransferDialog {
             kind,
             panel: target_panel,
             sources,
             base_dir,
-            dest_dir: display_path(&dest_dir),
+            target_with_name: named_target.is_some(),
+            dest_dir: named_target.unwrap_or_else(|| display_path(&dest_dir)),
             conflicts: None,
             overwrite_flags: Vec::new(),
             error: None,
@@ -3069,12 +3074,14 @@ impl App {
                 return;
             }
         }
+        let named_target = named_copy_target(&targets, &dest);
         self.modal = Some(Modal::Transfer(TransferDialog {
             kind: TransferKind::Copy,
             panel: active,
             sources: targets,
             base_dir,
-            dest_dir: display_path(&dest),
+            target_with_name: named_target.is_some(),
+            dest_dir: named_target.unwrap_or_else(|| display_path(&dest)),
             conflicts: None,
             overwrite_flags: Vec::new(),
             error: None,
@@ -3125,6 +3132,7 @@ impl App {
             panel: active,
             sources,
             dest_dir: display_path(&base_dir),
+            target_with_name: false,
             base_dir,
             conflicts: None,
             overwrite_flags: Vec::new(),
@@ -3476,6 +3484,7 @@ impl App {
                 sources,
                 base_dir,
                 dest_dir: display_path(&dest),
+                target_with_name: false,
                 conflicts: None,
                 overwrite_flags: Vec::new(),
                 error: None,
@@ -3904,6 +3913,9 @@ impl App {
             return;
         }
         let base_dir = self.panels[active].active_tab().path.clone();
+        let named_target = (!cut)
+            .then(|| named_copy_target(&paths, &base_dir))
+            .flatten();
         self.modal = Some(Modal::Transfer(TransferDialog {
             kind: if cut {
                 TransferKind::Move
@@ -3912,7 +3924,8 @@ impl App {
             },
             panel: active,
             sources: paths,
-            dest_dir: display_path(&base_dir),
+            target_with_name: named_target.is_some(),
+            dest_dir: named_target.unwrap_or_else(|| display_path(&base_dir)),
             base_dir,
             conflicts: None,
             overwrite_flags: Vec::new(),
@@ -8972,6 +8985,7 @@ impl App {
                         sources: vec![source],
                         base_dir,
                         dest_dir: display_path(&dest_dir),
+                        target_with_name: false,
                         conflicts: (!conflicts.is_empty()).then_some(conflicts),
                         overwrite_flags: Vec::new(),
                         error: None,
@@ -10221,7 +10235,7 @@ pub(crate) enum Outcome {
         dest_dir: PathBuf,
         policy: ConflictPolicy,
         cut_after_success: bool,
-        /// 僅用於同目錄複製改名（Shift+F5）：單一來源的新檔名；None 表示一般複製/移動。
+        /// 複製單一來源時的新檔名；None 表示沿用來源檔名。
         rename_to: Option<String>,
         /// 是否送入背景作業佇列（Queue F2）。
         enqueue: bool,
@@ -11989,6 +12003,104 @@ mod tests {
             "hello"
         );
         assert!(harness.state().status.contains("Copied"));
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn f5_single_file_can_be_renamed_while_copying() {
+        let root = temp_root("f5rename");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(left.join("docs")).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("a.txt"), b"hello").unwrap();
+        std::fs::write(left.join("b.txt"), b"bbb").unwrap();
+        std::fs::write(right.join("taken.txt"), b"old").unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+        let open = |harness: &mut egui_kittest::Harness<'_, App>, name: &str| {
+            let tab = harness.state_mut().panels[LEFT].active_tab_mut();
+            let idx = tab.entries.iter().position(|e| e.name == name).unwrap();
+            tab.set_cursor(idx);
+            harness.key_press(Key::F5);
+            harness.step();
+            harness.step();
+        };
+        fn dialog<'a>(harness: &'a mut egui_kittest::Harness<'_, App>) -> &'a mut TransferDialog {
+            match harness.state_mut().modal.as_mut() {
+                Some(Modal::Transfer(dialog)) => dialog,
+                _ => panic!("expected transfer dialog"),
+            }
+        }
+        let press = |harness: &mut egui_kittest::Harness<'_, App>, label: &str| {
+            harness.step();
+            harness
+                .get_by_role_and_label(egui::Role::Button, label)
+                .click();
+            harness.step();
+            harness.step();
+        };
+
+        // 預設目標含檔名；改檔名後以新名稱複製，來源保留。
+        open(&mut harness, "a.txt");
+        assert_eq!(
+            dialog(&mut harness).dest_dir,
+            display_path(&right.join("a.txt"))
+        );
+        dialog(&mut harness).dest_dir = display_path(&right.join("new.txt"));
+        press(&mut harness, "Copy");
+        wait_for_job(&mut harness);
+        harness.step();
+        assert_eq!(std::fs::read(right.join("new.txt")).unwrap(), b"hello");
+        assert!(!right.join("a.txt").exists());
+        assert!(left.join("a.txt").exists());
+
+        // 新名稱已存在：先列出衝突，確認後才覆寫。
+        open(&mut harness, "a.txt");
+        dialog(&mut harness).dest_dir = display_path(&right.join("taken.txt"));
+        press(&mut harness, "Copy");
+        assert_eq!(
+            dialog(&mut harness).conflicts,
+            Some(vec![right.join("taken.txt")])
+        );
+        assert_eq!(std::fs::read(right.join("taken.txt")).unwrap(), b"old");
+        press(&mut harness, "Overwrite all");
+        wait_for_job(&mut harness);
+        harness.step();
+        assert_eq!(std::fs::read(right.join("taken.txt")).unwrap(), b"hello");
+
+        // 結尾是分隔符的不存在路徑是資料夾，不可當成新檔名。
+        open(&mut harness, "a.txt");
+        dialog(&mut harness).dest_dir = format!(
+            "{}{}",
+            display_path(&right.join("missing")),
+            std::path::MAIN_SEPARATOR
+        );
+        press(&mut harness, "Copy");
+        assert!(dialog(&mut harness).error.is_some());
+        assert!(!right.join("missing").exists());
+
+        // 只填既有資料夾時沿用原檔名。
+        dialog(&mut harness).dest_dir = display_path(&right);
+        press(&mut harness, "Copy");
+        wait_for_job(&mut harness);
+        harness.step();
+        assert_eq!(std::fs::read(right.join("a.txt")).unwrap(), b"hello");
+
+        // 資料夾與多選維持只填目標資料夾。
+        open(&mut harness, "docs");
+        assert!(!dialog(&mut harness).target_with_name);
+        assert_eq!(dialog(&mut harness).dest_dir, display_path(&right));
+        press(&mut harness, "Cancel");
+        harness.state_mut().panels[LEFT]
+            .active_tab_mut()
+            .select_by_mask("*.txt", true);
+        open(&mut harness, "a.txt");
+        assert_eq!(dialog(&mut harness).sources.len(), 2);
+        assert_eq!(dialog(&mut harness).dest_dir, display_path(&right));
+
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);
     }
