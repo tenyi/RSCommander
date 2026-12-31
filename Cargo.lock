@@ -4811,7 +4811,7 @@ dependencies = [
 
 [[package]]
 name = "rscommander"
-version = "0.17.1"
+version = "0.17.3"
 dependencies = [
  "arboard",
  "bzip2",
