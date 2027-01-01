@@ -54,7 +54,7 @@
 
 ### 獨立 Lister 視窗與 Quick View（F3 / Ctrl+Y）
 - **獨立 Lister 視窗（F3）**：以原生多視窗開啟非阻斷式檢視器（最多 16 個，同檔案聚焦重載），支援 **Preview**（圖片（含 SVG、TIFF、ICO）／Markdown＋Mermaid 圖表／HTML 閱讀內容，深淺色同步）／**Text**（虛擬化換行、即時搜尋 `Find` / `Aa` / `Prev` / `Next`、手動選擇編碼）／**Hex**（前 64 KiB）即時切換、Reload 與「跟隨游標（Follow cursor）」。
-- **內嵌 Quick View（Ctrl+Y）**：在另一面板即時預覽文字、圖片、Markdown＋Mermaid、HTML、資料夾與封存檔摘要，頂部提供 `Pop out` 一鍵彈出為獨立跟隨視窗。
+- **內嵌 Quick View（Ctrl+Y）**：在另一面板即時預覽文字、圖片、Markdown＋Mermaid、HTML、資料夾與封存檔摘要，頂部提供 `Pop out` 一鍵彈出為獨立跟隨視窗。也可在設定的 Tools & Viewer 分頁改為預設在獨立視窗開啟。
 - **文件預覽（Quick View 與 Lister 共用）**：PDF（逐頁繪製、縮放）、Excel／ODS（`xlsx`/`xlsm`/`xlsb`/`xls`/`ods`，工作表分頁與格線）、Word（`docx`）與 PowerPoint（`pptx`，只列出文字、表格與圖片）。背景載入，不需要安裝 Office 或其他程式；Lister 的 Text 模式可搜尋擷取出的文字。
 
 ### 內建編輯器（F4）

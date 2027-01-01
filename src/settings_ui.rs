@@ -169,6 +169,7 @@ pub(crate) struct AppPrefs {
     pub(crate) viewer_font_size: f32,
     pub(crate) viewer_tab_width: usize,
     pub(crate) quick_view_markdown: bool,
+    pub(crate) quick_view_window: bool,
     pub(crate) viewer_max_mb: usize,
     // --- Archives ---
     pub(crate) default_pack_format: PackFormat,
@@ -249,6 +250,7 @@ impl AppPrefs {
             viewer_font_size: cfg.viewer_font_size,
             viewer_tab_width: cfg.viewer_tab_width,
             quick_view_markdown: cfg.quick_view_markdown,
+            quick_view_window: cfg.quick_view_window,
             viewer_max_mb: cfg
                 .viewer_max_mb
                 .clamp(MIN_VIEWER_MAX_MB, MAX_VIEWER_MAX_MB),
@@ -708,6 +710,7 @@ fn restore_tab_defaults(dialog: &mut SettingsDialog) {
             dialog.settings.prefs.viewer_font_size = def.viewer_font_size;
             dialog.settings.prefs.viewer_tab_width = def.viewer_tab_width;
             dialog.settings.prefs.quick_view_markdown = def.quick_view_markdown;
+            dialog.settings.prefs.quick_view_window = def.quick_view_window;
             dialog.settings.prefs.viewer_max_mb = def.viewer_max_mb;
         }
         SettingsTab::Archives => {
@@ -2025,6 +2028,12 @@ fn render_settings_tools_tab(
             tr!("Show Markdown, Mermaid and HTML files as formatted pages"),
         );
         settings_row_separator(ui, palette);
+        settings_checkbox_row(
+            ui,
+            &mut prefs.quick_view_window,
+            tr!("Open Quick View in a separate window by default"),
+        );
+        settings_row_separator(ui, palette);
         settings_row(ui, tr!("Max preview size:"), |ui| {
             ui.label("MB");
             ui.add(
@@ -2561,6 +2570,7 @@ mod tests {
                 viewer_font_size: 17.0,
                 viewer_tab_width: 8,
                 quick_view_markdown: false,
+                quick_view_window: true,
                 viewer_max_mb: 9,
                 default_pack_format: PackFormat::SevenZ,
                 zip_compress_default: false,
