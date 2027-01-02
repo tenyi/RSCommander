@@ -129,7 +129,14 @@ use crate::transfer_queue::{
     TransferQueue, TransferSpec, TransferWorkerEvent, spawn_transfer_worker,
 };
 #[cfg(feature = "update-check")]
-use crate::updates::{DownloadEvent, RELEASES_URL, UpdatePoll, UpdateState, now_unix_secs};
+use crate::updates::install::{
+    LaunchResult, UpdaterStage, WriteCheckError, check_target_writable, detect_install_target,
+    launch_updater, relaunch_app,
+};
+#[cfg(feature = "update-check")]
+use crate::updates::{
+    DownloadEvent, ExternalUpdaterOutcome, RELEASES_URL, UpdatePoll, UpdateState, now_unix_secs,
+};
 use crate::viewer::{ViewerContent, content_from_bytes, load_file_prefix};
 
 #[cfg(test)]
@@ -881,6 +888,28 @@ pub struct App {
     /// 線上檢查更新狀態。
     #[cfg(feature = "update-check")]
     updates: UpdateState,
+    /// 目標目錄無寫入權限時的更新選項確認對話框（Windows 提供 UAC 提權或僅下載）。
+    #[cfg(feature = "update-check")]
+    update_permission_prompt: Option<UpdatePermissionPrompt>,
+    /// 背景作業確認取消並關閉後要接著執行的更新／重啟動作。
+    #[cfg(feature = "update-check")]
+    pending_update_close_action: Option<PendingUpdateCloseAction>,
+    /// 測試輔助：覆寫目標寫入權限檢查結果，避免受限於執行測試的磁碟權限。
+    #[cfg(all(test, feature = "update-check"))]
+    update_write_check_override: Option<Result<(), WriteCheckError>>,
+}
+
+#[cfg(feature = "update-check")]
+struct UpdatePermissionPrompt {
+    tag: String,
+    location: PathBuf,
+    reason: WriteCheckError,
+}
+
+#[cfg(feature = "update-check")]
+enum PendingUpdateCloseAction {
+    LaunchUpdater { tag: String, elevate: bool },
+    RestartInstalled,
 }
 
 impl App {
@@ -1202,6 +1231,12 @@ impl App {
             skipped_update: cfg.skipped_update.clone(),
             #[cfg(feature = "update-check")]
             updates: UpdateState::new(),
+            #[cfg(feature = "update-check")]
+            update_permission_prompt: None,
+            #[cfg(feature = "update-check")]
+            pending_update_close_action: None,
+            #[cfg(all(test, feature = "update-check"))]
+            update_write_check_override: None,
         };
         // 字型套用失敗（例如字型已被移除）時在狀態列說明，並沿用內建字型。
         if let Some(err) = font_error {
@@ -6378,12 +6413,28 @@ impl App {
                 job.cancel_and_wake();
             }
             self.transfer_queue.cancel_all();
-            self.allow_close_with_job = true;
             self.confirm_close_job = false;
+            #[cfg(feature = "update-check")]
+            if let Some(action) = self.pending_update_close_action.take() {
+                match action {
+                    PendingUpdateCloseAction::LaunchUpdater { tag, elevate } => {
+                        self.execute_launch_updater(ctx, tag, elevate);
+                    }
+                    PendingUpdateCloseAction::RestartInstalled => {
+                        self.execute_restart_installed(ctx);
+                    }
+                }
+                return;
+            }
+            self.allow_close_with_job = true;
             self.set_status(tr!("Cancelling..."));
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else if keep_running {
             self.confirm_close_job = false;
+            #[cfg(feature = "update-check")]
+            {
+                self.pending_update_close_action = None;
+            }
         }
     }
 
@@ -6492,10 +6543,15 @@ impl App {
     // ------------------------------------------------------------------
 
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
+        #[cfg(feature = "update-check")]
+        let update_prompt_open = self.update_permission_prompt.is_some();
+        #[cfg(not(feature = "update-check"))]
+        let update_prompt_open = false;
         if self.modal.is_some()
             || self.job.is_some()
             || self.inline_rename.is_some()
             || self.confirm_close_job
+            || update_prompt_open
         {
             return;
         }
@@ -8312,6 +8368,227 @@ impl App {
                 DownloadEvent::Progress { .. } => {}
             }
         }
+        if let Some(outcome) = self.updates.poll_external_updater(ctx) {
+            match outcome {
+                ExternalUpdaterOutcome::Installed { tag } => {
+                    self.set_status(tr!(
+                        "Update {} installed. Restart RSCommander to use the new version.",
+                        tag
+                    ));
+                }
+                ExternalUpdaterOutcome::Cancelled => {
+                    self.set_status(tr!("Update cancelled."));
+                }
+                ExternalUpdaterOutcome::Failed(error) => {
+                    self.set_error(format!("{}: {error}", tr!("Update failed")));
+                }
+            }
+        }
+    }
+
+    /// 檢查目標目錄寫入權限並啟動獨立更新器行程。
+    #[cfg(feature = "update-check")]
+    fn begin_update_install(&mut self, ctx: &egui::Context, tag: String) {
+        if self.updates.updating_externally() || self.updates.downloading() {
+            return;
+        }
+        let Ok(current_exe) = std::env::current_exe() else {
+            self.set_error(tr!("Cannot locate current executable."));
+            return;
+        };
+        let target = detect_install_target(&current_exe);
+        let write_check = {
+            #[cfg(test)]
+            {
+                self.update_write_check_override
+                    .clone()
+                    .unwrap_or_else(|| check_target_writable(&target))
+            }
+            #[cfg(not(test))]
+            {
+                check_target_writable(&target)
+            }
+        };
+        if let Err(reason) = write_check {
+            self.update_permission_prompt = Some(UpdatePermissionPrompt {
+                tag,
+                location: target.display_location(),
+                reason,
+            });
+            return;
+        }
+        self.request_launch_updater(ctx, tag, false);
+    }
+
+    /// 啟動更新器前：在 Windows 上（需關閉主程式）先確認沒有進行中的背景傳輸作業。
+    #[cfg(feature = "update-check")]
+    fn request_launch_updater(&mut self, ctx: &egui::Context, tag: String, elevate: bool) {
+        let needs_exit = cfg!(windows);
+        if needs_exit && (self.job.is_some() || self.transfer_queue.has_unfinished()) {
+            self.pending_update_close_action =
+                Some(PendingUpdateCloseAction::LaunchUpdater { tag, elevate });
+            self.confirm_close_job = true;
+            return;
+        }
+        self.execute_launch_updater(ctx, tag, elevate);
+    }
+
+    /// 實際啟動獨立更新器行程；Windows 啟動成功後存檔並關閉自己，macOS / Linux 保持開啟並追蹤進度。
+    #[cfg(feature = "update-check")]
+    fn execute_launch_updater(&mut self, ctx: &egui::Context, tag: String, elevate: bool) {
+        let Ok(current_exe) = std::env::current_exe() else {
+            self.set_error(tr!("Cannot locate current executable."));
+            return;
+        };
+        let target = detect_install_target(&current_exe);
+        if cfg!(windows) && !self.config_load_failed && self.prefs.save_on_exit {
+            let _ = self.save_config();
+        }
+        match launch_updater(&tag, &target, elevate) {
+            Ok(LaunchResult::ShouldExitSelf) => {
+                self.allow_close_with_job = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Ok(LaunchResult::RunningInBackground { status_file }) => {
+                self.updates.start_external_updater(tag, status_file);
+                self.set_status(tr!("Updater window started."));
+            }
+            Err(err) => {
+                self.set_error(format!("{}: {err}", tr!("Failed to start updater")));
+            }
+        }
+    }
+
+    /// macOS / Linux 更新安裝完成後，由主程式橫幅觸發重新啟動新版。
+    #[cfg(feature = "update-check")]
+    fn begin_restart_installed(&mut self, ctx: &egui::Context) {
+        if self.job.is_some() || self.transfer_queue.has_unfinished() {
+            self.pending_update_close_action = Some(PendingUpdateCloseAction::RestartInstalled);
+            self.confirm_close_job = true;
+            return;
+        }
+        self.execute_restart_installed(ctx);
+    }
+
+    #[cfg(feature = "update-check")]
+    fn execute_restart_installed(&mut self, ctx: &egui::Context) {
+        let Ok(current_exe) = std::env::current_exe() else {
+            self.set_error(tr!("Cannot locate current executable."));
+            return;
+        };
+        let target = detect_install_target(&current_exe);
+        if !self.config_load_failed && self.prefs.save_on_exit {
+            let _ = self.save_config();
+        }
+        match relaunch_app(&target, None) {
+            Ok(()) => {
+                self.allow_close_with_job = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(err) => {
+                self.set_error(format!(
+                    "{}: {err}",
+                    tr!("Could not relaunch automatically")
+                ));
+            }
+        }
+    }
+
+    /// 目標安裝目錄無法寫入時的提示對話框（Windows 提供 UAC 提權或改為僅下載）。
+    #[cfg(feature = "update-check")]
+    fn update_permission_prompt_ui(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = self.update_permission_prompt.as_ref() else {
+            return;
+        };
+        let tag = prompt.tag.clone();
+        let location = prompt.location.to_string_lossy().into_owned();
+        #[cfg(windows)]
+        let is_translocated = matches!(prompt.reason, WriteCheckError::AppTranslocated);
+        let detail = match &prompt.reason {
+            WriteCheckError::AppTranslocated => tr!(
+                "RSCommander is running from a read-only macOS App Translocation path. Move RSCommander.app to /Applications before updating, or download the update package instead."
+            )
+            .to_string(),
+            WriteCheckError::NotWritable(err) => {
+                if cfg!(windows) {
+                    tr!(
+                        "Cannot write to \"{}\" ({}). You can update with administrator privileges (UAC) or download the package only.",
+                        location,
+                        err
+                    )
+                } else {
+                    tr!(
+                        "Cannot write to \"{}\" ({}). You can download the update package and install it manually.",
+                        location,
+                        err
+                    )
+                }
+            }
+        };
+
+        let mut choice: Option<u8> = if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            Some(0)
+        } else {
+            None
+        };
+        egui::Window::new(tr!("Cannot update in place"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .order(egui::Order::Foreground)
+            .default_width(440.0)
+            .show(ctx, |ui| {
+                ui.label(&detail);
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    #[cfg(windows)]
+                    if !is_translocated {
+                        let elevate_btn =
+                            skin::button_tone(ui, tr!("Update as administrator"), Tone::Blue);
+                        let download_btn = skin::button(ui, tr!("Download only"));
+                        let cancel_btn = skin::button(ui, tr!("Cancel"));
+                        if elevate_btn.clicked() {
+                            choice = Some(1);
+                        }
+                        if download_btn.clicked() {
+                            choice = Some(2);
+                        }
+                        if cancel_btn.clicked() {
+                            choice = Some(0);
+                        }
+                        crate::dialogs::focus::focus_buttons(
+                            ui,
+                            &[&elevate_btn, &download_btn, &cancel_btn],
+                            0,
+                        );
+                        return;
+                    }
+                    let download_btn = skin::button_tone(ui, tr!("Download only"), Tone::Blue);
+                    let cancel_btn = skin::button(ui, tr!("Cancel"));
+                    if download_btn.clicked() {
+                        choice = Some(2);
+                    }
+                    if cancel_btn.clicked() {
+                        choice = Some(0);
+                    }
+                    crate::dialogs::focus::focus_buttons(ui, &[&download_btn, &cancel_btn], 0);
+                });
+            });
+
+        match choice {
+            Some(0) => {
+                self.update_permission_prompt = None;
+            }
+            Some(1) => {
+                self.update_permission_prompt = None;
+                self.request_launch_updater(ctx, tag, true);
+            }
+            Some(2) => {
+                self.update_permission_prompt = None;
+                self.updates.start_download(ctx, tag);
+            }
+            _ => {}
+        }
     }
 
     /// 將通過 SHA-256 驗證的更新檔在作用中面板開啟目錄並將游標定位至該檔案。
@@ -8373,10 +8650,97 @@ impl App {
             return;
         }
 
+        if let Some(ext) = &self.updates.external_updater {
+            let tag = ext.tag.clone();
+            let status = ext.status.clone();
+            egui::Panel::top("rscommander_update_banner")
+                .resizable(false)
+                .frame(egui::Frame::new().inner_margin(egui::Margin::same(4)))
+                .show(ui, |ui| {
+                    skin::with_toolbar_background(ui, 4.0, false, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let summary = match status.stage {
+                                UpdaterStage::Downloading => match status.total {
+                                    Some(total) => format!(
+                                        "{} {} ({} / {})",
+                                        tr!("Updating to"),
+                                        tag,
+                                        format_size_short(status.downloaded),
+                                        format_size_short(total),
+                                    ),
+                                    None => format!(
+                                        "{} {} ({})",
+                                        tr!("Updating to"),
+                                        tag,
+                                        format_size_short(status.downloaded),
+                                    ),
+                                },
+                                UpdaterStage::Verifying => {
+                                    format!("{} {} ({})", tr!("Updating to"), tag, tr!("verifying"))
+                                }
+                                UpdaterStage::Installing => {
+                                    format!(
+                                        "{} {} ({})",
+                                        tr!("Updating to"),
+                                        tag,
+                                        tr!("installing")
+                                    )
+                                }
+                                _ => format!("{} {}...", tr!("Updating to"), tag),
+                            };
+                            ui.label(RichText::new(summary).strong());
+                            if let Some(frac) = status.fraction()
+                                && status.stage == UpdaterStage::Downloading
+                            {
+                                ui.add(
+                                    egui::ProgressBar::new(frac)
+                                        .desired_width(140.0)
+                                        .show_percentage(),
+                                );
+                            }
+                        });
+                    });
+                });
+            return;
+        }
+
+        if let Some(tag) = self.updates.installed_pending_restart.clone() {
+            let mut restart_clicked = false;
+            let mut later_clicked = false;
+            egui::Panel::top("rscommander_update_banner")
+                .resizable(false)
+                .frame(egui::Frame::new().inner_margin(egui::Margin::same(4)))
+                .show(ui, |ui| {
+                    skin::with_toolbar_background(ui, 4.0, false, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(tr!(
+                                    "Update {} installed. Restart RSCommander to use the new version.",
+                                    &tag
+                                ))
+                                .strong(),
+                            );
+                            if skin::button_tone(ui, tr!("Restart now"), Tone::Blue).clicked() {
+                                restart_clicked = true;
+                            }
+                            if skin::button(ui, tr!("Later")).clicked() {
+                                later_clicked = true;
+                            }
+                        });
+                    });
+                });
+            if restart_clicked {
+                self.begin_restart_installed(ui.ctx());
+            } else if later_clicked {
+                self.updates.installed_pending_restart = None;
+            }
+            return;
+        }
+
         let Some(tag) = self.updates.available.clone() else {
             return;
         };
-        let mut start_download = false;
+        let mut start_update = false;
         egui::Panel::top("rscommander_update_banner")
             .resizable(false)
             .frame(egui::Frame::new().inner_margin(egui::Margin::same(4)))
@@ -8387,8 +8751,8 @@ impl App {
                             RichText::new(format!("{} {tag}", tr!("New version available:")))
                                 .strong(),
                         );
-                        if skin::button(ui, tr!("Download update")).clicked() {
-                            start_download = true;
+                        if skin::button_tone(ui, tr!("Update now"), Tone::Blue).clicked() {
+                            start_update = true;
                         }
                         if ui.link(tr!("Open Releases")).clicked()
                             && let Err(err) = platform::open_url(RELEASES_URL)
@@ -8408,8 +8772,8 @@ impl App {
                     });
                 });
             });
-        if start_download {
-            self.updates.start_download(ui.ctx(), tag);
+        if start_update {
+            self.begin_update_install(ui.ctx(), tag);
         }
     }
 
@@ -9544,6 +9908,8 @@ impl eframe::App for App {
         self.job_ui(ui.ctx());
         self.transfer_queue_ui(ui.ctx());
         self.close_confirm_ui(ui.ctx());
+        #[cfg(feature = "update-check")]
+        self.update_permission_prompt_ui(ui.ctx());
         self.refresh_quick_view(ui.ctx());
 
         let total_width = ui.available_width();
@@ -20470,6 +20836,143 @@ mod tests {
         );
         assert!(!harness.state().status_is_error);
         assert!(harness.state().status.contains("SHA-256 verified"));
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "update-check")]
+    #[test]
+    fn update_banner_permission_prompt_shows_uac_on_windows_and_download_fallback_kittest() {
+        let root = temp_root("update_perm_prompt");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.state_mut().updates.available = Some("v0.18.0".to_string());
+        harness.state_mut().update_write_check_override = Some(Err(WriteCheckError::NotWritable(
+            "Access denied".to_string(),
+        )));
+        harness.step();
+        harness.step();
+
+        // 主橫幅按鈕為「Update now」+「Open Releases」，沒有獨立的「Download update」。
+        assert!(
+            harness
+                .query_by_role_and_label(egui::Role::Button, "Update now")
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_role_and_label(egui::Role::Button, "Download update")
+                .is_none()
+        );
+
+        // 點擊「Update now」遇到權限不足應跳出提示框。
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Update now")
+            .click();
+        harness.run();
+        assert!(harness.state().update_permission_prompt.is_some());
+        assert!(
+            harness
+                .query_by_role_and_label(egui::Role::Button, "Download only")
+                .is_some()
+        );
+        #[cfg(windows)]
+        assert!(
+            harness
+                .query_by_role_and_label(egui::Role::Button, "Update as administrator")
+                .is_some()
+        );
+        #[cfg(not(windows))]
+        assert!(
+            harness
+                .query_by_role_and_label(egui::Role::Button, "Update as administrator")
+                .is_none()
+        );
+
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Cancel")
+            .click();
+        harness.run();
+        assert!(harness.state().update_permission_prompt.is_none());
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "update-check")]
+    #[test]
+    fn external_updater_status_and_restart_banner_kittest() {
+        use crate::updates::install::{UpdaterStage, UpdaterStatus, write_status_file};
+
+        let root = temp_root("external_updater_banner");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let status_file = root.join("status.txt");
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.state_mut().updates.available = Some("v0.18.0".to_string());
+        write_status_file(
+            &status_file,
+            &UpdaterStatus {
+                stage: UpdaterStage::Downloading,
+                downloaded: 256,
+                total: Some(1024),
+                message: "rscommander.tar.gz".to_string(),
+            },
+        );
+        harness
+            .state_mut()
+            .updates
+            .start_external_updater("v0.18.0".to_string(), status_file.clone());
+        harness.step();
+        harness.step();
+
+        assert!(harness.state().updates.updating_externally());
+        assert_eq!(
+            harness
+                .state()
+                .updates
+                .external_updater
+                .as_ref()
+                .unwrap()
+                .status
+                .downloaded,
+            256
+        );
+
+        // 外部更新器回報完成後，應切換為待重啟橫幅並清除狀態檔。
+        write_status_file(
+            &status_file,
+            &UpdaterStatus::with_message(UpdaterStage::Done, "v0.18.0"),
+        );
+        harness.step();
+        harness.step();
+
+        assert!(!harness.state().updates.updating_externally());
+        assert!(harness.state().updates.available.is_none());
+        assert_eq!(
+            harness.state().updates.installed_pending_restart.as_deref(),
+            Some("v0.18.0")
+        );
+        assert!(!status_file.exists());
+        assert!(
+            harness
+                .query_by_role_and_label(egui::Role::Button, "Restart now")
+                .is_some()
+        );
+
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Later")
+            .click();
+        harness.step();
+        assert!(harness.state().updates.installed_pending_restart.is_none());
 
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);

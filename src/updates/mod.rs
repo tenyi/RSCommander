@@ -1,10 +1,17 @@
-//! 線上檢查更新與 App 內下載驗證：
+//! 線上檢查更新、獨立更新器行程與 App 內下載驗證：
 //!
 //! 1. 透過 GitHub `/releases/latest` 的 302 轉址偵測最新版本（不消耗 REST API 配額，
 //!    也不需要額外 JSON 依賴）。
-//! 2. 使用者點擊「下載更新」時，下載同版本的 `SHA256SUMS.txt` 並依目前作業系統與架構
-//!    挑選對應封存檔，以串流方式下載至下載目錄並同步計算 SHA-256 驗證完整性，
-//!    完成後交由主視窗在作用中面板開啟並定位至該檔案。
+//! 2. 使用者點擊「立即更新」時，啟動獨立的更新器視窗行程（`--updater`）：
+//!    - Windows：複製自身至暫存目錄、啟動獨立更新器後關閉主程式，由更新器下載、
+//!      驗證 SHA-256、解壓縮覆蓋原執行檔並重新啟動新版。
+//!    - macOS / Linux：主程式維持開啟，由獨立更新器下載、驗證並原子替換（macOS `.app`
+//!      整包置換，Linux／裸執行檔原子 `rename`），完成後於更新器視窗與主程式橫幅同步
+//!      提示重新啟動。
+//! 3. 當目標目錄無寫入權限（或作為退路）時，仍支援「僅下載」至下載資料夾並於面板定位。
+
+pub mod install;
+pub mod ui;
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -16,6 +23,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
 use sha2::{Digest, Sha256};
+
+use self::install::{UpdaterStage, UpdaterStatus, read_status_file};
 
 /// GitHub 最新發行頁面（同時作為版本檢查端點與瀏覽器開啟網址）。
 pub const RELEASES_URL: &str = "https://github.com/tenyi/RSCommander/releases/latest";
@@ -43,6 +52,9 @@ const DOWNLOAD_RECV_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// 串流下載緩衝區大小（64 KiB）。
 const DOWNLOAD_CHUNK_SIZE: usize = 64 * 1024;
+
+/// 主程式輪詢外部更新器狀態檔的間隔。
+const EXTERNAL_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// 精簡語意化版本（`major.minor.patch` + 是否為預發行版）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +106,22 @@ impl SemVer {
     fn core(self) -> (u64, u64, u64) {
         (self.major, self.minor, self.patch)
     }
+}
+
+/// 嚴格驗證版本標籤字串，避免 CLI 參數注入非法路徑或 URL 字元。
+pub fn is_valid_release_tag(tag: &str) -> bool {
+    let trimmed = tag.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 || trimmed != tag {
+        return false;
+    }
+    if trimmed.contains("..")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+    {
+        return false;
+    }
+    SemVer::parse(trimmed).is_ok()
 }
 
 /// 取得目前的 Unix 時間戳（秒）。
@@ -338,6 +366,38 @@ pub fn fetch_latest_version() -> Result<Option<String>, String> {
     }
 }
 
+/// 下載指定版本的 `SHA256SUMS.txt` 並選出目前作業系統與架構對應的發行資產。
+pub fn fetch_release_asset(tag: &str) -> Result<ReleaseAsset, String> {
+    if !is_valid_release_tag(tag) {
+        return Err(format!("Invalid release tag: {tag}"));
+    }
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(REQUEST_TIMEOUT))
+        .build()
+        .into();
+    let sums_url = release_download_url(tag, SHA256SUMS_FILENAME);
+    let body = agent
+        .get(&sums_url)
+        .header(
+            "User-Agent",
+            concat!("RSCommander/", env!("CARGO_PKG_VERSION")),
+        )
+        .call()
+        .and_then(|mut resp| resp.body_mut().read_to_string())
+        .map_err(|err| format!("Cannot fetch {SHA256SUMS_FILENAME}: {err}"))?;
+
+    let assets = parse_sha256sums(&body);
+    select_asset_for_platform(&assets, std::env::consts::OS, std::env::consts::ARCH)
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "No matching package for {}/{} in {SHA256SUMS_FILENAME}",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            )
+        })
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -460,41 +520,13 @@ fn fetch_sha256sums_and_download(
     tx: &Sender<DownloadEvent>,
     ctx: &egui::Context,
 ) {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(REQUEST_TIMEOUT))
-        .build()
-        .into();
-    let sums_url = release_download_url(tag, SHA256SUMS_FILENAME);
-    let body = match agent
-        .get(&sums_url)
-        .header(
-            "User-Agent",
-            concat!("RSCommander/", env!("CARGO_PKG_VERSION")),
-        )
-        .call()
-        .and_then(|mut resp| resp.body_mut().read_to_string())
-    {
-        Ok(text) => text,
+    let asset = match fetch_release_asset(tag) {
+        Ok(asset) => asset,
         Err(err) => {
-            let _ = tx.send(DownloadEvent::Failed(format!(
-                "Cannot fetch {SHA256SUMS_FILENAME}: {err}"
-            )));
+            let _ = tx.send(DownloadEvent::Failed(err));
             ctx.request_repaint();
             return;
         }
-    };
-
-    let assets = parse_sha256sums(&body);
-    let Some(asset) =
-        select_asset_for_platform(&assets, std::env::consts::OS, std::env::consts::ARCH)
-    else {
-        let _ = tx.send(DownloadEvent::Failed(format!(
-            "No matching package for {}/{} in {SHA256SUMS_FILENAME}",
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        )));
-        ctx.request_repaint();
-        return;
     };
 
     let asset_url = release_download_url(tag, &asset.filename);
@@ -559,14 +591,34 @@ impl ActiveDownload {
     }
 }
 
-/// 應用程式的線上更新檢查與下載狀態。
+/// 主程式追蹤中的外部獨立更新器狀態（macOS / Linux 不關閉主程式時使用）。
+pub struct ExternalUpdaterHandle {
+    pub tag: String,
+    pub status_file: PathBuf,
+    last_poll: Instant,
+    pub status: UpdaterStatus,
+}
+
+/// 外部更新器結束後的結果事件。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExternalUpdaterOutcome {
+    Installed { tag: String },
+    Cancelled,
+    Failed(String),
+}
+
+/// 應用程式的線上更新檢查、下載與外部更新器追蹤狀態。
 pub struct UpdateState {
     pending: Option<Receiver<Result<Option<String>, String>>>,
     manual: bool,
     /// 目前要顯示在橫幅上的新版本標籤。
     pub available: Option<String>,
-    /// 進行中的 App 內更新下載。
+    /// 進行中的 App 內更新下載（僅下載退路）。
     pub download: Option<ActiveDownload>,
+    /// 正在執行中的外部獨立更新器（macOS / Linux）。
+    pub external_updater: Option<ExternalUpdaterHandle>,
+    /// 外部更新器已安裝完成、等待主程式重新啟動的版本標籤（macOS / Linux）。
+    pub installed_pending_restart: Option<String>,
     /// 應用程式啟動時間，用於延遲首次自動檢查。
     started_at: Instant,
     /// 本次工作階段是否已嘗試過自動檢查（避免離線時每幀重試）。
@@ -586,6 +638,8 @@ impl UpdateState {
             manual: false,
             available: None,
             download: None,
+            external_updater: None,
+            installed_pending_restart: None,
             started_at: Instant::now(),
             auto_attempted: false,
         }
@@ -601,6 +655,11 @@ impl UpdateState {
         self.download.is_some()
     }
 
+    /// 是否有外部獨立更新器正在執行。
+    pub fn updating_externally(&self) -> bool {
+        self.external_updater.is_some()
+    }
+
     /// 是否應該於本幀觸發自動檢查（測試環境永不連網）。
     pub fn should_auto_check(&self, enabled: bool, last_check: u64) -> bool {
         !cfg!(test)
@@ -608,6 +667,8 @@ impl UpdateState {
             && !self.auto_attempted
             && !self.busy()
             && !self.downloading()
+            && !self.updating_externally()
+            && self.installed_pending_restart.is_none()
             && self.started_at.elapsed() >= STARTUP_DELAY
             && is_check_due(last_check, now_unix_secs())
     }
@@ -670,6 +731,16 @@ impl UpdateState {
         });
     }
 
+    /// 開始追蹤一個獨立執行中的更新器狀態檔。
+    pub fn start_external_updater(&mut self, tag: String, status_file: PathBuf) {
+        self.external_updater = Some(ExternalUpdaterHandle {
+            tag,
+            status_file,
+            last_poll: Instant::now() - EXTERNAL_STATUS_POLL_INTERVAL,
+            status: UpdaterStatus::new(UpdaterStage::Fetching),
+        });
+    }
+
     /// 輪詢背景檢查是否完成。
     pub fn poll(&mut self) -> Option<UpdatePoll> {
         let rx = self.pending.as_ref()?;
@@ -715,12 +786,71 @@ impl UpdateState {
         }
         terminal
     }
+
+    /// 輪詢外部更新器狀態檔；進入終止狀態時清理追蹤並回傳結果。
+    pub fn poll_external_updater(&mut self, ctx: &egui::Context) -> Option<ExternalUpdaterOutcome> {
+        let handle = self.external_updater.as_mut()?;
+        if !cfg!(test) && handle.last_poll.elapsed() < EXTERNAL_STATUS_POLL_INTERVAL {
+            ctx.request_repaint_after(EXTERNAL_STATUS_POLL_INTERVAL);
+            return None;
+        }
+        handle.last_poll = Instant::now();
+        if let Some(status) = read_status_file(&handle.status_file) {
+            handle.status = status;
+        }
+        let terminal = match handle.status.stage {
+            UpdaterStage::Done => Some(ExternalUpdaterOutcome::Installed {
+                tag: handle.tag.clone(),
+            }),
+            UpdaterStage::Cancelled => Some(ExternalUpdaterOutcome::Cancelled),
+            UpdaterStage::Failed => Some(ExternalUpdaterOutcome::Failed(
+                if handle.status.message.is_empty() {
+                    "Update failed".to_string()
+                } else {
+                    handle.status.message.clone()
+                },
+            )),
+            _ => {
+                ctx.request_repaint_after(EXTERNAL_STATUS_POLL_INTERVAL);
+                None
+            }
+        };
+        if let Some(outcome) = terminal {
+            let status_file = handle.status_file.clone();
+            self.external_updater = None;
+            let _ = fs::remove_file(status_file);
+            if let ExternalUpdaterOutcome::Installed { ref tag } = outcome {
+                self.available = None;
+                self.installed_pending_restart = Some(tag.clone());
+            }
+            return Some(outcome);
+        }
+        None
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn release_tag_validation_rejects_unsafe_inputs() {
+        assert!(is_valid_release_tag("v0.17.4"));
+        assert!(is_valid_release_tag("0.18.0"));
+        assert!(is_valid_release_tag("v1.2.3-rc.1"));
+        for bad in [
+            "",
+            " v0.17.4",
+            "v0.17.4/evil",
+            "../v0.17.4",
+            "v0.17.4?x=1",
+            "https://evil.example/v1.0.0",
+            "not-a-tag",
+        ] {
+            assert!(!is_valid_release_tag(bad), "should reject {bad:?}");
+        }
+    }
 
     #[test]
     fn parse_location_extracts_tag() {

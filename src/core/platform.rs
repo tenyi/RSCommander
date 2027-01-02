@@ -366,6 +366,10 @@ mod windows_impl {
     unsafe extern "system" {
         fn GetFileInformationByHandle(file: *mut c_void, info: *mut ByHandleFileInformation)
         -> i32;
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
+        fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
     }
 
     fn wide(text: &str) -> Vec<u16> {
@@ -742,6 +746,119 @@ mod windows_impl {
         } else {
             Ok(())
         }
+    }
+
+    /// 透過 Windows UAC（`runas`）以系統管理員身分啟動程式。
+    pub(super) fn shell_execute_elevated(
+        prog: &Path,
+        args: &[String],
+        dir: &Path,
+    ) -> io::Result<()> {
+        let op = wide("runas");
+        let file = wide(&prog.to_string_lossy());
+        let params = args
+            .iter()
+            .map(|arg| quote_arg(arg))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let params = wide(&params);
+        let dir = wide(&dir.to_string_lossy());
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                params.as_ptr(),
+                dir.as_ptr(),
+                1, // SW_SHOWNORMAL
+            )
+        };
+        let code = result as isize;
+        if code <= 32 {
+            if code == 5 {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "UAC elevation was cancelled or denied",
+                ))
+            } else {
+                Err(io::Error::from_raw_os_error(code as i32))
+            }
+        } else {
+            Ok(())
+        }
+    }
+
+    /// 檢查指定 PID 的行程是否仍在執行。
+    pub(super) fn is_process_alive(pid: u32) -> bool {
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const WAIT_TIMEOUT: u32 = 0x0000_0102;
+        const ERROR_ACCESS_DENIED: u32 = 5;
+        let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+        if handle.is_null() {
+            // 無法開啟但原因為存取被拒，代表行程存在（可能是較高權限）。
+            return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+        }
+        let status = unsafe { WaitForSingleObject(handle, 0) };
+        unsafe { CloseHandle(handle) };
+        status == WAIT_TIMEOUT
+    }
+
+    /// 等待指定 PID 的行程結束，期間支援逾時與取消旗標。
+    pub(super) fn wait_for_process_exit(
+        pid: u32,
+        timeout: std::time::Duration,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> super::WaitPidOutcome {
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const WAIT_OBJECT_0: u32 = 0;
+        const WAIT_TIMEOUT: u32 = 0x0000_0102;
+        const ERROR_INVALID_PARAMETER: u32 = 87;
+
+        let deadline = Instant::now() + timeout;
+        let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+        if handle.is_null() {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_INVALID_PARAMETER {
+                return super::WaitPidOutcome::Exited;
+            }
+            // 其他錯誤（例如暫時性存取受限）改以輪詢檢查。
+            while Instant::now() < deadline {
+                if cancel.load(Ordering::Relaxed) {
+                    return super::WaitPidOutcome::Cancelled;
+                }
+                if !is_process_alive(pid) {
+                    return super::WaitPidOutcome::Exited;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            return super::WaitPidOutcome::TimedOut;
+        }
+
+        let outcome = loop {
+            if cancel.load(Ordering::Relaxed) {
+                break super::WaitPidOutcome::Cancelled;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break super::WaitPidOutcome::TimedOut;
+            }
+            let slice = (deadline - now)
+                .min(Duration::from_millis(150))
+                .as_millis()
+                .max(1) as u32;
+            let status = unsafe { WaitForSingleObject(handle, slice) };
+            if status == WAIT_OBJECT_0 {
+                break super::WaitPidOutcome::Exited;
+            }
+            if status != WAIT_TIMEOUT {
+                break super::WaitPidOutcome::Exited;
+            }
+        };
+        unsafe { CloseHandle(handle) };
+        outcome
     }
 
     /// 依 `CommandLineToArgvW` 的規則為參數加上引號。
@@ -1459,7 +1576,7 @@ pub fn run_custom_command(command: &str, paths: &CommandPaths) -> Result<(), Str
 }
 
 /// 啟動程式後不等它結束。Unix 上由背景執行緒回收，否則子行程結束後會變成殭屍行程。
-fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result<()> {
+pub fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result<()> {
     #[cfg_attr(windows, allow(unused_mut, unused_variables))]
     let mut child = cmd.spawn()?;
     #[cfg(not(windows))]
@@ -1467,6 +1584,79 @@ fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result<()> {
         .name("reap-child".to_string())
         .spawn(move || child.wait());
     Ok(())
+}
+
+/// 透過 Windows UAC（`runas`）以系統管理員身分啟動程式。
+#[cfg(windows)]
+pub fn shell_execute_elevated(prog: &Path, args: &[String], dir: &Path) -> std::io::Result<()> {
+    windows_impl::shell_execute_elevated(prog, args, dir)
+}
+
+/// 等待外部行程結束的結果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitPidOutcome {
+    /// 目標行程已結束。
+    Exited,
+    /// 等待逾時，目標行程仍在執行。
+    TimedOut,
+    /// 等待過程被取消。
+    Cancelled,
+}
+
+/// 檢查指定 PID 的行程是否仍在執行。
+pub fn is_process_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        windows_impl::is_process_alive(pid)
+    }
+    #[cfg(unix)]
+    {
+        if pid == 0 {
+            return false;
+        }
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc == 0 {
+            return true;
+        }
+        let err = std::io::Error::last_os_error();
+        err.raw_os_error() != Some(libc::ESRCH)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// 等待指定 PID 的行程結束，期間支援逾時與取消旗標。
+pub fn wait_for_process_exit(
+    pid: u32,
+    timeout: std::time::Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> WaitPidOutcome {
+    #[cfg(windows)]
+    {
+        windows_impl::wait_for_process_exit(pid, timeout, cancel)
+    }
+    #[cfg(not(windows))]
+    {
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return WaitPidOutcome::Cancelled;
+            }
+            if !is_process_alive(pid) {
+                return WaitPidOutcome::Exited;
+            }
+            if Instant::now() >= deadline {
+                return WaitPidOutcome::TimedOut;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
 }
 
 /// 可以交給系統開啟的網址；只接受網頁與郵件連結，避免文件內的連結啟動本機檔案或程式。

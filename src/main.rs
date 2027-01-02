@@ -8,6 +8,23 @@ use rscommander::core::config::Config;
 fn main() -> eframe::Result {
     let mut args = std::env::args_os().skip(1);
     let mode = args.next();
+    if mode.as_ref().is_some_and(|arg| arg == "--updater") {
+        #[cfg(feature = "update-check")]
+        {
+            match rscommander::updates::install::parse_updater_args(args) {
+                Ok(updater_args) => return rscommander::updates::ui::run_updater(updater_args),
+                Err(err) => {
+                    eprintln!("usage: rscommander --updater --tag <tag> --target <exe>: {err}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        #[cfg(not(feature = "update-check"))]
+        {
+            eprintln!("updater is disabled in this build");
+            std::process::exit(2);
+        }
+    }
     if mode.as_ref().is_some_and(|arg| arg == "--compare") {
         let (Some(left), Some(right)) = (args.next(), args.next()) else {
             eprintln!("usage: rscommander --compare <left file> <right file>");
@@ -22,7 +39,28 @@ fn main() -> eframe::Result {
         };
         return rscommander::editor::run(path.as_ref());
     }
-    let startup = StartupPaths::from_args(std::env::args().skip(1));
+    // 過濾更新器重啟時帶入的 `--cleanup-updater <dir>`，避免被當成啟動資料夾路徑。
+    #[cfg(feature = "update-check")]
+    let mut cleanup_dir: Option<std::path::PathBuf> = None;
+    let mut startup_args = Vec::new();
+    let mut raw_args = std::env::args_os().skip(1);
+    while let Some(arg) = raw_args.next() {
+        if arg == "--cleanup-updater" {
+            let dir = raw_args.next();
+            #[cfg(feature = "update-check")]
+            if let Some(dir) = dir {
+                cleanup_dir = Some(std::path::PathBuf::from(dir));
+            }
+            #[cfg(not(feature = "update-check"))]
+            let _ = dir;
+            continue;
+        }
+        startup_args.push(arg.to_string_lossy().into_owned());
+    }
+    #[cfg(feature = "update-check")]
+    rscommander::updates::install::spawn_post_update_cleanup(cleanup_dir);
+
+    let startup = StartupPaths::from_args(startup_args);
     // 啟動前先讀取設定檔中的 App Icon 樣式，讓視窗與 Dock 一開啟就套用使用者偏好的圖示。
     let initial_app_icon = Config::load_first(&Config::default_path()).app_icon;
     let options = eframe::NativeOptions {
