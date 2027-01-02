@@ -1225,6 +1225,10 @@ pub const ENTRIES: &[(&str, &str)] = &[
         "Show Markdown, Mermaid and HTML files as formatted pages",
         "以排版後的頁面顯示 Markdown、Mermaid 與 HTML 檔案",
     ),
+    (
+        "Open Quick View in a separate window by default",
+        "預設在獨立視窗開啟快速檢視",
+    ),
     ("Max preview size:", "文字預覽大小上限："),
     ("Browse inside like a folder", "像資料夾一樣進入瀏覽"),
     ("Open Extract dialog", "開啟解壓縮對話框"),

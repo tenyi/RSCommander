@@ -1296,6 +1296,7 @@ impl App {
             viewer_font_size: self.prefs.viewer_font_size,
             viewer_tab_width: self.prefs.viewer_tab_width,
             quick_view_markdown: self.prefs.quick_view_markdown,
+            quick_view_window: self.prefs.quick_view_window,
             viewer_max_mb: self.prefs.viewer_max_mb,
             default_pack_format: self.prefs.default_pack_format,
             zip_compress_default: self.prefs.zip_compress_default,
@@ -3982,6 +3983,7 @@ impl App {
     }
 
     /// 切換 Quick View；已彈出為獨立視窗時改為關閉該視窗，不另開內嵌預覽。
+    /// 開啟位置（另一個面板或獨立視窗）依 `quick_view_window` 設定。
     fn toggle_quick_view(&mut self) {
         if self.quick_view.is_some() {
             self.quick_view = None;
@@ -3989,6 +3991,8 @@ impl App {
         } else if self.lister_windows.iter().any(|w| w.lock().follow_cursor) {
             self.lister_windows.retain(|w| !w.lock().follow_cursor);
             self.set_status(tr!("Quick View closed"));
+        } else if self.prefs.quick_view_window {
+            self.pop_out_quick_view();
         } else {
             let source = self.active;
             self.quick_view = Some(QuickViewState {
@@ -13405,6 +13409,33 @@ mod tests {
             .get_by_role_and_label(egui::Role::Button, "Close")
             .click();
         harness.step();
+        assert!(harness.state().lister_windows.is_empty());
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quick_view_window_setting_makes_ctrl_y_toggle_separate_window() {
+        let root = temp_root("quick_view_window_setting");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.state_mut().prefs.quick_view_window = true;
+        harness.step();
+
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::Y);
+        harness.step();
+        assert!(harness.state().quick_view.is_none());
+        assert_eq!(harness.state().lister_windows.len(), 1);
+        assert!(harness.state().lister_windows[0].lock().follow_cursor);
+
+        harness.key_press_modifiers(egui::Modifiers::CTRL, Key::Y);
+        harness.step();
+        assert!(harness.state().quick_view.is_none());
         assert!(harness.state().lister_windows.is_empty());
 
         drop(harness);

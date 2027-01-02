@@ -827,6 +827,8 @@ pub struct Config {
     pub viewer_tab_width: usize,
     /// Quick View 是否啟用 Markdown 與 Mermaid 圖表預覽。
     pub quick_view_markdown: bool,
+    /// Quick View 是否預設在獨立視窗開啟；false 為顯示在另一個面板。
+    pub quick_view_window: bool,
     /// 檢視器文字預覽檔案大小上限（MB，1..=64）。
     pub viewer_max_mb: usize,
     /// 封存（Pack）對話框預設封存格式。
@@ -957,6 +959,7 @@ impl Default for Config {
             viewer_font_size: 0.0,
             viewer_tab_width: 4,
             quick_view_markdown: true,
+            quick_view_window: false,
             viewer_max_mb: DEFAULT_VIEWER_MAX_MB,
             default_pack_format: PackFormat::default(),
             zip_compress_default: true,
@@ -1281,6 +1284,7 @@ impl Config {
                     }
                 }
                 "quick_view_markdown" => cfg.quick_view_markdown = flag,
+                "quick_view_window" => cfg.quick_view_window = flag,
                 "viewer_max_mb" => {
                     if let Some(v) = index {
                         cfg.viewer_max_mb = v.clamp(MIN_VIEWER_MAX_MB, MAX_VIEWER_MAX_MB);
@@ -1627,6 +1631,7 @@ impl Config {
         out.push_str(&format!("viewer_font_size={:.1}\n", self.viewer_font_size));
         out.push_str(&format!("viewer_tab_width={}\n", self.viewer_tab_width));
         bool_line(&mut out, "quick_view_markdown", self.quick_view_markdown);
+        bool_line(&mut out, "quick_view_window", self.quick_view_window);
         out.push_str(&format!(
             "viewer_max_mb={}\n",
             self.viewer_max_mb
@@ -1970,6 +1975,7 @@ mod tests {
             viewer_font_size: 15.0,
             viewer_tab_width: 2,
             quick_view_markdown: false,
+            quick_view_window: true,
             viewer_max_mb: 16,
             default_pack_format: PackFormat::SevenZ,
             zip_compress_default: false,
@@ -2072,6 +2078,7 @@ mod tests {
         assert_eq!(parsed.viewer_font_size, 15.0);
         assert_eq!(parsed.viewer_tab_width, 2);
         assert!(!parsed.quick_view_markdown);
+        assert!(parsed.quick_view_window);
         assert_eq!(parsed.viewer_max_mb, 16);
         assert_eq!(parsed.default_pack_format, PackFormat::SevenZ);
         assert!(!parsed.zip_compress_default);

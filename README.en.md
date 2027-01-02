@@ -54,7 +54,7 @@ A **Rust** dual-pane file manager (clean-room implementation; supports Windows, 
 
 ### Standalone Lister window and Quick View (F3 / Ctrl+Y)
 - **Standalone Lister window (F3)**: opens a non-blocking viewer in a native window (up to 16; the same file refocuses and reloads). Switch live between **Preview** (images including SVG, TIFF and ICO / Markdown + Mermaid diagrams / readable HTML, synced with light / dark theme), **Text** (virtualized word wrap, live search with `Find` / `Aa` / `Prev` / `Next`, manual encoding choice) and **Hex** (first 64 KiB). Includes Reload and "Follow cursor".
-- **Inline Quick View (`Ctrl+Y`)**: instantly previews text, images, Markdown + Mermaid, HTML, folders and archive summaries in the other pane. The `Pop out` button at the top turns it into a standalone follow-cursor window.
+- **Inline Quick View (`Ctrl+Y`)**: instantly previews text, images, Markdown + Mermaid, HTML, folders and archive summaries in the other pane. The `Pop out` button at the top turns it into a standalone follow-cursor window. An option in Settings > Tools & Viewer opens it in a separate window by default.
 - **Document preview (Quick View and Lister)**: PDF (page rendering, zoom), Excel / ODS (`xlsx`/`xlsm`/`xlsb`/`xls`/`ods`, sheet tabs and grid), Word (`docx`) and PowerPoint (`pptx`, text, tables and pictures only). Loads in the background and needs no Office or other program; the Lister Text mode searches the extracted text.
 
 ### Built-in editor (F4)
