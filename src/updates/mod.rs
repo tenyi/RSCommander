@@ -602,7 +602,11 @@ pub struct ExternalUpdaterHandle {
 /// 外部更新器結束後的結果事件。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExternalUpdaterOutcome {
-    Installed { tag: String },
+    Installed {
+        tag: String,
+    },
+    /// 使用者在背景更新器視窗點擊「啟動 RSCommander」，要求舊主程式存檔、啟動新版並關閉自己。
+    RestartRequested,
     Cancelled,
     Failed(String),
 }
@@ -615,10 +619,13 @@ pub struct UpdateState {
     pub available: Option<String>,
     /// 進行中的 App 內更新下載（僅下載退路）。
     pub download: Option<ActiveDownload>,
-    /// 正在執行中的外部獨立更新器（macOS / Linux）。
+    /// 正在執行中的外部獨立更新器（macOS / Linux 背景更新模式）。
     pub external_updater: Option<ExternalUpdaterHandle>,
-    /// 外部更新器已安裝完成、等待主程式重新啟動的版本標籤（macOS / Linux）。
+    /// 外部更新器已安裝完成、等待主程式重新啟動的版本標籤（macOS / Linux 背景更新模式）。
     pub installed_pending_restart: Option<String>,
+    /// 背景更新完成後保留的狀態檔，用於接收更新器視窗送出的重啟請求。
+    restart_signal_file: Option<PathBuf>,
+    restart_signal_last_poll: Instant,
     /// 應用程式啟動時間，用於延遲首次自動檢查。
     started_at: Instant,
     /// 本次工作階段是否已嘗試過自動檢查（避免離線時每幀重試）。
@@ -640,6 +647,8 @@ impl UpdateState {
             download: None,
             external_updater: None,
             installed_pending_restart: None,
+            restart_signal_file: None,
+            restart_signal_last_poll: Instant::now(),
             started_at: Instant::now(),
             auto_attempted: false,
         }
@@ -733,12 +742,20 @@ impl UpdateState {
 
     /// 開始追蹤一個獨立執行中的更新器狀態檔。
     pub fn start_external_updater(&mut self, tag: String, status_file: PathBuf) {
+        self.clear_restart_signal_file();
         self.external_updater = Some(ExternalUpdaterHandle {
             tag,
             status_file,
             last_poll: Instant::now() - EXTERNAL_STATUS_POLL_INTERVAL,
             status: UpdaterStatus::new(UpdaterStage::Fetching),
         });
+    }
+
+    /// 清除背景更新完成後保留的跨行程重啟訊號檔。
+    pub fn clear_restart_signal_file(&mut self) {
+        if let Some(path) = self.restart_signal_file.take() {
+            let _ = fs::remove_file(path);
+        }
     }
 
     /// 輪詢背景檢查是否完成。
@@ -787,44 +804,78 @@ impl UpdateState {
         terminal
     }
 
-    /// 輪詢外部更新器狀態檔；進入終止狀態時清理追蹤並回傳結果。
+    /// 輪詢外部更新器狀態檔；進入終止狀態或收到重啟請求時回傳結果。
     pub fn poll_external_updater(&mut self, ctx: &egui::Context) -> Option<ExternalUpdaterOutcome> {
-        let handle = self.external_updater.as_mut()?;
-        if !cfg!(test) && handle.last_poll.elapsed() < EXTERNAL_STATUS_POLL_INTERVAL {
+        if let Some(handle) = self.external_updater.as_mut() {
+            if !cfg!(test) && handle.last_poll.elapsed() < EXTERNAL_STATUS_POLL_INTERVAL {
+                ctx.request_repaint_after(EXTERNAL_STATUS_POLL_INTERVAL);
+                return None;
+            }
+            handle.last_poll = Instant::now();
+            if let Some(status) = read_status_file(&handle.status_file) {
+                handle.status = status;
+            }
+            let terminal = match handle.status.stage {
+                UpdaterStage::Done => Some(ExternalUpdaterOutcome::Installed {
+                    tag: handle.tag.clone(),
+                }),
+                UpdaterStage::RestartRequested => Some(ExternalUpdaterOutcome::RestartRequested),
+                UpdaterStage::Cancelled => Some(ExternalUpdaterOutcome::Cancelled),
+                UpdaterStage::Failed => Some(ExternalUpdaterOutcome::Failed(
+                    if handle.status.message.is_empty() {
+                        "Update failed".to_string()
+                    } else {
+                        handle.status.message.clone()
+                    },
+                )),
+                _ => {
+                    ctx.request_repaint_after(EXTERNAL_STATUS_POLL_INTERVAL);
+                    None
+                }
+            };
+            if let Some(outcome) = terminal {
+                let status_file = handle.status_file.clone();
+                let tag = handle.tag.clone();
+                self.external_updater = None;
+                match outcome {
+                    ExternalUpdaterOutcome::Installed { .. } => {
+                        self.available = None;
+                        self.installed_pending_restart = Some(tag);
+                        // 保留狀態檔以持續監聽更新器視窗的「啟動 RSCommander」重啟請求。
+                        self.restart_signal_file = Some(status_file);
+                        self.restart_signal_last_poll = Instant::now();
+                        ctx.request_repaint_after(EXTERNAL_STATUS_POLL_INTERVAL);
+                    }
+                    ExternalUpdaterOutcome::RestartRequested => {
+                        self.available = None;
+                        self.installed_pending_restart = Some(tag);
+                        let _ = fs::remove_file(status_file);
+                    }
+                    ExternalUpdaterOutcome::Cancelled | ExternalUpdaterOutcome::Failed(_) => {
+                        let _ = fs::remove_file(status_file);
+                    }
+                }
+                return Some(outcome);
+            }
+            return None;
+        }
+
+        // 背景更新完成後，持續監聽更新器視窗是否請求由舊主程式接手重啟。
+        let signal_path = self.restart_signal_file.as_ref()?;
+        if !cfg!(test) && self.restart_signal_last_poll.elapsed() < EXTERNAL_STATUS_POLL_INTERVAL {
             ctx.request_repaint_after(EXTERNAL_STATUS_POLL_INTERVAL);
             return None;
         }
-        handle.last_poll = Instant::now();
-        if let Some(status) = read_status_file(&handle.status_file) {
-            handle.status = status;
-        }
-        let terminal = match handle.status.stage {
-            UpdaterStage::Done => Some(ExternalUpdaterOutcome::Installed {
-                tag: handle.tag.clone(),
-            }),
-            UpdaterStage::Cancelled => Some(ExternalUpdaterOutcome::Cancelled),
-            UpdaterStage::Failed => Some(ExternalUpdaterOutcome::Failed(
-                if handle.status.message.is_empty() {
-                    "Update failed".to_string()
-                } else {
-                    handle.status.message.clone()
-                },
-            )),
-            _ => {
-                ctx.request_repaint_after(EXTERNAL_STATUS_POLL_INTERVAL);
-                None
-            }
+        self.restart_signal_last_poll = Instant::now();
+        let Some(status) = read_status_file(signal_path) else {
+            self.restart_signal_file = None;
+            return None;
         };
-        if let Some(outcome) = terminal {
-            let status_file = handle.status_file.clone();
-            self.external_updater = None;
-            let _ = fs::remove_file(status_file);
-            if let ExternalUpdaterOutcome::Installed { ref tag } = outcome {
-                self.available = None;
-                self.installed_pending_restart = Some(tag.clone());
-            }
-            return Some(outcome);
+        if status.stage == UpdaterStage::RestartRequested {
+            self.clear_restart_signal_file();
+            return Some(ExternalUpdaterOutcome::RestartRequested);
         }
+        ctx.request_repaint_after(EXTERNAL_STATUS_POLL_INTERVAL);
         None
     }
 }

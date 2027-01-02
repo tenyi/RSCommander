@@ -2364,6 +2364,9 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ),
     ("Check for Updates", "檢查更新"),
     ("Automatically check for updates", "啟動時自動檢查更新"),
+    ("Update install mode:", "更新安裝方式："),
+    ("Close and restart automatically", "關閉程式並自動重啟"),
+    ("Update in background", "背景更新（維持開啟）"),
     ("Checking for updates...", "正在檢查更新…"),
     ("Already up to date.", "目前已是最新版本。"),
     (

@@ -705,6 +705,9 @@ pub struct Config {
     pub save_on_exit: bool,
     /// 啟動時是否自動檢查線上更新（關閉 `update-check` feature 時保留欄位以免遺失設定）。
     pub auto_check_updates: bool,
+    /// macOS / Linux 安裝更新時是否在背景執行（維持主程式開啟，完成後再由使用者決定重啟）；
+    /// 預設 `false`，與 Windows 一致：先關閉舊主程式，安裝完成後自動重啟新版。
+    pub update_in_background: bool,
     /// 上次成功檢查更新的 Unix 時間戳（秒）；0 代表尚未檢查。
     pub last_update_check: u64,
     /// 使用者選擇略過的版本標籤（例如 `v0.15.0`）。
@@ -903,6 +906,7 @@ impl Default for Config {
             default_right_path: String::new(),
             save_on_exit: true,
             auto_check_updates: true,
+            update_in_background: false,
             last_update_check: 0,
             skipped_update: String::new(),
             show_toolbar: true,
@@ -1174,6 +1178,7 @@ impl Config {
                 "default_right_path" => cfg.default_right_path = value.trim().to_string(),
                 "save_on_exit" => cfg.save_on_exit = flag,
                 "auto_check_updates" => cfg.auto_check_updates = flag,
+                "update_in_background" => cfg.update_in_background = flag,
                 "last_update_check" => {
                     if let Ok(ts) = value.trim().parse::<u64>() {
                         cfg.last_update_check = ts;
@@ -1526,6 +1531,7 @@ impl Config {
         ));
         bool_line(&mut out, "save_on_exit", self.save_on_exit);
         bool_line(&mut out, "auto_check_updates", self.auto_check_updates);
+        bool_line(&mut out, "update_in_background", self.update_in_background);
         out.push_str(&format!("last_update_check={}\n", self.last_update_check));
         if !self.skipped_update.trim().is_empty() {
             out.push_str(&format!(
@@ -2265,16 +2271,19 @@ mod tests {
     fn round_trips_update_check_settings() {
         let mut cfg = Config::default();
         assert!(cfg.auto_check_updates);
+        assert!(!cfg.update_in_background);
         assert_eq!(cfg.last_update_check, 0);
         assert!(cfg.skipped_update.is_empty());
 
         cfg.auto_check_updates = false;
+        cfg.update_in_background = true;
         cfg.last_update_check = 1_700_000_123;
         cfg.skipped_update = "v0.15.0".to_string();
 
         let text = cfg.serialize();
         let parsed = Config::parse(&text);
         assert!(!parsed.auto_check_updates);
+        assert!(parsed.update_in_background);
         assert_eq!(parsed.last_update_check, 1_700_000_123);
         assert_eq!(parsed.skipped_update, "v0.15.0");
     }

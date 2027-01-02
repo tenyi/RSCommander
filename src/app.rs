@@ -1270,6 +1270,7 @@ impl App {
             default_right_path: self.prefs.default_right_path.clone(),
             save_on_exit: self.prefs.save_on_exit,
             auto_check_updates: self.prefs.auto_check_updates,
+            update_in_background: self.prefs.update_in_background,
             last_update_check: self.last_update_check,
             skipped_update: self.skipped_update.clone(),
             show_toolbar: self.prefs.show_toolbar,
@@ -8413,6 +8414,9 @@ impl App {
                         tag
                     ));
                 }
+                ExternalUpdaterOutcome::RestartRequested => {
+                    self.begin_restart_installed(ctx);
+                }
                 ExternalUpdaterOutcome::Cancelled => {
                     self.set_status(tr!("Update cancelled."));
                 }
@@ -8457,10 +8461,10 @@ impl App {
         self.request_launch_updater(ctx, tag, false);
     }
 
-    /// 啟動更新器前：在 Windows 上（需關閉主程式）先確認沒有進行中的背景傳輸作業。
+    /// 啟動更新器前：若需要關閉主程式（Windows 或未啟用背景更新模式），先確認沒有進行中的背景傳輸作業。
     #[cfg(feature = "update-check")]
     fn request_launch_updater(&mut self, ctx: &egui::Context, tag: String, elevate: bool) {
-        let needs_exit = cfg!(windows);
+        let needs_exit = cfg!(windows) || !self.prefs.update_in_background;
         if needs_exit && (self.job.is_some() || self.transfer_queue.has_unfinished()) {
             self.pending_update_close_action =
                 Some(PendingUpdateCloseAction::LaunchUpdater { tag, elevate });
@@ -8470,7 +8474,7 @@ impl App {
         self.execute_launch_updater(ctx, tag, elevate);
     }
 
-    /// 實際啟動獨立更新器行程；Windows 啟動成功後存檔並關閉自己，macOS / Linux 保持開啟並追蹤進度。
+    /// 實際啟動獨立更新器行程；關閉重啟模式會先存檔並關閉自己，背景更新模式則保持開啟並追蹤狀態檔。
     #[cfg(feature = "update-check")]
     fn execute_launch_updater(&mut self, ctx: &egui::Context, tag: String, elevate: bool) {
         let Ok(current_exe) = std::env::current_exe() else {
@@ -8478,10 +8482,11 @@ impl App {
             return;
         };
         let target = detect_install_target(&current_exe);
-        if cfg!(windows) && !self.config_load_failed && self.prefs.save_on_exit {
+        let needs_exit = cfg!(windows) || !self.prefs.update_in_background;
+        if needs_exit && !self.config_load_failed && self.prefs.save_on_exit {
             let _ = self.save_config();
         }
-        match launch_updater(&tag, &target, elevate) {
+        match launch_updater(&tag, &target, elevate, self.prefs.update_in_background) {
             Ok(LaunchResult::ShouldExitSelf) => {
                 self.allow_close_with_job = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -8514,6 +8519,7 @@ impl App {
             return;
         };
         let target = detect_install_target(&current_exe);
+        self.updates.clear_restart_signal_file();
         if !self.config_load_failed && self.prefs.save_on_exit {
             let _ = self.save_config();
         }
@@ -10082,6 +10088,8 @@ impl eframe::App for App {
     fn on_exit(&mut self) {
         // eframe 原生關閉路徑（例如 Cmd+Q 或 process::exit）可能不會執行 Drop，
         // 必須在此先儲存設定檔，確保最後的視窗尺寸不會遺失。
+        #[cfg(feature = "update-check")]
+        self.updates.clear_restart_signal_file();
         self.save_on_exit_if_needed();
     }
 }
@@ -21044,7 +21052,7 @@ mod tests {
             256
         );
 
-        // 外部更新器回報完成後，應切換為待重啟橫幅並清除狀態檔。
+        // 外部更新器回報完成後，應切換為待重啟橫幅並保留狀態檔以接收更新器的重啟請求。
         write_status_file(
             &status_file,
             &UpdaterStatus::with_message(UpdaterStage::Done, "v0.18.0"),
@@ -21058,7 +21066,7 @@ mod tests {
             harness.state().updates.installed_pending_restart.as_deref(),
             Some("v0.18.0")
         );
-        assert!(!status_file.exists());
+        assert!(status_file.exists());
         assert!(
             harness
                 .query_by_role_and_label(egui::Role::Button, "Restart now")
@@ -21070,6 +21078,33 @@ mod tests {
             .click();
         harness.step();
         assert!(harness.state().updates.installed_pending_restart.is_none());
+        assert!(status_file.exists());
+
+        // 即使先按了「稍後」，若使用者之後改從更新器視窗點「啟動 RSCommander」，
+        // 主程式仍會收到 RestartRequested、刪除狀態檔並進入重啟流程（此處以暫停中的佇列項目攔截避免測試內真的 spawn）。
+        harness.state_mut().transfer_queue.set_paused(true);
+        harness
+            .state_mut()
+            .transfer_queue
+            .enqueue(TransferSpec::Copy {
+                sources: vec![left.join("a.txt")],
+                dest_dir: right.clone(),
+                policy: ConflictPolicy::Overwrite,
+                clear_cut: false,
+                rename_to: None,
+            });
+        write_status_file(
+            &status_file,
+            &UpdaterStatus::new(UpdaterStage::RestartRequested),
+        );
+        harness.step();
+        harness.step();
+        assert!(!status_file.exists());
+        assert!(harness.state().confirm_close_job);
+        assert!(matches!(
+            harness.state().pending_update_close_action,
+            Some(PendingUpdateCloseAction::RestartInstalled)
+        ));
 
         drop(harness);
         let _ = std::fs::remove_dir_all(&root);

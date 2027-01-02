@@ -178,13 +178,15 @@ pub struct UpdaterArgs {
     pub tag: String,
     /// 原本的 RSCommander 執行檔路徑。
     pub target_exe: PathBuf,
-    /// 若設定，安裝前會先等待該 PID 結束（Windows 使用）。
+    /// 若設定，安裝前會先等待該 PID 結束（關閉主程式後安裝模式使用）。
     pub wait_pid: Option<u32>,
-    /// 安裝完成後是否自動啟動新版並關閉更新器（Windows 使用）。
+    /// 背景更新模式下的舊主程式 PID；點「啟動 RSCommander」時用來判斷舊主程式是否仍在執行。
+    pub main_pid: Option<u32>,
+    /// 安裝完成後是否自動啟動新版並關閉更新器（關閉主程式後安裝模式使用）。
     pub relaunch: bool,
     /// Windows 上暫存更新器所在資料夾，重啟新版時交由新版清理。
     pub cleanup_dir: Option<PathBuf>,
-    /// 跨行程狀態回報檔路徑（macOS / Linux 主程式未關閉時使用）。
+    /// 跨行程狀態回報檔路徑（macOS / Linux 背景更新模式使用）。
     pub status_file: Option<PathBuf>,
 }
 
@@ -200,6 +202,10 @@ impl UpdaterArgs {
         ];
         if let Some(pid) = self.wait_pid {
             out.push("--wait-pid".to_string());
+            out.push(pid.to_string());
+        }
+        if let Some(pid) = self.main_pid {
+            out.push("--main-pid".to_string());
             out.push(pid.to_string());
         }
         if self.relaunch {
@@ -225,6 +231,7 @@ pub fn parse_updater_args<I: IntoIterator<Item = OsString>>(
     let mut tag: Option<String> = None;
     let mut target_exe: Option<PathBuf> = None;
     let mut wait_pid: Option<u32> = None;
+    let mut main_pid: Option<u32> = None;
     let mut relaunch = false;
     let mut cleanup_dir: Option<PathBuf> = None;
     let mut status_file: Option<PathBuf> = None;
@@ -258,6 +265,16 @@ pub fn parse_updater_args<I: IntoIterator<Item = OsString>>(
                     .map_err(|_| "invalid --wait-pid value".to_string())?;
                 wait_pid = Some(pid);
             }
+            "--main-pid" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --main-pid".to_string())?;
+                let pid = val
+                    .to_string_lossy()
+                    .parse::<u32>()
+                    .map_err(|_| "invalid --main-pid value".to_string())?;
+                main_pid = Some(pid);
+            }
             "--relaunch" => {
                 relaunch = true;
             }
@@ -283,6 +300,7 @@ pub fn parse_updater_args<I: IntoIterator<Item = OsString>>(
         tag,
         target_exe,
         wait_pid,
+        main_pid,
         relaunch,
         cleanup_dir,
         status_file,
@@ -298,6 +316,8 @@ pub enum UpdaterStage {
     Verifying,
     Installing,
     Done,
+    /// 背景更新完成後，使用者在更新器視窗點擊「啟動 RSCommander」，請求舊主程式接手重啟並關閉自己。
+    RestartRequested,
     Cancelled,
     Failed,
 }
@@ -311,6 +331,7 @@ impl UpdaterStage {
             Self::Verifying => "verifying",
             Self::Installing => "installing",
             Self::Done => "done",
+            Self::RestartRequested => "restart_requested",
             Self::Cancelled => "cancelled",
             Self::Failed => "failed",
         }
@@ -324,6 +345,7 @@ impl UpdaterStage {
             "verifying" => Some(Self::Verifying),
             "installing" => Some(Self::Installing),
             "done" => Some(Self::Done),
+            "restart_requested" => Some(Self::RestartRequested),
             "cancelled" => Some(Self::Cancelled),
             "failed" => Some(Self::Failed),
             _ => None,
@@ -429,11 +451,13 @@ pub enum LaunchResult {
 /// 啟動獨立更新器行程。
 ///
 /// - Windows：複製目前執行檔至 `%TEMP%\rscommander-updater-*`，啟動後回傳 `ShouldExitSelf`。
-/// - macOS / Linux：直接以目前執行檔啟動 `--updater`，並透過暫存狀態檔同步進度。
+/// - macOS / Linux（預設 `update_in_background == false`）：與 Windows 相同，等待舊主程式結束、安裝後自動重啟新版，回傳 `ShouldExitSelf`。
+/// - macOS / Linux（`update_in_background == true`）：背景安裝並維持舊主程式開啟，透過暫存狀態檔同步進度與重啟訊號。
 pub fn launch_updater(
     tag: &str,
     target: &InstallTarget,
     #[cfg_attr(not(windows), allow(unused_variables))] elevate: bool,
+    #[cfg_attr(windows, allow(unused_variables))] update_in_background: bool,
 ) -> Result<LaunchResult, String> {
     if !is_valid_release_tag(tag) {
         return Err(format!("Invalid release tag: {tag}"));
@@ -459,6 +483,7 @@ pub fn launch_updater(
             tag: tag.to_string(),
             target_exe: target.exe_path().to_path_buf(),
             wait_pid: Some(std::process::id()),
+            main_pid: None,
             relaunch: true,
             cleanup_dir: Some(temp_dir.clone()),
             status_file: None,
@@ -481,6 +506,22 @@ pub fn launch_updater(
 
     #[cfg(not(windows))]
     {
+        if !update_in_background {
+            let updater_args = UpdaterArgs {
+                tag: tag.to_string(),
+                target_exe: target.exe_path().to_path_buf(),
+                wait_pid: Some(std::process::id()),
+                main_pid: None,
+                relaunch: true,
+                cleanup_dir: None,
+                status_file: None,
+            };
+            let mut cmd = Command::new(&current_exe);
+            cmd.args(updater_args.to_cli_args());
+            platform::spawn_detached(&mut cmd).map_err(|e| e.to_string())?;
+            return Ok(LaunchResult::ShouldExitSelf);
+        }
+
         let status_file = std::env::temp_dir().join(format!(
             "{STATUS_FILE_PREFIX}{}-{}.txt",
             std::process::id(),
@@ -492,6 +533,7 @@ pub fn launch_updater(
             tag: tag.to_string(),
             target_exe: target.exe_path().to_path_buf(),
             wait_pid: None,
+            main_pid: Some(std::process::id()),
             relaunch: false,
             cleanup_dir: None,
             status_file: Some(status_file.clone()),
@@ -1203,6 +1245,7 @@ mod tests {
             tag: "v0.18.0".to_string(),
             target_exe: PathBuf::from("C:\\Tools\\RSCommander.exe"),
             wait_pid: Some(4242),
+            main_pid: Some(8484),
             relaunch: true,
             cleanup_dir: Some(PathBuf::from("C:\\Temp\\rscommander-updater-1")),
             status_file: None,
@@ -1234,6 +1277,10 @@ mod tests {
         let read_back = read_status_file(&path).unwrap();
         assert_eq!(read_back, status);
         assert_eq!(read_back.fraction(), Some(0.5));
+
+        let restart_req = UpdaterStatus::new(UpdaterStage::RestartRequested);
+        write_status_file(&path, &restart_req);
+        assert_eq!(read_status_file(&path).unwrap(), restart_req);
         let _ = fs::remove_dir_all(&dir);
     }
 

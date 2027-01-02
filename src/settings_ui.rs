@@ -115,6 +115,7 @@ pub(crate) struct AppPrefs {
     pub(crate) default_right_path: String,
     pub(crate) save_on_exit: bool,
     pub(crate) auto_check_updates: bool,
+    pub(crate) update_in_background: bool,
     pub(crate) command_history_limit: usize,
     pub(crate) show_toolbar: bool,
     pub(crate) show_menubar: bool,
@@ -196,6 +197,7 @@ impl AppPrefs {
             default_right_path: cfg.default_right_path.clone(),
             save_on_exit: cfg.save_on_exit,
             auto_check_updates: cfg.auto_check_updates,
+            update_in_background: cfg.update_in_background,
             command_history_limit: cfg
                 .command_history_limit
                 .clamp(MIN_HISTORY_LIMIT, MAX_HISTORY_LIMIT),
@@ -640,6 +642,7 @@ fn restore_tab_defaults(dialog: &mut SettingsDialog) {
             dialog.settings.prefs.default_right_path = def.default_right_path;
             dialog.settings.prefs.save_on_exit = def.save_on_exit;
             dialog.settings.prefs.auto_check_updates = def.auto_check_updates;
+            dialog.settings.prefs.update_in_background = def.update_in_background;
             dialog.settings.prefs.command_history_limit = def.command_history_limit;
             dialog.settings.prefs.show_toolbar = def.show_toolbar;
             dialog.settings.prefs.show_menubar = def.show_menubar;
@@ -1063,6 +1066,33 @@ fn render_settings_general_tab(
                 &mut prefs.auto_check_updates,
                 tr!("Automatically check for updates"),
             );
+            // Windows 鎖定執行中執行檔，僅支援先關閉再安裝；macOS / Linux 可選背景更新。
+            #[cfg(not(windows))]
+            {
+                settings_row_separator(ui, palette);
+                settings_row(ui, tr!("Update install mode:"), |ui| {
+                    let selected = if prefs.update_in_background {
+                        tr!("Update in background")
+                    } else {
+                        tr!("Close and restart automatically")
+                    };
+                    egui::ComboBox::from_id_salt("settings_update_install_mode")
+                        .width(240.0)
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut prefs.update_in_background,
+                                false,
+                                tr!("Close and restart automatically"),
+                            );
+                            ui.selectable_value(
+                                &mut prefs.update_in_background,
+                                true,
+                                tr!("Update in background"),
+                            );
+                        });
+                });
+            }
         }
         settings_row_separator(ui, palette);
         settings_row(ui, tr!("Command history limit:"), |ui| {
@@ -2512,6 +2542,7 @@ mod tests {
                 default_right_path: "right".to_string(),
                 save_on_exit: false,
                 auto_check_updates: false,
+                update_in_background: true,
                 command_history_limit: 99,
                 show_toolbar: false,
                 show_menubar: false,
@@ -3148,5 +3179,19 @@ mod tests {
         remove.click();
         settle(&mut harness);
         assert_eq!(color(&harness, "abc.txt"), None);
+    }
+
+    #[cfg(all(feature = "update-check", not(windows)))]
+    #[test]
+    fn general_tab_toggles_update_install_mode() {
+        let mut harness = open(SettingsTab::General);
+        // 預設採用與 Windows 相同的「關閉程式並自動重啟」模式。
+        assert!(!prefs(&harness).update_in_background);
+        harness
+            .get_by_value("Close and restart automatically")
+            .click();
+        settle(&mut harness);
+        click(&mut harness, Role::Button, "Update in background");
+        assert!(prefs(&harness).update_in_background);
     }
 }

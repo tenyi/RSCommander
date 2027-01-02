@@ -521,15 +521,29 @@ impl eframe::App for UpdaterApp {
                     self.start_download_only_worker(&ctx);
                 }
                 UiAction::LaunchApp => {
-                    match relaunch_app(&self.target, self.args.cleanup_dir.as_deref()) {
-                        Ok(()) => {
-                            self.allow_close = true;
-                            ctx.send_viewport_cmd(ViewportCommand::Close);
-                        }
-                        Err(err) => {
-                            self.phase = Phase::Installed {
-                                relaunch_error: Some(err),
-                            };
+                    if let (Some(status_file), Some(main_pid)) =
+                        (self.args.status_file.as_deref(), self.args.main_pid)
+                        && platform::is_process_alive(main_pid)
+                    {
+                        // 背景更新模式且舊主程式仍在執行：通知舊主程式存檔、啟動新版並關閉自己，
+                        // 避免更新器直接另開新版而留下舊視窗。
+                        write_status_file(
+                            status_file,
+                            &UpdaterStatus::new(UpdaterStage::RestartRequested),
+                        );
+                        self.allow_close = true;
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    } else {
+                        match relaunch_app(&self.target, self.args.cleanup_dir.as_deref()) {
+                            Ok(()) => {
+                                self.allow_close = true;
+                                ctx.send_viewport_cmd(ViewportCommand::Close);
+                            }
+                            Err(err) => {
+                                self.phase = Phase::Installed {
+                                    relaunch_error: Some(err),
+                                };
+                            }
                         }
                     }
                 }
@@ -876,6 +890,7 @@ mod tests {
             tag: "v0.18.0".to_string(),
             target_exe: PathBuf::from("/Applications/RSCommander.app/Contents/MacOS/rscommander"),
             wait_pid: None,
+            main_pid: None,
             relaunch,
             cleanup_dir: None,
             status_file: None,
@@ -978,5 +993,47 @@ mod tests {
                 .query_by_role_and_label(egui::Role::Button, "Close")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn updater_window_signals_main_process_to_restart_in_background_mode_kittest() {
+        let dir = std::env::temp_dir().join(format!(
+            "rscommander_updater_ui_restart_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let status_file = dir.join("status.txt");
+        write_status_file(&status_file, &UpdaterStatus::new(UpdaterStage::Done));
+
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut args = sample_args(false);
+        args.main_pid = Some(std::process::id());
+        args.status_file = Some(status_file.clone());
+
+        let mut harness = Harness::builder()
+            .with_size([500.0, 260.0])
+            .build_eframe(move |cc| {
+                let cfg = Config {
+                    language: crate::i18n::Language::English,
+                    ..Default::default()
+                };
+                UpdaterApp::with_receiver(&cc.egui_ctx, args, cfg, rx, cancel)
+            });
+        harness.step();
+
+        tx.send(UpdaterEvent::Installed).unwrap();
+        harness.step();
+        harness.step();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Launch RSCommander")
+            .click();
+        harness.step();
+
+        let status = super::super::install::read_status_file(&status_file).unwrap();
+        assert_eq!(status.stage, UpdaterStage::RestartRequested);
+        assert!(harness.state().allow_close);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
