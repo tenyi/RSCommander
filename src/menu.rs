@@ -16,6 +16,8 @@ pub enum AppAction {
     /// 手動檢查是否有新版本（關閉 `update-check` feature 時隱藏）。
     #[cfg(feature = "update-check")]
     CheckForUpdates,
+    /// 顯示應用程式版本與關於資訊。
+    About,
     /// 結束應用程式。
     Quit,
 }
@@ -27,6 +29,7 @@ impl AppAction {
             AppAction::ShowWindow => tr!("Show Window"),
             #[cfg(feature = "update-check")]
             AppAction::CheckForUpdates => tr!("Check for Updates"),
+            AppAction::About => tr!("About"),
             AppAction::Quit => tr!("Quit"),
         }
     }
@@ -204,6 +207,7 @@ pub const TOP_MENUS: &[TopMenu] = &[
             MenuEntry::Command(Command::Help),
             #[cfg(feature = "update-check")]
             MenuEntry::Action(AppAction::CheckForUpdates),
+            MenuEntry::Action(AppAction::About),
             MenuEntry::Separator,
             MenuEntry::Command(Command::DirectoryHotlist),
             MenuEntry::Command(Command::DrivesLeft),

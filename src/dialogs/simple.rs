@@ -168,10 +168,10 @@ pub(crate) fn render_message_dialog(ctx: &egui::Context, dialog: &mut MessageDia
         .resizable(true)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .default_width(520.0)
-        .default_height(260.0)
         .show(ctx, |ui| {
+            // 垂直方向隨內容收縮，避免 ScrollArea 撐滿預設高度把下方 OK 按鈕推出視窗可視範圍。
             egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
+                .auto_shrink([false, true])
                 .max_height(420.0)
                 .show(ui, |ui| {
                     ui.add(egui::Label::new(

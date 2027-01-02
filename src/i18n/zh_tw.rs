@@ -2355,11 +2355,21 @@ pub const ENTRIES: &[(&str, &str)] = &[
         "Cannot undo: folder {} is not empty.",
         "無法復原：資料夾 {} 不是空的。",
     ),
-    // 線上檢查更新
+    // 線上檢查更新與關於
+    ("About", "關於"),
+    ("About RSCommander", "關於 RSCommander"),
+    (
+        "Cross-platform dual-pane file manager built with Rust.",
+        "以 Rust 打造的跨平台雙面板檔案管理器。",
+    ),
     ("Check for Updates", "檢查更新"),
     ("Automatically check for updates", "啟動時自動檢查更新"),
     ("Checking for updates...", "正在檢查更新…"),
     ("Already up to date.", "目前已是最新版本。"),
+    (
+        "RSCommander {} is already up to date.",
+        "RSCommander {} 目前已是最新版本。",
+    ),
     ("Failed to check for updates", "無法檢查更新"),
     ("New version available:", "有新版本可用："),
     ("Update now", "立即更新"),

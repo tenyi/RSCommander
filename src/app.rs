@@ -6459,6 +6459,16 @@ impl App {
         self.show_message(tr!("RSCommander Help - Keyboard & Commands"), text);
     }
 
+    /// 顯示關於對話框（包含應用程式名稱、目前版本號、簡介與專案網址）。
+    fn show_about(&mut self) {
+        let text = format!(
+            "RSCommander {}\n\n{}\nMIT License\nhttps://github.com/tenyi/RSCommander",
+            env!("CARGO_PKG_VERSION"),
+            tr!("Cross-platform dual-pane file manager built with Rust."),
+        );
+        self.show_message(tr!("About RSCommander"), text);
+    }
+
     fn execute_command_line(&mut self) {
         let command = self.cmdline.trim().to_string();
         if command.is_empty() {
@@ -8313,6 +8323,10 @@ impl App {
                 reveal_main_window(ctx);
                 self.start_update_check(ctx, true);
             }
+            MenuEntry::Action(AppAction::About) => {
+                reveal_main_window(ctx);
+                self.show_about();
+            }
             MenuEntry::Action(AppAction::Quit) => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -8359,6 +8373,13 @@ impl App {
                     }
                     if manual {
                         self.set_status(tr!("Already up to date."));
+                        self.show_message(
+                            tr!("Check for Updates"),
+                            tr!(
+                                "RSCommander {} is already up to date.",
+                                env!("CARGO_PKG_VERSION")
+                            ),
+                        );
                     }
                 }
                 UpdatePoll::Failed { error, manual } => {
@@ -20736,14 +20757,34 @@ mod tests {
         assert!(harness.state().status.contains("offline"));
         assert_eq!(harness.state().last_update_check, 0);
 
-        // 2. 手動檢查已是最新：顯示最新狀態並記錄檢查時間。
+        // 2. 手動檢查已是最新：顯示最新狀態、記錄檢查時間並彈出提示對話框。
         let (tx, rx) = mpsc::channel();
         tx.send(Ok(None)).unwrap();
         harness.state_mut().updates.start_with_receiver(true, rx);
-        harness.step();
+        harness.run_steps(3);
         assert!(!harness.state().status_is_error);
         assert_eq!(harness.state().status, "Already up to date.");
         assert!(harness.state().last_update_check > 0);
+        match &harness.state().modal {
+            Some(Modal::Message(dialog)) => {
+                assert_eq!(dialog.title, "Check for Updates");
+                assert!(dialog.text.contains(env!("CARGO_PKG_VERSION")));
+                assert!(dialog.text.contains("already up to date"));
+            }
+            _ => panic!("手動檢查已是最新時應彈出訊息對話框"),
+        }
+        harness
+            .get_by_role_and_label(egui::Role::Button, "OK")
+            .click();
+        harness.run_steps(2);
+        assert!(harness.state().modal.is_none());
+
+        // 2b. 自動檢查已是最新：只更新時間，不應彈出對話框打擾使用者。
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(None)).unwrap();
+        harness.state_mut().updates.start_with_receiver(false, rx);
+        harness.step();
+        assert!(harness.state().modal.is_none());
 
         // 3. 偵測到新版本：顯示橫幅，按「稍後提醒」關閉但不記入 skipped_update。
         let (tx, rx) = mpsc::channel();
@@ -21229,6 +21270,49 @@ mod tests {
         let loaded = Config::try_load(&config_path).unwrap();
         assert_eq!(loaded.window_size(), [1440.0, 900.0]);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn about_menu_action_shows_version_dialog_kittest() {
+        let root = temp_root("about_dialog");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+
+        let mut harness = build_harness(&root, &left, &right);
+        harness.step();
+
+        // 確認選單定義包含「關於」項目，且觸發後顯示目前版號。
+        let mut has_about = false;
+        crate::menu::visit_entries(|entry| {
+            if entry == MenuEntry::Action(AppAction::About) {
+                has_about = true;
+            }
+        });
+        assert!(has_about, "選單列應包含 AppAction::About");
+
+        let ctx = harness.ctx.clone();
+        harness
+            .state_mut()
+            .run_menu_entry(&ctx, MenuEntry::Action(AppAction::About));
+        harness.run_steps(3);
+
+        match &harness.state().modal {
+            Some(Modal::Message(dialog)) => {
+                assert_eq!(dialog.title, "About RSCommander");
+                assert!(dialog.text.contains(env!("CARGO_PKG_VERSION")));
+            }
+            _ => panic!("點擊關於應開啟關於對話框"),
+        }
+        harness
+            .get_by_role_and_label(egui::Role::Button, "OK")
+            .click();
+        harness.run_steps(2);
+        assert!(harness.state().modal.is_none());
+
+        drop(harness);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
