@@ -861,6 +861,13 @@ pub struct Config {
     pub remote_profiles: Vec<RemoteProfile>,
 }
 
+/// 主視窗預設、最小與最大邏輯尺寸（點）。
+pub const DEFAULT_WINDOW_WIDTH: f32 = 1200.0;
+pub const DEFAULT_WINDOW_HEIGHT: f32 = 760.0;
+pub const MIN_WINDOW_WIDTH: f32 = 760.0;
+pub const MIN_WINDOW_HEIGHT: f32 = 480.0;
+pub const MAX_WINDOW_SIZE: f32 = 10000.0;
+
 /// 字型大小下限：太小會難以閱讀。
 pub const MIN_FONT_SIZE: f32 = 6.0;
 /// 字型大小上限。
@@ -889,8 +896,8 @@ impl Default for Config {
             right_active: 0,
             command_history: Vec::new(),
             command_history_limit: DEFAULT_HISTORY_LIMIT,
-            window_width: 1200.0,
-            window_height: 760.0,
+            window_width: DEFAULT_WINDOW_WIDTH,
+            window_height: DEFAULT_WINDOW_HEIGHT,
             restore_tabs_on_startup: true,
             default_left_path: String::new(),
             default_right_path: String::new(),
@@ -1104,6 +1111,24 @@ impl Config {
         Config::try_load_first(path).unwrap_or_default()
     }
 
+    /// 取得限制在合法範圍內的主視窗邏輯尺寸（點），供啟動建立視窗時套用。
+    pub fn window_size(&self) -> [f32; 2] {
+        let width = if self.window_width.is_finite() {
+            self.window_width
+        } else {
+            DEFAULT_WINDOW_WIDTH
+        };
+        let height = if self.window_height.is_finite() {
+            self.window_height
+        } else {
+            DEFAULT_WINDOW_HEIGHT
+        };
+        [
+            width.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_SIZE),
+            height.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_SIZE),
+        ]
+    }
+
     /// Like [`Config::load_first`], reporting a file that exists but cannot be read.
     pub fn try_load_first(path: &Path) -> std::io::Result<Config> {
         if path.exists() {
@@ -1216,12 +1241,12 @@ impl Config {
                 "row_density" => cfg.row_density = RowDensity::from_code(&value),
                 "window_width" => {
                     if let Some(v) = number {
-                        cfg.window_width = v.clamp(480.0, 10000.0);
+                        cfg.window_width = v.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_SIZE);
                     }
                 }
                 "window_height" => {
                     if let Some(v) = number {
-                        cfg.window_height = v.clamp(320.0, 10000.0);
+                        cfg.window_height = v.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_SIZE);
                     }
                 }
                 "left_active" => {
@@ -2112,6 +2137,28 @@ mod tests {
         assert_eq!(parsed.font_size, 14.0);
         assert!(parsed.show_hidden);
         assert_eq!(parsed.window_height, Config::default().window_height);
+    }
+
+    #[test]
+    fn window_size_clamps_out_of_range_and_non_finite_values() {
+        let small = Config::parse("window_width=100\nwindow_height=50\n");
+        assert_eq!(small.window_size(), [MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT]);
+
+        let huge = Config::parse("window_width=99999\nwindow_height=88888\n");
+        assert_eq!(huge.window_size(), [MAX_WINDOW_SIZE, MAX_WINDOW_SIZE]);
+
+        let custom = Config::parse("window_width=1440.5\nwindow_height=900.0\n");
+        assert_eq!(custom.window_size(), [1440.5, 900.0]);
+
+        let bad = Config {
+            window_width: f32::NAN,
+            window_height: f32::INFINITY,
+            ..Config::default()
+        };
+        assert_eq!(
+            bad.window_size(),
+            [DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT]
+        );
     }
 
     #[test]

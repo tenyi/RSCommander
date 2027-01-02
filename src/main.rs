@@ -3,7 +3,7 @@
 
 use eframe::egui;
 use rscommander::app::{App, StartupPaths};
-use rscommander::core::config::Config;
+use rscommander::core::config::{Config, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH};
 
 fn main() -> eframe::Result {
     let mut args = std::env::args_os().skip(1);
@@ -61,15 +61,15 @@ fn main() -> eframe::Result {
     rscommander::updates::install::spawn_post_update_cleanup(cleanup_dir);
 
     let startup = StartupPaths::from_args(startup_args);
-    // 啟動前先讀取設定檔中的 App Icon 樣式，讓視窗與 Dock 一開啟就套用使用者偏好的圖示。
-    let initial_app_icon = Config::load_first(&Config::default_path()).app_icon;
+    // 啟動前先讀取設定檔，讓視窗尺寸與 App Icon 在開啟當下就套用使用者偏好。
+    let initial_cfg = Config::load_first(&Config::default_path());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1200.0, 760.0])
-            .with_min_inner_size([760.0, 480.0])
+            .with_inner_size(initial_cfg.window_size())
+            .with_min_inner_size([MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT])
             .with_title("RSCommander")
             .with_icon(std::sync::Arc::new(rscommander::icons::app_icon_data(
-                initial_app_icon,
+                initial_cfg.app_icon,
                 256,
             ))),
         // 由 `clipboard_keys` 依焦點轉換，檔案面板才收得到 Ctrl+X／C／V。

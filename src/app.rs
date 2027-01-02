@@ -35,7 +35,8 @@ use crate::core::compare::{
 };
 use crate::core::config::{
     AppIconStyle, ArchiveOpenAction, BOTTOM_BUTTONS, Config, DefaultConflictPolicy, HotlistItem,
-    IconTheme, MAX_FONT_SIZE, MIN_FONT_SIZE, TabConfig, ThemeMode, ToolbarButton, ViewMode,
+    IconTheme, MAX_FONT_SIZE, MIN_FONT_SIZE, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, TabConfig,
+    ThemeMode, ToolbarButton, ViewMode,
 };
 use crate::core::entry::FileEntry;
 use crate::core::fonts::{self, FontEntry};
@@ -749,6 +750,8 @@ pub struct App {
     quick_search: String,
     quick_search_at: Option<Instant>,
     last_window_size: Vec2,
+    /// 已於結束流程中寫回設定檔（避免 `on_exit` 與 `Drop` 重複寫入）。
+    saved_on_exit: bool,
     /// 上一幀的（可用總寬度, 目前左面板比例, 設定中的分割比例）；視窗寬度改變時用來維持左右比例。
     split_layout: Option<(f32, f32, f32)>,
     job: Option<BackgroundJob>,
@@ -1151,6 +1154,7 @@ impl App {
             quick_search: String::new(),
             quick_search_at: None,
             last_window_size: Vec2::new(cfg.window_width, cfg.window_height),
+            saved_on_exit: false,
             split_layout: None,
             job: None,
             transfer_queue: TransferQueue::new(),
@@ -1403,6 +1407,14 @@ impl App {
         } else {
             cfg.save_exact(&self.config_path)?;
             Ok(self.config_path.clone())
+        }
+    }
+
+    /// 結束前依設定寫回最新視窗尺寸與分頁狀態；確保 `on_exit` 與 `Drop` 只寫入一次。
+    fn save_on_exit_if_needed(&mut self) {
+        if !self.saved_on_exit && !self.config_load_failed && self.prefs.save_on_exit {
+            self.saved_on_exit = true;
+            let _ = self.save_config();
         }
     }
 
@@ -9869,7 +9881,16 @@ impl eframe::App for App {
         #[cfg(target_os = "linux")]
         self.register_global_menu(frame);
         self.repaint_ctx = Some(ui.ctx().clone());
-        self.last_window_size = ui.max_rect().size();
+        let minimized = ui.ctx().input(|i| i.viewport().minimized) == Some(true);
+        let window_size = ui.max_rect().size() * ui.ctx().zoom_factor();
+        if !minimized
+            && window_size.x.is_finite()
+            && window_size.y.is_finite()
+            && window_size.x >= MIN_WINDOW_WIDTH
+            && window_size.y >= MIN_WINDOW_HEIGHT
+        {
+            self.last_window_size = window_size;
+        }
         self.follow_system_theme(ui.ctx());
         // 主視窗隱藏期間關閉的 Lister 先移除，避免接下來的按鍵又找到它。
         self.closing_listers.extend(
@@ -10036,6 +10057,12 @@ impl eframe::App for App {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         self.sync_native_menu(ui.ctx());
     }
+
+    fn on_exit(&mut self) {
+        // eframe 原生關閉路徑（例如 Cmd+Q 或 process::exit）可能不會執行 Drop，
+        // 必須在此先儲存設定檔，確保最後的視窗尺寸不會遺失。
+        self.save_on_exit_if_needed();
+    }
 }
 
 impl Drop for App {
@@ -10068,9 +10095,7 @@ impl Drop for App {
         for (_, session) in self.remote_sessions.drain() {
             session.disconnect();
         }
-        if !self.config_load_failed && self.prefs.save_on_exit {
-            let _ = self.save_config();
-        }
+        self.save_on_exit_if_needed();
     }
 }
 
@@ -21171,6 +21196,39 @@ mod tests {
         harness.get_by_label_contains("y_a.txt");
         click(&mut harness, "Delete preset");
         assert!(saved().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn window_size_persists_on_exit_and_ignores_tiny_frames() {
+        let root = temp_root("window_size_persist");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let config_path = root.join("test.ini");
+
+        let startup = StartupPaths {
+            left: Some(left.clone()),
+            right: Some(right.clone()),
+        };
+        let cfg_for_app = config_path.clone();
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(1440.0, 900.0))
+            .build_eframe(move |cc| App::new_with_config(&cc.egui_ctx, startup, Some(cfg_for_app)));
+        harness.run_steps(3);
+
+        // 模擬視窗縮小至低於最小尺寸（如最小化狀態）：不應覆蓋有效的視窗尺寸。
+        harness.set_size(egui::Vec2::new(200.0, 100.0));
+        harness.run_steps(2);
+
+        // 模擬 eframe 原生關閉前呼叫 on_exit()。
+        eframe::App::on_exit(harness.state_mut());
+        drop(harness);
+
+        let loaded = Config::try_load(&config_path).unwrap();
+        assert_eq!(loaded.window_size(), [1440.0, 900.0]);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }
