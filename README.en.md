@@ -4,7 +4,7 @@
 
 A **Rust** dual-pane file manager (clean-room implementation; supports Windows, macOS and Linux).
 
-## Status: 0.17.4 (built and tested automatically on Windows, macOS and Linux)
+## Status: 0.17.5 (built and tested automatically on Windows, macOS and Linux)
 
 > Most new features in 0.16.0 and 0.17.x have been tried by hand on macOS only; Windows and Linux have automated test coverage only.
 
@@ -252,4 +252,4 @@ src/
 ## License and contributing
 
 - License: [MIT License](LICENSE). The `unrar-rs` library behind the built-in RAR support carries the additional unRAR license restriction, see [licenses/unrar-rs.txt](licenses/unrar-rs.txt).
-- Contributing: the project is at an early stage and does not accept external Pull Requests for now (only collaborators can open them); this will change once the project matures. Reporting problems through Issues is welcome.
+- Contributing: Issues and Pull Requests are welcome.

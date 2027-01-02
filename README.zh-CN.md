@@ -4,7 +4,7 @@
 
 以 **Rust** 制作双面板文件管理器（clean-room 实现，支持 Windows、macOS 与 Linux）。
 
-## 当前状态：0.17.4（Windows、macOS、Linux 都会自动编译并运行测试）
+## 当前状态：0.17.5（Windows、macOS、Linux 都会自动编译并运行测试）
 
 > 0.16.0 与 0.17.x 的多数新功能只在 macOS 实际操作过；Windows 与 Linux 只跑过自动测试。
 
@@ -252,4 +252,4 @@ src/
 ## 许可与贡献
 
 - 许可：[MIT License](LICENSE)。内置 RAR 功能使用的 `unrar-rs` 另附 unRAR 许可限制，见 [licenses/unrar-rs.txt](licenses/unrar-rs.txt)。
-- 贡献：项目尚在早期阶段，暂不接受外部 Pull Request（仅协作者可创建）；待项目成熟后再开放。欢迎通过 Issues 反馈问题。
+- 贡献：欢迎通过 Issues 反馈问题或提交 Pull Request。
